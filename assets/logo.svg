@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="tile">
+      <path d="M671.80,0.00C773.21,0.00 823.92,0.00 878.50,17.26C938.10,38.95 985.05,85.90 1006.74,145.50C1024.00,200.08 1024.00,250.79 1024.00,352.20L1024.00,671.80C1024.00,773.21 1024.00,823.92 1006.74,878.50C985.05,938.10 938.10,985.05 878.50,1006.74C823.92,1024.00 773.21,1024.00 671.80,1024.00L352.20,1024.00C250.79,1024.00 200.08,1024.00 145.50,1006.74C85.90,985.05 38.95,938.10 17.26,878.50C0.00,823.92 0.00,773.21 0.00,671.80L0.00,352.20C0.00,250.79 0.00,200.08 17.26,145.50C38.95,85.90 85.90,38.95 145.50,17.26C200.08,0.00 250.79,0.00 352.20,0.00Z"/>
+    </clipPath>
+    <clipPath id="cue-card-clip">
+      <path d="M180.4 357.8L735.3 299.5C799 292.8 856.1 339 862.8 402.7L938.9 1126.7C945.6 1190.4 899.4 1247.5 835.6 1254.2L280.7 1312.5C217 1319.2 159.9 1273 153.2 1209.3L77.1 485.3C70.4 421.6 116.6 364.5 180.4 357.8Z"/>
+    </clipPath>
+    <pattern id="dots" width="76" height="76" patternUnits="userSpaceOnUse">
+      <circle cx="38" cy="38" r="4.9" fill="#D9D5CB"/>
+    </pattern>
+    <pattern id="checker-card" width="32" height="32" patternUnits="userSpaceOnUse">
+      <rect width="16" height="16" fill="#151515" fill-opacity="0.85"/>
+      <rect x="16" y="16" width="16" height="16" fill="#151515" fill-opacity="0.85"/>
+    </pattern>
+    <pattern id="checker-arrow" width="13" height="13" patternUnits="userSpaceOnUse">
+      <rect width="6.5" height="6.5" fill="#151515" fill-opacity="0.88"/>
+      <rect x="6.5" y="6.5" width="6.5" height="6.5" fill="#151515" fill-opacity="0.88"/>
+    </pattern>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect width="1024" height="1024" fill="#F7F5EF"/>
+    <rect width="1024" height="1024" fill="url(#dots)"/>
+
+    <!-- Vertical Cue index card (tilted -6 deg) -->
+    <g transform="translate(34, -74) scale(0.65)">
+      <path d="M180.4 357.8L735.3 299.5C799 292.8 856.1 339 862.8 402.7L938.9 1126.7C945.6 1190.4 899.4 1247.5 835.6 1254.2L280.7 1312.5C217 1319.2 159.9 1273 153.2 1209.3L77.1 485.3C70.4 421.6 116.6 364.5 180.4 357.8Z" fill="url(#checker-card)" transform="translate(48, 46)"/>
+      <path d="M180.4 357.8L735.3 299.5C799 292.8 856.1 339 862.8 402.7L938.9 1126.7C945.6 1190.4 899.4 1247.5 835.6 1254.2L280.7 1312.5C217 1319.2 159.9 1273 153.2 1209.3L77.1 485.3C70.4 421.6 116.6 364.5 180.4 357.8Z" fill="#FFFDF8"/>
+      <g clip-path="url(#cue-card-clip)">
+        <path d="M80.0 549.4L874.0 465.9" stroke="#C92A2A" stroke-width="68" stroke-linecap="butt"/>
+      </g>
+      <path d="M180.4 357.8L735.3 299.5C799 292.8 856.1 339 862.8 402.7L938.9 1126.7C945.6 1190.4 899.4 1247.5 835.6 1254.2L280.7 1312.5C217 1319.2 159.9 1273 153.2 1209.3L77.1 485.3C70.4 421.6 116.6 364.5 180.4 357.8Z" fill="none" stroke="#151515" stroke-width="58" stroke-linejoin="round" stroke-linecap="round"/>
+      <ellipse cx="347" cy="766.6" rx="98" ry="126" transform="rotate(-6 347 766.6)" fill="#151515"/>
+      <circle cx="366.3" cy="720.3" r="46" fill="#FFFDF8"/>
+      <ellipse cx="657.3" cy="734" rx="98" ry="126" transform="rotate(-6 657.3 734)" fill="#151515"/>
+      <circle cx="676.6" cy="687.7" r="46" fill="#FFFDF8"/>
+    </g>
+
+    <!-- Cursor-red click ring at the pointer tip -->
+    <circle cx="638" cy="576" r="84" fill="none" stroke="#C92A2A" stroke-width="26"/>
+
+    <!-- Hand-drawn Aere Scribble pointer cursor -->
+    <g transform="translate(584.96, 543.24) scale(1.56)">
+      <path d="M28 24L34 234C34 244 46 249 53 241L103 186L138 260C143 270 154 273 163 268L188 255C197 250 200 239 195 229L160 155L228 147C238 146 242 133 234 126L46 15C38 10 28 15 28 24Z" fill="url(#checker-arrow)" transform="translate(16, 15)"/>
+      <path d="M28 24L34 234C34 244 46 249 53 241L103 186L138 260C143 270 154 273 163 268L188 255C197 250 200 239 195 229L160 155L228 147C238 146 242 133 234 126L46 15C38 10 28 15 28 24Z" fill="#FFFDF8" stroke="#151515" stroke-width="18" stroke-linejoin="round" stroke-linecap="round"/>
+    </g>
+
+    <path d="M671.80,0.00C773.21,0.00 823.92,0.00 878.50,17.26C938.10,38.95 985.05,85.90 1006.74,145.50C1024.00,200.08 1024.00,250.79 1024.00,352.20L1024.00,671.80C1024.00,773.21 1024.00,823.92 1006.74,878.50C985.05,938.10 938.10,985.05 878.50,1006.74C823.92,1024.00 773.21,1024.00 671.80,1024.00L352.20,1024.00C250.79,1024.00 200.08,1024.00 145.50,1006.74C85.90,985.05 38.95,938.10 17.26,878.50C0.00,823.92 0.00,773.21 0.00,671.80L0.00,352.20C0.00,250.79 0.00,200.08 17.26,145.50C38.95,85.90 85.90,38.95 145.50,17.26C200.08,0.00 250.79,0.00 352.20,0.00Z" fill="none" stroke="#CFCAC0" stroke-width="32"/>
+  </g>
+</svg>

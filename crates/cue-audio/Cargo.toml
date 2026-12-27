@@ -1,0 +1,11 @@
+[package]
+name = "cue-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform audio capture, VAD, tactile WAV cues, and STT/TTS interfaces for Aere Cue."
+
+[dependencies]
+cue-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true

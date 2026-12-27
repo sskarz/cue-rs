@@ -11,7 +11,7 @@ cue-core.workspace = true
 cue-platform.workspace = true
 futures.workspace = true
 gpui.workspace = true
-gpui_platform.workspace = true
+gpui_platform = { workspace = true, features = ["font-kit"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

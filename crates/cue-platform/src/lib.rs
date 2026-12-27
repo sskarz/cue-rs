@@ -41,7 +41,9 @@ pub use keys::{KeyChord, KeyCode, Modifier, parse_key_chord};
 #[cfg(target_os = "macos")]
 pub use macos::{
     FLOATING_HUD_COLLECTION_BEHAVIOR, MacOsStatusItem, NS_FLOATING_WINDOW_LEVEL,
-    NS_NORMAL_WINDOW_LEVEL, NS_STATUS_WINDOW_LEVEL,
+    NS_NORMAL_WINDOW_LEVEL, NS_STATUS_WINDOW_LEVEL, format_menu_status_header,
+    tray_command_from_menu_tag, tray_command_to_menu_tag, tray_listen_menu_label,
+    tray_pose_sf_symbol,
 };
 pub use mock::{MockPlatform, RecordedInput, SAMPLE_1X1_PNG};
 #[cfg(target_os = "macos")]

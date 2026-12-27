@@ -153,6 +153,7 @@ fn render_privacy_tab(
                                 .flex_col()
                                 .gap(px(4.0))
                                 .flex_1()
+                                .min_w_0()
                                 .child(
                                     div()
                                         .text_size(ScribbleType::HEADING)
@@ -1207,6 +1208,7 @@ fn render_stt_engine_card(
                         .flex_col()
                         .gap(px(2.0))
                         .flex_1()
+                        .min_w_0()
                         .child(
                             div()
                                 .text_size(ScribbleType::HEADING)
@@ -1340,6 +1342,7 @@ fn render_updates_card(
                         .flex_col()
                         .gap(px(2.0))
                         .flex_1()
+                        .min_w_0()
                         .child(
                             div()
                                 .text_size(ScribbleType::HEADING)

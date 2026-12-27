@@ -5,17 +5,18 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cue_core::CuePose;
 
 use crate::{
     AccessibilityProvider, AppInfo, AxAction, AxNode, AxSnapshot, DisplayBounds, InputInjector,
     MouseButton, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult,
-    PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, TrayState, WindowOverlay,
+    PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, TrayCommand, TrayState, WindowOverlay,
     browser_ax_unlock_attribute, compute_overlay_placement, format_tray_title, format_tray_tooltip,
     is_transparent_container_node, normalize_browser_url, parse_key_chord, parse_png_dimensions,
+    tray_pose_label,
 };
 
 /// Default macOS Keychain service name for Aere Cue secrets.
@@ -111,11 +112,21 @@ pub const FLOATING_HUD_COLLECTION_BEHAVIOR: usize =
         | NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY;
 
 const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
+const NS_IMAGE_LEFT: usize = 2;
+const NS_CONTROL_STATE_VALUE_OFF: isize = 0;
+const NS_CONTROL_STATE_VALUE_ON: isize = 1;
 const NS_WINDOW_TITLE_VISIBLE: isize = 0;
 const NS_WINDOW_TITLE_HIDDEN: isize = 1;
 const NS_WINDOW_CLOSE_BUTTON: usize = 0;
 const NS_WINDOW_MINIATURIZE_BUTTON: usize = 1;
 const NS_WINDOW_ZOOM_BUTTON: usize = 2;
+
+const MENU_TAG_SHOW_HUD: isize = 1;
+const MENU_TAG_TOGGLE_HUD: isize = 2;
+const MENU_TAG_TOGGLE_LISTEN: isize = 3;
+const MENU_TAG_TOGGLE_LIVE_DANGEROUSLY: isize = 4;
+const MENU_TAG_OPEN_SETTINGS: isize = 5;
+const MENU_TAG_QUIT: isize = 6;
 
 type ObjcId = *mut c_void;
 type ObjcClass = *mut c_void;
@@ -124,6 +135,18 @@ type ObjcSel = *mut c_void;
 #[link(name = "objc", kind = "dylib")]
 unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> ObjcClass;
+    fn objc_allocateClassPair(
+        superclass: ObjcClass,
+        name: *const c_char,
+        extra_bytes: usize,
+    ) -> ObjcClass;
+    fn objc_registerClassPair(cls: ObjcClass);
+    fn class_addMethod(
+        cls: ObjcClass,
+        name: ObjcSel,
+        imp: *const c_void,
+        types: *const c_char,
+    ) -> i8;
     fn sel_registerName(name: *const c_char) -> ObjcSel;
     fn objc_msgSend();
     #[cfg(target_arch = "x86_64")]
@@ -137,6 +160,12 @@ unsafe extern "C" {
 
 unsafe extern "C" {
     fn pthread_main_np() -> i32;
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: unsafe extern "C" fn(*mut c_void),
+    );
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -796,6 +825,42 @@ unsafe fn msg_send_id_usize(receiver: ObjcId, sel: ObjcSel, arg: usize) -> ObjcI
     unsafe { f(receiver, sel, arg) }
 }
 
+unsafe fn msg_send_id_id(receiver: ObjcId, sel: ObjcSel, arg: ObjcId) -> ObjcId {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcId =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg) }
+}
+
+unsafe fn msg_send_id_id_id(receiver: ObjcId, sel: ObjcSel, arg1: ObjcId, arg2: ObjcId) -> ObjcId {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcId) -> ObjcId =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg1, arg2) }
+}
+
+unsafe fn msg_send_id_id_sel_id(
+    receiver: ObjcId,
+    sel: ObjcSel,
+    arg1: ObjcId,
+    arg2: ObjcSel,
+    arg3: ObjcId,
+) -> ObjcId {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcSel, ObjcId) -> ObjcId =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg1, arg2, arg3) }
+}
+
+unsafe fn msg_send_bool_sel(receiver: ObjcId, sel: ObjcSel, arg: ObjcSel) -> bool {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcSel) -> i8 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg) != 0 }
+}
+
+unsafe fn msg_send_isize0(receiver: ObjcId, sel: ObjcSel) -> isize {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> isize =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel) }
+}
+
 unsafe fn msg_send_usize0(receiver: ObjcId, sel: ObjcSel) -> usize {
     let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> usize =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
@@ -876,35 +941,453 @@ fn top_left_to_appkit_rect(display_height: f32, frame: RectF) -> CGRect {
     }
 }
 
-/// Native macOS menu bar item backed by `NSStatusBar.systemStatusBar`.
+type TrayCallbackFn = Arc<dyn Fn(TrayCommand) + Send + Sync + 'static>;
+
+static TRAY_CALLBACKS: OnceLock<Mutex<HashMap<usize, TrayCallbackFn>>> = OnceLock::new();
+static TRAY_TARGET_CLASS: OnceLock<usize> = OnceLock::new();
+
+fn tray_callbacks() -> &'static Mutex<HashMap<usize, TrayCallbackFn>> {
+    TRAY_CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Maps a [`TrayCommand`] to its stable macOS `NSMenuItem` integer tag.
+pub const fn tray_command_to_menu_tag(command: TrayCommand) -> isize {
+    match command {
+        TrayCommand::ShowHud => MENU_TAG_SHOW_HUD,
+        TrayCommand::ToggleHud => MENU_TAG_TOGGLE_HUD,
+        TrayCommand::ToggleListen => MENU_TAG_TOGGLE_LISTEN,
+        TrayCommand::ToggleLiveDangerously => MENU_TAG_TOGGLE_LIVE_DANGEROUSLY,
+        TrayCommand::OpenSettings => MENU_TAG_OPEN_SETTINGS,
+        TrayCommand::Quit => MENU_TAG_QUIT,
+    }
+}
+
+/// Maps a macOS `NSMenuItem` integer tag back to its [`TrayCommand`].
+pub const fn tray_command_from_menu_tag(tag: isize) -> Option<TrayCommand> {
+    match tag {
+        MENU_TAG_SHOW_HUD => Some(TrayCommand::ShowHud),
+        MENU_TAG_TOGGLE_HUD => Some(TrayCommand::ToggleHud),
+        MENU_TAG_TOGGLE_LISTEN => Some(TrayCommand::ToggleListen),
+        MENU_TAG_TOGGLE_LIVE_DANGEROUSLY => Some(TrayCommand::ToggleLiveDangerously),
+        MENU_TAG_OPEN_SETTINGS => Some(TrayCommand::OpenSettings),
+        MENU_TAG_QUIT => Some(TrayCommand::Quit),
+        _ => None,
+    }
+}
+
+/// Formats the disabled status header shown at the top of the macOS menu bar dropdown.
+pub fn format_menu_status_header(state: &TrayState) -> String {
+    let status = match state.pose {
+        CuePose::Resting => "Ready",
+        other => tray_pose_label(other),
+    };
+    if state.live_dangerously {
+        format!("Aere Cue · {status} ⚡")
+    } else {
+        format!("Aere Cue · {status}")
+    }
+}
+
+/// Returns the dynamic menu item title for toggling voice listening.
+pub const fn tray_listen_menu_label(pose: CuePose) -> &'static str {
+    match pose {
+        CuePose::Listening => "Stop Listening (⌥Space)",
+        _ => "Start Listening (⌥Space)",
+    }
+}
+
+/// Returns the SF Symbol name for the macOS menu bar icon corresponding to `pose`.
+pub const fn tray_pose_sf_symbol(pose: CuePose, live_dangerously: bool) -> &'static str {
+    match pose {
+        CuePose::Resting if live_dangerously => "bolt.circle.fill",
+        CuePose::Resting => "sparkles",
+        CuePose::Listening => "waveform.circle.fill",
+        CuePose::Thinking => "ellipsis.circle",
+        CuePose::Acting if live_dangerously => "bolt.circle.fill",
+        CuePose::Acting => "play.circle.fill",
+        CuePose::Confirming => "questionmark.circle",
+        CuePose::Done => "checkmark.circle.fill",
+        CuePose::Error => "exclamationmark.triangle.fill",
+        CuePose::Paused => "pause.circle",
+    }
+}
+
+unsafe fn activate_app_ignoring_other_apps() {
+    let app_cls = unsafe { objc_class(c"NSApplication") };
+    if app_cls.is_null() {
+        return;
+    }
+    let app = unsafe { msg_send_id0(app_cls, objc_sel(c"sharedApplication")) };
+    if !app.is_null() {
+        unsafe { msg_send_void_bool(app, objc_sel(c"activateIgnoringOtherApps:"), true) };
+    }
+}
+
+unsafe fn terminate_app() {
+    let app_cls = unsafe { objc_class(c"NSApplication") };
+    if app_cls.is_null() {
+        return;
+    }
+    let app = unsafe { msg_send_id0(app_cls, objc_sel(c"sharedApplication")) };
+    if !app.is_null() {
+        unsafe { msg_send_void_id(app, objc_sel(c"terminate:"), std::ptr::null_mut()) };
+    }
+}
+
+unsafe extern "C" fn on_cue_tray_menu_item(this: ObjcId, _cmd: ObjcSel, sender: ObjcId) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if sender.is_null() {
+            return;
+        }
+        let tag = unsafe { msg_send_isize0(sender, objc_sel(c"tag")) };
+        let Some(command) = tray_command_from_menu_tag(tag) else {
+            return;
+        };
+
+        if matches!(
+            command,
+            TrayCommand::ShowHud | TrayCommand::ToggleHud | TrayCommand::OpenSettings
+        ) {
+            unsafe { activate_app_ignoring_other_apps() };
+        }
+
+        let callback = {
+            let guard = tray_callbacks().lock().unwrap();
+            guard.get(&(this as usize)).cloned()
+        };
+
+        if let Some(cb) = callback {
+            cb(command);
+        } else if command == TrayCommand::Quit {
+            unsafe { terminate_app() };
+        }
+    }));
+}
+
+fn register_tray_target_class() -> ObjcClass {
+    let ptr = *TRAY_TARGET_CLASS.get_or_init(|| unsafe {
+        let class_name = c"CueTrayMenuTarget";
+        let existing = objc_getClass(class_name.as_ptr());
+        if !existing.is_null() {
+            return existing as usize;
+        }
+        let superclass = objc_class(c"NSObject");
+        if superclass.is_null() {
+            return 0;
+        }
+        let cls = objc_allocateClassPair(superclass, class_name.as_ptr(), 0);
+        if cls.is_null() {
+            return 0;
+        }
+        let sel = objc_sel(c"onCueTrayMenuItem:");
+        let imp = on_cue_tray_menu_item as *const c_void;
+        let _ = class_addMethod(cls, sel, imp, c"v@:@".as_ptr());
+        objc_registerClassPair(cls);
+        cls as usize
+    });
+    ptr as ObjcClass
+}
+
+unsafe fn create_menu_item(
+    title: &str,
+    action: ObjcSel,
+    target: ObjcId,
+    tag: Option<isize>,
+    enabled: bool,
+) -> ObjcId {
+    let item_cls = unsafe { objc_class(c"NSMenuItem") };
+    if item_cls.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(title_cf) = cf_string_from_str(title) else {
+        return std::ptr::null_mut();
+    };
+    let Some(empty_cf) = cf_string_from_str("") else {
+        return std::ptr::null_mut();
+    };
+    let alloc = unsafe { msg_send_id0(item_cls, objc_sel(c"alloc")) };
+    if alloc.is_null() {
+        return std::ptr::null_mut();
+    }
+    let item = unsafe {
+        msg_send_id_id_sel_id(
+            alloc,
+            objc_sel(c"initWithTitle:action:keyEquivalent:"),
+            title_cf.as_ptr() as ObjcId,
+            action,
+            empty_cf.as_ptr() as ObjcId,
+        )
+    };
+    if item.is_null() {
+        return std::ptr::null_mut();
+    }
+    if !target.is_null() {
+        unsafe { msg_send_void_id(item, objc_sel(c"setTarget:"), target) };
+    }
+    if let Some(tag_val) = tag {
+        unsafe { msg_send_void_isize(item, objc_sel(c"setTag:"), tag_val) };
+    }
+    unsafe { msg_send_void_bool(item, objc_sel(c"setEnabled:"), enabled) };
+    item
+}
+
+unsafe fn add_separator_item(menu: ObjcId) {
+    let item_cls = unsafe { objc_class(c"NSMenuItem") };
+    if item_cls.is_null() {
+        return;
+    }
+    let sep = unsafe { msg_send_id0(item_cls, objc_sel(c"separatorItem")) };
+    if !sep.is_null() {
+        unsafe { msg_send_void_id(menu, objc_sel(c"addItem:"), sep) };
+    }
+}
+
+struct MainThreadTrayUpdate {
+    status_item: ObjcId,
+    header_item: ObjcId,
+    listen_item: ObjcId,
+    live_dangerously_item: ObjcId,
+    title: String,
+    tooltip: String,
+    status_header: String,
+    listen_label: &'static str,
+    sf_symbol: &'static str,
+    live_dangerously: bool,
+}
+
+unsafe fn apply_tray_ui_on_main_thread(update: &MainThreadTrayUpdate) {
+    let title_cf = cf_string_from_str(&update.title);
+    let tooltip_cf = cf_string_from_str(&update.tooltip);
+    let header_cf = cf_string_from_str(&update.status_header);
+    let listen_cf = cf_string_from_str(update.listen_label);
+    let symbol_cf = cf_string_from_str(update.sf_symbol);
+
+    let button = unsafe { msg_send_id0(update.status_item, objc_sel(c"button")) };
+    if !button.is_null() {
+        let mut applied_symbol = false;
+        let image_cls = unsafe { objc_class(c"NSImage") };
+        let sym_sel = unsafe { objc_sel(c"imageWithSystemSymbolName:accessibilityDescription:") };
+        if !image_cls.is_null()
+            && unsafe { msg_send_bool_sel(image_cls, objc_sel(c"respondsToSelector:"), sym_sel) }
+            && let Some(ref sym_name) = symbol_cf
+        {
+            let desc_ptr = tooltip_cf
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |c| c.as_ptr() as ObjcId);
+            let image = unsafe {
+                msg_send_id_id_id(image_cls, sym_sel, sym_name.as_ptr() as ObjcId, desc_ptr)
+            };
+            if !image.is_null() {
+                unsafe {
+                    msg_send_void_bool(image, objc_sel(c"setTemplate:"), true);
+                    msg_send_void_id(button, objc_sel(c"setImage:"), image);
+                    msg_send_void_usize(button, objc_sel(c"setImagePosition:"), NS_IMAGE_LEFT);
+                }
+                let compact_title = if update.live_dangerously {
+                    " Cue ⚡"
+                } else {
+                    " Cue"
+                };
+                if let Some(compact_cf) = cf_string_from_str(compact_title) {
+                    unsafe {
+                        msg_send_void_id(
+                            button,
+                            objc_sel(c"setTitle:"),
+                            compact_cf.as_ptr() as ObjcId,
+                        );
+                    }
+                }
+                applied_symbol = true;
+            }
+        }
+
+        if !applied_symbol {
+            unsafe {
+                msg_send_void_id(button, objc_sel(c"setImage:"), std::ptr::null_mut());
+            }
+            if let Some(ref t) = title_cf {
+                unsafe {
+                    msg_send_void_id(button, objc_sel(c"setTitle:"), t.as_ptr() as ObjcId);
+                }
+            }
+        }
+
+        if let Some(ref tip) = tooltip_cf {
+            unsafe {
+                msg_send_void_id(button, objc_sel(c"setToolTip:"), tip.as_ptr() as ObjcId);
+            }
+        }
+    } else if let Some(ref t) = title_cf {
+        unsafe {
+            msg_send_void_id(
+                update.status_item,
+                objc_sel(c"setTitle:"),
+                t.as_ptr() as ObjcId,
+            );
+        }
+    }
+
+    if !update.header_item.is_null()
+        && let Some(ref h) = header_cf
+    {
+        unsafe {
+            msg_send_void_id(
+                update.header_item,
+                objc_sel(c"setTitle:"),
+                h.as_ptr() as ObjcId,
+            );
+        }
+    }
+
+    if !update.listen_item.is_null()
+        && let Some(ref l) = listen_cf
+    {
+        unsafe {
+            msg_send_void_id(
+                update.listen_item,
+                objc_sel(c"setTitle:"),
+                l.as_ptr() as ObjcId,
+            );
+        }
+    }
+
+    if !update.live_dangerously_item.is_null() {
+        let check_state = if update.live_dangerously {
+            NS_CONTROL_STATE_VALUE_ON
+        } else {
+            NS_CONTROL_STATE_VALUE_OFF
+        };
+        unsafe {
+            msg_send_void_isize(
+                update.live_dangerously_item,
+                objc_sel(c"setState:"),
+                check_state,
+            );
+        }
+    }
+}
+
+unsafe extern "C" fn apply_tray_update_trampoline(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let update = unsafe { Box::from_raw(ctx.cast::<MainThreadTrayUpdate>()) };
+    unsafe {
+        apply_tray_ui_on_main_thread(&update);
+        let sel_release = objc_sel(c"release");
+        if !update.live_dangerously_item.is_null() {
+            msg_send_void0(update.live_dangerously_item, sel_release);
+        }
+        if !update.listen_item.is_null() {
+            msg_send_void0(update.listen_item, sel_release);
+        }
+        if !update.header_item.is_null() {
+            msg_send_void0(update.header_item, sel_release);
+        }
+        if !update.status_item.is_null() {
+            msg_send_void0(update.status_item, sel_release);
+        }
+    }
+}
+
+struct MainThreadTrayCleanup {
+    status_item: ObjcId,
+    menu: ObjcId,
+    menu_target: ObjcId,
+    header_item: ObjcId,
+    listen_item: ObjcId,
+    live_dangerously_item: ObjcId,
+}
+
+unsafe fn cleanup_tray_on_main_thread(cleanup: &MainThreadTrayCleanup) {
+    unsafe {
+        let sel_release = objc_sel(c"release");
+        if !cleanup.status_item.is_null() {
+            msg_send_void_id(
+                cleanup.status_item,
+                objc_sel(c"setMenu:"),
+                std::ptr::null_mut(),
+            );
+            let status_bar_cls = objc_class(c"NSStatusBar");
+            if !status_bar_cls.is_null() {
+                let bar = msg_send_id0(status_bar_cls, objc_sel(c"systemStatusBar"));
+                if !bar.is_null() {
+                    msg_send_void_id(bar, objc_sel(c"removeStatusItem:"), cleanup.status_item);
+                }
+            }
+            msg_send_void0(cleanup.status_item, sel_release);
+        }
+        if !cleanup.live_dangerously_item.is_null() {
+            msg_send_void0(cleanup.live_dangerously_item, sel_release);
+        }
+        if !cleanup.listen_item.is_null() {
+            msg_send_void0(cleanup.listen_item, sel_release);
+        }
+        if !cleanup.header_item.is_null() {
+            msg_send_void0(cleanup.header_item, sel_release);
+        }
+        if !cleanup.menu.is_null() {
+            msg_send_void0(cleanup.menu, sel_release);
+        }
+        if !cleanup.menu_target.is_null() {
+            msg_send_void0(cleanup.menu_target, sel_release);
+        }
+    }
+}
+
+unsafe extern "C" fn cleanup_tray_trampoline(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let cleanup = unsafe { Box::from_raw(ctx.cast::<MainThreadTrayCleanup>()) };
+    unsafe { cleanup_tray_on_main_thread(&cleanup) };
+}
+
+/// Native macOS menu bar item backed by `NSStatusBar.systemStatusBar` with an interactive `NSMenu`.
 ///
 /// Safely degrades to a tracked no-op when invoked off the main thread or without an active
 /// `NSApplication` (for example in headless unit tests).
 #[derive(Debug)]
 pub struct MacOsStatusItem {
     status_item: ObjcId,
+    menu: ObjcId,
+    menu_target: ObjcId,
+    header_item: ObjcId,
+    listen_item: ObjcId,
+    live_dangerously_item: ObjcId,
     last_title: Mutex<String>,
     last_tooltip: Mutex<String>,
+    last_status_header: Mutex<String>,
+    last_live_dangerously: Mutex<bool>,
 }
 
-// SAFETY: `status_item` is only dereferenced on the macOS main thread after verifying
-// `is_appkit_main_thread_ready()`.
+// SAFETY: AppKit handles are only dereferenced on the macOS main thread (directly when
+// `is_appkit_main_thread_ready()`, or via `dispatch_async_f` onto `_dispatch_main_q`).
 unsafe impl Send for MacOsStatusItem {}
 unsafe impl Sync for MacOsStatusItem {}
 
 impl MacOsStatusItem {
     /// Creates a new variable-length menu bar status item via `NSStatusBar.systemStatusBar`.
     pub fn new() -> PlatformResult<Self> {
-        let status_item = if is_appkit_main_thread_ready() {
+        Self::with_callback(None)
+    }
+
+    /// Creates a new variable-length menu bar status item wired to `callback` via an interactive
+    /// `NSMenu` and `CueTrayMenuTarget`.
+    pub fn with_callback(callback: Option<TrayCallbackFn>) -> PlatformResult<Self> {
+        let mut status_item = std::ptr::null_mut();
+        let mut menu = std::ptr::null_mut();
+        let mut menu_target = std::ptr::null_mut();
+        let mut header_item = std::ptr::null_mut();
+        let mut listen_item = std::ptr::null_mut();
+        let mut live_dangerously_item = std::ptr::null_mut();
+
+        if is_appkit_main_thread_ready() {
             unsafe {
                 let status_bar_cls = objc_class(c"NSStatusBar");
-                if status_bar_cls.is_null() {
-                    std::ptr::null_mut()
-                } else {
+                if !status_bar_cls.is_null() {
                     let bar = msg_send_id0(status_bar_cls, objc_sel(c"systemStatusBar"));
-                    if bar.is_null() {
-                        std::ptr::null_mut()
-                    } else {
+                    if !bar.is_null() {
                         let item = msg_send_id_f64(
                             bar,
                             objc_sel(c"statusItemWithLength:"),
@@ -912,46 +1395,215 @@ impl MacOsStatusItem {
                         );
                         if !item.is_null() {
                             let _ = msg_send_id0(item, objc_sel(c"retain"));
+                            status_item = item;
                         }
-                        item
+                    }
+                }
+
+                if !status_item.is_null() {
+                    let target_cls = register_tray_target_class();
+                    if !target_cls.is_null() {
+                        let alloc = msg_send_id0(target_cls, objc_sel(c"alloc"));
+                        if !alloc.is_null() {
+                            menu_target = msg_send_id0(alloc, objc_sel(c"init"));
+                        }
+                    }
+
+                    if !menu_target.is_null()
+                        && let Some(cb) = callback
+                    {
+                        tray_callbacks()
+                            .lock()
+                            .unwrap()
+                            .insert(menu_target as usize, cb);
+                    }
+
+                    let menu_cls = objc_class(c"NSMenu");
+                    if !menu_cls.is_null()
+                        && let Some(empty_cf) = cf_string_from_str("")
+                    {
+                        let alloc = msg_send_id0(menu_cls, objc_sel(c"alloc"));
+                        if !alloc.is_null() {
+                            menu = msg_send_id_id(
+                                alloc,
+                                objc_sel(c"initWithTitle:"),
+                                empty_cf.as_ptr() as ObjcId,
+                            );
+                        }
+                    }
+
+                    if !menu.is_null() {
+                        let sel_add_item = objc_sel(c"addItem:");
+                        let sel_release = objc_sel(c"release");
+                        let sel_action = objc_sel(c"onCueTrayMenuItem:");
+
+                        msg_send_void_bool(menu, objc_sel(c"setAutoenablesItems:"), false);
+
+                        // 1. Disabled status header
+                        header_item = create_menu_item(
+                            "Aere Cue · Ready",
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            None,
+                            false,
+                        );
+                        if !header_item.is_null() {
+                            msg_send_void_id(menu, sel_add_item, header_item);
+                        }
+
+                        // 2. Separator
+                        add_separator_item(menu);
+
+                        // 3. Show / Hide Cue HUD
+                        let toggle_hud_item = create_menu_item(
+                            "Show / Hide Cue HUD",
+                            sel_action,
+                            menu_target,
+                            Some(tray_command_to_menu_tag(TrayCommand::ToggleHud)),
+                            true,
+                        );
+                        if !toggle_hud_item.is_null() {
+                            msg_send_void_id(menu, sel_add_item, toggle_hud_item);
+                            msg_send_void0(toggle_hud_item, sel_release);
+                        }
+
+                        // 4. Start / Stop Listening (⌥Space)
+                        listen_item = create_menu_item(
+                            tray_listen_menu_label(CuePose::Resting),
+                            sel_action,
+                            menu_target,
+                            Some(tray_command_to_menu_tag(TrayCommand::ToggleListen)),
+                            true,
+                        );
+                        if !listen_item.is_null() {
+                            msg_send_void_id(menu, sel_add_item, listen_item);
+                        }
+
+                        // 5. I like to live dangerously (with native macOS checkmark)
+                        live_dangerously_item = create_menu_item(
+                            "I like to live dangerously",
+                            sel_action,
+                            menu_target,
+                            Some(tray_command_to_menu_tag(TrayCommand::ToggleLiveDangerously)),
+                            true,
+                        );
+                        if !live_dangerously_item.is_null() {
+                            msg_send_void_isize(
+                                live_dangerously_item,
+                                objc_sel(c"setState:"),
+                                NS_CONTROL_STATE_VALUE_OFF,
+                            );
+                            msg_send_void_id(menu, sel_add_item, live_dangerously_item);
+                        }
+
+                        // 6. Settings…
+                        let settings_item = create_menu_item(
+                            "Settings…",
+                            sel_action,
+                            menu_target,
+                            Some(tray_command_to_menu_tag(TrayCommand::OpenSettings)),
+                            true,
+                        );
+                        if !settings_item.is_null() {
+                            msg_send_void_id(menu, sel_add_item, settings_item);
+                            msg_send_void0(settings_item, sel_release);
+                        }
+
+                        // 7. Separator
+                        add_separator_item(menu);
+
+                        // 8. Quit Aere Cue
+                        let quit_item = create_menu_item(
+                            "Quit Aere Cue",
+                            sel_action,
+                            menu_target,
+                            Some(tray_command_to_menu_tag(TrayCommand::Quit)),
+                            true,
+                        );
+                        if !quit_item.is_null() {
+                            msg_send_void_id(menu, sel_add_item, quit_item);
+                            msg_send_void0(quit_item, sel_release);
+                        }
+
+                        // Attach menu to NSStatusItem
+                        msg_send_void_id(status_item, objc_sel(c"setMenu:"), menu);
                     }
                 }
             }
-        } else {
-            std::ptr::null_mut()
-        };
+        }
 
+        let default_state = TrayState::default();
         Ok(Self {
             status_item,
+            menu,
+            menu_target,
+            header_item,
+            listen_item,
+            live_dangerously_item,
             last_title: Mutex::new(String::new()),
             last_tooltip: Mutex::new(String::new()),
+            last_status_header: Mutex::new(format_menu_status_header(&default_state)),
+            last_live_dangerously: Mutex::new(false),
         })
     }
 
-    /// Updates the menu bar item's title/pose indicator and hover tooltip for `state`.
+    /// Replaces or clears the command callback invoked when a menu bar item is clicked.
+    pub fn set_callback(&self, callback: Option<TrayCallbackFn>) {
+        if self.menu_target.is_null() {
+            return;
+        }
+        let mut guard = tray_callbacks().lock().unwrap();
+        if let Some(cb) = callback {
+            guard.insert(self.menu_target as usize, cb);
+        } else {
+            guard.remove(&(self.menu_target as usize));
+        }
+    }
+
+    /// Updates the menu bar item's button icon/title, tooltip, menu header, and checkmark state.
     pub fn apply_state(&self, state: &TrayState) -> PlatformResult<()> {
         let title = format_tray_title(state);
         let tooltip = format_tray_tooltip(state);
+        let status_header = format_menu_status_header(state);
         *self.last_title.lock().unwrap() = title.clone();
         *self.last_tooltip.lock().unwrap() = tooltip.clone();
+        *self.last_status_header.lock().unwrap() = status_header.clone();
+        *self.last_live_dangerously.lock().unwrap() = state.live_dangerously;
 
-        if !self.status_item.is_null() && is_appkit_main_thread_ready() {
-            unsafe {
-                let title_cf = cf_string_from_str(&title);
-                let tooltip_cf = cf_string_from_str(&tooltip);
-                let button = msg_send_id0(self.status_item, objc_sel(c"button"));
-                if !button.is_null() {
-                    if let Some(ref t) = title_cf {
-                        msg_send_void_id(button, objc_sel(c"setTitle:"), t.as_ptr() as ObjcId);
+        if !self.status_item.is_null() {
+            let update = MainThreadTrayUpdate {
+                status_item: self.status_item,
+                header_item: self.header_item,
+                listen_item: self.listen_item,
+                live_dangerously_item: self.live_dangerously_item,
+                title,
+                tooltip,
+                status_header,
+                listen_label: tray_listen_menu_label(state.pose),
+                sf_symbol: tray_pose_sf_symbol(state.pose, state.live_dangerously),
+                live_dangerously: state.live_dangerously,
+            };
+
+            if is_appkit_main_thread_ready() {
+                unsafe { apply_tray_ui_on_main_thread(&update) };
+            } else if unsafe { !NSApp.is_null() } {
+                unsafe {
+                    let sel_retain = objc_sel(c"retain");
+                    let _ = msg_send_id0(update.status_item, sel_retain);
+                    if !update.header_item.is_null() {
+                        let _ = msg_send_id0(update.header_item, sel_retain);
                     }
-                    if let Some(ref tip) = tooltip_cf {
-                        msg_send_void_id(button, objc_sel(c"setToolTip:"), tip.as_ptr() as ObjcId);
+                    if !update.listen_item.is_null() {
+                        let _ = msg_send_id0(update.listen_item, sel_retain);
                     }
-                } else if let Some(ref t) = title_cf {
-                    msg_send_void_id(
-                        self.status_item,
-                        objc_sel(c"setTitle:"),
-                        t.as_ptr() as ObjcId,
+                    if !update.live_dangerously_item.is_null() {
+                        let _ = msg_send_id0(update.live_dangerously_item, sel_retain);
+                    }
+                    let ctx = Box::into_raw(Box::new(update)).cast::<c_void>();
+                    dispatch_async_f(
+                        &raw const _dispatch_main_q,
+                        ctx,
+                        apply_tray_update_trampoline,
                     );
                 }
             }
@@ -969,23 +1621,60 @@ impl MacOsStatusItem {
     pub fn last_tooltip(&self) -> String {
         self.last_tooltip.lock().unwrap().clone()
     }
+
+    /// Returns the most recently formatted menu status header string.
+    pub fn last_status_header(&self) -> String {
+        self.last_status_header.lock().unwrap().clone()
+    }
+
+    /// Returns the most recently applied `live_dangerously` checkmark state.
+    pub fn last_live_dangerously(&self) -> bool {
+        *self.last_live_dangerously.lock().unwrap()
+    }
 }
 
 impl Drop for MacOsStatusItem {
     fn drop(&mut self) {
-        if !self.status_item.is_null() && is_appkit_main_thread_ready() {
-            unsafe {
-                let status_bar_cls = objc_class(c"NSStatusBar");
-                if !status_bar_cls.is_null() {
-                    let bar = msg_send_id0(status_bar_cls, objc_sel(c"systemStatusBar"));
-                    if !bar.is_null() {
-                        msg_send_void_id(bar, objc_sel(c"removeStatusItem:"), self.status_item);
-                    }
+        if !self.menu_target.is_null() {
+            tray_callbacks()
+                .lock()
+                .unwrap()
+                .remove(&(self.menu_target as usize));
+        }
+
+        let has_native_handles = !self.status_item.is_null()
+            || !self.menu.is_null()
+            || !self.menu_target.is_null()
+            || !self.header_item.is_null()
+            || !self.listen_item.is_null()
+            || !self.live_dangerously_item.is_null();
+
+        if has_native_handles {
+            let cleanup = MainThreadTrayCleanup {
+                status_item: self.status_item,
+                menu: self.menu,
+                menu_target: self.menu_target,
+                header_item: self.header_item,
+                listen_item: self.listen_item,
+                live_dangerously_item: self.live_dangerously_item,
+            };
+
+            if is_appkit_main_thread_ready() {
+                unsafe { cleanup_tray_on_main_thread(&cleanup) };
+            } else if unsafe { !NSApp.is_null() } {
+                unsafe {
+                    let ctx = Box::into_raw(Box::new(cleanup)).cast::<c_void>();
+                    dispatch_async_f(&raw const _dispatch_main_q, ctx, cleanup_tray_trampoline);
                 }
-                msg_send_void0(self.status_item, objc_sel(c"release"));
             }
         }
+
         self.status_item = std::ptr::null_mut();
+        self.menu = std::ptr::null_mut();
+        self.menu_target = std::ptr::null_mut();
+        self.header_item = std::ptr::null_mut();
+        self.listen_item = std::ptr::null_mut();
+        self.live_dangerously_item = std::ptr::null_mut();
     }
 }
 
@@ -1905,18 +2594,104 @@ mod tests {
     }
 
     #[test]
-    fn macos_status_item_and_floating_hud_are_safe_in_headless_tests() {
-        let item = MacOsStatusItem::new().unwrap();
+    fn tray_menu_tag_roundtrip_covers_all_commands() {
+        let mut seen_tags = HashSet::new();
+        for cmd in TrayCommand::ALL {
+            let tag = tray_command_to_menu_tag(cmd);
+            assert!(tag > 0, "menu tag must be positive for {cmd:?}");
+            assert!(
+                seen_tags.insert(tag),
+                "duplicate menu tag {tag} for {cmd:?}"
+            );
+            assert_eq!(tray_command_from_menu_tag(tag), Some(cmd));
+        }
+        assert_eq!(tray_command_from_menu_tag(0), None);
+        assert_eq!(tray_command_from_menu_tag(-1), None);
+        assert_eq!(tray_command_from_menu_tag(999), None);
+    }
+
+    #[test]
+    fn menu_status_header_and_labels_format_all_poses() {
+        let ready = TrayState {
+            pose: CuePose::Resting,
+            live_dangerously: false,
+            tooltip: String::new(),
+        };
+        assert_eq!(format_menu_status_header(&ready), "Aere Cue · Ready");
+        assert_eq!(
+            tray_listen_menu_label(CuePose::Resting),
+            "Start Listening (⌥Space)"
+        );
+
+        let listening = TrayState {
+            pose: CuePose::Listening,
+            live_dangerously: false,
+            tooltip: String::new(),
+        };
+        assert_eq!(
+            format_menu_status_header(&listening),
+            "Aere Cue · Listening"
+        );
+        assert_eq!(
+            tray_listen_menu_label(CuePose::Listening),
+            "Stop Listening (⌥Space)"
+        );
+
+        let acting_live = TrayState {
+            pose: CuePose::Acting,
+            live_dangerously: true,
+            tooltip: String::new(),
+        };
+        assert_eq!(
+            format_menu_status_header(&acting_live),
+            "Aere Cue · Acting ⚡"
+        );
+
         for pose in CuePose::ALL {
+            let safe_sym = tray_pose_sf_symbol(pose, false);
+            let live_sym = tray_pose_sf_symbol(pose, true);
+            assert!(!safe_sym.is_empty());
+            assert!(!live_sym.is_empty());
+        }
+    }
+
+    #[test]
+    fn tray_target_objc_class_registers_idempotently() {
+        let cls1 = register_tray_target_class();
+        let cls2 = register_tray_target_class();
+        assert!(!cls1.is_null());
+        assert_eq!(cls1, cls2);
+    }
+
+    #[test]
+    fn macos_status_item_and_floating_hud_are_safe_in_headless_tests() {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let received_clone = Arc::clone(&received);
+        let item = MacOsStatusItem::with_callback(Some(Arc::new(move |cmd| {
+            received_clone.lock().unwrap().push(cmd);
+        })))
+        .unwrap();
+
+        for pose in CuePose::ALL {
+            let live = pose == CuePose::Error || pose == CuePose::Acting;
             let state = TrayState {
                 pose,
-                live_dangerously: pose == CuePose::Error,
+                live_dangerously: live,
                 tooltip: format!("Cue — {pose:?}"),
             };
             item.apply_state(&state).unwrap();
             assert!(!item.last_title().is_empty());
             assert!(item.last_tooltip().contains("Cue"));
+            assert!(item.last_status_header().starts_with("Aere Cue · "));
+            assert_eq!(item.last_live_dangerously(), live);
         }
+
+        item.set_callback(None);
+        drop(item);
+
+        let default_item = MacOsStatusItem::new().unwrap();
+        assert_eq!(default_item.last_status_header(), "Aere Cue · Ready");
+        assert!(!default_item.last_live_dangerously());
 
         let platform = MacOsPlatform::new();
         assert!(!platform.is_floating_hud_enabled());

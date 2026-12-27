@@ -35,8 +35,8 @@ use cue_platform::{
 };
 use gpui::{
     App, Application, Bounds, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, size,
+    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 
 use crate::app_state::{
@@ -143,9 +143,11 @@ impl ScribbleApp {
         match command {
             TrayCommand::ShowHud => {
                 self.state.set_view(AppView::Hud);
+                cx.activate(true);
             }
             TrayCommand::ToggleHud => {
                 self.state.toggle_hud_expanded();
+                cx.activate(true);
             }
             TrayCommand::ToggleListen => {
                 let next_pose = if self.state.settings.pose == CuePose::Listening {
@@ -160,6 +162,7 @@ impl ScribbleApp {
             }
             TrayCommand::OpenSettings => {
                 self.state.set_view(AppView::Settings);
+                cx.activate(true);
             }
             TrayCommand::Quit => {
                 let _ = self.system_tray.stop();
@@ -772,10 +775,16 @@ fn main() {
         CliMode::Gui => {
             Application::with_platform(gpui_platform::current_platform(false)).run(
                 |cx: &mut App| {
+                    cx.activate(true);
                     let bounds = Bounds::centered(None, size(px(900.0), px(740.0)), cx);
                     cx.open_window(
                         WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            titlebar: Some(TitlebarOptions {
+                                title: Some("Aere Cue".into()),
+                                ..Default::default()
+                            }),
+                            focus: true,
                             ..Default::default()
                         },
                         |window, cx| cx.new(|cx| ScribbleApp::new(window, cx)),

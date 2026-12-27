@@ -498,10 +498,14 @@ impl MacOsSystemTray {
 impl SystemTrayController for MacOsSystemTray {
     fn start(&self, callback: TrayCommandCallback) -> PlatformResult<()> {
         let mut guard = self.inner.lock().unwrap();
+        let cb: Arc<dyn Fn(TrayCommand) + Send + Sync + 'static> = Arc::from(callback);
         guard.running = true;
-        guard.callback = Some(Arc::from(callback));
-        if guard.status_item.is_none() {
-            let item = crate::macos::MacOsStatusItem::new()?;
+        guard.callback = Some(Arc::clone(&cb));
+        if let Some(ref item) = guard.status_item {
+            item.set_callback(Some(cb));
+            item.apply_state(&guard.state)?;
+        } else {
+            let item = crate::macos::MacOsStatusItem::with_callback(Some(cb))?;
             item.apply_state(&guard.state)?;
             guard.status_item = Some(item);
         }
@@ -512,6 +516,9 @@ impl SystemTrayController for MacOsSystemTray {
         let mut guard = self.inner.lock().unwrap();
         guard.running = false;
         guard.callback = None;
+        if let Some(ref item) = guard.status_item {
+            item.set_callback(None);
+        }
         guard.status_item = None;
         Ok(())
     }

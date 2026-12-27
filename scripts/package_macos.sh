@@ -243,7 +243,9 @@ create_plain_dmg() {
 
 configure_finder_window() {
   local vol_name="$1"
+  local mount_dir="$2"
   osascript <<EOF
+set bgAlias to POSIX file "${mount_dir}/.background/dmg-bg.png" as alias
 tell application "Finder"
   tell disk "${vol_name}"
     open
@@ -256,11 +258,14 @@ tell application "Finder"
     set arrangement of viewOptions to not arranged
     set icon size of viewOptions to 112
     set text size of viewOptions to 13
-    set background picture of viewOptions to file ".background:dmg-bg.png"
-    set position of item "${APP_NAME}.app" of container window to {185, 215}
-    set position of item "Applications" of container window to {475, 215}
+    set background picture of viewOptions to bgAlias
+    set position of item "${APP_NAME}.app" of container window to {185, 225}
+    set position of item "Applications" of container window to {475, 225}
     update without registering applications
     delay 2
+    close
+    open
+    delay 1
     close
   end tell
 end tell
@@ -312,8 +317,13 @@ create_styled_dmg() {
   fi
 
   echo "==> Configuring Finder window layout..."
-  if ! configure_finder_window "$VOL_NAME"; then
+  if ! configure_finder_window "$VOL_NAME" "$MOUNT_DIR"; then
     echo "Warning: Finder layout AppleScript did not complete (headless or Finder busy); continuing with DMG packaging." >&2
+  fi
+  if [[ -f "${MOUNT_DIR}/.DS_Store" ]] && strings "${MOUNT_DIR}/.DS_Store" 2>/dev/null | grep -q "dmg-bg.png"; then
+    echo "==> Verified Scribble DMG background alias in .DS_Store."
+  else
+    echo "Warning: .DS_Store did not record dmg-bg.png background alias." >&2
   fi
 
   chflags hidden "${MOUNT_DIR}/.background" 2>/dev/null || true

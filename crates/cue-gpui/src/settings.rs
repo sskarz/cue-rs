@@ -5,14 +5,15 @@
 //! - **Voice & Audio**: Wake word ("Cue"), push-to-talk shortcut, tactile cues toggle
 //! - **MCP & Shortcuts**: MCP stdio server command & keyboard shortcuts reference
 
+use cue_audio::cues::TactileCue;
 use cue_core::{MCP_PROTOCOL_VERSION, SafetyDecision, ThemeMode};
 use gpui::{
     Context, Div, FontWeight, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
 use crate::ScribbleApp;
-use crate::app_state::{DemoAction, ModelProvider, SettingsTab};
+use crate::app_state::{DemoAction, InputField, ModelProvider, SettingsTab};
 use crate::theme::{ScribblePalette, ScribbleType};
 
 /// Renders the tabbed Scribble Settings view.
@@ -114,7 +115,7 @@ fn render_privacy_tab(
                     false,
                     palette,
                     cx.listener(|this, _, _, cx| {
-                        this.state.toggle_confirm_risky_actions();
+                        this.toggle_confirm_risky_actions();
                         cx.notify();
                     }),
                 )),
@@ -175,7 +176,7 @@ fn render_privacy_tab(
                             true,
                             palette,
                             cx.listener(|this, _, _, cx| {
-                                this.state.toggle_live_dangerously();
+                                this.toggle_live_dangerously();
                                 cx.notify();
                             }),
                         )),
@@ -270,7 +271,7 @@ fn render_privacy_tab(
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(palette.ink)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.trigger_demo_action(action, true);
+                                            this.trigger_demo_action(action, true);
                                             cx.notify();
                                         }))
                                         .child("Fire →"),
@@ -352,7 +353,7 @@ fn render_general_tab(
                                     .text_size(ScribbleType::CAPTION)
                                     .font_weight(FontWeight::BOLD)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.set_theme(mode);
+                                        this.set_theme(mode);
                                         cx.notify();
                                     }))
                                     .child(mode.label())
@@ -411,7 +412,7 @@ fn render_general_tab(
                                 .text_size(ScribbleType::CAPTION)
                                 .font_weight(FontWeight::BOLD)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.select_provider(provider);
+                                    this.select_provider(provider);
                                     cx.notify();
                                 }))
                                 .child(provider.label())
@@ -450,12 +451,57 @@ fn render_general_tab(
                                 .text_size(ScribbleType::CAPTION)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.select_model(model);
+                                    this.select_model(model);
                                     cx.notify();
                                 }))
                                 .child(model)
                         })),
                 ),
+        )
+        // Secure API Key input + Save to Keychain
+        .child(render_api_key_card(app, palette, cx))
+        // Always-on-top Floating HUD mode toggle
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .p(px(14.0))
+                .rounded(ScribbleType::RADIUS_CARD)
+                .bg(palette.card)
+                .border_2()
+                .border_color(palette.border)
+                .shadow(palette.hard_shadow(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(ScribbleType::HEADING)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.ink)
+                                .child("Always-on-Top Floating HUD"),
+                        )
+                        .child(
+                            div()
+                                .text_size(ScribbleType::CAPTION)
+                                .text_color(palette.muted_ink)
+                                .child("Keeps the Scribble HUD floating above other apps via OS overlay hints."),
+                        ),
+                )
+                .child(render_toggle_pill(
+                    "general-always-on-top",
+                    state.always_on_top_hud,
+                    false,
+                    palette,
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_always_on_top();
+                        cx.notify();
+                    }),
+                )),
         )
         // Daily spending limit display
         .child(
@@ -508,7 +554,7 @@ fn render_general_tab(
                                 .text_size(ScribbleType::BODY)
                                 .font_weight(FontWeight::BOLD)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.adjust_daily_limit(-5);
+                                    this.adjust_daily_limit(-5);
                                     cx.notify();
                                 }))
                                 .child("−"),
@@ -539,7 +585,7 @@ fn render_general_tab(
                                 .text_size(ScribbleType::BODY)
                                 .font_weight(FontWeight::BOLD)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.adjust_daily_limit(5);
+                                    this.adjust_daily_limit(5);
                                     cx.notify();
                                 }))
                                 .child("+"),
@@ -597,7 +643,7 @@ fn render_voice_tab(
                     false,
                     palette,
                     cx.listener(|this, _, _, cx| {
-                        this.state.wake_word_enabled = !this.state.wake_word_enabled;
+                        this.toggle_wake_word();
                         cx.notify();
                     }),
                 )),
@@ -648,19 +694,18 @@ fn render_voice_tab(
                         .font_weight(FontWeight::BOLD)
                         .text_color(palette.ink)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.cycle_push_to_talk_shortcut();
+                            this.cycle_push_to_talk_shortcut();
                             cx.notify();
                         }))
                         .child(state.push_to_talk_shortcut.clone()),
                 ),
         )
-        // Tactile cues toggle
+        // Tactile cues toggle + live audio test buttons
         .child(
             div()
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
+                .flex_col()
+                .gap(px(10.0))
                 .p(px(14.0))
                 .rounded(ScribbleType::RADIUS_CARD)
                 .bg(palette.card)
@@ -670,32 +715,84 @@ fn render_voice_tab(
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(2.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
                         .child(
                             div()
-                                .text_size(ScribbleType::HEADING)
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(ScribbleType::HEADING)
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(palette.ink)
+                                        .child("Tactile Audio Cues"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(ScribbleType::CAPTION)
+                                        .text_color(palette.muted_ink)
+                                        .child("Subtle paper-tap WAV chimes on Wake, Listening, Confirming, and Done transitions."),
+                                ),
+                        )
+                        .child(render_toggle_pill(
+                            "voice-tactile-cues",
+                            state.tactile_cues_enabled,
+                            false,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_tactile_cues();
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("voice-test-wake-wav")
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(ScribbleType::RADIUS_CONTROL)
+                                .bg(palette.surface_muted)
+                                .border_2()
+                                .border_color(palette.border)
+                                .text_size(ScribbleType::CAPTION)
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(palette.ink)
-                                .child("Tactile Audio Cues"),
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.play_tactile_cue(TactileCue::Wake);
+                                    cx.notify();
+                                }))
+                                .child("▶ Test wake.wav"),
                         )
                         .child(
                             div()
+                                .id("voice-test-done-wav")
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(ScribbleType::RADIUS_CONTROL)
+                                .bg(palette.surface_muted)
+                                .border_2()
+                                .border_color(palette.border)
                                 .text_size(ScribbleType::CAPTION)
-                                .text_color(palette.muted_ink)
-                                .child("Subtle paper-tap chimes on Listening, Confirming, and Done transitions."),
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.ink)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.play_tactile_cue(TactileCue::Done);
+                                    cx.notify();
+                                }))
+                                .child("▶ Test done.wav"),
                         ),
-                )
-                .child(render_toggle_pill(
-                    "voice-tactile-cues",
-                    state.tactile_cues_enabled,
-                    false,
-                    palette,
-                    cx.listener(|this, _, _, cx| {
-                        this.state.tactile_cues_enabled = !this.state.tactile_cues_enabled;
-                        cx.notify();
-                    }),
-                )),
+                ),
         )
 }
 
@@ -762,7 +859,7 @@ fn render_mcp_tab(palette: ScribblePalette) -> Div {
                         .text_size(ScribbleType::CAPTION)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.ink)
-                        .child("cue-mcp --stdio   (4 MB line cap · SafetyGate enforced)"),
+                        .child("cue-gpui --mcp   (4 MB line cap · SafetyGate enforced)"),
                 ),
         )
         // Keyboard shortcuts reference
@@ -851,4 +948,198 @@ fn render_toggle_pill(
         .font_weight(FontWeight::BOLD)
         .on_click(on_click)
         .child(if enabled { "ON" } else { "OFF" })
+}
+
+fn render_api_key_card(
+    app: &ScribbleApp,
+    palette: ScribblePalette,
+    cx: &mut Context<ScribbleApp>,
+) -> Div {
+    let state = &app.state;
+    let is_focused = state.focused_input == Some(InputField::SettingsApiKey);
+    let provider_label = state.provider.label();
+
+    let display_key = if state.api_key_input.is_empty() {
+        if is_focused {
+            "│".to_string()
+        } else {
+            format!("Paste {provider_label} API key (click to focus, ⌘V to paste, Enter to save)")
+        }
+    } else if state.show_api_key {
+        if is_focused {
+            format!("{}│", state.api_key_input)
+        } else {
+            state.api_key_input.clone()
+        }
+    } else {
+        let len = state.api_key_input.chars().count();
+        let masked = "•".repeat(len.min(32));
+        if is_focused {
+            format!("{masked}│")
+        } else {
+            masked
+        }
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .p(px(14.0))
+        .rounded(ScribbleType::RADIUS_CARD)
+        .bg(palette.card)
+        .border_2()
+        .border_color(palette.border)
+        .shadow(palette.hard_shadow(3.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(ScribbleType::HEADING)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.ink)
+                                .child(format!("{provider_label} API Key (OS Keychain)")),
+                        )
+                        .child(
+                            div()
+                                .text_size(ScribbleType::CAPTION)
+                                .text_color(palette.muted_ink)
+                                .child("Stored securely via OS Keychain / SecretStore — never written to settings.json."),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(ScribbleType::RADIUS_BADGE)
+                        .bg(if state.api_key_configured {
+                            palette.emerald_soft
+                        } else {
+                            palette.vermilion_soft
+                        })
+                        .text_color(if state.api_key_configured {
+                            palette.emerald
+                        } else {
+                            palette.vermilion
+                        })
+                        .text_size(ScribbleType::MICRO)
+                        .font_weight(FontWeight::BOLD)
+                        .child(if state.api_key_configured {
+                            "✓ Stored"
+                        } else {
+                            "Not Set"
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("settings-api-key-input")
+                        .cursor_text()
+                        .flex_1()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(ScribbleType::RADIUS_CONTROL)
+                        .bg(palette.paper)
+                        .border_2()
+                        .border_color(if is_focused {
+                            palette.vermilion
+                        } else {
+                            palette.border
+                        })
+                        .text_size(ScribbleType::CAPTION)
+                        .text_color(if state.api_key_input.is_empty() && !is_focused {
+                            palette.muted_ink
+                        } else {
+                            palette.ink
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.set_focused_input(Some(InputField::SettingsApiKey));
+                            cx.notify();
+                        }))
+                        .child(display_key),
+                )
+                .child(
+                    div()
+                        .id("settings-api-key-toggle-show")
+                        .cursor_pointer()
+                        .px(px(9.0))
+                        .py(px(7.0))
+                        .rounded(ScribbleType::RADIUS_CONTROL)
+                        .bg(palette.surface_muted)
+                        .border_2()
+                        .border_color(palette.border)
+                        .text_size(ScribbleType::MICRO)
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.ink)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.show_api_key = !this.state.show_api_key;
+                            cx.notify();
+                        }))
+                        .child(if state.show_api_key { "Hide" } else { "Show" }),
+                )
+                .child(
+                    div()
+                        .id("settings-api-key-save")
+                        .cursor_pointer()
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .rounded(ScribbleType::RADIUS_CONTROL)
+                        .bg(palette.emerald)
+                        .text_color(palette.on_accent)
+                        .border_2()
+                        .border_color(palette.border)
+                        .shadow(palette.hard_shadow(2.0))
+                        .text_size(ScribbleType::CAPTION)
+                        .font_weight(FontWeight::BOLD)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_api_key();
+                            cx.notify();
+                        }))
+                        .child("Save to Keychain"),
+                )
+                .when(state.api_key_configured, |this| {
+                    this.child(
+                        div()
+                            .id("settings-api-key-delete")
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(7.0))
+                            .rounded(ScribbleType::RADIUS_CONTROL)
+                            .bg(palette.card)
+                            .border_2()
+                            .border_color(palette.vermilion)
+                            .text_size(ScribbleType::MICRO)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(palette.vermilion)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.delete_api_key();
+                                cx.notify();
+                            }))
+                            .child("Remove"),
+                    )
+                }),
+        )
+        .when_some(state.api_key_status.as_ref(), |this, status| {
+            this.child(
+                div()
+                    .text_size(ScribbleType::MICRO)
+                    .text_color(palette.muted_ink)
+                    .child(status.clone()),
+            )
+        })
 }

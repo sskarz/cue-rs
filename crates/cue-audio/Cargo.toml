@@ -6,6 +6,7 @@ license.workspace = true
 description = "Cross-platform audio capture, VAD, tactile WAV cues, and STT/TTS interfaces for Aere Cue."
 
 [dependencies]
+cpal = "0.15"
 cue-core.workspace = true
 reqwest.workspace = true
 serde.workspace = true

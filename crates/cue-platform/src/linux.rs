@@ -82,19 +82,19 @@ impl LinuxPlatform {
         for line in output.lines() {
             if line.contains(" connected") && line.contains("primary") {
                 for token in line.split_whitespace() {
-                    if let Some((wh, xy)) = token.split_once('+') {
-                        if let Some((w_str, h_str)) = wh.split_once('x') {
-                            let mut xy_parts = xy.split('+');
-                            if let (Ok(w), Ok(h), Some(x_s), Some(y_s)) = (
-                                w_str.parse::<f32>(),
-                                h_str.parse::<f32>(),
-                                xy_parts.next(),
-                                xy_parts.next(),
-                            ) {
-                                let x = x_s.parse::<f32>().unwrap_or(0.0);
-                                let y = y_s.parse::<f32>().unwrap_or(0.0);
-                                return Some(RectF::new(x, y, w, h));
-                            }
+                    if let Some((wh, xy)) = token.split_once('+')
+                        && let Some((w_str, h_str)) = wh.split_once('x')
+                    {
+                        let mut xy_parts = xy.split('+');
+                        if let (Ok(w), Ok(h), Some(x_s), Some(y_s)) = (
+                            w_str.parse::<f32>(),
+                            h_str.parse::<f32>(),
+                            xy_parts.next(),
+                            xy_parts.next(),
+                        ) {
+                            let x = x_s.parse::<f32>().unwrap_or(0.0);
+                            let y = y_s.parse::<f32>().unwrap_or(0.0);
+                            return Some(RectF::new(x, y, w, h));
                         }
                     }
                 }
@@ -133,10 +133,10 @@ impl ScreenCapture for LinuxPlatform {
     }
 
     fn display_bounds(&self) -> PlatformResult<DisplayBounds> {
-        if let Ok(out) = Self::run_cmd("xrandr", &["--current"]) {
-            if let Some(rect) = Self::parse_xrandr_primary(&out) {
-                return Ok(DisplayBounds::new(rect, 1.0));
-            }
+        if let Ok(out) = Self::run_cmd("xrandr", &["--current"])
+            && let Some(rect) = Self::parse_xrandr_primary(&out)
+        {
+            return Ok(DisplayBounds::new(rect, 1.0));
         }
         Ok(DisplayBounds::new(
             RectF::new(0.0, 0.0, 1920.0, 1080.0),

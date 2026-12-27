@@ -7,6 +7,16 @@ use cue_core::{
     ActionKind, ActionStep, AppSettings, CuePose, SafetyDecision, SafetyGate,
     SafetyOutboundContext, SafetyRisk, ThemeMode,
 };
+use serde::{Deserialize, Serialize};
+
+use crate::runtime::UiPreferences;
+
+/// Which text input field currently has keyboard focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputField {
+    HudPrompt,
+    SettingsApiKey,
+}
 
 /// Top-level workspace view inside the Scribble GPUI window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,7 +186,7 @@ impl DemoAction {
 }
 
 /// Model provider presets for the General settings panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelProvider {
     Anthropic,
     OpenAi,
@@ -211,11 +221,34 @@ impl ModelProvider {
     }
 }
 
+/// Origin of an active SafetyGate confirmation or hard-block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardSource {
+    Demo(DemoAction),
+    LiveTask { request_id: u64, label: String },
+}
+
 /// Active SafetyGate confirmation or hard-block awaiting user action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingGuard {
-    pub action: DemoAction,
+    pub source: GuardSource,
     pub risk: SafetyRisk,
+}
+
+impl PendingGuard {
+    pub fn label(&self) -> String {
+        match &self.source {
+            GuardSource::Demo(action) => action.label().to_string(),
+            GuardSource::LiveTask { label, .. } => label.clone(),
+        }
+    }
+
+    pub fn live_request_id(&self) -> Option<u64> {
+        match &self.source {
+            GuardSource::Demo(_) => None,
+            GuardSource::LiveTask { request_id, .. } => Some(*request_id),
+        }
+    }
 }
 
 /// Recorded state entry enabling Undo in the HUD.
@@ -243,6 +276,14 @@ pub struct CueAppState {
     pub wake_word: String,
     pub push_to_talk_shortcut: String,
     pub tactile_cues_enabled: bool,
+    pub always_on_top_hud: bool,
+    pub prompt_input: String,
+    pub api_key_input: String,
+    pub show_api_key: bool,
+    pub api_key_status: Option<String>,
+    pub focused_input: Option<InputField>,
+    pub task_running: bool,
+    pub live_log: Vec<String>,
     pub onboarding_step: OnboardingStep,
     pub perm_screen_recording: bool,
     pub perm_accessibility: bool,
@@ -270,19 +311,118 @@ impl Default for CueAppState {
             wake_word: "Cue".to_string(),
             push_to_talk_shortcut: "⌥ Space".to_string(),
             tactile_cues_enabled: true,
+            always_on_top_hud: false,
+            prompt_input: String::new(),
+            api_key_input: String::new(),
+            show_api_key: false,
+            api_key_status: None,
+            focused_input: None,
+            task_running: false,
+            live_log: Vec::new(),
             onboarding_step: OnboardingStep::Welcome,
             perm_screen_recording: true,
             perm_accessibility: true,
             perm_microphone: false,
-            api_key_configured: true,
+            api_key_configured: false,
             onboarding_completed: false,
         }
     }
 }
 
 impl CueAppState {
+    pub fn ui_preferences(&self) -> UiPreferences {
+        UiPreferences {
+            provider: self.provider,
+            selected_model: self.selected_model.clone(),
+            daily_spending_limit_usd: self.daily_spending_limit_usd,
+            wake_word_enabled: self.wake_word_enabled,
+            wake_word: self.wake_word.clone(),
+            push_to_talk_shortcut: self.push_to_talk_shortcut.clone(),
+            tactile_cues_enabled: self.tactile_cues_enabled,
+            always_on_top_hud: self.always_on_top_hud,
+        }
+    }
+
+    pub fn apply_loaded_config(
+        &mut self,
+        settings: AppSettings,
+        prefs: UiPreferences,
+        api_key_configured: bool,
+        has_accessibility: bool,
+    ) {
+        self.settings = settings;
+        self.provider = prefs.provider;
+        self.selected_model = prefs.selected_model;
+        self.daily_spending_limit_usd = prefs.daily_spending_limit_usd;
+        self.wake_word_enabled = prefs.wake_word_enabled;
+        self.wake_word = prefs.wake_word;
+        self.push_to_talk_shortcut = prefs.push_to_talk_shortcut;
+        self.tactile_cues_enabled = prefs.tactile_cues_enabled;
+        self.always_on_top_hud = prefs.always_on_top_hud;
+        self.api_key_configured = api_key_configured;
+        self.perm_accessibility = has_accessibility;
+        self.status_message = self.settings.pose.status_line().to_string();
+    }
+
+    pub fn push_log(&mut self, msg: impl Into<String>) {
+        let entry = msg.into();
+        self.live_log.push(entry);
+        if self.live_log.len() > 20 {
+            let drain_count = self.live_log.len() - 20;
+            self.live_log.drain(0..drain_count);
+        }
+    }
+
+    pub fn set_focused_input(&mut self, field: Option<InputField>) {
+        self.focused_input = field;
+    }
+
+    pub fn paste_into_focused_input(&mut self, text: &str) -> bool {
+        let cleaned = text.replace(['\r', '\n'], " ");
+        match self.focused_input {
+            Some(InputField::HudPrompt) => {
+                self.prompt_input.push_str(&cleaned);
+                true
+            }
+            Some(InputField::SettingsApiKey) => {
+                self.api_key_input.push_str(cleaned.trim());
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn toggle_always_on_top_hud(&mut self) -> bool {
+        self.always_on_top_hud = !self.always_on_top_hud;
+        self.always_on_top_hud
+    }
+
+    pub fn set_live_pending_guard(&mut self, request_id: u64, step: ActionStep, risk: SafetyRisk) {
+        let label = format!("{:?}: {}", step.kind, step.target);
+        self.pending_guard = Some(PendingGuard {
+            source: GuardSource::LiveTask { request_id, label },
+            risk: risk.clone(),
+        });
+        self.settings.pose = CuePose::Confirming;
+        let tag = if risk.is_absolute_checkout_safeguard {
+            "ABSOLUTE CHECKOUT SAFEGUARD"
+        } else {
+            "LIVE CONFIRMATION REQUIRED"
+        };
+        let summary = format!("{tag}: {}", risk.summary);
+        self.status_message = summary.clone();
+        self.last_decision_summary = Some(summary);
+        self.active_view = AppView::ConfirmCard;
+    }
+
     pub fn set_view(&mut self, view: AppView) {
         self.active_view = view;
+        if view != AppView::Hud && self.focused_input == Some(InputField::HudPrompt) {
+            self.focused_input = None;
+        }
+        if view != AppView::Settings && self.focused_input == Some(InputField::SettingsApiKey) {
+            self.focused_input = None;
+        }
     }
 
     pub fn set_settings_tab(&mut self, tab: SettingsTab) {
@@ -395,7 +535,7 @@ impl CueAppState {
             }
             SafetyDecision::RequireConfirmation(risk) => {
                 self.pending_guard = Some(PendingGuard {
-                    action,
+                    source: GuardSource::Demo(action),
                     risk: risk.clone(),
                 });
                 self.settings.pose = CuePose::Confirming;
@@ -413,7 +553,7 @@ impl CueAppState {
             }
             SafetyDecision::HardBlock(risk) => {
                 self.pending_guard = Some(PendingGuard {
-                    action,
+                    source: GuardSource::Demo(action),
                     risk: risk.clone(),
                 });
                 self.settings.pose = CuePose::Error;
@@ -428,42 +568,63 @@ impl CueAppState {
         decision
     }
 
-    /// Approves the currently pending confirmation (refuses if hard-blocked).
-    pub fn allow_pending(&mut self) -> bool {
+    /// Approves the currently pending confirmation (refuses if hard-blocked), returning
+    /// `(handled, live_request_id)`.
+    pub fn allow_pending_with_request_id(&mut self) -> (bool, Option<u64>) {
         let Some(pending) = self.pending_guard.clone() else {
-            return false;
+            return (false, None);
         };
         if pending.risk.hard_blocked {
             self.status_message =
                 format!("Cannot allow hard-blocked action: {}", pending.risk.reason);
-            return false;
+            return (false, None);
         }
+        let req_id = pending.live_request_id();
         self.pending_guard = None;
         self.history.push(ActionHistoryEntry {
-            description: format!("Approved {}", pending.action.label()),
+            description: format!("Approved {}", pending.label()),
             previous_pose: CuePose::Confirming,
         });
-        self.settings.pose = CuePose::Done;
+        self.settings.pose = if req_id.is_some() {
+            CuePose::Acting
+        } else {
+            CuePose::Done
+        };
         let summary = format!("User ALLOWED: {}", pending.risk.summary);
         self.status_message = summary.clone();
         self.last_decision_summary = Some(summary);
-        true
+        if req_id.is_some() {
+            self.active_view = AppView::Hud;
+        }
+        (true, req_id)
     }
 
-    /// Denies or dismisses the currently pending confirmation or hard block.
-    pub fn deny_pending(&mut self) -> bool {
+    /// Approves the currently pending confirmation (refuses if hard-blocked).
+    pub fn allow_pending(&mut self) -> bool {
+        self.allow_pending_with_request_id().0
+    }
+
+    /// Denies or dismisses the currently pending confirmation or hard block, returning
+    /// `(handled, live_request_id)`.
+    pub fn deny_pending_with_request_id(&mut self) -> (bool, Option<u64>) {
         let Some(pending) = self.pending_guard.take() else {
-            return false;
+            return (false, None);
         };
+        let req_id = pending.live_request_id();
         self.history.push(ActionHistoryEntry {
-            description: format!("Denied {}", pending.action.label()),
+            description: format!("Denied {}", pending.label()),
             previous_pose: self.settings.pose,
         });
         self.settings.pose = CuePose::Resting;
         let summary = format!("User DENIED: {}", pending.risk.summary);
         self.status_message = summary.clone();
         self.last_decision_summary = Some(summary);
-        true
+        (true, req_id)
+    }
+
+    /// Denies or dismisses the currently pending confirmation or hard block.
+    pub fn deny_pending(&mut self) -> bool {
+        self.deny_pending_with_request_id().0
     }
 
     pub fn select_provider(&mut self, provider: ModelProvider) {

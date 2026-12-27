@@ -1,11 +1,17 @@
 //! `cue-gpui`: Cross-platform GPU-accelerated Aere Cue Scribble application powered by GPUI 0.3.0.
 //!
+//! CLI modes:
+//! - `cue-gpui --mcp`: Runs `cue_core::mcp::McpServer` over stdin/stdout with persisted `ConfigStore` settings
+//! - `cue-gpui --version`: Prints `Aere Cue <version> (cue-rs)` and exits 0
+//! - `cue-gpui` (default): Launches the GPUI Scribble window wired to the live Tokio runtime
+//!
 //! Wires together:
+//! - [`runtime`]: Live Tokio runtime bridge (`ConfigStore`, OS Keychain, `CueAudioPlayer`, `Orchestrator`)
 //! - [`theme`]: Warm Paper (`#FAF8F5`) & Chalk on Slate (`#1C1B19`) Scribble token system
 //! - [`mascot`]: Expressive, mouthless Cue vertical index-card mascot across all 8 [`cue_core::CuePose`] states
-//! - [`hud`]: Dynamic Island / Notch-inspired floating Scribble HUD Bar (compact pill ↔ expanded panel)
+//! - [`hud`]: Dynamic Island / Notch-inspired floating Scribble HUD Bar with live task prompt & log
 //! - [`confirm_card`]: SafetyGate Confirm Card with unmistakable red Absolute Checkout Safeguard banner
-//! - [`settings`]: Tabbed Scribble Settings (Privacy & Safety, General, Voice & Audio, MCP & Shortcuts)
+//! - [`settings`]: Tabbed Scribble Settings (Privacy & Safety, General + Keychain API Key, Voice & Audio, MCP)
 //! - [`onboarding`]: 3-step Scribble onboarding wizard
 
 mod app_state;
@@ -13,25 +19,35 @@ mod confirm_card;
 mod hud;
 mod mascot;
 mod onboarding;
+mod runtime;
 mod settings;
 mod theme;
 
+use std::io;
+use std::time::Duration;
+
+use cue_audio::cues::TactileCue;
+use cue_core::{ConfigStore, CuePose, McpServer, SafetyDecision, ThemeMode};
 use gpui::{
     App, Application, Bounds, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
     WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 
-use crate::app_state::{AppView, CueAppState};
+use crate::app_state::{AppView, CueAppState, DemoAction, InputField, ModelProvider};
 use crate::confirm_card::render_confirm_card_view;
 use crate::hud::render_hud_view;
 use crate::onboarding::render_onboarding_view;
+use crate::runtime::{RuntimeBridge, RuntimeCommand, RuntimeEvent};
 use crate::settings::render_settings_view;
 use crate::theme::{ScribblePalette, ScribbleType};
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Root GPUI view entity hosting the Aere Cue Scribble application.
 pub struct ScribbleApp {
     pub state: CueAppState,
+    runtime: RuntimeBridge,
     focus_handle: FocusHandle,
 }
 
@@ -39,16 +55,359 @@ impl ScribbleApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let runtime = RuntimeBridge::spawn_default();
+
+        // Poll RuntimeEvents from the background Tokio runtime on a light 33ms cadence.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        let events = app.runtime.drain_events();
+                        if !events.is_empty() {
+                            for ev in events {
+                                app.apply_runtime_event(ev);
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             state: CueAppState::default(),
+            runtime,
             focus_handle,
+        }
+    }
+
+    fn apply_runtime_event(&mut self, event: RuntimeEvent) {
+        match event {
+            RuntimeEvent::ConfigLoaded {
+                settings,
+                prefs,
+                api_key_configured,
+                has_accessibility,
+            } => {
+                self.state.apply_loaded_config(
+                    settings,
+                    prefs,
+                    api_key_configured,
+                    has_accessibility,
+                );
+                self.state.push_log(format!(
+                    "Loaded settings · {} ({})",
+                    self.state.provider.label(),
+                    self.state.selected_model
+                ));
+            }
+            RuntimeEvent::ApiKeyStatus {
+                provider,
+                configured,
+                message,
+            } => {
+                if provider == self.state.provider {
+                    self.state.api_key_configured = configured;
+                }
+                self.state.api_key_status = Some(message.clone());
+                self.state.push_log(message);
+            }
+            RuntimeEvent::PoseChanged(pose) => {
+                self.state.settings.pose = pose;
+                if !self.state.task_running {
+                    self.state.status_message = pose.status_line().to_string();
+                }
+            }
+            RuntimeEvent::Log { message } => {
+                self.state.status_message = message.clone();
+                self.state.push_log(message);
+            }
+            RuntimeEvent::ConfirmationRequired {
+                request_id,
+                step,
+                risk,
+            } => {
+                self.state.set_live_pending_guard(request_id, step, risk);
+            }
+            RuntimeEvent::TaskStarted { prompt } => {
+                self.state.task_running = true;
+                self.state.status_message = format!("Working on: {prompt}");
+                self.state.push_log(format!("Prompt: {prompt}"));
+            }
+            RuntimeEvent::TaskFinished { ok, summary } => {
+                self.state.task_running = false;
+                self.state.status_message = summary.clone();
+                self.state.last_decision_summary = Some(summary);
+                if ok {
+                    self.state.settings.pose = CuePose::Done;
+                }
+            }
+        }
+    }
+
+    pub fn persist_config(&self) {
+        self.runtime.send(RuntimeCommand::SaveConfig {
+            settings: self.state.settings.clone(),
+            prefs: self.state.ui_preferences(),
+        });
+    }
+
+    pub fn set_pose_live(&mut self, pose: CuePose) {
+        self.state.set_pose(pose);
+        self.runtime.send(RuntimeCommand::PlayPoseCue(pose));
+        self.persist_config();
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.state.toggle_theme();
+        self.persist_config();
+    }
+
+    pub fn set_theme(&mut self, mode: ThemeMode) {
+        self.state.set_theme(mode);
+        self.persist_config();
+    }
+
+    pub fn toggle_confirm_risky_actions(&mut self) {
+        self.state.toggle_confirm_risky_actions();
+        self.persist_config();
+    }
+
+    pub fn toggle_live_dangerously(&mut self) {
+        self.state.toggle_live_dangerously();
+        self.persist_config();
+    }
+
+    pub fn toggle_pause(&mut self) {
+        self.state.toggle_pause();
+        self.runtime
+            .send(RuntimeCommand::PlayPoseCue(self.state.settings.pose));
+        self.persist_config();
+    }
+
+    pub fn select_provider(&mut self, provider: ModelProvider) {
+        self.state.select_provider(provider);
+        self.persist_config();
+        self.runtime.send(RuntimeCommand::CheckApiKey { provider });
+    }
+
+    pub fn select_model(&mut self, model: impl Into<String>) {
+        self.state.select_model(model);
+        self.persist_config();
+    }
+
+    pub fn adjust_daily_limit(&mut self, delta: i32) {
+        self.state.adjust_daily_limit(delta);
+        self.persist_config();
+    }
+
+    pub fn toggle_wake_word(&mut self) {
+        self.state.wake_word_enabled = !self.state.wake_word_enabled;
+        self.persist_config();
+    }
+
+    pub fn cycle_push_to_talk_shortcut(&mut self) {
+        self.state.cycle_push_to_talk_shortcut();
+        self.persist_config();
+    }
+
+    pub fn toggle_tactile_cues(&mut self) {
+        self.state.tactile_cues_enabled = !self.state.tactile_cues_enabled;
+        self.persist_config();
+    }
+
+    pub fn play_tactile_cue(&self, cue: TactileCue) {
+        self.runtime.send(RuntimeCommand::PlayCue(cue));
+    }
+
+    pub fn toggle_always_on_top(&mut self) {
+        let enabled = self.state.toggle_always_on_top_hud();
+        self.runtime.send(RuntimeCommand::SetAlwaysOnTop(enabled));
+        self.persist_config();
+    }
+
+    pub fn save_api_key(&mut self) {
+        let key = std::mem::take(&mut self.state.api_key_input);
+        self.state.set_focused_input(None);
+        self.runtime.send(RuntimeCommand::SaveApiKey {
+            provider: self.state.provider,
+            api_key: key,
+        });
+    }
+
+    pub fn delete_api_key(&mut self) {
+        self.runtime.send(RuntimeCommand::DeleteApiKey {
+            provider: self.state.provider,
+        });
+    }
+
+    pub fn submit_prompt(&mut self) {
+        let prompt = self.state.prompt_input.trim().to_string();
+        if prompt.is_empty() {
+            self.state.status_message = "Type a task in the prompt bar first.".to_string();
+            return;
+        }
+        self.state.prompt_input.clear();
+        self.state.set_focused_input(None);
+        self.state.task_running = true;
+        self.runtime.send(RuntimeCommand::RunTask {
+            prompt,
+            settings: self.state.settings.clone(),
+            prefs: self.state.ui_preferences(),
+        });
+    }
+
+    pub fn stop_task(&mut self) {
+        self.state.task_running = false;
+        self.state.stop_action();
+        self.runtime.send(RuntimeCommand::StopTask);
+    }
+
+    pub fn trigger_demo_action(&mut self, action: DemoAction, open_confirm_view: bool) {
+        let decision = self.state.trigger_demo_action(action, open_confirm_view);
+        match decision {
+            SafetyDecision::Allow => self.runtime.send(RuntimeCommand::PlayCue(TactileCue::Done)),
+            SafetyDecision::RequireConfirmation(_) => self
+                .runtime
+                .send(RuntimeCommand::PlayCue(TactileCue::Confirm)),
+            SafetyDecision::HardBlock(_) => self
+                .runtime
+                .send(RuntimeCommand::PlayCue(TactileCue::Error)),
+        }
+    }
+
+    pub fn allow_pending(&mut self) {
+        let (handled, req_id) = self.state.allow_pending_with_request_id();
+        if !handled {
+            return;
+        }
+        if let Some(request_id) = req_id {
+            self.runtime.send(RuntimeCommand::ResolveConfirmation {
+                request_id,
+                approved: true,
+                reason: None,
+            });
+        } else {
+            self.runtime.send(RuntimeCommand::PlayCue(TactileCue::Done));
+        }
+    }
+
+    pub fn deny_pending(&mut self) {
+        let (handled, req_id) = self.state.deny_pending_with_request_id();
+        if !handled {
+            return;
+        }
+        self.runtime
+            .send(RuntimeCommand::PlayCue(TactileCue::Abort));
+        if let Some(request_id) = req_id {
+            self.runtime.send(RuntimeCommand::ResolveConfirmation {
+                request_id,
+                approved: false,
+                reason: Some("Denied by user on Confirm Card".to_string()),
+            });
         }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let platform_mod = event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
+
+        // If a text input is focused, route typing, paste, backspace, enter, and escape there first.
+        if let Some(field) = self.state.focused_input {
+            if platform_mod && key.eq_ignore_ascii_case("v") {
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                    && self.state.paste_into_focused_input(&text)
+                {
+                    cx.notify();
+                }
+                return;
+            }
+            match key {
+                "escape" => {
+                    self.state.set_focused_input(None);
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    match field {
+                        InputField::HudPrompt => self.submit_prompt(),
+                        InputField::SettingsApiKey => self.save_api_key(),
+                    }
+                    cx.notify();
+                    return;
+                }
+                "backspace" => {
+                    let target = match field {
+                        InputField::HudPrompt => &mut self.state.prompt_input,
+                        InputField::SettingsApiKey => &mut self.state.api_key_input,
+                    };
+                    target.pop();
+                    cx.notify();
+                    return;
+                }
+                "space" if !platform_mod => {
+                    if field == InputField::HudPrompt {
+                        self.state.prompt_input.push(' ');
+                        cx.notify();
+                    }
+                    return;
+                }
+                _ if !platform_mod && !event.keystroke.modifiers.alt => {
+                    if let Some(ch) = event.keystroke.key_char.as_deref() {
+                        if !ch.is_empty() && !ch.chars().all(char::is_control) {
+                            match field {
+                                InputField::HudPrompt => self.state.prompt_input.push_str(ch),
+                                InputField::SettingsApiKey => {
+                                    self.state.api_key_input.push_str(ch.trim())
+                                }
+                            }
+                            cx.notify();
+                            return;
+                        }
+                    } else if key.chars().count() == 1 {
+                        let ch = key.chars().next().unwrap();
+                        if !ch.is_control() {
+                            match field {
+                                InputField::HudPrompt => self.state.prompt_input.push(ch),
+                                InputField::SettingsApiKey => self.state.api_key_input.push(ch),
+                            }
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if key == "escape" {
+            if self.state.pending_guard.is_some() {
+                self.deny_pending();
+            } else {
+                self.stop_task();
+            }
+            cx.notify();
+            return;
+        }
+
+        let prev_pose = self.state.settings.pose;
+        let prev_theme = self.state.settings.theme;
         if self.state.handle_key_shortcut(key, platform_mod) {
+            if self.state.settings.pose != prev_pose {
+                self.runtime
+                    .send(RuntimeCommand::PlayPoseCue(self.state.settings.pose));
+            }
+            if self.state.settings.theme != prev_theme {
+                self.persist_config();
+            }
             cx.notify();
         }
     }
@@ -100,7 +459,7 @@ impl Render for ScribbleApp {
                                     .text_size(ScribbleType::MICRO)
                                     .text_color(palette.muted_ink)
                                     .child(format!(
-                                        "GPUI 0.3 · cue-core SafetyGate · {}",
+                                        "GPUI 0.3 · Live Runtime · {}",
                                         cue_platform::current_os_name()
                                     )),
                             ),
@@ -186,7 +545,7 @@ impl Render for ScribbleApp {
                             .font_weight(FontWeight::BOLD)
                             .text_color(palette.ink)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.toggle_theme();
+                                this.toggle_theme();
                                 cx.notify();
                             }))
                             .child(self.state.settings.theme.label()),
@@ -216,27 +575,84 @@ impl Render for ScribbleApp {
     }
 }
 
+/// CLI launch mode parsed from process arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliMode {
+    Gui,
+    Mcp,
+    Version,
+}
+
+fn parse_cli_mode<I, S>(args: I) -> CliMode
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for arg in args.into_iter().skip(1) {
+        match arg.as_ref() {
+            "--mcp" => return CliMode::Mcp,
+            "--version" | "-V" => return CliMode::Version,
+            _ => {}
+        }
+    }
+    CliMode::Gui
+}
+
+fn run_mcp_stdio() -> io::Result<()> {
+    let settings = ConfigStore::for_default_location()
+        .map(|store| store.load_or_default())
+        .unwrap_or_default();
+    let mut server = McpServer::new(settings);
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    server.run_stdio(stdin.lock(), stdout.lock())
+}
+
 fn main() {
-    Application::with_platform(gpui_platform::current_platform(false)).run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(900.0), px(720.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| ScribbleApp::new(window, cx)),
-        )
-        .detach();
-    });
+    match parse_cli_mode(std::env::args()) {
+        CliMode::Version => {
+            println!("Aere Cue {APP_VERSION} (cue-rs)");
+        }
+        CliMode::Mcp => {
+            if let Err(err) = run_mcp_stdio() {
+                eprintln!("cue-gpui --mcp error: {err}");
+                std::process::exit(1);
+            }
+        }
+        CliMode::Gui => {
+            Application::with_platform(gpui_platform::current_platform(false)).run(
+                |cx: &mut App| {
+                    let bounds = Bounds::centered(None, size(px(900.0), px(740.0)), cx);
+                    cx.open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            ..Default::default()
+                        },
+                        |window, cx| cx.new(|cx| ScribbleApp::new(window, cx)),
+                    )
+                    .detach();
+                },
+            );
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use cue_core::{CuePose, SafetyDecision, ThemeMode};
 
+    use super::{CliMode, parse_cli_mode};
     use crate::app_state::{
-        AppView, CueAppState, DemoAction, ModelProvider, OnboardingStep, SettingsTab,
+        AppView, CueAppState, DemoAction, InputField, ModelProvider, OnboardingStep, SettingsTab,
     };
+
+    #[test]
+    fn cli_mode_parses_mcp_version_and_gui() {
+        assert_eq!(parse_cli_mode(["cue-gpui"]), CliMode::Gui);
+        assert_eq!(parse_cli_mode(["cue-gpui", "--mcp"]), CliMode::Mcp);
+        assert_eq!(parse_cli_mode(["cue-gpui", "--version"]), CliMode::Version);
+        assert_eq!(parse_cli_mode(["cue-gpui", "-V"]), CliMode::Version);
+    }
 
     #[test]
     fn pose_shortcuts_and_undo_work_across_all_eight_poses() {
@@ -352,8 +768,22 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_onboarding_state_transitions() {
+    fn settings_input_paste_and_onboarding_state_transitions() {
         let mut state = CueAppState::default();
+
+        // Focused prompt & API key paste helpers
+        state.set_focused_input(Some(InputField::HudPrompt));
+        assert!(state.paste_into_focused_input("Summarize\nmy screen"));
+        assert_eq!(state.prompt_input, "Summarize my screen");
+
+        state.set_focused_input(Some(InputField::SettingsApiKey));
+        assert!(state.paste_into_focused_input("  sk-ant-demo-123  "));
+        assert_eq!(state.api_key_input, "sk-ant-demo-123");
+
+        // Always-on-top toggle
+        assert!(!state.always_on_top_hud);
+        assert!(state.toggle_always_on_top_hud());
+        assert!(state.always_on_top_hud);
 
         // Settings tabs & General controls
         state.set_settings_tab(SettingsTab::General);

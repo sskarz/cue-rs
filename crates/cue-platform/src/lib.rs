@@ -7,9 +7,11 @@
 //! - [`SecretStore`]
 //! - [`SystemTray`]
 //! - [`WindowOverlay`]
+//! - [`HotkeyListener`]
 //! - [`PlatformBackend`] (aggregate trait + [`default_backend()`] + [`MockPlatform`])
 
 pub mod geometry;
+pub mod hotkeys;
 pub mod keys;
 pub mod mock;
 
@@ -27,6 +29,12 @@ use thiserror::Error;
 pub use geometry::{
     DisplayBounds, NotchGeometry, OverlayAnchor, OverlayHints, OverlayPlacement, RectF,
     compute_overlay_placement, parse_png_dimensions,
+};
+#[cfg(target_os = "macos")]
+pub use hotkeys::MacOsHotkeyListener;
+pub use hotkeys::{
+    DEFAULT_DOUBLE_TAP_WINDOW, DoubleTapDetector, HotkeyCallback, HotkeyEvent, HotkeyListener,
+    LinuxHotkeyListener, MockHotkeyListener, WindowsHotkeyListener, default_hotkey_listener,
 };
 pub use keys::{KeyChord, KeyCode, Modifier, parse_key_chord};
 pub use mock::{MockPlatform, RecordedInput, SAMPLE_1X1_PNG};

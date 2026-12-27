@@ -2,27 +2,38 @@
 //!
 //! Provides:
 //! - [`cues`]: Embedded tactile WAV cues, RIFF/WAVE validation, and non-blocking native playback.
-//! - [`capture`]: PCM [`AudioFrame`], thread-safe bounded [`PcmRingBuffer`], and capture traits.
+//! - [`capture`]: PCM [`AudioFrame`], [`PcmRingBuffer`], resampler/downmixer, and [`CpalAudioCapture`].
 //! - [`vad`]: Pure-Rust real-time Voice Activity Detector (RMS energy + ZCR + pre-roll + hangover).
 //! - [`stt`]: Pluggable [`SttProvider`] trait, PCM-to-WAV encoder, and [`WhisperApiStt`] client.
-//! - [`tts`]: Pluggable [`TtsProvider`] trait, [`TtsVoice`], and mock synthesis provider.
+//! - [`tts`]: Pluggable [`TtsProvider`] trait, native OS [`SystemTts`], and mock synthesis provider.
+//! - [`pipeline`]: Unified [`VoicePipeline`] with wake-word ("Cue") stripping and command dispatch.
 
 pub mod capture;
 pub mod cues;
+pub mod pipeline;
 pub mod stt;
 pub mod tts;
 pub mod vad;
 
 pub use capture::{
-    AudioCaptureSource, AudioFrame, CaptureError, MockAudioCapture, PcmRingBuffer, pcm_rms,
-    pcm_zero_crossing_rate,
+    AudioCaptureSource, AudioFrame, CaptureError, CpalAudioCapture, CpalCaptureConfig,
+    DEFAULT_CAPTURE_SAMPLE_RATE, DEFAULT_FRAME_DURATION_MS, FrameCallback, LinearResampler,
+    MockAudioCapture, PcmRingBuffer, downmix_to_mono_f32, f32_to_pcm16, i16_to_f32, pcm_rms,
+    pcm_zero_crossing_rate, resample_linear_f32, u16_to_f32,
 };
 pub use cues::{CueAudioError, CueAudioPlayer, TactileCue, WavInfo, parse_wav_header};
+pub use pipeline::{
+    CommandCallback, DEFAULT_WAKE_WORD, VoiceEvent, VoicePipeline, VoicePipelineConfig,
+    strip_wake_word,
+};
 pub use stt::{
     DEFAULT_WHISPER_ENDPOINT, MockSttProvider, SttConfig, SttError, SttFuture, SttProvider,
     TranscriptChunk, WhisperApiStt, encode_pcm16_to_wav,
 };
-pub use tts::{MockTtsProvider, TtsAudio, TtsError, TtsFuture, TtsProvider, TtsVoice};
+pub use tts::{
+    MockTtsProvider, SpeechCommandSpec, SpeechPlatform, SystemTts, TtsAudio, TtsError, TtsFuture,
+    TtsProvider, TtsVoice, build_speech_command,
+};
 pub use vad::{VadConfig, VadEvent, VoiceActivityDetector};
 
 #[cfg(test)]

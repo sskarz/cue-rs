@@ -28,6 +28,7 @@ gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
 cue-core = { path = "crates/cue-core" }
 cue-platform = { path = "crates/cue-platform" }
+cue-audio = { path = "crates/cue-audio" }
 
 [profile.release]
 lto = "thin"

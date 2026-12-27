@@ -14,7 +14,7 @@ use gpui::{
 };
 
 use crate::ScribbleApp;
-use crate::app_state::{AppView, DemoAction};
+use crate::app_state::{AppView, DemoAction, InputField};
 use crate::mascot::{MascotSize, render_cue_mascot, render_cue_mascot_sized};
 use crate::theme::{ScribblePalette, ScribbleType};
 
@@ -61,11 +61,16 @@ pub fn render_hud_view(app: &ScribbleApp, cx: &mut Context<ScribbleApp>) -> Div 
                     .when(expanded, |this| {
                         this.child(div().h(px(1.0)).w_full().bg(palette.subtle_border))
                             .child(render_expanded_hero(app, palette, cx))
+                            .child(render_prompt_bar(app, palette, cx))
                             .child(render_pose_pills(pose, palette, cx))
                             .child(render_action_controls(app, palette, cx))
                     }),
             ),
         )
+        // Live activity log (when tasks or runtime events have emitted entries)
+        .when(!state.live_log.is_empty(), |this| {
+            this.child(render_live_log_card(app, palette))
+        })
         // SafetyGate quick demo triggers (normal risky action vs. Stripe checkout)
         .child(render_hud_safety_demo(app, palette, cx))
         // Pending confirmation jump banner if a guard is active
@@ -308,7 +313,7 @@ fn render_expanded_hero(
                                 .text_size(ScribbleType::CAPTION)
                                 .font_weight(FontWeight::BOLD)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.toggle_live_dangerously();
+                                    this.toggle_live_dangerously();
                                     cx.notify();
                                 }))
                                 .child(if live_dangerously {
@@ -379,7 +384,7 @@ fn render_pose_pills(
                     .text_size(ScribbleType::CAPTION)
                     .font_weight(FontWeight::BOLD)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.set_pose(pose);
+                        this.set_pose_live(pose);
                         cx.notify();
                     }))
                     .child(format!("{num} · {}", pose.label()))
@@ -423,7 +428,7 @@ fn render_action_controls(
                         .text_size(ScribbleType::CAPTION)
                         .font_weight(FontWeight::BOLD)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.stop_action();
+                            this.stop_task();
                             cx.notify();
                         }))
                         .child("■ Stop"),
@@ -447,7 +452,7 @@ fn render_action_controls(
                         .text_size(ScribbleType::CAPTION)
                         .font_weight(FontWeight::BOLD)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.toggle_pause();
+                            this.toggle_pause();
                             cx.notify();
                         }))
                         .child(if is_paused {
@@ -553,8 +558,7 @@ fn render_hud_safety_demo(
                         .font_weight(FontWeight::BOLD)
                         .text_color(palette.ink)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state
-                                .trigger_demo_action(DemoAction::NormalRiskyShell, true);
+                            this.trigger_demo_action(DemoAction::NormalRiskyShell, true);
                             cx.notify();
                         }))
                         .child("Test Normal Risky (`ls -la`)"),
@@ -573,8 +577,7 @@ fn render_hud_safety_demo(
                         .font_weight(FontWeight::BOLD)
                         .text_color(palette.vermilion)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state
-                                .trigger_demo_action(DemoAction::StripePlaceOrder, true);
+                            this.trigger_demo_action(DemoAction::StripePlaceOrder, true);
                             cx.notify();
                         }))
                         .child("🛡 Test Checkout: \"Place order\" on checkout.stripe.com"),
@@ -593,8 +596,7 @@ fn render_hud_safety_demo(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.muted_ink)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state
-                                .trigger_demo_action(DemoAction::KeychainHardBlock, true);
+                            this.trigger_demo_action(DemoAction::KeychainHardBlock, true);
                             cx.notify();
                         }))
                         .child("Test Keychain Hard Block"),
@@ -614,4 +616,166 @@ fn render_hud_safety_demo(
                     .child(format!("Last verdict: {summary}")),
             )
         })
+}
+
+fn render_prompt_bar(
+    app: &ScribbleApp,
+    palette: ScribblePalette,
+    cx: &mut Context<ScribbleApp>,
+) -> Div {
+    let state = &app.state;
+    let is_focused = state.focused_input == Some(InputField::HudPrompt);
+    let is_running = state.task_running;
+    let display_text = if state.prompt_input.is_empty() {
+        if is_focused {
+            "│".to_string()
+        } else {
+            "Ask Cue anything… (click here to type, Enter to run)".to_string()
+        }
+    } else if is_focused {
+        format!("{}│", state.prompt_input)
+    } else {
+        state.prompt_input.clone()
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(ScribbleType::MICRO)
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.muted_ink)
+                        .child("LIVE TASK PROMPT"),
+                )
+                .child(
+                    div()
+                        .text_size(ScribbleType::MICRO)
+                        .text_color(if state.api_key_configured {
+                            palette.emerald
+                        } else {
+                            palette.vermilion
+                        })
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if state.api_key_configured {
+                            format!("● {} ({})", state.provider.label(), state.selected_model)
+                        } else {
+                            format!(
+                                "○ {} API key needed (Settings → General)",
+                                state.provider.label()
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("hud-prompt-input")
+                        .cursor_text()
+                        .flex_1()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(ScribbleType::RADIUS_CONTROL)
+                        .bg(palette.paper)
+                        .border_2()
+                        .border_color(if is_focused {
+                            palette.vermilion
+                        } else {
+                            palette.border
+                        })
+                        .text_size(ScribbleType::BODY)
+                        .text_color(if state.prompt_input.is_empty() && !is_focused {
+                            palette.muted_ink
+                        } else {
+                            palette.ink
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.set_focused_input(Some(InputField::HudPrompt));
+                            cx.notify();
+                        }))
+                        .child(display_text),
+                )
+                .child(
+                    div()
+                        .id("hud-prompt-run-btn")
+                        .cursor_pointer()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded(ScribbleType::RADIUS_CONTROL)
+                        .bg(if is_running {
+                            palette.vermilion
+                        } else {
+                            palette.ink
+                        })
+                        .text_color(if is_running {
+                            palette.on_accent
+                        } else {
+                            palette.on_ink
+                        })
+                        .border_2()
+                        .border_color(palette.border)
+                        .shadow(palette.hard_shadow(2.0))
+                        .text_size(ScribbleType::CAPTION)
+                        .font_weight(FontWeight::BOLD)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.state.task_running {
+                                this.stop_task();
+                            } else {
+                                this.submit_prompt();
+                            }
+                            cx.notify();
+                        }))
+                        .child(if is_running { "■ Stop" } else { "▶ Run" }),
+                ),
+        )
+}
+
+fn render_live_log_card(app: &ScribbleApp, palette: ScribblePalette) -> Div {
+    let recent: Vec<String> = app
+        .state
+        .live_log
+        .iter()
+        .rev()
+        .take(6)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .p(px(12.0))
+        .rounded(ScribbleType::RADIUS_CARD)
+        .bg(palette.card)
+        .border_2()
+        .border_color(palette.border)
+        .shadow(palette.hard_shadow(2.0))
+        .child(
+            div()
+                .text_size(ScribbleType::MICRO)
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette.muted_ink)
+                .child("LIVE RUNTIME LOG"),
+        )
+        .children(recent.into_iter().map(|line| {
+            div()
+                .text_size(ScribbleType::CAPTION)
+                .text_color(palette.ink)
+                .child(format!("• {line}"))
+        }))
 }

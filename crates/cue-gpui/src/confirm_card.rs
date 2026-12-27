@@ -245,7 +245,7 @@ fn render_active_confirm_card(
                                 .text_size(ScribbleType::BODY)
                                 .font_weight(FontWeight::BOLD)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.deny_pending();
+                                    this.deny_pending();
                                     cx.notify();
                                 }))
                                 .child(if is_hard_block { "Dismiss" } else { "Deny" }),
@@ -270,7 +270,7 @@ fn render_active_confirm_card(
                                     .text_size(ScribbleType::BODY)
                                     .font_weight(FontWeight::BOLD)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.allow_pending();
+                                        this.allow_pending();
                                         cx.notify();
                                     }))
                                     .child(if is_checkout {
@@ -392,7 +392,7 @@ fn render_confirm_demo_bar(
                         .text_size(ScribbleType::MICRO)
                         .font_weight(FontWeight::BOLD)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.toggle_live_dangerously();
+                            this.toggle_live_dangerously();
                             cx.notify();
                         }))
                         .child(if live_dangerously {
@@ -436,7 +436,7 @@ fn render_confirm_demo_bar(
                         palette.ink
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.trigger_demo_action(action, true);
+                        this.trigger_demo_action(action, true);
                         cx.notify();
                     }))
                     .child(action.short_label())

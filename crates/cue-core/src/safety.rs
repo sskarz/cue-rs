@@ -390,6 +390,9 @@ const CHECKOUT_SAFE_NAVIGATION_EXCLUSIONS: &[&str] = &[
     "cancel",
     "edit cart",
     "view cart",
+    "add to cart",
+    "view order history",
+    "order history",
 ];
 
 const DEDICATED_CHECKOUT_HOSTS: &[&str] = &[
@@ -422,6 +425,7 @@ const DEDICATED_CHECKOUT_HOSTS: &[&str] = &[
 
 const CHECKOUT_URL_PATH_SEGMENTS: &[&str] = &[
     "checkout",
+    "checkouts",
     "check-out",
     "checkoutnow",
     "onepagecheckout",
@@ -935,11 +939,21 @@ impl SafetyGate {
             }
 
             ActionKind::SubmitForm | ActionKind::KeyCombo => {
-                let combo_low = step.target.trim().to_ascii_lowercase();
+                let raw_target = step.target.as_str();
+                let combo_low = raw_target.trim().to_ascii_lowercase();
+                let is_raw_newline =
+                    raw_target == "\n" || raw_target == "\r" || raw_target == "\r\n";
                 let is_submit_key = step.kind == ActionKind::SubmitForm
+                    || is_raw_newline
                     || matches!(
                         combo_low.as_str(),
-                        "return" | "enter" | "cmd+return" | "ctrl+enter" | "cmd+enter"
+                        "return"
+                            | "enter"
+                            | "newline"
+                            | "cmd+return"
+                            | "ctrl+return"
+                            | "ctrl+enter"
+                            | "cmd+enter"
                     );
                 if is_submit_key && in_checkout_ctx {
                     return Some(SafetyRisk::absolute_checkout(

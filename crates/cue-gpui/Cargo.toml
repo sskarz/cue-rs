@@ -1,0 +1,12 @@
+[package]
+name = "cue-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform GPU-accelerated Aere Cue Scribble HUD powered by Zed GPUI."
+
+[dependencies]
+cue-core.workspace = true
+cue-platform.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true

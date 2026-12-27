@@ -14,6 +14,7 @@ pub mod geometry;
 pub mod hotkeys;
 pub mod keys;
 pub mod mock;
+pub mod tray;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -37,7 +38,19 @@ pub use hotkeys::{
     LinuxHotkeyListener, MockHotkeyListener, WindowsHotkeyListener, default_hotkey_listener,
 };
 pub use keys::{KeyChord, KeyCode, Modifier, parse_key_chord};
+#[cfg(target_os = "macos")]
+pub use macos::{
+    FLOATING_HUD_COLLECTION_BEHAVIOR, MacOsStatusItem, NS_FLOATING_WINDOW_LEVEL,
+    NS_NORMAL_WINDOW_LEVEL, NS_STATUS_WINDOW_LEVEL,
+};
 pub use mock::{MockPlatform, RecordedInput, SAMPLE_1X1_PNG};
+#[cfg(target_os = "macos")]
+pub use tray::MacOsSystemTray;
+pub use tray::{
+    LinuxSystemTray, MockSystemTray, SystemTrayController, TrayCommand, TrayCommandCallback,
+    TrayState, WindowsSystemTray, default_system_tray, format_tray_title, format_tray_tooltip,
+    tray_pose_indicator, tray_pose_label,
+};
 
 /// Unified error type returned by platform backend implementations.
 #[derive(Debug, Error)]
@@ -78,16 +91,292 @@ pub struct AppInfo {
     pub pid: Option<u32>,
 }
 
-/// Compact accessibility node for SWM-Lite and click targeting.
+/// Compact accessibility node for SWM-Lite, semantic web DOM grounding, and click targeting.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AxNode {
+    /// Ephemeral snapshot handle used for direct native AX actions and Set-of-Marks badges.
+    #[serde(default)]
+    pub id: u32,
     pub role: String,
+    /// Optional AX subrole (e.g. `AXSearchField`, `AXSecureTextField`, `AXLandmarkMain`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subrole: Option<String>,
     pub title: String,
     pub value: Option<String>,
+    /// Optional input placeholder (`AXPlaceholderValue`), useful for form & payment detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    /// Optional URL (`AXURL` / `AXDocument`) on `AXWebArea` or `AXLink` nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional HTML DOM identifier (`AXDOMIdentifier`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dom_id: Option<String>,
     pub bounds: RectF,
     pub enabled: bool,
     pub focused: bool,
+    /// Cached native AX action names supported by this element (e.g. `AXPress`, `AXScrollToVisible`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
     pub children: Vec<AxNode>,
+}
+
+/// Alias for [`AxNode`] used by semantic web DOM & safety grounding consumers.
+pub type AccessibilityNode = AxNode;
+
+/// Native accessibility attribute used to unlock a browser's live web DOM tree on macOS.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum BrowserAxUnlockAttribute {
+    /// `AXManualAccessibility` for Chromium & Electron browsers/apps.
+    ManualAccessibility,
+    /// `AXEnhancedUserInterface` for Gecko (Firefox/Zen) and WebKit (Safari/Orion) browsers.
+    EnhancedUserInterface,
+}
+
+impl BrowserAxUnlockAttribute {
+    /// Returns the macOS Accessibility attribute name to set to `kCFBooleanTrue`.
+    pub const fn as_ax_attribute(self) -> &'static str {
+        match self {
+            Self::ManualAccessibility => "AXManualAccessibility",
+            Self::EnhancedUserInterface => "AXEnhancedUserInterface",
+        }
+    }
+}
+
+/// Selects the macOS Accessibility DOM unlock attribute for a browser or Electron application.
+///
+/// Returns `None` for standard native apps (such as Finder or Terminal) so window managers and
+/// non-browser apps are not unnecessarily toggled.
+pub fn browser_ax_unlock_attribute(
+    app_name: &str,
+    bundle_id: Option<&str>,
+) -> Option<BrowserAxUnlockAttribute> {
+    let lower_name = app_name.trim().to_ascii_lowercase();
+    let lower_bid = bundle_id.map(|b| b.trim().to_ascii_lowercase());
+
+    let is_webkit_or_gecko = matches!(
+        lower_name.as_str(),
+        "safari"
+            | "safari technology preview"
+            | "firefox"
+            | "firefox developer edition"
+            | "firefox nightly"
+            | "zen"
+            | "zen browser"
+            | "waterfox"
+            | "librewolf"
+            | "floorp"
+            | "tor browser"
+            | "orion"
+    ) || lower_bid.as_deref().is_some_and(|b| {
+        b.starts_with("com.apple.safari")
+            || b.starts_with("org.mozilla.firefox")
+            || b.starts_with("org.mozilla.nightly")
+            || b.contains("zen-browser")
+            || b.contains("waterfox")
+            || b.contains("librewolf")
+            || b.contains("floorp")
+            || b.starts_with("org.torproject.torbrowser")
+            || b.starts_with("com.kagi.kagimacos")
+    });
+
+    if is_webkit_or_gecko {
+        return Some(BrowserAxUnlockAttribute::EnhancedUserInterface);
+    }
+
+    let is_chromium_or_electron = matches!(
+        lower_name.as_str(),
+        "google chrome"
+            | "google chrome canary"
+            | "google chrome beta"
+            | "chromium"
+            | "arc"
+            | "dia"
+            | "brave"
+            | "brave browser"
+            | "microsoft edge"
+            | "vivaldi"
+            | "opera"
+            | "aere"
+            | "aere browser"
+            | "electron"
+            | "slack"
+            | "code"
+            | "visual studio code"
+            | "cursor"
+            | "notion"
+            | "discord"
+            | "figma"
+            | "linear"
+            | "obsidian"
+            | "spotify"
+    ) || lower_bid.as_deref().is_some_and(|b| {
+        b.starts_with("com.google.chrome")
+            || b.starts_with("org.chromium.chromium")
+            || b.starts_with("company.thebrowser.")
+            || b.starts_with("com.brave.browser")
+            || b.starts_with("com.microsoft.edgemac")
+            || b.starts_with("com.vivaldi.vivaldi")
+            || b.starts_with("com.operasoftware.opera")
+            || b.starts_with("com.aere.browser")
+            || b.starts_with("dev.aere.browser")
+            || b.starts_with("ai.aere.browser")
+            || b.starts_with("com.tinyspeck.slackmacgap")
+            || b.starts_with("com.microsoft.vscode")
+            || b.starts_with("com.todesktop.")
+            || b.starts_with("notion.id")
+            || b.starts_with("com.hnc.discord")
+            || b.starts_with("com.figma.desktop")
+            || b.starts_with("com.linear")
+            || b.starts_with("md.obsidian")
+            || b.starts_with("com.spotify.client")
+    });
+
+    if is_chromium_or_electron {
+        return Some(BrowserAxUnlockAttribute::ManualAccessibility);
+    }
+
+    None
+}
+
+/// Normalizes a raw browser URL extracted from `AXURL`, `AXDocument`, address bar `AXValue`,
+/// or AppleScript output, filtering out empty strings, `"missing value"`, and non-URL text.
+pub fn normalize_browser_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "missing value" {
+        return None;
+    }
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("file://")
+    {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+/// Returns `true` if `role` is a generic layout/grouping container that carries no semantic
+/// meaning on its own unless annotated with text, URL, DOM ID, focus, or interactive actions.
+pub fn is_transparent_container_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXGroup"
+            | "AXGenericElement"
+            | "AXScrollArea"
+            | "AXSplitGroup"
+            | "AXLayoutArea"
+            | "AXLayoutItem"
+            | "AXUnknown"
+            | "AXList"
+            | "AXSection"
+            | "AXGrowArea"
+    )
+}
+
+/// Returns `true` if `node` is an empty, non-interactive layout wrapper that can be pruned
+/// while promoting its children.
+pub fn is_transparent_container_node(node: &AxNode) -> bool {
+    if !is_transparent_container_role(&node.role) {
+        return false;
+    }
+    let has_text = !node.title.trim().is_empty()
+        || node.value.as_deref().is_some_and(|v| !v.trim().is_empty())
+        || node
+            .placeholder
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        || node.url.as_deref().is_some_and(|u| !u.trim().is_empty())
+        || node.dom_id.as_deref().is_some_and(|d| !d.trim().is_empty());
+    let has_interactive_action = node
+        .actions
+        .iter()
+        .any(|a| matches!(a.as_str(), "AXPress" | "AXShowMenu" | "AXConfirm"));
+    !has_text && !node.focused && !has_interactive_action
+}
+
+/// Prunes transparent layout wrapper nodes from an AX tree while preserving hierarchy among
+/// semantic and interactive nodes.
+pub fn prune_transparent_ax_nodes(nodes: &[AxNode]) -> Vec<AxNode> {
+    let mut out = Vec::new();
+    for node in nodes {
+        let pruned_children = prune_transparent_ax_nodes(&node.children);
+        if is_transparent_container_node(node) {
+            out.extend(pruned_children);
+        } else {
+            let mut kept = node.clone();
+            kept.children = pruned_children;
+            out.push(kept);
+        }
+    }
+    out
+}
+
+fn is_semantic_web_node(node: &AxNode) -> bool {
+    if is_transparent_container_node(node) {
+        return false;
+    }
+    if node.focused
+        || node.url.is_some()
+        || node.placeholder.is_some()
+        || node.dom_id.is_some()
+        || node
+            .actions
+            .iter()
+            .any(|a| matches!(a.as_str(), "AXPress" | "AXShowMenu" | "AXConfirm"))
+    {
+        return true;
+    }
+    match node.role.as_str() {
+        "AXWebArea" | "AXButton" | "AXLink" | "AXTextField" | "AXTextArea" | "AXCheckBox"
+        | "AXRadioButton" | "AXPopUpButton" | "AXComboBox" | "AXMenuItem" | "AXMenuButton"
+        | "AXTab" | "AXSlider" | "AXIncrementor" | "AXSwitch" | "AXHeading" => true,
+        "AXStaticText" => {
+            !node.title.trim().is_empty()
+                || node.value.as_deref().is_some_and(|v| !v.trim().is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// Flattens an AX tree (such as an `AXWebArea` subtree) into a compact, actionable list of
+/// semantic web nodes suitable for LLM grounding and `SafetyGate` checkout/payment detection.
+pub fn flatten_semantic_web_nodes(nodes: &[AxNode], max_nodes: usize) -> Vec<AxNode> {
+    fn visit(nodes: &[AxNode], out: &mut Vec<AxNode>, max_nodes: usize) {
+        for node in nodes {
+            if out.len() >= max_nodes {
+                return;
+            }
+            if is_semantic_web_node(node) {
+                let mut flat = node.clone();
+                flat.children.clear();
+                out.push(flat);
+            }
+            if !node.children.is_empty() && out.len() < max_nodes {
+                visit(&node.children, out, max_nodes);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    if max_nodes > 0 {
+        visit(nodes, &mut out, max_nodes);
+    }
+    out
+}
+
+/// Direct native Accessibility action executed against a snapshot [`AxNode`] by its `id`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AxAction {
+    /// Invoke `AXPress` (with HID click fallback if unsupported).
+    Press,
+    /// Set `AXFocused = true` (with HID click fallback if unsupported).
+    Focus,
+    /// Invoke `AXScrollToVisible` to scroll off-screen web elements into view.
+    ScrollToVisible,
+    /// Set `AXValue` directly (with HID click + type fallback if unsupported).
+    SetValue(String),
+    /// Invoke `AXShowMenu` (with HID right-click fallback if unsupported).
+    ShowMenu,
 }
 
 /// Snapshot of the focused application, window title, optional browser URL, and AX tree.
@@ -113,13 +402,33 @@ pub trait ScreenCapture: Send + Sync {
     fn display_bounds(&self) -> PlatformResult<DisplayBounds>;
 }
 
-/// Reads the focused application, window title, browser URL, and bounded accessibility tree.
+/// Reads the focused application, window title, browser URL, and bounded accessibility tree,
+/// and executes direct native accessibility actions when supported.
 pub trait AccessibilityProvider: Send + Sync {
     fn frontmost_app(&self) -> PlatformResult<AppInfo>;
     fn focused_window_title(&self) -> PlatformResult<String>;
     fn focused_browser_url(&self) -> PlatformResult<Option<String>>;
     fn snapshot_tree(&self, max_depth: usize) -> PlatformResult<AxSnapshot>;
     fn has_accessibility_permission(&self) -> bool;
+
+    /// Executes a native accessibility action against a node from the most recent snapshot.
+    fn perform_ax_action(&self, node_id: u32, action: AxAction) -> PlatformResult<()> {
+        let _ = (node_id, action);
+        Err(PlatformError::NotImplemented {
+            os: crate::current_os_name(),
+            capability: "perform_ax_action",
+        })
+    }
+
+    /// Invokes native `AXPress` (with HID click fallback) on `node_id`.
+    fn perform_press(&self, node_id: u32) -> PlatformResult<()> {
+        self.perform_ax_action(node_id, AxAction::Press)
+    }
+
+    /// Sets `AXValue` (with HID click + type fallback) on `node_id`.
+    fn set_node_value(&self, node_id: u32, value: &str) -> PlatformResult<()> {
+        self.perform_ax_action(node_id, AxAction::SetValue(value.to_string()))
+    }
 }
 
 /// Synthesizes mouse and keyboard input across the OS.
@@ -155,6 +464,37 @@ pub trait WindowOverlay: Send + Sync {
         panel_height: f32,
         hints: &OverlayHints,
     ) -> PlatformResult<OverlayPlacement>;
+
+    /// Computes the screen-clamped floating HUD / notch overlay placement for the active display.
+    fn place_overlay(
+        &self,
+        panel_width: f32,
+        panel_height: f32,
+        hints: &OverlayHints,
+    ) -> PlatformResult<OverlayPlacement> {
+        self.compute_placement(panel_width, panel_height, hints)
+    }
+
+    /// Promotes (`enabled == true`) or restores (`enabled == false`) the app's HUD window to
+    /// floating non-activating Dynamic Island / Notch presentation.
+    fn apply_floating_hud_style(&self, enabled: bool) -> PlatformResult<()>;
+}
+
+/// Promotes or restores all active windows of the current application for floating non-activating
+/// Dynamic Island / Notch HUD presentation.
+///
+/// On macOS this applies `NSWindow` level, collection behavior, titlebar chrome hiding, and
+/// top-center notch placement via Objective-C runtime FFI. On Windows and Linux this is a clean no-op.
+pub fn apply_to_front_app_windows(enabled: bool) -> PlatformResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::apply_to_front_app_windows(enabled)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = enabled;
+        Ok(())
+    }
 }
 
 /// Aggregate platform backend combining all OS capabilities.
@@ -405,9 +745,16 @@ mod tests {
         };
         mock.apply_hints(hints).unwrap();
         assert_eq!(mock.last_overlay_hints(), hints);
-        let placement = mock.compute_placement(320.0, 64.0, &hints).unwrap();
+        let placement = mock.place_overlay(320.0, 64.0, &hints).unwrap();
         assert!(placement.attached_to_notch);
         assert_eq!(placement.frame.y, 0.0);
+        assert!(!mock.is_floating_hud_enabled());
+        mock.apply_floating_hud_style(true).unwrap();
+        assert!(mock.is_floating_hud_enabled());
+        mock.apply_floating_hud_style(false).unwrap();
+        assert!(!mock.is_floating_hud_enabled());
+        apply_to_front_app_windows(true).unwrap();
+        apply_to_front_app_windows(false).unwrap();
 
         // Permission denied simulation
         mock.set_accessibility_permission(false);
@@ -426,6 +773,271 @@ mod tests {
     fn default_backend_matches_current_os() {
         let backend = default_backend();
         assert_eq!(backend.os_name(), current_os_name());
+    }
+
+    #[test]
+    fn browser_ax_unlock_attribute_selects_engine_accurately() {
+        // Chromium & Electron apps use AXManualAccessibility.
+        assert_eq!(
+            browser_ax_unlock_attribute("Google Chrome", Some("com.google.Chrome")),
+            Some(BrowserAxUnlockAttribute::ManualAccessibility)
+        );
+        assert_eq!(
+            browser_ax_unlock_attribute("Arc", Some("company.thebrowser.Browser")),
+            Some(BrowserAxUnlockAttribute::ManualAccessibility)
+        );
+        assert_eq!(
+            browser_ax_unlock_attribute("Brave Browser", Some("com.brave.Browser")),
+            Some(BrowserAxUnlockAttribute::ManualAccessibility)
+        );
+        assert_eq!(
+            browser_ax_unlock_attribute("Microsoft Edge", Some("com.microsoft.edgemac")),
+            Some(BrowserAxUnlockAttribute::ManualAccessibility)
+        );
+        assert_eq!(
+            browser_ax_unlock_attribute("Aere Browser", Some("com.aere.browser")),
+            Some(BrowserAxUnlockAttribute::ManualAccessibility)
+        );
+        assert_eq!(
+            browser_ax_unlock_attribute("Slack", Some("com.tinyspeck.slackmacgap")),
+            Some(BrowserAxUnlockAttribute::ManualAccessibility)
+        );
+        assert_eq!(
+            BrowserAxUnlockAttribute::ManualAccessibility.as_ax_attribute(),
+            "AXManualAccessibility"
+        );
+
+        // WebKit & Gecko browsers use AXEnhancedUserInterface.
+        assert_eq!(
+            browser_ax_unlock_attribute("Safari", Some("com.apple.Safari")),
+            Some(BrowserAxUnlockAttribute::EnhancedUserInterface)
+        );
+        assert_eq!(
+            browser_ax_unlock_attribute("Firefox", Some("org.mozilla.firefox")),
+            Some(BrowserAxUnlockAttribute::EnhancedUserInterface)
+        );
+        assert_eq!(
+            browser_ax_unlock_attribute("Zen", Some("app.zen-browser.zen")),
+            Some(BrowserAxUnlockAttribute::EnhancedUserInterface)
+        );
+        assert_eq!(
+            browser_ax_unlock_attribute("Orion", Some("com.kagi.kagimacos")),
+            Some(BrowserAxUnlockAttribute::EnhancedUserInterface)
+        );
+        assert_eq!(
+            BrowserAxUnlockAttribute::EnhancedUserInterface.as_ax_attribute(),
+            "AXEnhancedUserInterface"
+        );
+
+        // Native non-browser apps should not be unlocked.
+        assert_eq!(
+            browser_ax_unlock_attribute("Finder", Some("com.apple.finder")),
+            None
+        );
+        assert_eq!(
+            browser_ax_unlock_attribute("Terminal", Some("com.apple.Terminal")),
+            None
+        );
+    }
+
+    #[test]
+    fn normalize_browser_url_extracts_valid_urls_only() {
+        assert_eq!(
+            normalize_browser_url("  https://checkout.stripe.com/c/pay/cs_test \n").as_deref(),
+            Some("https://checkout.stripe.com/c/pay/cs_test")
+        );
+        assert_eq!(
+            normalize_browser_url("http://127.0.0.1:8080/cart").as_deref(),
+            Some("http://127.0.0.1:8080/cart")
+        );
+        assert_eq!(
+            normalize_browser_url("file:///Users/test/index.html").as_deref(),
+            Some("file:///Users/test/index.html")
+        );
+        assert_eq!(normalize_browser_url("missing value"), None);
+        assert_eq!(normalize_browser_url("   "), None);
+        assert_eq!(normalize_browser_url("Search or enter website name"), None);
+    }
+
+    #[test]
+    fn semantic_web_node_pruning_and_flattening_preserves_checkout_signals() {
+        let make_wrapper = |id: u32, role: &str, children: Vec<AxNode>| AxNode {
+            id,
+            role: role.to_string(),
+            subrole: None,
+            title: String::new(),
+            value: None,
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(0.0, 0.0, 1200.0, 800.0),
+            enabled: true,
+            focused: false,
+            actions: Vec::new(),
+            children,
+        };
+
+        let card_input = AxNode {
+            id: 10,
+            role: "AXTextField".to_string(),
+            subrole: Some("AXSecureTextField".to_string()),
+            title: String::new(),
+            value: None,
+            placeholder: Some("Card number".to_string()),
+            url: None,
+            dom_id: Some("card-number-input".to_string()),
+            bounds: RectF::new(100.0, 200.0, 300.0, 40.0),
+            enabled: true,
+            focused: false,
+            actions: Vec::new(),
+            children: Vec::new(),
+        };
+
+        let pay_button = AxNode {
+            id: 11,
+            role: "AXButton".to_string(),
+            subrole: None,
+            title: "Pay $49.00".to_string(),
+            value: None,
+            placeholder: None,
+            url: None,
+            dom_id: Some("submit-payment".to_string()),
+            bounds: RectF::new(100.0, 260.0, 200.0, 44.0),
+            enabled: true,
+            focused: false,
+            actions: vec!["AXPress".to_string()],
+            children: Vec::new(),
+        };
+
+        let terms_link = AxNode {
+            id: 12,
+            role: "AXLink".to_string(),
+            subrole: None,
+            title: "Terms".to_string(),
+            value: None,
+            placeholder: None,
+            url: Some("https://shop.example.com/terms".to_string()),
+            dom_id: None,
+            bounds: RectF::new(100.0, 320.0, 60.0, 20.0),
+            enabled: true,
+            focused: false,
+            actions: vec!["AXPress".to_string()],
+            children: Vec::new(),
+        };
+
+        let blank_text = AxNode {
+            id: 13,
+            role: "AXStaticText".to_string(),
+            subrole: None,
+            title: "   ".to_string(),
+            value: None,
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(0.0, 0.0, 0.0, 0.0),
+            enabled: true,
+            focused: false,
+            actions: Vec::new(),
+            children: Vec::new(),
+        };
+
+        let web_area = AxNode {
+            id: 2,
+            role: "AXWebArea".to_string(),
+            subrole: None,
+            title: "Checkout".to_string(),
+            value: None,
+            placeholder: None,
+            url: Some("https://checkout.stripe.com/c/pay/test".to_string()),
+            dom_id: None,
+            bounds: RectF::new(0.0, 80.0, 1200.0, 720.0),
+            enabled: true,
+            focused: false,
+            actions: Vec::new(),
+            children: vec![make_wrapper(
+                3,
+                "AXGroup",
+                vec![make_wrapper(
+                    4,
+                    "AXGenericElement",
+                    vec![card_input, pay_button, terms_link, blank_text],
+                )],
+            )],
+        };
+
+        let window = vec![make_wrapper(1, "AXScrollArea", vec![web_area])];
+
+        // Transparent containers are pruned while keeping AXWebArea and its actionable children.
+        let pruned = prune_transparent_ax_nodes(&window);
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].role, "AXWebArea");
+        assert_eq!(
+            pruned[0].url.as_deref(),
+            Some("https://checkout.stripe.com/c/pay/test")
+        );
+        assert_eq!(pruned[0].children.len(), 4);
+
+        // Flattened semantic list drops blank static text and wrappers, keeping compact signals.
+        let flat = flatten_semantic_web_nodes(&window, 16);
+        let ids: Vec<u32> = flat.iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![2, 10, 11, 12]);
+        assert_eq!(flat[1].placeholder.as_deref(), Some("Card number"));
+        assert_eq!(flat[1].dom_id.as_deref(), Some("card-number-input"));
+        assert_eq!(flat[2].title, "Pay $49.00");
+        assert_eq!(
+            flat[3].url.as_deref(),
+            Some("https://shop.example.com/terms")
+        );
+        assert!(flat.iter().all(|n| n.children.is_empty()));
+
+        // Respects max_nodes cap.
+        assert_eq!(flatten_semantic_web_nodes(&window, 2).len(), 2);
+    }
+
+    #[test]
+    fn mock_platform_executes_native_ax_actions() {
+        let mock = MockPlatform::new();
+
+        // Default mock node has id = 1 ("Ask Cue" AXButton).
+        mock.perform_press(1).unwrap();
+        mock.set_node_value(1, "hello web").unwrap();
+        mock.perform_ax_action(1, AxAction::ScrollToVisible)
+            .unwrap();
+        mock.perform_ax_action(1, AxAction::Focus).unwrap();
+
+        let snap = mock.snapshot_tree(2).unwrap();
+        assert_eq!(snap.nodes[0].value.as_deref(), Some("hello web"));
+        assert!(snap.nodes[0].focused);
+
+        let recorded = mock.recorded_inputs();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(
+            recorded[0],
+            RecordedInput::AxAction {
+                node_id: 1,
+                action: AxAction::Press
+            }
+        );
+        assert_eq!(
+            recorded[1],
+            RecordedInput::AxAction {
+                node_id: 1,
+                action: AxAction::SetValue("hello web".to_string())
+            }
+        );
+
+        // Unknown node ID returns InvalidInput.
+        assert!(matches!(
+            mock.perform_press(999),
+            Err(PlatformError::InvalidInput(_))
+        ));
+
+        // Permission denied blocks AX actions.
+        mock.set_accessibility_permission(false);
+        assert!(matches!(
+            mock.perform_press(1),
+            Err(PlatformError::PermissionDenied(_))
+        ));
     }
 
     #[cfg(target_os = "macos")]

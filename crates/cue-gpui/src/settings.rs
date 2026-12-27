@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use crate::ScribbleApp;
-use crate::app_state::{DemoAction, InputField, ModelProvider, SettingsTab};
+use crate::app_state::{DemoAction, InputField, ModelProvider, SettingsTab, UpdateCheckState};
 use crate::theme::{ScribblePalette, ScribbleType};
 
 /// Renders the tabbed Scribble Settings view.
@@ -489,7 +489,7 @@ fn render_general_tab(
                             div()
                                 .text_size(ScribbleType::CAPTION)
                                 .text_color(palette.muted_ink)
-                                .child("Keeps the Scribble HUD floating above other apps via OS overlay hints."),
+                                .child("Promotes Cue to a non-activating Dynamic Island / Notch floating HUD across all Spaces."),
                         ),
                 )
                 .child(render_toggle_pill(
@@ -592,6 +592,8 @@ fn render_general_tab(
                         ),
                 ),
         )
+        // About & GitHub Releases Auto-Updater
+        .child(render_updates_card(app, palette, cx))
 }
 
 fn render_voice_tab(
@@ -605,6 +607,8 @@ fn render_voice_tab(
         .flex()
         .flex_col()
         .gap(px(12.0))
+        // Speech-to-Text Engine status (Local On-Device Whisper vs Cloud Whisper API)
+        .child(render_stt_engine_card(app, palette, cx))
         // Wake word ("Cue")
         .child(
             div()
@@ -1147,6 +1151,329 @@ fn render_api_key_card(
                     .text_size(ScribbleType::MICRO)
                     .text_color(palette.muted_ink)
                     .child(status.clone()),
+            )
+        })
+}
+
+fn render_stt_engine_card(
+    app: &ScribbleApp,
+    palette: ScribblePalette,
+    cx: &mut Context<ScribbleApp>,
+) -> Div {
+    let stt = &app.state.stt_status;
+    let is_local = stt.local_available;
+
+    let detail_line = if is_local {
+        let model_name = stt
+            .model_path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("ggml model");
+        let bin_path = stt.binary_path.as_deref().unwrap_or("whisper-cli");
+        format!(
+            "Using on-device {bin_path} with {model_name} (zero cloud cost, automatic cloud fallback)."
+        )
+    } else {
+        let dir_hint = stt
+            .models_dir
+            .as_deref()
+            .unwrap_or("~/Library/Application Support/Aere Cue/models");
+        format!(
+            "HybridSttProvider is using Cloud Whisper API. Install whisper-cli + a GGML model in {dir_hint} for offline local STT."
+        )
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .p(px(14.0))
+        .rounded(ScribbleType::RADIUS_CARD)
+        .bg(palette.card)
+        .border_2()
+        .border_color(palette.border)
+        .shadow(palette.hard_shadow(3.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_size(ScribbleType::HEADING)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.ink)
+                                .child("Speech-to-Text Engine (HybridSttProvider)"),
+                        )
+                        .child(
+                            div()
+                                .text_size(ScribbleType::CAPTION)
+                                .text_color(palette.muted_ink)
+                                .child(detail_line),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(ScribbleType::RADIUS_BADGE)
+                                .bg(if is_local {
+                                    palette.emerald_soft
+                                } else {
+                                    palette.amber_soft
+                                })
+                                .border_1()
+                                .border_color(if is_local {
+                                    palette.emerald
+                                } else {
+                                    palette.amber
+                                })
+                                .text_size(ScribbleType::MICRO)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if is_local {
+                                    palette.emerald
+                                } else {
+                                    palette.amber
+                                })
+                                .child(if is_local {
+                                    "✓ Local On-Device Whisper"
+                                } else {
+                                    "☁ Cloud Whisper API"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("voice-stt-rescan")
+                                .cursor_pointer()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(ScribbleType::RADIUS_CONTROL)
+                                .bg(palette.surface_muted)
+                                .border_2()
+                                .border_color(palette.border)
+                                .text_size(ScribbleType::MICRO)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.ink)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_stt_status();
+                                    cx.notify();
+                                }))
+                                .child("Re-scan"),
+                        ),
+                ),
+        )
+}
+
+fn render_updates_card(
+    app: &ScribbleApp,
+    palette: ScribblePalette,
+    cx: &mut Context<ScribbleApp>,
+) -> Div {
+    let update_state = &app.state.update_state;
+    let is_checking = matches!(update_state, UpdateCheckState::Checking);
+    let badge_label = update_state.badge_label();
+
+    let (badge_bg, badge_border, badge_fg) = match update_state {
+        UpdateCheckState::UpToDate { .. } => {
+            (palette.emerald_soft, palette.emerald, palette.emerald)
+        }
+        UpdateCheckState::UpdateAvailable { .. } => {
+            (palette.vermilion, palette.border, palette.on_accent)
+        }
+        UpdateCheckState::Error(_) => {
+            (palette.vermilion_soft, palette.vermilion, palette.vermilion)
+        }
+        UpdateCheckState::Checking => (palette.amber_soft, palette.amber, palette.amber),
+        UpdateCheckState::Idle => (palette.surface_muted, palette.subtle_border, palette.ink),
+    };
+
+    let release_info = match update_state {
+        UpdateCheckState::UpdateAvailable {
+            release_url,
+            asset_name,
+            ..
+        } => Some((release_url.clone(), asset_name.clone())),
+        _ => None,
+    };
+
+    let error_detail = match update_state {
+        UpdateCheckState::Error(msg) => Some(msg.clone()),
+        _ => None,
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .p(px(14.0))
+        .rounded(ScribbleType::RADIUS_CARD)
+        .bg(palette.card)
+        .border_2()
+        .border_color(palette.border)
+        .shadow(palette.hard_shadow(3.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_size(ScribbleType::HEADING)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.ink)
+                                .child("About & Updates"),
+                        )
+                        .child(
+                            div()
+                                .text_size(ScribbleType::CAPTION)
+                                .text_color(palette.muted_ink)
+                                .child(format!(
+                                    "Aere Cue v{} · Checks GitHub Releases (sskarz/cue-rs).",
+                                    env!("CARGO_PKG_VERSION")
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(ScribbleType::RADIUS_BADGE)
+                                .bg(badge_bg)
+                                .border_1()
+                                .border_color(badge_border)
+                                .text_size(ScribbleType::MICRO)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(badge_fg)
+                                .child(badge_label),
+                        )
+                        .child(
+                            div()
+                                .id("general-check-updates")
+                                .cursor_pointer()
+                                .px(px(11.0))
+                                .py(px(6.0))
+                                .rounded(ScribbleType::RADIUS_CONTROL)
+                                .bg(if is_checking {
+                                    palette.surface_muted
+                                } else {
+                                    palette.ink
+                                })
+                                .text_color(if is_checking {
+                                    palette.muted_ink
+                                } else {
+                                    palette.on_ink
+                                })
+                                .border_2()
+                                .border_color(palette.border)
+                                .shadow(palette.hard_shadow(2.0))
+                                .text_size(ScribbleType::CAPTION)
+                                .font_weight(FontWeight::BOLD)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.check_for_updates();
+                                    cx.notify();
+                                }))
+                                .child(if is_checking {
+                                    "Checking…"
+                                } else {
+                                    "Check for Updates"
+                                }),
+                        ),
+                ),
+        )
+        .when_some(release_info, |this, (release_url, asset_name)| {
+            let url_to_open = release_url.clone();
+            this.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(ScribbleType::RADIUS_CONTROL)
+                    .bg(palette.vermilion_soft)
+                    .border_1()
+                    .border_color(palette.vermilion)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(ScribbleType::CAPTION)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(palette.ink)
+                                    .child(format!("Package: {asset_name}")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ScribbleType::MICRO)
+                                    .text_color(palette.vermilion)
+                                    .child(release_url),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("general-open-release-url")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(ScribbleType::RADIUS_CONTROL)
+                            .bg(palette.vermilion)
+                            .text_color(palette.on_accent)
+                            .border_2()
+                            .border_color(palette.border)
+                            .text_size(ScribbleType::MICRO)
+                            .font_weight(FontWeight::BOLD)
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.open_external_url(url_to_open.clone());
+                            }))
+                            .child("Open Release →"),
+                    ),
+            )
+        })
+        .when_some(error_detail, |this, err| {
+            this.child(
+                div()
+                    .text_size(ScribbleType::MICRO)
+                    .text_color(palette.vermilion)
+                    .child(err),
             )
         })
 }

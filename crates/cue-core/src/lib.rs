@@ -16,6 +16,7 @@ pub mod safety;
 pub mod spending;
 pub mod state;
 pub mod swm;
+pub mod updater;
 
 pub use browser_bridge::{
     BridgeError, BridgeRequest, BridgeResponse, BrowserCommand, MAX_EXTENSION_TO_HOST_BYTES,
@@ -46,4 +47,9 @@ pub use state::{AppSettings, CuePose, ThemeMode};
 pub use swm::{
     ComposerOutcome, DEFAULT_MIN_CONFIDENCE, Skill, SkillComposer, StatePredicate, WorldModel,
     WorldState, action_signature,
+};
+pub use updater::{
+    AppVersion, DEFAULT_GITHUB_RELEASES_URL, GitHubAsset, GitHubRelease, PreRelease, ReleaseInfo,
+    SHA256SUMS_ASSET_NAME, TargetOs, UpdateChecker, UpdateError, UpdateStatus, lookup_sha256sum,
+    parse_sha256sums,
 };

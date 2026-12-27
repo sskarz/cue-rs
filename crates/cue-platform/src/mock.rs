@@ -6,10 +6,10 @@ use std::sync::Mutex;
 use cue_core::CuePose;
 
 use crate::{
-    AccessibilityProvider, AppInfo, AxNode, AxSnapshot, DisplayBounds, InputInjector, KeyChord,
-    MouseButton, NotchGeometry, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError,
-    PlatformResult, PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, WindowOverlay,
-    compute_overlay_placement, parse_key_chord,
+    AccessibilityProvider, AppInfo, AxAction, AxNode, AxSnapshot, DisplayBounds, InputInjector,
+    KeyChord, MouseButton, NotchGeometry, OverlayHints, OverlayPlacement, PlatformBackend,
+    PlatformError, PlatformResult, PngFrame, RectF, ScreenCapture, SecretStore, SystemTray,
+    WindowOverlay, compute_overlay_placement, parse_key_chord,
 };
 
 /// Minimal valid 1x1 transparent PNG used as the default mock screenshot.
@@ -48,6 +48,10 @@ pub enum RecordedInput {
         delta_x: i32,
         delta_y: i32,
     },
+    AxAction {
+        node_id: u32,
+        action: AxAction,
+    },
 }
 
 #[derive(Debug)]
@@ -64,6 +68,7 @@ struct MockState {
     pose: CuePose,
     tooltip: String,
     overlay_hints: OverlayHints,
+    floating_hud_enabled: bool,
 }
 
 /// Deterministic in-memory implementation of [`PlatformBackend`] for headless testing.
@@ -92,12 +97,18 @@ impl Default for MockPlatform {
             focused_window_title: "Aere Cue — Workspace".to_string(),
             focused_browser_url: Some("https://aere.dev/cue".to_string()),
             ax_nodes: vec![AxNode {
+                id: 1,
                 role: "AXButton".to_string(),
+                subrole: None,
                 title: "Ask Cue".to_string(),
                 value: None,
+                placeholder: None,
+                url: None,
+                dom_id: Some("ask-cue-btn".to_string()),
                 bounds: RectF::new(640.0, 12.0, 160.0, 36.0),
                 enabled: true,
                 focused: true,
+                actions: vec!["AXPress".to_string()],
                 children: Vec::new(),
             }],
             accessibility_granted: true,
@@ -106,6 +117,7 @@ impl Default for MockPlatform {
             pose: CuePose::Resting,
             tooltip: "Aere Cue".to_string(),
             overlay_hints: OverlayHints::default(),
+            floating_hud_enabled: false,
         };
         Self {
             state: Mutex::new(state),
@@ -154,6 +166,10 @@ impl MockPlatform {
         self.state.lock().unwrap().overlay_hints
     }
 
+    pub fn is_floating_hud_enabled(&self) -> bool {
+        self.state.lock().unwrap().floating_hud_enabled
+    }
+
     pub fn tooltip(&self) -> String {
         self.state.lock().unwrap().tooltip.clone()
     }
@@ -166,15 +182,33 @@ fn trim_ax_depth(nodes: &[AxNode], max_depth: usize) -> Vec<AxNode> {
     nodes
         .iter()
         .map(|n| AxNode {
+            id: n.id,
             role: n.role.clone(),
+            subrole: n.subrole.clone(),
             title: n.title.clone(),
             value: n.value.clone(),
+            placeholder: n.placeholder.clone(),
+            url: n.url.clone(),
+            dom_id: n.dom_id.clone(),
             bounds: n.bounds,
             enabled: n.enabled,
             focused: n.focused,
+            actions: n.actions.clone(),
             children: trim_ax_depth(&n.children, max_depth - 1),
         })
         .collect()
+}
+
+fn find_mock_node_mut(nodes: &mut [AxNode], node_id: u32) -> Option<&mut AxNode> {
+    for node in nodes {
+        if node.id == node_id {
+            return Some(node);
+        }
+        if let Some(found) = find_mock_node_mut(&mut node.children, node_id) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 impl ScreenCapture for MockPlatform {
@@ -229,6 +263,33 @@ impl AccessibilityProvider for MockPlatform {
 
     fn has_accessibility_permission(&self) -> bool {
         self.state.lock().unwrap().accessibility_granted
+    }
+
+    fn perform_ax_action(&self, node_id: u32, action: AxAction) -> PlatformResult<()> {
+        let mut guard = self.state.lock().unwrap();
+        if !guard.accessibility_granted {
+            return Err(PlatformError::PermissionDenied(
+                "mock accessibility permission denied".into(),
+            ));
+        }
+        let Some(node) = find_mock_node_mut(&mut guard.ax_nodes, node_id) else {
+            return Err(PlatformError::InvalidInput(format!(
+                "unknown mock AX node id {node_id}"
+            )));
+        };
+        match &action {
+            AxAction::SetValue(val) => {
+                node.value = Some(val.clone());
+            }
+            AxAction::Focus => {
+                node.focused = true;
+            }
+            AxAction::Press | AxAction::ScrollToVisible | AxAction::ShowMenu => {}
+        }
+        guard
+            .inputs
+            .push(RecordedInput::AxAction { node_id, action });
+        Ok(())
     }
 }
 
@@ -378,6 +439,11 @@ impl WindowOverlay for MockPlatform {
             panel_height,
             hints,
         ))
+    }
+
+    fn apply_floating_hud_style(&self, enabled: bool) -> PlatformResult<()> {
+        self.state.lock().unwrap().floating_hud_enabled = enabled;
+        Ok(())
     }
 }
 

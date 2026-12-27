@@ -9,7 +9,7 @@ use cue_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::runtime::UiPreferences;
+use crate::runtime::{LocalSttStatus, UiPreferences, UpdateCheckResult};
 
 /// Which text input field currently has keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +258,36 @@ pub struct ActionHistoryEntry {
     pub previous_pose: CuePose,
 }
 
+/// Status of the asynchronous GitHub Releases update check.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateCheckState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        current_version: String,
+    },
+    UpdateAvailable {
+        tag_name: String,
+        release_url: String,
+        asset_name: String,
+    },
+    Error(String),
+}
+
+impl UpdateCheckState {
+    /// Human-readable status badge label shown in Settings → General.
+    pub fn badge_label(&self) -> String {
+        match self {
+            Self::Idle => format!("v{}", env!("CARGO_PKG_VERSION")),
+            Self::Checking => "Checking…".to_string(),
+            Self::UpToDate { current_version } => format!("Up to date (v{current_version})"),
+            Self::UpdateAvailable { tag_name, .. } => format!("Update available: {tag_name}"),
+            Self::Error(_) => "Update check failed".to_string(),
+        }
+    }
+}
+
 /// Complete view-model state for the Scribble GPUI application.
 #[derive(Debug, Clone)]
 pub struct CueAppState {
@@ -277,6 +307,8 @@ pub struct CueAppState {
     pub push_to_talk_shortcut: String,
     pub tactile_cues_enabled: bool,
     pub always_on_top_hud: bool,
+    pub stt_status: LocalSttStatus,
+    pub update_state: UpdateCheckState,
     pub prompt_input: String,
     pub api_key_input: String,
     pub show_api_key: bool,
@@ -312,6 +344,8 @@ impl Default for CueAppState {
             push_to_talk_shortcut: "⌥ Space".to_string(),
             tactile_cues_enabled: true,
             always_on_top_hud: false,
+            stt_status: LocalSttStatus::default(),
+            update_state: UpdateCheckState::Idle,
             prompt_input: String::new(),
             api_key_input: String::new(),
             show_api_key: false,
@@ -349,6 +383,7 @@ impl CueAppState {
         prefs: UiPreferences,
         api_key_configured: bool,
         has_accessibility: bool,
+        stt_status: LocalSttStatus,
     ) {
         self.settings = settings;
         self.provider = prefs.provider;
@@ -361,7 +396,26 @@ impl CueAppState {
         self.always_on_top_hud = prefs.always_on_top_hud;
         self.api_key_configured = api_key_configured;
         self.perm_accessibility = has_accessibility;
+        self.stt_status = stt_status;
         self.status_message = self.settings.pose.status_line().to_string();
+    }
+
+    pub fn apply_update_result(&mut self, result: UpdateCheckResult) {
+        self.update_state = match result {
+            UpdateCheckResult::UpToDate { current_version } => {
+                UpdateCheckState::UpToDate { current_version }
+            }
+            UpdateCheckResult::UpdateAvailable {
+                tag_name,
+                release_url,
+                asset_name,
+            } => UpdateCheckState::UpdateAvailable {
+                tag_name,
+                release_url,
+                asset_name,
+            },
+            UpdateCheckResult::Error(msg) => UpdateCheckState::Error(msg),
+        };
     }
 
     pub fn push_log(&mut self, msg: impl Into<String>) {

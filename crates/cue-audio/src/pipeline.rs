@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+use tracing::warn;
 
 use crate::capture::{AudioCaptureSource, CaptureError};
 use crate::stt::{SttConfig, SttProvider, encode_pcm16_to_wav};
@@ -300,6 +301,227 @@ where
     }
 }
 
+/// Emitted by [`ContinuousWakeListener`] when a completed speech turn matches a configured
+/// wake word (such as `"Cue"` or `"Hey Cue"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeTrigger {
+    /// Command text with the leading wake word stripped (may be empty if only the wake word was spoken).
+    pub command: String,
+    /// Original trimmed transcript produced by the [`SttProvider`] prior to wake-word stripping.
+    pub full_transcript: String,
+}
+
+/// Configuration for [`ContinuousWakeListener`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeListenerConfig {
+    /// Wake-word prefixes matched case-insensitively at the start of a spoken turn.
+    /// Defaults to `["hey cue", "cue"]`.
+    pub wake_words: Vec<String>,
+    /// Sleep duration in milliseconds when the capture queue has no pending frames.
+    /// Keeps idle CPU usage near zero while continuously monitoring for speech.
+    pub idle_sleep_ms: u64,
+    /// Maximum consecutive frames processed before yielding back to the async runtime.
+    pub max_frames_per_tick: usize,
+}
+
+impl Default for WakeListenerConfig {
+    fn default() -> Self {
+        Self {
+            wake_words: vec!["hey cue".to_string(), DEFAULT_WAKE_WORD.to_string()],
+            idle_sleep_ms: 20,
+            max_frames_per_tick: 16,
+        }
+    }
+}
+
+/// Low-CPU continuous wake-word listener.
+///
+/// Streams audio frames from an [`AudioCaptureSource`] through [`VoiceActivityDetector`]
+/// without touching [`SttProvider`] during silence or ongoing speech. Only when VAD detects
+/// a completed speech turn ([`VadEvent::TurnEnded`]) does it encode WAV and invoke STT,
+/// emitting a [`WakeTrigger`] when the wake word (`"Cue"`) matches.
+pub struct ContinuousWakeListener<C, S> {
+    capture: C,
+    vad: VoiceActivityDetector,
+    stt: S,
+    stt_config: SttConfig,
+    config: WakeListenerConfig,
+    stt_invocations: u64,
+}
+
+impl<C, S> ContinuousWakeListener<C, S>
+where
+    C: AudioCaptureSource,
+    S: SttProvider,
+{
+    /// Create a new [`ContinuousWakeListener`].
+    pub fn new(capture: C, vad: VoiceActivityDetector, stt: S, config: WakeListenerConfig) -> Self {
+        Self {
+            capture,
+            vad,
+            stt,
+            stt_config: SttConfig::default(),
+            config,
+            stt_invocations: 0,
+        }
+    }
+
+    /// Override the [`SttConfig`] used when transcribing completed speech turns.
+    pub fn with_stt_config(mut self, stt_config: SttConfig) -> Self {
+        self.stt_config = stt_config;
+        self
+    }
+
+    /// Borrow the underlying audio capture source.
+    pub fn capture(&self) -> &C {
+        &self.capture
+    }
+
+    /// Mutably borrow the underlying audio capture source.
+    pub fn capture_mut(&mut self) -> &mut C {
+        &mut self.capture
+    }
+
+    /// Borrow the underlying STT provider.
+    pub fn stt(&self) -> &S {
+        &self.stt
+    }
+
+    /// Number of times [`SttProvider`] has been invoked (incremented only on VAD turn completion).
+    pub fn stt_invocations(&self) -> u64 {
+        self.stt_invocations
+    }
+
+    /// Reset VAD state and start the underlying audio capture source.
+    pub fn start(&mut self) -> Result<(), CaptureError> {
+        self.vad.reset();
+        self.capture.start()
+    }
+
+    /// Stop the underlying audio capture source.
+    pub fn stop(&mut self) -> Result<(), CaptureError> {
+        self.capture.stop()
+    }
+
+    /// Poll a single frame from capture and advance VAD/STT state.
+    ///
+    /// Returns:
+    /// - `None` when no frame is currently queued (caller should sleep for `idle_sleep_ms`).
+    /// - `Some(Ok(None))` when a frame was processed without triggering a wake match.
+    /// - `Some(Ok(Some(trigger)))` when a completed turn matched a wake word.
+    /// - `Some(Err(message))` on a non-fatal capture, WAV encoding, or STT error.
+    pub async fn step(&mut self) -> Option<Result<Option<WakeTrigger>, String>> {
+        let frame = match self.capture.next_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return None,
+            Err(err) => return Some(Err(format!("capture error: {err}"))),
+        };
+
+        match self.vad.process_frame(&frame) {
+            VadEvent::Silence | VadEvent::SpeechStart { .. } | VadEvent::SpeechContinue => {
+                Some(Ok(None))
+            }
+            VadEvent::TurnEnded { utterance_pcm, .. } => {
+                let wav_bytes = match encode_pcm16_to_wav(&utterance_pcm, frame.sample_rate, 1) {
+                    Ok(bytes) => bytes,
+                    Err(err) => return Some(Err(format!("WAV encoding error: {err}"))),
+                };
+
+                self.stt_invocations = self.stt_invocations.saturating_add(1);
+                match self.stt.transcribe_wav(&wav_bytes, &self.stt_config).await {
+                    Ok(chunk) => {
+                        let full_transcript = chunk.text.trim().to_string();
+                        let (command, matched) =
+                            strip_wake_word(&full_transcript, &self.config.wake_words);
+                        if matched {
+                            Some(Ok(Some(WakeTrigger {
+                                command,
+                                full_transcript,
+                            })))
+                        } else {
+                            Some(Ok(None))
+                        }
+                    }
+                    Err(err) => Some(Err(format!("STT error: {err}"))),
+                }
+            }
+        }
+    }
+
+    /// Drain all currently queued frames from capture and return every emitted [`WakeTrigger`].
+    pub async fn run_until_drained(&mut self) -> Vec<WakeTrigger> {
+        let mut triggers = Vec::new();
+        if !self.capture.is_running()
+            && let Err(err) = self.start()
+        {
+            warn!(error = %err, "ContinuousWakeListener failed to start capture");
+            return triggers;
+        }
+
+        while let Some(result) = self.step().await {
+            match result {
+                Ok(Some(trigger)) => triggers.push(trigger),
+                Ok(None) => {}
+                Err(msg) => warn!("ContinuousWakeListener step error: {msg}"),
+            }
+        }
+
+        let _ = self.stop();
+        triggers
+    }
+
+    /// Run the continuous low-CPU wake-word loop, sending matched [`WakeTrigger`]s on `tx`
+    /// until `cancel` is set to `true` or the receiver is dropped.
+    pub async fn run(&mut self, tx: mpsc::UnboundedSender<WakeTrigger>, cancel: Arc<AtomicBool>) {
+        if !self.capture.is_running()
+            && let Err(err) = self.start()
+        {
+            warn!(error = %err, "ContinuousWakeListener failed to start capture");
+            return;
+        }
+
+        let idle_sleep = Duration::from_millis(self.config.idle_sleep_ms.max(1));
+        let max_per_tick = self.config.max_frames_per_tick.max(1);
+
+        while !cancel.load(Ordering::Relaxed) {
+            let mut processed = 0usize;
+            let mut hit_empty = false;
+
+            while processed < max_per_tick && !cancel.load(Ordering::Relaxed) {
+                match self.step().await {
+                    Some(Ok(Some(trigger))) => {
+                        processed += 1;
+                        if tx.send(trigger).is_err() {
+                            let _ = self.stop();
+                            return;
+                        }
+                    }
+                    Some(Ok(None)) => {
+                        processed += 1;
+                    }
+                    Some(Err(msg)) => {
+                        warn!("ContinuousWakeListener error: {msg}");
+                        hit_empty = true;
+                        break;
+                    }
+                    None => {
+                        hit_empty = true;
+                        break;
+                    }
+                }
+            }
+
+            if hit_empty {
+                tokio::time::sleep(idle_sleep).await;
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        let _ = self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -480,5 +702,145 @@ mod tests {
         assert_eq!(events[0], VoiceEvent::Listening);
         assert_eq!(events[1], VoiceEvent::SpeechStarted);
         assert!(matches!(events[2], VoiceEvent::Error(ref msg) if msg.contains("STT error")));
+    }
+
+    fn build_two_turn_frames() -> Vec<AudioFrame> {
+        let mut frames = Vec::new();
+        let mut ts = 0u64;
+
+        // Turn 1: silence -> speech -> hangover silence
+        for _ in 0..3 {
+            frames.push(AudioFrame::silence(16_000, 20, ts));
+            ts += 20;
+        }
+        for _ in 0..4 {
+            frames.push(AudioFrame::sine_wave(16_000, 20, 380.0, 0.35, ts));
+            ts += 20;
+        }
+        for _ in 0..5 {
+            frames.push(AudioFrame::silence(16_000, 20, ts));
+            ts += 20;
+        }
+
+        // Turn 2: silence -> speech -> hangover silence
+        for _ in 0..2 {
+            frames.push(AudioFrame::silence(16_000, 20, ts));
+            ts += 20;
+        }
+        for _ in 0..4 {
+            frames.push(AudioFrame::sine_wave(16_000, 20, 420.0, 0.35, ts));
+            ts += 20;
+        }
+        for _ in 0..5 {
+            frames.push(AudioFrame::silence(16_000, 20, ts));
+            ts += 20;
+        }
+
+        frames
+    }
+
+    #[tokio::test]
+    async fn continuous_wake_listener_skips_stt_during_silence() {
+        let silence_frames: Vec<AudioFrame> = (0..30)
+            .map(|i| AudioFrame::silence(16_000, 20, i * 20))
+            .collect();
+        let capture = MockAudioCapture::from_frames(16_000, 1, silence_frames);
+        let stt = MockSttProvider::with_responses(vec![TranscriptChunk {
+            text: "Cue, should never run".into(),
+            is_final: true,
+            language: Some("en".into()),
+            confidence: Some(1.0),
+            duration_ms: Some(100),
+        }]);
+
+        let mut listener =
+            ContinuousWakeListener::new(capture, test_vad(), stt, WakeListenerConfig::default());
+        let triggers = listener.run_until_drained().await;
+        assert!(triggers.is_empty());
+        assert_eq!(listener.stt_invocations(), 0);
+        assert!(listener.stt().recorded_wav_sizes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn continuous_wake_listener_emits_trigger_only_on_wake_word_match() {
+        let capture = MockAudioCapture::from_frames(16_000, 1, build_two_turn_frames());
+        let stt = MockSttProvider::with_responses(vec![
+            TranscriptChunk {
+                text: "just talking to myself".into(),
+                is_final: true,
+                language: Some("en".into()),
+                confidence: Some(0.95),
+                duration_ms: Some(200),
+            },
+            TranscriptChunk {
+                text: "Cue, open terminal".into(),
+                is_final: true,
+                language: Some("en".into()),
+                confidence: Some(0.98),
+                duration_ms: Some(220),
+            },
+        ]);
+
+        let mut listener =
+            ContinuousWakeListener::new(capture, test_vad(), stt, WakeListenerConfig::default());
+        let triggers = listener.run_until_drained().await;
+
+        // Both completed speech turns invoked STT, but only the wake-word turn emitted a trigger.
+        assert_eq!(listener.stt_invocations(), 2);
+        assert_eq!(listener.stt().recorded_wav_sizes().len(), 2);
+        assert_eq!(
+            triggers,
+            vec![WakeTrigger {
+                command: "open terminal".into(),
+                full_transcript: "Cue, open terminal".into(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn continuous_wake_listener_async_run_loop_cancels_cleanly() {
+        let capture = MockAudioCapture::from_frames(16_000, 1, build_utterance_frames());
+        let stt = MockSttProvider::with_responses(vec![TranscriptChunk {
+            text: "Hey Cue, check my calendar".into(),
+            is_final: true,
+            language: Some("en".into()),
+            confidence: Some(0.99),
+            duration_ms: Some(220),
+        }]);
+
+        let mut listener = ContinuousWakeListener::new(
+            capture,
+            test_vad(),
+            stt,
+            WakeListenerConfig {
+                idle_sleep_ms: 5,
+                ..WakeListenerConfig::default()
+            },
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+
+        let handle = tokio::spawn(async move {
+            listener.run(tx, cancel_bg).await;
+            listener.stt_invocations()
+        });
+
+        let trigger = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for WakeTrigger")
+            .expect("channel closed unexpectedly");
+        assert_eq!(
+            trigger,
+            WakeTrigger {
+                command: "check my calendar".into(),
+                full_transcript: "Hey Cue, check my calendar".into(),
+            }
+        );
+
+        cancel.store(true, Ordering::Relaxed);
+        let invocations = handle.await.expect("listener task panicked");
+        assert_eq!(invocations, 1);
     }
 }

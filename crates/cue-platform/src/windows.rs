@@ -21,6 +21,7 @@ struct WindowsState {
     pose: CuePose,
     tooltip: String,
     overlay_hints: OverlayHints,
+    floating_hud_enabled: bool,
 }
 
 impl Default for WindowsState {
@@ -29,6 +30,7 @@ impl Default for WindowsState {
             pose: CuePose::Resting,
             tooltip: "Aere Cue".to_string(),
             overlay_hints: OverlayHints::default(),
+            floating_hud_enabled: false,
         }
     }
 }
@@ -55,6 +57,10 @@ impl WindowsPlatform {
             secrets_dir: base.join("AereCue").join("secrets"),
             state: Mutex::new(WindowsState::default()),
         }
+    }
+
+    pub fn is_floating_hud_enabled(&self) -> bool {
+        self.state.lock().unwrap().floating_hud_enabled
     }
 
     fn run_powershell(script: &str) -> PlatformResult<String> {
@@ -267,9 +273,14 @@ if ($null -ne $el) {
                     let cols: Vec<&str> = line.split('\t').collect();
                     if cols.len() >= 6 {
                         out_nodes.push(AxNode {
+                            id: (out_nodes.len() + 1) as u32,
                             role: cols[0].trim().to_string(),
+                            subrole: None,
                             title: cols[1].trim().to_string(),
                             value: None,
+                            placeholder: None,
+                            url: None,
+                            dom_id: None,
                             bounds: RectF::new(
                                 cols[2].trim().parse().unwrap_or(0.0),
                                 cols[3].trim().parse().unwrap_or(0.0),
@@ -278,6 +289,7 @@ if ($null -ne $el) {
                             ),
                             enabled: true,
                             focused: true,
+                            actions: Vec::new(),
                             children: Vec::new(),
                         });
                     }
@@ -477,6 +489,11 @@ impl WindowOverlay for WindowsPlatform {
             panel_height,
             hints,
         ))
+    }
+
+    fn apply_floating_hud_style(&self, enabled: bool) -> PlatformResult<()> {
+        self.state.lock().unwrap().floating_hud_enabled = enabled;
+        Ok(())
     }
 }
 

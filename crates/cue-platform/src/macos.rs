@@ -1,6 +1,7 @@
 //! macOS platform backend using native CoreGraphics / ApplicationServices FFI
 //! plus `screencapture`, `osascript`, and `security` (Keychain) helpers.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
 use std::process::Command;
@@ -10,10 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cue_core::CuePose;
 
 use crate::{
-    AccessibilityProvider, AppInfo, AxNode, AxSnapshot, DisplayBounds, InputInjector, MouseButton,
-    OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult, PngFrame,
-    RectF, ScreenCapture, SecretStore, SystemTray, WindowOverlay, compute_overlay_placement,
-    parse_key_chord, parse_png_dimensions,
+    AccessibilityProvider, AppInfo, AxAction, AxNode, AxSnapshot, DisplayBounds, InputInjector,
+    MouseButton, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult,
+    PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, TrayState, WindowOverlay,
+    browser_ax_unlock_attribute, compute_overlay_placement, format_tray_title, format_tray_tooltip,
+    is_transparent_container_node, normalize_browser_url, parse_key_chord, parse_png_dimensions,
 };
 
 /// Default macOS Keychain service name for Aere Cue secrets.
@@ -69,6 +71,7 @@ const K_AX_VALUE_TYPE_CG_SIZE: AXValueType = 2;
 
 /// Hard caps on AX tree traversal so huge browser/Electron trees never hang snapshots.
 const MAX_AX_DEPTH: usize = 16;
+const MAX_RAW_AX_DEPTH: usize = 32;
 const MAX_AX_NODES: usize = 256;
 const MAX_AX_CHILDREN_PER_NODE: usize = 64;
 const MAX_AX_VALUE_CHARS: usize = 512;
@@ -90,6 +93,52 @@ const K_CG_HID_EVENT_TAP: CGEventTapLocation = 0;
 const K_CG_MOUSE_EVENT_CLICK_STATE: CGEventField = 1;
 const K_CG_SCROLL_EVENT_UNIT_LINE: CGScrollEventUnit = 1;
 
+/// AppKit window level constants (`NSWindowLevel`).
+pub const NS_NORMAL_WINDOW_LEVEL: isize = 0;
+pub const NS_FLOATING_WINDOW_LEVEL: isize = 3;
+pub const NS_STATUS_WINDOW_LEVEL: isize = 25;
+
+/// AppKit `NSWindowCollectionBehavior` bitflags.
+pub const NS_WINDOW_COLLECTION_BEHAVIOR_DEFAULT: usize = 0;
+pub const NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+pub const NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY: usize = 1 << 4;
+pub const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+
+/// Combined collection behavior for a floating non-activating Dynamic Island / Notch HUD.
+pub const FLOATING_HUD_COLLECTION_BEHAVIOR: usize =
+    NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES
+        | NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY
+        | NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY;
+
+const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
+const NS_WINDOW_TITLE_VISIBLE: isize = 0;
+const NS_WINDOW_TITLE_HIDDEN: isize = 1;
+const NS_WINDOW_CLOSE_BUTTON: usize = 0;
+const NS_WINDOW_MINIATURIZE_BUTTON: usize = 1;
+const NS_WINDOW_ZOOM_BUTTON: usize = 2;
+
+type ObjcId = *mut c_void;
+type ObjcClass = *mut c_void;
+type ObjcSel = *mut c_void;
+
+#[link(name = "objc", kind = "dylib")]
+unsafe extern "C" {
+    fn objc_getClass(name: *const c_char) -> ObjcClass;
+    fn sel_registerName(name: *const c_char) -> ObjcSel;
+    fn objc_msgSend();
+    #[cfg(target_arch = "x86_64")]
+    fn objc_msgSend_stret();
+}
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    static NSApp: ObjcId;
+}
+
+unsafe extern "C" {
+    fn pthread_main_np() -> i32;
+}
+
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
@@ -99,6 +148,13 @@ unsafe extern "C" {
         attribute: CFTypeRef,
         value: *mut CFTypeRef,
     ) -> AXError;
+    fn AXUIElementSetAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFTypeRef,
+        value: CFTypeRef,
+    ) -> AXError;
+    fn AXUIElementCopyActionNames(element: AXUIElementRef, names: *mut CFTypeRef) -> AXError;
+    fn AXUIElementPerformAction(element: AXUIElementRef, action: CFTypeRef) -> AXError;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32) -> AXError;
     fn AXUIElementGetTypeID() -> CFTypeID;
     fn AXValueGetTypeID() -> CFTypeID;
@@ -143,6 +199,7 @@ unsafe extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFBooleanTrue: CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
@@ -173,7 +230,12 @@ unsafe extern "C" {
 
 /// RAII wrapper around an owned CoreFoundation / AXUIElement reference.
 /// Guarantees `CFRelease` is called on every exit path.
+#[derive(Debug)]
 struct CfRef(CFTypeRef);
+
+// SAFETY: CoreFoundation `AXUIElementRef` objects are thread-safe to retain, release, and query
+// across threads via ApplicationServices IPC.
+unsafe impl Send for CfRef {}
 
 impl CfRef {
     unsafe fn from_owned(ptr: CFTypeRef) -> Option<Self> {
@@ -189,9 +251,19 @@ impl CfRef {
         }
     }
 
+    fn try_clone(&self) -> Option<Self> {
+        unsafe { Self::from_borrowed(self.0) }
+    }
+
     fn as_ptr(&self) -> CFTypeRef {
         self.0
     }
+}
+
+#[derive(Debug)]
+struct CachedAxElement {
+    element: CfRef,
+    bounds: RectF,
 }
 
 impl Drop for CfRef {
@@ -358,11 +430,81 @@ fn ax_children(elem: AXUIElementRef, max_children: usize) -> Vec<CfRef> {
     }
 }
 
-fn ax_focused_window_for_pid(pid: u32) -> Option<CfRef> {
+fn ax_action_names(elem: AXUIElementRef) -> Vec<String> {
+    if elem.is_null() {
+        return Vec::new();
+    }
+    let mut out_cf: CFTypeRef = std::ptr::null();
+    let err = unsafe { AXUIElementCopyActionNames(elem, &mut out_cf) };
+    if err != K_AX_ERROR_SUCCESS || out_cf.is_null() {
+        return Vec::new();
+    }
+    let Some(arr) = (unsafe { CfRef::from_owned(out_cf) }) else {
+        return Vec::new();
+    };
+    unsafe {
+        if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
+            return Vec::new();
+        }
+        let count = CFArrayGetCount(arr.as_ptr()).max(0) as usize;
+        let mut actions = Vec::new();
+        for i in 0..count.min(16) {
+            let item = CFArrayGetValueAtIndex(arr.as_ptr(), i as CFIndex);
+            if let Some(name) = cf_string_to_rust(item)
+                && matches!(
+                    name.as_str(),
+                    "AXPress"
+                        | "AXShowMenu"
+                        | "AXScrollToVisible"
+                        | "AXConfirm"
+                        | "AXCancel"
+                        | "AXIncrement"
+                        | "AXDecrement"
+                )
+            {
+                actions.push(name);
+            }
+        }
+        actions
+    }
+}
+
+/// Unlocks the live web DOM accessibility tree for Chromium/Electron (`AXManualAccessibility`)
+/// and WebKit/Gecko (`AXEnhancedUserInterface`) browsers once per process PID.
+fn unlock_browser_ax_tree(
+    pid: u32,
+    app_elem: AXUIElementRef,
+    app_name: &str,
+    bundle_id: Option<&str>,
+    unlocked_pids: &Mutex<HashSet<u32>>,
+) {
+    let Some(unlock_attr) = browser_ax_unlock_attribute(app_name, bundle_id) else {
+        return;
+    };
+    {
+        let guard = unlocked_pids.lock().unwrap();
+        if guard.contains(&pid) {
+            return;
+        }
+    }
+    if let Some(attr) = cf_string_from_str(unlock_attr.as_ax_attribute()) {
+        let _ = unsafe { AXUIElementSetAttributeValue(app_elem, attr.as_ptr(), kCFBooleanTrue) };
+    }
+    unlocked_pids.lock().unwrap().insert(pid);
+}
+
+fn ax_focused_window_for_pid(
+    pid: u32,
+    app_name: &str,
+    bundle_id: Option<&str>,
+    unlocked_pids: &Mutex<HashSet<u32>>,
+) -> Option<CfRef> {
     let app_elem = unsafe { CfRef::from_owned(AXUIElementCreateApplication(pid as i32)) }?;
     unsafe {
         AXUIElementSetMessagingTimeout(app_elem.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
     }
+
+    unlock_browser_ax_tree(pid, app_elem.as_ptr(), app_name, bundle_id, unlocked_pids);
 
     if let Some(win) = ax_copy_attr(app_elem.as_ptr(), "AXFocusedWindow") {
         return Some(win);
@@ -393,18 +535,25 @@ fn truncate_chars(s: String, max_chars: usize) -> String {
     }
 }
 
+struct AxWalkContext<'a> {
+    max_depth: usize,
+    remaining_nodes: usize,
+    next_id: u32,
+    cache: &'a mut HashMap<u32, CachedAxElement>,
+}
+
 fn walk_ax_element(
     elem: AXUIElementRef,
-    depth: usize,
-    max_depth: usize,
-    remaining_nodes: &mut usize,
-) -> Option<AxNode> {
-    if *remaining_nodes == 0 {
-        return None;
+    semantic_depth: usize,
+    raw_depth: usize,
+    ctx: &mut AxWalkContext<'_>,
+) -> Vec<AxNode> {
+    if ctx.remaining_nodes == 0 || raw_depth > MAX_RAW_AX_DEPTH {
+        return Vec::new();
     }
-    *remaining_nodes -= 1;
 
     let role = ax_attr_string(elem, "AXRole").unwrap_or_default();
+    let subrole = ax_attr_string(elem, "AXSubrole").filter(|s| !s.is_empty());
     let mut title = ax_attr_string(elem, "AXTitle").unwrap_or_default();
     if title.is_empty() {
         title = ax_attr_string(elem, "AXDescription").unwrap_or_default();
@@ -412,44 +561,104 @@ fn walk_ax_element(
     let value = ax_attr_string(elem, "AXValue")
         .filter(|v| !v.is_empty())
         .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
+    let placeholder = ax_attr_string(elem, "AXPlaceholderValue")
+        .filter(|v| !v.is_empty())
+        .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
+    let url = ax_attr_string(elem, "AXURL")
+        .and_then(|u| normalize_browser_url(&u))
+        .or_else(|| {
+            if role == "AXWebArea" {
+                ax_attr_string(elem, "AXDocument").and_then(|u| normalize_browser_url(&u))
+            } else {
+                None
+            }
+        });
+    let dom_id = ax_attr_string(elem, "AXDOMIdentifier").filter(|v| !v.is_empty());
+    let enabled = ax_attr_bool(elem, "AXEnabled").unwrap_or(true);
+    let focused = ax_attr_bool(elem, "AXFocused").unwrap_or(false);
+    let actions = ax_action_names(elem);
 
     let pos = ax_attr_cgpoint(elem, "AXPosition").unwrap_or(CGPoint { x: 0.0, y: 0.0 });
     let size = ax_attr_cgsize(elem, "AXSize").unwrap_or(CGSize {
         width: 0.0,
         height: 0.0,
     });
-    let enabled = ax_attr_bool(elem, "AXEnabled").unwrap_or(true);
-    let focused = ax_attr_bool(elem, "AXFocused").unwrap_or(false);
+    let bounds = RectF::new(
+        pos.x as f32,
+        pos.y as f32,
+        size.width as f32,
+        size.height as f32,
+    );
 
-    let mut children = Vec::new();
-    if depth < max_depth && *remaining_nodes > 0 {
-        let cap = MAX_AX_CHILDREN_PER_NODE.min(*remaining_nodes);
-        for child in ax_children(elem, cap) {
-            if *remaining_nodes == 0 {
+    let candidate = AxNode {
+        id: 0,
+        role,
+        subrole,
+        title,
+        value,
+        placeholder,
+        url,
+        dom_id,
+        bounds,
+        enabled,
+        focused,
+        actions,
+        children: Vec::new(),
+    };
+
+    // Pass-through prune empty layout containers (AXGroup, AXGenericElement, AXScrollArea, etc.)
+    // without consuming the node budget or incrementing semantic depth.
+    if is_transparent_container_node(&candidate) {
+        if semantic_depth >= ctx.max_depth || raw_depth >= MAX_RAW_AX_DEPTH {
+            return Vec::new();
+        }
+        let mut promoted = Vec::new();
+        for child in ax_children(elem, MAX_AX_CHILDREN_PER_NODE) {
+            if ctx.remaining_nodes == 0 {
                 break;
             }
-            if let Some(child_node) =
-                walk_ax_element(child.as_ptr(), depth + 1, max_depth, remaining_nodes)
-            {
-                children.push(child_node);
+            promoted.extend(walk_ax_element(
+                child.as_ptr(),
+                semantic_depth,
+                raw_depth + 1,
+                ctx,
+            ));
+        }
+        return promoted;
+    }
+
+    ctx.remaining_nodes -= 1;
+    let id = ctx.next_id;
+    ctx.next_id = ctx.next_id.saturating_add(1);
+    if let Some(retained) = unsafe { CfRef::from_borrowed(elem) } {
+        ctx.cache.insert(
+            id,
+            CachedAxElement {
+                element: retained,
+                bounds,
+            },
+        );
+    }
+
+    let mut children = Vec::new();
+    if semantic_depth < ctx.max_depth && ctx.remaining_nodes > 0 {
+        for child in ax_children(elem, MAX_AX_CHILDREN_PER_NODE) {
+            if ctx.remaining_nodes == 0 {
+                break;
             }
+            children.extend(walk_ax_element(
+                child.as_ptr(),
+                semantic_depth + 1,
+                raw_depth + 1,
+                ctx,
+            ));
         }
     }
 
-    Some(AxNode {
-        role,
-        title,
-        value,
-        bounds: RectF::new(
-            pos.x as f32,
-            pos.y as f32,
-            size.width as f32,
-            size.height as f32,
-        ),
-        enabled,
-        focused,
-        children,
-    })
+    let mut node = candidate;
+    node.id = id;
+    node.children = children;
+    vec![node]
 }
 
 fn find_ax_browser_url_recursive(
@@ -463,14 +672,20 @@ fn find_ax_browser_url_recursive(
     }
     *remaining -= 1;
 
-    if let Some(url) = ax_attr_string(elem, "AXURL").and_then(|u| normalize_browser_url(&u)) {
-        return Some(url);
-    }
-    if let Some(doc) = ax_attr_string(elem, "AXDocument").and_then(|u| normalize_browser_url(&u)) {
-        return Some(doc);
+    let role = ax_attr_string(elem, "AXRole").unwrap_or_default();
+
+    // Only read page-level AXURL/AXDocument from web areas or window containers (never AXLink hrefs).
+    if matches!(role.as_str(), "AXWebArea" | "AXWindow" | "AXScrollArea") {
+        if let Some(url) = ax_attr_string(elem, "AXURL").and_then(|u| normalize_browser_url(&u)) {
+            return Some(url);
+        }
+        if let Some(doc) =
+            ax_attr_string(elem, "AXDocument").and_then(|u| normalize_browser_url(&u))
+        {
+            return Some(doc);
+        }
     }
 
-    let role = ax_attr_string(elem, "AXRole").unwrap_or_default();
     if matches!(role.as_str(), "AXTextField" | "AXComboBox")
         && let Some(val) = ax_attr_string(elem, "AXValue").and_then(|u| normalize_browser_url(&u))
     {
@@ -496,20 +711,6 @@ fn find_ax_browser_url_recursive(
 
 fn escape_applescript_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn normalize_browser_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "missing value" {
-        return None;
-    }
-    if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("file://")
-    {
-        return Some(trimmed.to_string());
-    }
-    None
 }
 
 fn browser_applescript_for_app(app_name: &str, bundle_id: Option<&str>) -> Option<String> {
@@ -561,11 +762,365 @@ fn browser_applescript_for_app(app_name: &str, bundle_id: Option<&str>) -> Optio
     None
 }
 
+/// Returns `true` only when executing on the macOS main thread with an initialized `NSApplication`.
+///
+/// Guards AppKit UI FFI calls so headless unit tests on worker threads never trigger
+/// Main Thread Checker aborts or uninitialized WindowServer crashes.
+fn is_appkit_main_thread_ready() -> bool {
+    unsafe { pthread_main_np() != 0 && !NSApp.is_null() }
+}
+
+unsafe fn objc_class(name: &CStr) -> ObjcClass {
+    unsafe { objc_getClass(name.as_ptr()) }
+}
+
+unsafe fn objc_sel(name: &CStr) -> ObjcSel {
+    unsafe { sel_registerName(name.as_ptr()) }
+}
+
+unsafe fn msg_send_id0(receiver: ObjcId, sel: ObjcSel) -> ObjcId {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> ObjcId =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel) }
+}
+
+unsafe fn msg_send_id_f64(receiver: ObjcId, sel: ObjcSel, arg: f64) -> ObjcId {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, f64) -> ObjcId =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg) }
+}
+
+unsafe fn msg_send_id_usize(receiver: ObjcId, sel: ObjcSel, arg: usize) -> ObjcId {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, usize) -> ObjcId =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg) }
+}
+
+unsafe fn msg_send_usize0(receiver: ObjcId, sel: ObjcSel) -> usize {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> usize =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel) }
+}
+
+unsafe fn msg_send_void0(receiver: ObjcId, sel: ObjcSel) {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel) }
+}
+
+unsafe fn msg_send_void_id(receiver: ObjcId, sel: ObjcSel, arg: ObjcId) {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg) }
+}
+
+unsafe fn msg_send_void_isize(receiver: ObjcId, sel: ObjcSel, arg: isize) {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, isize) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg) }
+}
+
+unsafe fn msg_send_void_usize(receiver: ObjcId, sel: ObjcSel, arg: usize) {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, usize) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg) }
+}
+
+unsafe fn msg_send_void_bool(receiver: ObjcId, sel: ObjcSel, arg: bool) {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, i8) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, i8::from(arg)) }
+}
+
+unsafe fn msg_send_void_rect_bool(receiver: ObjcId, sel: ObjcSel, rect: CGRect, display: bool) {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, CGRect, i8) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, rect, i8::from(display)) }
+}
+
+unsafe fn objc_window_frame(window: ObjcId) -> CGRect {
+    let sel = unsafe { objc_sel(c"frame") };
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f: unsafe extern "C" fn(*mut CGRect, ObjcId, ObjcSel) =
+            unsafe { std::mem::transmute(objc_msgSend_stret as *const c_void) };
+        let mut out = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 0.0,
+                height: 0.0,
+            },
+        };
+        unsafe { f(&mut out, window, sel) };
+        out
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> CGRect =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(window, sel) }
+    }
+}
+
+/// Converts a top-left logical [`RectF`] into an AppKit bottom-left [`CGRect`].
+fn top_left_to_appkit_rect(display_height: f32, frame: RectF) -> CGRect {
+    CGRect {
+        origin: CGPoint {
+            x: frame.x as f64,
+            y: (display_height - frame.y - frame.height) as f64,
+        },
+        size: CGSize {
+            width: frame.width as f64,
+            height: frame.height as f64,
+        },
+    }
+}
+
+/// Native macOS menu bar item backed by `NSStatusBar.systemStatusBar`.
+///
+/// Safely degrades to a tracked no-op when invoked off the main thread or without an active
+/// `NSApplication` (for example in headless unit tests).
+#[derive(Debug)]
+pub struct MacOsStatusItem {
+    status_item: ObjcId,
+    last_title: Mutex<String>,
+    last_tooltip: Mutex<String>,
+}
+
+// SAFETY: `status_item` is only dereferenced on the macOS main thread after verifying
+// `is_appkit_main_thread_ready()`.
+unsafe impl Send for MacOsStatusItem {}
+unsafe impl Sync for MacOsStatusItem {}
+
+impl MacOsStatusItem {
+    /// Creates a new variable-length menu bar status item via `NSStatusBar.systemStatusBar`.
+    pub fn new() -> PlatformResult<Self> {
+        let status_item = if is_appkit_main_thread_ready() {
+            unsafe {
+                let status_bar_cls = objc_class(c"NSStatusBar");
+                if status_bar_cls.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    let bar = msg_send_id0(status_bar_cls, objc_sel(c"systemStatusBar"));
+                    if bar.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        let item = msg_send_id_f64(
+                            bar,
+                            objc_sel(c"statusItemWithLength:"),
+                            NS_VARIABLE_STATUS_ITEM_LENGTH,
+                        );
+                        if !item.is_null() {
+                            let _ = msg_send_id0(item, objc_sel(c"retain"));
+                        }
+                        item
+                    }
+                }
+            }
+        } else {
+            std::ptr::null_mut()
+        };
+
+        Ok(Self {
+            status_item,
+            last_title: Mutex::new(String::new()),
+            last_tooltip: Mutex::new(String::new()),
+        })
+    }
+
+    /// Updates the menu bar item's title/pose indicator and hover tooltip for `state`.
+    pub fn apply_state(&self, state: &TrayState) -> PlatformResult<()> {
+        let title = format_tray_title(state);
+        let tooltip = format_tray_tooltip(state);
+        *self.last_title.lock().unwrap() = title.clone();
+        *self.last_tooltip.lock().unwrap() = tooltip.clone();
+
+        if !self.status_item.is_null() && is_appkit_main_thread_ready() {
+            unsafe {
+                let title_cf = cf_string_from_str(&title);
+                let tooltip_cf = cf_string_from_str(&tooltip);
+                let button = msg_send_id0(self.status_item, objc_sel(c"button"));
+                if !button.is_null() {
+                    if let Some(ref t) = title_cf {
+                        msg_send_void_id(button, objc_sel(c"setTitle:"), t.as_ptr() as ObjcId);
+                    }
+                    if let Some(ref tip) = tooltip_cf {
+                        msg_send_void_id(button, objc_sel(c"setToolTip:"), tip.as_ptr() as ObjcId);
+                    }
+                } else if let Some(ref t) = title_cf {
+                    msg_send_void_id(
+                        self.status_item,
+                        objc_sel(c"setTitle:"),
+                        t.as_ptr() as ObjcId,
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns the most recently formatted menu bar title string.
+    pub fn last_title(&self) -> String {
+        self.last_title.lock().unwrap().clone()
+    }
+
+    /// Returns the most recently formatted hover tooltip string.
+    pub fn last_tooltip(&self) -> String {
+        self.last_tooltip.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MacOsStatusItem {
+    fn drop(&mut self) {
+        if !self.status_item.is_null() && is_appkit_main_thread_ready() {
+            unsafe {
+                let status_bar_cls = objc_class(c"NSStatusBar");
+                if !status_bar_cls.is_null() {
+                    let bar = msg_send_id0(status_bar_cls, objc_sel(c"systemStatusBar"));
+                    if !bar.is_null() {
+                        msg_send_void_id(bar, objc_sel(c"removeStatusItem:"), self.status_item);
+                    }
+                }
+                msg_send_void0(self.status_item, objc_sel(c"release"));
+            }
+        }
+        self.status_item = std::ptr::null_mut();
+    }
+}
+
+/// Promotes or restores all windows owned by the current macOS application (`NSApplication.sharedApplication.windows`)
+/// for floating non-activating Dynamic Island / Notch HUD presentation.
+pub fn apply_to_front_app_windows(enabled: bool) -> PlatformResult<()> {
+    let platform = MacOsPlatform::new();
+    let hints = OverlayHints {
+        always_on_top: enabled,
+        non_activating: enabled,
+        notch_attached: enabled,
+        ..OverlayHints::default()
+    };
+    let _ = apply_to_front_app_windows_with_hints(enabled, &hints, &platform)?;
+    Ok(())
+}
+
+fn apply_to_front_app_windows_with_hints(
+    enabled: bool,
+    hints: &OverlayHints,
+    platform: &MacOsPlatform,
+) -> PlatformResult<usize> {
+    if !is_appkit_main_thread_ready() {
+        return Ok(0);
+    }
+
+    let display = platform.display_bounds()?;
+    let mut updated = 0usize;
+
+    unsafe {
+        let app_cls = objc_class(c"NSApplication");
+        if app_cls.is_null() {
+            return Ok(0);
+        }
+        let app = msg_send_id0(app_cls, objc_sel(c"sharedApplication"));
+        if app.is_null() {
+            return Ok(0);
+        }
+        let windows = msg_send_id0(app, objc_sel(c"windows"));
+        if windows.is_null() {
+            return Ok(0);
+        }
+
+        let count = msg_send_usize0(windows, objc_sel(c"count"));
+        let sel_object_at = objc_sel(c"objectAtIndex:");
+        let sel_set_level = objc_sel(c"setLevel:");
+        let sel_set_behavior = objc_sel(c"setCollectionBehavior:");
+        let sel_set_title_vis = objc_sel(c"setTitleVisibility:");
+        let sel_set_titlebar_transparent = objc_sel(c"setTitlebarAppearsTransparent:");
+        let sel_set_movable_bg = objc_sel(c"setMovableByWindowBackground:");
+        let sel_set_ignores_mouse = objc_sel(c"setIgnoresMouseEvents:");
+        let sel_std_btn = objc_sel(c"standardWindowButton:");
+        let sel_set_hidden = objc_sel(c"setHidden:");
+        let sel_set_frame = objc_sel(c"setFrame:display:");
+
+        for idx in 0..count {
+            let win = msg_send_id_usize(windows, sel_object_at, idx);
+            if win.is_null() {
+                continue;
+            }
+
+            if enabled {
+                let target_level = if hints.notch_attached {
+                    NS_STATUS_WINDOW_LEVEL
+                } else {
+                    NS_FLOATING_WINDOW_LEVEL
+                };
+                msg_send_void_isize(win, sel_set_level, target_level);
+                msg_send_void_usize(win, sel_set_behavior, FLOATING_HUD_COLLECTION_BEHAVIOR);
+                msg_send_void_isize(win, sel_set_title_vis, NS_WINDOW_TITLE_HIDDEN);
+                msg_send_void_bool(win, sel_set_titlebar_transparent, true);
+                msg_send_void_bool(win, sel_set_movable_bg, true);
+                msg_send_void_bool(win, sel_set_ignores_mouse, hints.click_through);
+
+                for btn_kind in [
+                    NS_WINDOW_CLOSE_BUTTON,
+                    NS_WINDOW_MINIATURIZE_BUTTON,
+                    NS_WINDOW_ZOOM_BUTTON,
+                ] {
+                    let btn = msg_send_id_usize(win, sel_std_btn, btn_kind);
+                    if !btn.is_null() {
+                        msg_send_void_bool(btn, sel_set_hidden, true);
+                    }
+                }
+
+                let current_frame = objc_window_frame(win);
+                let panel_w = if current_frame.size.width > 1.0 {
+                    current_frame.size.width as f32
+                } else {
+                    420.0
+                };
+                let panel_h = if current_frame.size.height > 1.0 {
+                    current_frame.size.height as f32
+                } else {
+                    88.0
+                };
+
+                if let Ok(placement) = platform.place_overlay(panel_w, panel_h, hints) {
+                    let appkit_rect =
+                        top_left_to_appkit_rect(display.bounds.height, placement.frame);
+                    msg_send_void_rect_bool(win, sel_set_frame, appkit_rect, true);
+                }
+            } else {
+                msg_send_void_isize(win, sel_set_level, NS_NORMAL_WINDOW_LEVEL);
+                msg_send_void_usize(win, sel_set_behavior, NS_WINDOW_COLLECTION_BEHAVIOR_DEFAULT);
+                msg_send_void_isize(win, sel_set_title_vis, NS_WINDOW_TITLE_VISIBLE);
+                msg_send_void_bool(win, sel_set_titlebar_transparent, false);
+                msg_send_void_bool(win, sel_set_movable_bg, false);
+                msg_send_void_bool(win, sel_set_ignores_mouse, false);
+
+                for btn_kind in [
+                    NS_WINDOW_CLOSE_BUTTON,
+                    NS_WINDOW_MINIATURIZE_BUTTON,
+                    NS_WINDOW_ZOOM_BUTTON,
+                ] {
+                    let btn = msg_send_id_usize(win, sel_std_btn, btn_kind);
+                    if !btn.is_null() {
+                        msg_send_void_bool(btn, sel_set_hidden, false);
+                    }
+                }
+            }
+
+            updated += 1;
+        }
+    }
+
+    Ok(updated)
+}
+
 #[derive(Debug)]
 struct MacState {
     pose: CuePose,
     tooltip: String,
     overlay_hints: OverlayHints,
+    floating_hud_enabled: bool,
 }
 
 impl Default for MacState {
@@ -574,6 +1129,7 @@ impl Default for MacState {
             pose: CuePose::Resting,
             tooltip: "Aere Cue".to_string(),
             overlay_hints: OverlayHints::default(),
+            floating_hud_enabled: false,
         }
     }
 }
@@ -583,6 +1139,8 @@ impl Default for MacState {
 pub struct MacOsPlatform {
     keychain_service: String,
     state: Mutex<MacState>,
+    unlocked_browser_pids: Mutex<HashSet<u32>>,
+    snapshot_elements: Mutex<HashMap<u32, CachedAxElement>>,
 }
 
 impl Default for MacOsPlatform {
@@ -600,7 +1158,14 @@ impl MacOsPlatform {
         Self {
             keychain_service: service.into(),
             state: Mutex::new(MacState::default()),
+            unlocked_browser_pids: Mutex::new(HashSet::new()),
+            snapshot_elements: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Returns whether floating Dynamic Island / Notch HUD mode is currently enabled.
+    pub fn is_floating_hud_enabled(&self) -> bool {
+        self.state.lock().unwrap().floating_hud_enabled
     }
 
     fn ensure_accessibility(&self) -> PlatformResult<()> {
@@ -777,7 +1342,12 @@ end tell
         self.ensure_accessibility()?;
         if let Ok(app) = self.frontmost_app()
             && let Some(pid) = app.pid
-            && let Some(win) = ax_focused_window_for_pid(pid)
+            && let Some(win) = ax_focused_window_for_pid(
+                pid,
+                &app.name,
+                app.bundle_id.as_deref(),
+                &self.unlocked_browser_pids,
+            )
             && let Some(title) = ax_attr_string(win.as_ptr(), "AXTitle")
             && !title.is_empty()
         {
@@ -799,26 +1369,30 @@ end tell
 
     fn focused_browser_url(&self) -> PlatformResult<Option<String>> {
         let app = self.frontmost_app()?;
-        let Some(script) = browser_applescript_for_app(&app.name, app.bundle_id.as_deref()) else {
-            return Ok(None);
-        };
 
-        if let Ok(raw) = Self::run_osascript(&script)
+        // AX-first: inspect AXWebArea (AXURL / AXDocument) and address bar AXTextField directly
+        // via the unlocked accessibility tree — zero AppleScript Automation permission popups!
+        if self.has_accessibility_permission()
+            && let Some(pid) = app.pid
+            && let Some(win) = ax_focused_window_for_pid(
+                pid,
+                &app.name,
+                app.bundle_id.as_deref(),
+                &self.unlocked_browser_pids,
+            )
+        {
+            let mut budget = 256usize;
+            if let Some(url) = find_ax_browser_url_recursive(win.as_ptr(), 0, 12, &mut budget) {
+                return Ok(Some(url));
+            }
+        }
+
+        // Fallback to AppleScript only if native AX did not expose a URL.
+        if let Some(script) = browser_applescript_for_app(&app.name, app.bundle_id.as_deref())
+            && let Ok(raw) = Self::run_osascript(&script)
             && let Some(url) = normalize_browser_url(&raw)
         {
             return Ok(Some(url));
-        }
-
-        // Fallback to native AXUIElement inspection (AXDocument / AXURL / address bar AXValue)
-        // for browsers like Aere Browser or Chromium sessions where AppleScript is unavailable.
-        if self.has_accessibility_permission()
-            && let Some(pid) = app.pid
-            && let Some(win) = ax_focused_window_for_pid(pid)
-        {
-            let mut budget = 128usize;
-            if let Some(url) = find_ax_browser_url_recursive(win.as_ptr(), 0, 6, &mut budget) {
-                return Ok(Some(url));
-            }
         }
 
         Ok(None)
@@ -831,6 +1405,7 @@ end tell
         let browser_url = self.focused_browser_url().ok().flatten();
 
         if max_depth == 0 {
+            self.snapshot_elements.lock().unwrap().clear();
             return Ok(AxSnapshot {
                 app,
                 window_title,
@@ -840,16 +1415,27 @@ end tell
         }
 
         let bounded_depth = max_depth.min(MAX_AX_DEPTH);
-        let mut remaining_nodes = MAX_AX_NODES;
+        let mut new_cache = HashMap::new();
         let mut nodes = Vec::new();
 
         if let Some(pid) = app.pid
-            && let Some(root) = ax_focused_window_for_pid(pid)
-            && let Some(window_node) =
-                walk_ax_element(root.as_ptr(), 0, bounded_depth, &mut remaining_nodes)
+            && let Some(root) = ax_focused_window_for_pid(
+                pid,
+                &app.name,
+                app.bundle_id.as_deref(),
+                &self.unlocked_browser_pids,
+            )
         {
-            nodes.push(window_node);
+            let mut ctx = AxWalkContext {
+                max_depth: bounded_depth,
+                remaining_nodes: MAX_AX_NODES,
+                next_id: 1,
+                cache: &mut new_cache,
+            };
+            nodes = walk_ax_element(root.as_ptr(), 0, 0, &mut ctx);
         }
+
+        *self.snapshot_elements.lock().unwrap() = new_cache;
 
         Ok(AxSnapshot {
             app,
@@ -861,6 +1447,121 @@ end tell
 
     fn has_accessibility_permission(&self) -> bool {
         unsafe { AXIsProcessTrusted() }
+    }
+
+    fn perform_ax_action(&self, node_id: u32, action: AxAction) -> PlatformResult<()> {
+        self.ensure_accessibility()?;
+
+        let (elem, bounds) = {
+            let guard = self.snapshot_elements.lock().unwrap();
+            let Some(cached) = guard.get(&node_id) else {
+                return Err(PlatformError::InvalidInput(format!(
+                    "unknown macOS AX node id {node_id}"
+                )));
+            };
+            let Some(cloned) = cached.element.try_clone() else {
+                return Err(PlatformError::Backend(format!(
+                    "failed to retain AX element for node id {node_id}"
+                )));
+            };
+            (cloned, cached.bounds)
+        };
+
+        match action {
+            AxAction::Press => {
+                if let Some(act_cf) = cf_string_from_str("AXPress") {
+                    let err = unsafe { AXUIElementPerformAction(elem.as_ptr(), act_cf.as_ptr()) };
+                    if err == K_AX_ERROR_SUCCESS {
+                        return Ok(());
+                    }
+                }
+                if !bounds.is_empty() {
+                    let (cx, cy) = bounds.center();
+                    return self.click(cx, cy, MouseButton::Left);
+                }
+                Err(PlatformError::Backend(format!(
+                    "AXPress failed for node id {node_id} and element has empty bounds"
+                )))
+            }
+            AxAction::Focus => {
+                if let Some(attr_cf) = cf_string_from_str("AXFocused") {
+                    let err = unsafe {
+                        AXUIElementSetAttributeValue(
+                            elem.as_ptr(),
+                            attr_cf.as_ptr(),
+                            kCFBooleanTrue,
+                        )
+                    };
+                    if err == K_AX_ERROR_SUCCESS {
+                        return Ok(());
+                    }
+                }
+                if !bounds.is_empty() {
+                    let (cx, cy) = bounds.center();
+                    return self.click(cx, cy, MouseButton::Left);
+                }
+                Err(PlatformError::Backend(format!(
+                    "AXFocused failed for node id {node_id} and element has empty bounds"
+                )))
+            }
+            AxAction::ScrollToVisible => {
+                if let Some(act_cf) = cf_string_from_str("AXScrollToVisible") {
+                    let err = unsafe { AXUIElementPerformAction(elem.as_ptr(), act_cf.as_ptr()) };
+                    if err == K_AX_ERROR_SUCCESS {
+                        return Ok(());
+                    }
+                }
+                Err(PlatformError::Backend(format!(
+                    "AXScrollToVisible not supported for node id {node_id}"
+                )))
+            }
+            AxAction::SetValue(value) => {
+                if let Some(focus_cf) = cf_string_from_str("AXFocused") {
+                    let _ = unsafe {
+                        AXUIElementSetAttributeValue(
+                            elem.as_ptr(),
+                            focus_cf.as_ptr(),
+                            kCFBooleanTrue,
+                        )
+                    };
+                }
+                if let (Some(attr_cf), Some(val_cf)) =
+                    (cf_string_from_str("AXValue"), cf_string_from_str(&value))
+                {
+                    let err = unsafe {
+                        AXUIElementSetAttributeValue(
+                            elem.as_ptr(),
+                            attr_cf.as_ptr(),
+                            val_cf.as_ptr(),
+                        )
+                    };
+                    if err == K_AX_ERROR_SUCCESS {
+                        return Ok(());
+                    }
+                }
+                // Clean fallback: focus via CGEvent click (when bounds are non-empty) and type text.
+                if !bounds.is_empty() {
+                    let (cx, cy) = bounds.center();
+                    self.click(cx, cy, MouseButton::Left)?;
+                }
+                self.type_text(&value)
+            }
+            AxAction::ShowMenu => {
+                if let Some(act_cf) = cf_string_from_str("AXShowMenu") {
+                    let err = unsafe { AXUIElementPerformAction(elem.as_ptr(), act_cf.as_ptr()) };
+                    if err == K_AX_ERROR_SUCCESS {
+                        return Ok(());
+                    }
+                }
+                if !bounds.is_empty() {
+                    let (cx, cy) = bounds.center();
+                    return self.click(cx, cy, MouseButton::Right);
+                }
+                Err(PlatformError::Backend(format!(
+                    "AXShowMenu failed for node id {node_id} and element has empty bounds"
+                )))
+            }
+        }
     }
 }
 
@@ -1118,6 +1819,16 @@ impl WindowOverlay for MacOsPlatform {
             hints,
         ))
     }
+
+    fn apply_floating_hud_style(&self, enabled: bool) -> PlatformResult<()> {
+        let hints = {
+            let mut guard = self.state.lock().unwrap();
+            guard.floating_hud_enabled = enabled;
+            guard.overlay_hints
+        };
+        let _ = apply_to_front_app_windows_with_hints(enabled, &hints, self)?;
+        Ok(())
+    }
 }
 
 impl PlatformBackend for MacOsPlatform {
@@ -1172,5 +1883,49 @@ mod tests {
         assert_eq!(normalize_browser_url("missing value"), None);
         assert_eq!(normalize_browser_url(""), None);
         assert_eq!(normalize_browser_url("not a url"), None);
+    }
+
+    #[test]
+    fn top_left_to_appkit_rect_converts_y_origin_accurately() {
+        // Top-edge notch overlay on a 982pt tall display sits at AppKit y = 982 - 0 - 88 = 894.
+        let top_left = RectF::new(546.0, 0.0, 420.0, 88.0);
+        let appkit = top_left_to_appkit_rect(982.0, top_left);
+        assert!((appkit.origin.x - 546.0).abs() < 0.01);
+        assert!((appkit.origin.y - 894.0).abs() < 0.01);
+        assert!((appkit.size.width - 420.0).abs() < 0.01);
+        assert!((appkit.size.height - 88.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn floating_hud_collection_behavior_and_levels_match_appkit_constants() {
+        assert_eq!(NS_NORMAL_WINDOW_LEVEL, 0);
+        assert_eq!(NS_FLOATING_WINDOW_LEVEL, 3);
+        assert_eq!(NS_STATUS_WINDOW_LEVEL, 25);
+        assert_eq!(FLOATING_HUD_COLLECTION_BEHAVIOR, 0x111);
+    }
+
+    #[test]
+    fn macos_status_item_and_floating_hud_are_safe_in_headless_tests() {
+        let item = MacOsStatusItem::new().unwrap();
+        for pose in CuePose::ALL {
+            let state = TrayState {
+                pose,
+                live_dangerously: pose == CuePose::Error,
+                tooltip: format!("Cue — {pose:?}"),
+            };
+            item.apply_state(&state).unwrap();
+            assert!(!item.last_title().is_empty());
+            assert!(item.last_tooltip().contains("Cue"));
+        }
+
+        let platform = MacOsPlatform::new();
+        assert!(!platform.is_floating_hud_enabled());
+        platform.apply_floating_hud_style(true).unwrap();
+        assert!(platform.is_floating_hud_enabled());
+        platform.apply_floating_hud_style(false).unwrap();
+        assert!(!platform.is_floating_hud_enabled());
+
+        apply_to_front_app_windows(true).unwrap();
+        apply_to_front_app_windows(false).unwrap();
     }
 }

@@ -162,11 +162,11 @@ fn render_notch_header(
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .child(render_cue_mascot_sized(pose, palette, MascotSize::Compact)),
-                )
+                .child(div().flex_shrink_0().child(render_cue_mascot_sized(
+                    pose,
+                    palette,
+                    MascotSize::Compact,
+                )))
                 .child(
                     div()
                         .flex()
@@ -493,7 +493,7 @@ fn render_action_controls(
                         .text_size(ScribbleType::CAPTION)
                         .font_weight(FontWeight::BOLD)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.undo_last_action();
+                            this.undo_last_action();
                             cx.notify();
                         }))
                         .child(format!("↺ Undo ({undo_count})")),

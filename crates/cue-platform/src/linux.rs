@@ -26,6 +26,7 @@ struct LinuxState {
     pose: CuePose,
     tooltip: String,
     overlay_hints: OverlayHints,
+    floating_hud_enabled: bool,
 }
 
 impl Default for LinuxState {
@@ -34,6 +35,7 @@ impl Default for LinuxState {
             pose: CuePose::Resting,
             tooltip: "Aere Cue".to_string(),
             overlay_hints: OverlayHints::default(),
+            floating_hud_enabled: false,
         }
     }
 }
@@ -57,6 +59,10 @@ impl LinuxPlatform {
             secret_service: SECRET_SERVICE_NAME.to_string(),
             state: Mutex::new(LinuxState::default()),
         }
+    }
+
+    pub fn is_floating_hud_enabled(&self) -> bool {
+        self.state.lock().unwrap().floating_hud_enabled
     }
 
     pub fn is_wayland() -> bool {
@@ -402,6 +408,11 @@ impl WindowOverlay for LinuxPlatform {
             panel_height,
             hints,
         ))
+    }
+
+    fn apply_floating_hud_style(&self, enabled: bool) -> PlatformResult<()> {
+        self.state.lock().unwrap().floating_hud_enabled = enabled;
+        Ok(())
     }
 }
 

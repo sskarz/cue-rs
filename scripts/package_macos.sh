@@ -1,24 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Package Aere Cue (cue-gpui) as a macOS .app bundle and .dmg disk image.
+# Package Aere Cue (cue-gpui) as a macOS .app bundle and styled Scribble .dmg installer.
 #
 # Usage:
-#   scripts/package_macos.sh [--tag v0.6.0-alpha.1] [--target aarch64-apple-darwin] [--lsui-element true|false]
+#   scripts/package_macos.sh [--tag v0.6.0-alpha.1] [--target aarch64-apple-darwin] \
+#                            [--lsui-element true|false] [--adhoc] [--require-notarize] [--skip-build]
 #
 # Optional signing & notarization environment variables:
-#   CUE_SIGN_IDENTITY     Developer ID Application identity (ad-hoc if unset)
+#   CUE_SIGN_IDENTITY     Developer ID Application identity (auto-detected if unset, unless --adhoc)
+#   CUE_NOTARY_PROFILE    notarytool keychain profile name (auto-detects "aere-notary" if unset)
+#   CUE_NOTARY_KEY_PATH   App Store Connect API private key (.p8) path
+#   CUE_NOTARY_KEY_ID     App Store Connect API key ID
+#   CUE_NOTARY_ISSUER_ID  App Store Connect API issuer UUID
 #   CUE_SIGN_APPLE_ID     Apple ID email for notarytool
 #   CUE_SIGN_TEAM_ID      Apple Developer Team ID for notarytool
 #   CUE_SIGN_APP_PASSWORD App-specific password for notarytool
+#   CUE_DMG_SKIP_FINDER   Set to 1 to skip Finder AppleScript styling and use plain hdiutil create
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
+ASSETS_DIR="${ROOT_DIR}/assets"
 
 TAG="${CUE_VERSION_TAG:-}"
 TARGET="${CUE_TARGET:-}"
 LSUI_ELEMENT="${CUE_LSUI_ELEMENT:-true}"
+ADHOC=0
+REQUIRE_NOTARIZE=0
+SKIP_BUILD=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -34,8 +44,20 @@ while [[ $# -gt 0 ]]; do
       LSUI_ELEMENT="$2"
       shift 2
       ;;
+    --adhoc)
+      ADHOC=1
+      shift
+      ;;
+    --require-notarize)
+      REQUIRE_NOTARIZE=1
+      shift
+      ;;
+    --skip-build)
+      SKIP_BUILD=1
+      shift
+      ;;
     -h|--help)
-      sed -n '3,14p' "$0"
+      sed -n '3,20p' "$0"
       exit 0
       ;;
     *)
@@ -73,8 +95,12 @@ else
   TARGET_DIR="${ROOT_DIR}/target/release"
 fi
 
-echo "==> Building cue-gpui (${TARGET:-host})..."
-"${BUILD_CMD[@]}"
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+  echo "==> Building cue-gpui (${TARGET:-host})..."
+  "${BUILD_CMD[@]}"
+else
+  echo "==> Skipping cargo build (--skip-build); using existing binary in ${TARGET_DIR}..."
+fi
 
 if [[ -x "${TARGET_DIR}/cue-gpui" ]]; then
   BIN_PATH="${TARGET_DIR}/cue-gpui"
@@ -85,10 +111,14 @@ else
   exit 1
 fi
 
-APP_DIR="${DIST_DIR}/Cue.app"
+APP_NAME="Cue"
+VOL_NAME="Install Cue"
+APP_DIR="${DIST_DIR}/${APP_NAME}.app"
 CONTENTS_DIR="${APP_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
+ICON_SRC="${ASSETS_DIR}/AppIcon.icns"
+DMG_BG_SRC="${ASSETS_DIR}/dmg-bg.png"
 
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
@@ -96,8 +126,14 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "${MACOS_DIR}/Cue"
 chmod +x "${MACOS_DIR}/Cue"
 
-if [[ -d "${ROOT_DIR}/assets" ]]; then
-  cp -R "${ROOT_DIR}/assets" "${RESOURCES_DIR}/assets"
+if [[ -d "$ASSETS_DIR" ]]; then
+  cp -R "$ASSETS_DIR" "${RESOURCES_DIR}/assets"
+fi
+
+if [[ -f "$ICON_SRC" ]]; then
+  cp "$ICON_SRC" "${RESOURCES_DIR}/AppIcon.icns"
+else
+  echo "Warning: ${ICON_SRC} not found; Cue.app will not include a custom AppIcon.icns." >&2
 fi
 
 if [[ -f "${ROOT_DIR}/LICENSE" ]]; then
@@ -115,6 +151,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <string>Aere Cue</string>
     <key>CFBundleExecutable</key>
     <string>Cue</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.aere.cue</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -141,13 +179,30 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 </plist>
 PLIST
 
-if [[ -n "${CUE_SIGN_IDENTITY:-}" ]]; then
-  echo "==> Signing Cue.app with Developer ID: ${CUE_SIGN_IDENTITY}"
-  codesign --force --deep --options runtime --timestamp --sign "${CUE_SIGN_IDENTITY}" "$APP_DIR"
+pick_dev_id() {
+  security find-identity -v -p codesigning 2>/dev/null \
+    | awk -F'"' '/Developer ID Application:/ { print $2; exit }' || true
+}
+
+SIGN_IDENTITY=""
+if [[ "$ADHOC" -eq 1 ]]; then
+  SIGN_IDENTITY="-"
+elif [[ -n "${CUE_SIGN_IDENTITY:-}" ]]; then
+  SIGN_IDENTITY="${CUE_SIGN_IDENTITY}"
 else
-  echo "==> Ad-hoc signing Cue.app (CUE_SIGN_IDENTITY not set)"
+  SIGN_IDENTITY="$(pick_dev_id)"
+fi
+
+if [[ -n "$SIGN_IDENTITY" && "$SIGN_IDENTITY" != "-" ]]; then
+  echo "==> Signing Cue.app with Developer ID: ${SIGN_IDENTITY}"
+  codesign --force --deep --options runtime --timestamp --sign "${SIGN_IDENTITY}" "$APP_DIR"
+else
+  echo "==> Ad-hoc signing Cue.app"
   codesign --force --deep --sign - "$APP_DIR"
 fi
+
+echo "==> Verifying Cue.app code signature..."
+codesign --verify --strict --deep --verbose=2 "$APP_DIR"
 
 if [[ -n "$TAG" ]]; then
   DMG_NAME="Cue-${TAG}-macos-arm64.dmg"
@@ -156,36 +211,219 @@ else
 fi
 DMG_PATH="${DIST_DIR}/${DMG_NAME}"
 
-STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cue-dmg.XXXXXX")"
-trap 'rm -rf "$STAGING_DIR"' EXIT
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cue-dmg.XXXXXX")"
+MOUNT_DEV=""
+MOUNT_DIR=""
 
-cp -R "$APP_DIR" "${STAGING_DIR}/Cue.app"
-ln -s /Applications "${STAGING_DIR}/Applications"
+cleanup() {
+  if [[ -n "${MOUNT_DEV}" ]]; then
+    hdiutil detach "${MOUNT_DEV}" -quiet >/dev/null 2>&1 \
+      || hdiutil detach "${MOUNT_DEV}" -force -quiet >/dev/null 2>&1 \
+      || true
+  fi
+  rm -rf "${WORK_DIR}"
+}
+trap cleanup EXIT
 
-rm -f "$DMG_PATH"
-echo "==> Creating ${DMG_PATH}..."
-hdiutil create \
-  -volname "Aere Cue" \
-  -srcfolder "$STAGING_DIR" \
-  -ov \
-  -format UDZO \
-  "$DMG_PATH"
+create_plain_dmg() {
+  local plain_stage="${WORK_DIR}/plain-stage"
+  rm -rf "$plain_stage"
+  mkdir -p "$plain_stage"
+  ditto "$APP_DIR" "${plain_stage}/${APP_NAME}.app"
+  ln -s /Applications "${plain_stage}/Applications"
+  rm -f "$DMG_PATH"
+  echo "==> Creating plain DMG ${DMG_PATH}..."
+  hdiutil create \
+    -volname "$VOL_NAME" \
+    -srcfolder "$plain_stage" \
+    -ov \
+    -format UDZO \
+    "$DMG_PATH"
+}
 
-if [[ -n "${CUE_SIGN_IDENTITY:-}" ]]; then
-  echo "==> Signing DMG with Developer ID..."
-  codesign --force --timestamp --sign "${CUE_SIGN_IDENTITY}" "$DMG_PATH"
+configure_finder_window() {
+  local vol_name="$1"
+  osascript <<EOF
+tell application "Finder"
+  tell disk "${vol_name}"
+    open
+    set current view of container window to icon view
+    set toolbar visible of container window to false
+    set statusbar visible of container window to false
+    -- 660 x 400 content canvas (+28 pt macOS titlebar)
+    set the bounds of container window to {140, 120, 800, 548}
+    set viewOptions to the icon view options of container window
+    set arrangement of viewOptions to not arranged
+    set icon size of viewOptions to 112
+    set text size of viewOptions to 13
+    set background picture of viewOptions to file ".background:dmg-bg.png"
+    set position of item "${APP_NAME}.app" of container window to {185, 215}
+    set position of item "Applications" of container window to {475, 215}
+    update without registering applications
+    delay 2
+    close
+  end tell
+end tell
+EOF
+}
 
-  if [[ -n "${CUE_SIGN_APPLE_ID:-}" && -n "${CUE_SIGN_TEAM_ID:-}" && -n "${CUE_SIGN_APP_PASSWORD:-}" ]]; then
-    echo "==> Notarizing and stapling ${DMG_NAME}..."
-    xcrun notarytool submit "$DMG_PATH" \
-      --apple-id "$CUE_SIGN_APPLE_ID" \
-      --team-id "$CUE_SIGN_TEAM_ID" \
-      --password "$CUE_SIGN_APP_PASSWORD" \
-      --wait
+create_styled_dmg() {
+  local stage_dir="${WORK_DIR}/stage"
+  local rw_dmg="${WORK_DIR}/${APP_NAME}-rw.dmg"
+
+  mkdir -p "${stage_dir}/.background"
+  echo "==> Staging ${APP_NAME}.app, Applications symlink, and Scribble DMG assets..."
+  ditto "$APP_DIR" "${stage_dir}/${APP_NAME}.app"
+  ln -s /Applications "${stage_dir}/Applications"
+  cp "$DMG_BG_SRC" "${stage_dir}/.background/dmg-bg.png"
+
+  if [[ -f "$ICON_SRC" ]]; then
+    cp "$ICON_SRC" "${stage_dir}/.VolumeIcon.icns"
+  fi
+
+  echo "==> Creating temporary read-write HFS+ disk image..."
+  hdiutil create \
+    -srcfolder "$stage_dir" \
+    -volname "$VOL_NAME" \
+    -fs HFS+ \
+    -fsargs "-c c=64,a=16,e=16" \
+    -format UDRW \
+    -ov \
+    "$rw_dmg" >/dev/null
+
+  echo "==> Mounting temporary disk image..."
+  local attach_output
+  attach_output="$(hdiutil attach -readwrite -noverify -noautoopen "$rw_dmg")"
+  MOUNT_DEV="$(printf '%s\n' "$attach_output" | awk '/^\/dev\// { print $1; exit }')"
+  MOUNT_DIR="$(printf '%s\n' "$attach_output" | awk -F'\t' '/\/Volumes\// { print $NF; exit }')"
+
+  if [[ -z "$MOUNT_DEV" || -z "$MOUNT_DIR" ]]; then
+    echo "Warning: failed to attach ${rw_dmg}; falling back to plain DMG." >&2
+    return 1
+  fi
+
+  if [[ -f "$ICON_SRC" ]]; then
+    cp "$ICON_SRC" "${MOUNT_DIR}/.VolumeIcon.icns"
+    chflags hidden "${MOUNT_DIR}/.VolumeIcon.icns" 2>/dev/null || true
+    if command -v SetFile >/dev/null 2>&1; then
+      SetFile -c icnC "${MOUNT_DIR}/.VolumeIcon.icns" 2>/dev/null || true
+      SetFile -a C "${MOUNT_DIR}" 2>/dev/null || true
+    fi
+  fi
+
+  echo "==> Configuring Finder window layout..."
+  if ! configure_finder_window "$VOL_NAME"; then
+    echo "Warning: Finder layout AppleScript did not complete (headless or Finder busy); continuing with DMG packaging." >&2
+  fi
+
+  chflags hidden "${MOUNT_DIR}/.background" 2>/dev/null || true
+  rm -rf "${MOUNT_DIR}/.fseventsd" "${MOUNT_DIR}/.Trashes" 2>/dev/null || true
+  sync
+  sleep 1
+
+  echo "==> Detaching temporary disk image..."
+  local detached=0
+  for _ in 1 2 3 4 5; do
+    if hdiutil detach "$MOUNT_DEV" -quiet >/dev/null 2>&1; then
+      detached=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$detached" -ne 1 ]]; then
+    hdiutil detach "$MOUNT_DEV" -force -quiet
+  fi
+  MOUNT_DEV=""
+  MOUNT_DIR=""
+
+  rm -f "$DMG_PATH"
+  echo "==> Compressing styled DMG to ${DMG_PATH}..."
+  hdiutil convert "$rw_dmg" \
+    -format UDZO \
+    -imagekey zlib-level=9 \
+    -ov \
+    -o "$DMG_PATH" >/dev/null
+}
+
+HEADLESS_CI=0
+if [[ "${CUE_DMG_SKIP_FINDER:-0}" == "1" || "${CI:-}" == "true" || -n "${GITHUB_ACTIONS:-}" ]]; then
+  HEADLESS_CI=1
+fi
+
+if [[ "$HEADLESS_CI" -eq 0 && -f "$DMG_BG_SRC" ]] && command -v osascript >/dev/null 2>&1; then
+  if ! create_styled_dmg; then
+    echo "==> Styled DMG build failed; falling back to plain hdiutil create..."
+    if [[ -n "${MOUNT_DEV}" ]]; then
+      hdiutil detach "${MOUNT_DEV}" -force -quiet >/dev/null 2>&1 || true
+      MOUNT_DEV=""
+      MOUNT_DIR=""
+    fi
+    create_plain_dmg
+  fi
+else
+  if [[ "$HEADLESS_CI" -eq 1 ]]; then
+    echo "==> Headless/CI environment detected; using plain hdiutil create."
+  elif [[ ! -f "$DMG_BG_SRC" ]]; then
+    echo "==> ${DMG_BG_SRC} not found; using plain hdiutil create."
+  fi
+  create_plain_dmg
+fi
+
+echo "==> Verifying DMG integrity..."
+hdiutil verify "$DMG_PATH"
+
+NOTARIZED=0
+if [[ -n "$SIGN_IDENTITY" && "$SIGN_IDENTITY" != "-" ]]; then
+  echo "==> Signing DMG with Developer ID: ${SIGN_IDENTITY}"
+  codesign --force --timestamp --sign "${SIGN_IDENTITY}" "$DMG_PATH"
+  codesign --verify --verbose=2 "$DMG_PATH"
+
+  NOTARY_ARGS=()
+  NOTARY_MODE=""
+
+  if [[ -n "${CUE_NOTARY_PROFILE:-}" ]]; then
+    NOTARY_MODE="keychain profile (${CUE_NOTARY_PROFILE})"
+    NOTARY_ARGS=(--keychain-profile "${CUE_NOTARY_PROFILE}")
+  elif xcrun notarytool history --keychain-profile "aere-notary" >/dev/null 2>&1; then
+    NOTARY_MODE="keychain profile (aere-notary)"
+    NOTARY_ARGS=(--keychain-profile "aere-notary")
+  elif [[ -n "${CUE_NOTARY_KEY_PATH:-}" && -n "${CUE_NOTARY_KEY_ID:-}" && -n "${CUE_NOTARY_ISSUER_ID:-}" ]]; then
+    NOTARY_MODE="App Store Connect API key (${CUE_NOTARY_KEY_ID})"
+    NOTARY_ARGS=(--key "${CUE_NOTARY_KEY_PATH}" --key-id "${CUE_NOTARY_KEY_ID}" --issuer "${CUE_NOTARY_ISSUER_ID}")
+  elif [[ -n "${CUE_SIGN_APPLE_ID:-}" && -n "${CUE_SIGN_TEAM_ID:-}" && -n "${CUE_SIGN_APP_PASSWORD:-}" ]]; then
+    NOTARY_MODE="Apple ID (${CUE_SIGN_APPLE_ID})"
+    NOTARY_ARGS=(--apple-id "${CUE_SIGN_APPLE_ID}" --team-id "${CUE_SIGN_TEAM_ID}" --password "${CUE_SIGN_APP_PASSWORD}")
+  fi
+
+  if [[ ${#NOTARY_ARGS[@]} -gt 0 ]]; then
+    echo "==> Notarizing ${DMG_NAME} using ${NOTARY_MODE}..."
+    xcrun notarytool submit "$DMG_PATH" "${NOTARY_ARGS[@]}" --wait
+
+    echo "==> Stapling notarization ticket..."
     xcrun stapler staple "$DMG_PATH"
+    xcrun stapler staple "$APP_DIR" >/dev/null 2>&1 || true
+
+    echo "==> Verifying Gatekeeper assessment..."
+    spctl --assess --type execute --verbose "$APP_DIR"
+    NOTARIZED=1
+  else
+    echo "==> Skipping Apple notarization (no notary credentials configured)."
+    echo "    To enable automatic notarization on this Mac, run once:"
+    echo '    xcrun notarytool store-credentials "aere-notary" --apple-id <your-apple-id> --team-id UK7W47N4TX'
+    if [[ "$REQUIRE_NOTARIZE" -eq 1 ]]; then
+      echo "Error: --require-notarize was specified, but no notarization credentials are configured." >&2
+      exit 1
+    fi
+  fi
+else
+  if [[ "$REQUIRE_NOTARIZE" -eq 1 ]]; then
+    echo "Error: --require-notarize requires a Developer ID Application signing identity (cannot notarize ad-hoc builds)." >&2
+    exit 1
   fi
 fi
 
 echo "==> Packaged macOS artifacts:"
-echo "    App: ${APP_DIR}"
-echo "    DMG: ${DMG_PATH}"
+echo "    App:       ${APP_DIR}"
+echo "    DMG:       ${DMG_PATH}"
+echo "    Signed:    ${SIGN_IDENTITY:-ad-hoc}"
+echo "    Notarized: $([[ "$NOTARIZED" -eq 1 ]] && echo "yes" || echo "no")"

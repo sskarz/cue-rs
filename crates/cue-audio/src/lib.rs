@@ -5,11 +5,13 @@
 //! - [`capture`]: PCM [`AudioFrame`], [`PcmRingBuffer`], resampler/downmixer, and [`CpalAudioCapture`].
 //! - [`vad`]: Pure-Rust real-time Voice Activity Detector (RMS energy + ZCR + pre-roll + hangover).
 //! - [`stt`]: Pluggable [`SttProvider`] trait, PCM-to-WAV encoder, and [`WhisperApiStt`] client.
+//! - [`local_stt`]: On-device offline [`LocalWhisperStt`] (`whisper-cli`/`whisper-cpp`) and [`HybridSttProvider`].
 //! - [`tts`]: Pluggable [`TtsProvider`] trait, native OS [`SystemTts`], and mock synthesis provider.
-//! - [`pipeline`]: Unified [`VoicePipeline`] with wake-word ("Cue") stripping and command dispatch.
+//! - [`pipeline`]: Unified [`VoicePipeline`] and low-CPU [`ContinuousWakeListener`] with wake-word ("Cue") stripping.
 
 pub mod capture;
 pub mod cues;
+pub mod local_stt;
 pub mod pipeline;
 pub mod stt;
 pub mod tts;
@@ -22,9 +24,15 @@ pub use capture::{
     pcm_zero_crossing_rate, resample_linear_f32, u16_to_f32,
 };
 pub use cues::{CueAudioError, CueAudioPlayer, TactileCue, WavInfo, parse_wav_header};
+pub use local_stt::{
+    HybridSttProvider, LocalWhisperStt, PREFERRED_MODEL_FILES, WHISPER_BINARY_NAMES,
+    build_whisper_cli_args, default_models_dir, discover_default_model, discover_model_in_dir,
+    discover_whisper_binary, discover_whisper_binary_in, models_dir_for_linux,
+    models_dir_for_macos, models_dir_for_windows, parse_whisper_transcript,
+};
 pub use pipeline::{
-    CommandCallback, DEFAULT_WAKE_WORD, VoiceEvent, VoicePipeline, VoicePipelineConfig,
-    strip_wake_word,
+    CommandCallback, ContinuousWakeListener, DEFAULT_WAKE_WORD, VoiceEvent, VoicePipeline,
+    VoicePipelineConfig, WakeListenerConfig, WakeTrigger, strip_wake_word,
 };
 pub use stt::{
     DEFAULT_WHISPER_ENDPOINT, MockSttProvider, SttConfig, SttError, SttFuture, SttProvider,

@@ -145,7 +145,7 @@ pub fn render_onboarding_view(app: &ScribbleApp, cx: &mut Context<ScribbleApp>) 
                                 .text_size(ScribbleType::CAPTION)
                                 .font_weight(FontWeight::BOLD)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.next_onboarding_step();
+                                    this.next_onboarding_step();
                                     cx.notify();
                                 }))
                                 .child(if step == OnboardingStep::Ready {

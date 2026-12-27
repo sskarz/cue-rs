@@ -14,12 +14,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use cue_audio::cues::{CueAudioPlayer, TactileCue};
+use cue_audio::local_stt::{HybridSttProvider, LocalWhisperStt, default_models_dir};
+use cue_audio::stt::WhisperApiStt;
 use cue_core::{
     ActionKind, ActionPlanner, ActionStep, AppSettings, BoxFuture, ConfigStore,
     ConfirmationHandler, ConfirmationResponse, CuePose, ImageAttachment, LlmClient, LlmMessage,
     LlmProvider, LlmRequest, Orchestrator, OrchestratorConfig, OrchestratorError, PlannerOutput,
     SafetyRisk, SpendingGuard, StepExecutor, StepOutput, StepRecord, StreamEvent, TokenUsage,
-    WorldModel, WorldState,
+    UpdateChecker, UpdateStatus, WorldModel, WorldState,
 };
 use cue_platform::{AxNode, MouseButton, OverlayHints, PlatformBackend};
 use futures::StreamExt;
@@ -29,6 +31,61 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::app_state::ModelProvider;
+
+/// Snapshot of local on-device Whisper STT availability via [`HybridSttProvider`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LocalSttStatus {
+    pub local_available: bool,
+    pub binary_path: Option<String>,
+    pub model_path: Option<String>,
+    pub models_dir: Option<String>,
+}
+
+impl LocalSttStatus {
+    /// Probes the host for a local `whisper-cli` / `whisper-cpp` binary and GGML model
+    /// via [`LocalWhisperStt::auto_discover`] and [`HybridSttProvider`].
+    pub fn detect() -> Self {
+        let local = LocalWhisperStt::auto_discover();
+        let hybrid = HybridSttProvider::new(local, WhisperApiStt::new(""));
+        Self::from_hybrid(&hybrid, default_models_dir())
+    }
+
+    /// Builds a [`LocalSttStatus`] from an explicit [`HybridSttProvider`] (handy for tests).
+    pub fn from_hybrid<C>(hybrid: &HybridSttProvider<C>, models_dir: Option<PathBuf>) -> Self {
+        let local = hybrid.local();
+        Self {
+            local_available: hybrid.is_local_available(),
+            binary_path: local
+                .binary_path()
+                .map(|p| p.to_string_lossy().into_owned()),
+            model_path: local.model_path().map(|p| p.to_string_lossy().into_owned()),
+            models_dir: models_dir.map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+
+    /// Human-readable active STT backend label.
+    pub const fn active_engine_label(&self) -> &'static str {
+        if self.local_available {
+            "Local On-Device Whisper"
+        } else {
+            "Cloud Whisper API"
+        }
+    }
+}
+
+/// Outcome of an asynchronous GitHub Releases update check against `sskarz/cue-rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckResult {
+    UpToDate {
+        current_version: String,
+    },
+    UpdateAvailable {
+        tag_name: String,
+        release_url: String,
+        asset_name: String,
+    },
+    Error(String),
+}
 
 /// Additional UI preferences persisted alongside `ConfigStore`'s `settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,8 +137,14 @@ pub enum RuntimeCommand {
     PlayCue(TactileCue),
     /// Play the tactile WAV cue mapped to `pose` (when `tactile_cues` is enabled).
     PlayPoseCue(CuePose),
-    /// Apply floating always-on-top overlay hints to the platform backend.
+    /// Apply floating always-on-top overlay hints & window style to the platform backend.
     SetAlwaysOnTop(bool),
+    /// Re-scan local `whisper.cpp` binary & GGML model availability.
+    RefreshSttStatus,
+    /// Query GitHub Releases (`sskarz/cue-rs`) asynchronously via [`UpdateChecker`].
+    CheckForUpdates,
+    /// Open an external URL (e.g. a GitHub Release page) in the OS default browser.
+    OpenUrl(String),
     /// Launch a live computer-use task through `Orchestrator` + `LlmClient` + `SafetyGate`.
     RunTask {
         prompt: String,
@@ -107,7 +170,12 @@ pub enum RuntimeEvent {
         prefs: UiPreferences,
         api_key_configured: bool,
         has_accessibility: bool,
+        stt_status: LocalSttStatus,
     },
+    /// Updated local on-device Whisper STT availability.
+    SttStatus(LocalSttStatus),
+    /// Completed GitHub Releases update check.
+    UpdateCheckFinished(UpdateCheckResult),
     /// Result of checking or saving a provider's API key in the OS keychain.
     ApiKeyStatus {
         provider: ModelProvider,
@@ -267,18 +335,25 @@ async fn run_runtime_loop(
 
     let _ = backend.apply_hints(OverlayHints {
         always_on_top: prefs.always_on_top_hud,
+        non_activating: prefs.always_on_top_hud,
+        notch_attached: prefs.always_on_top_hud,
         ..OverlayHints::default()
     });
+    if prefs.always_on_top_hud {
+        let _ = backend.apply_floating_hud_style(true);
+    }
     let _ = backend.set_pose(settings.pose);
 
     let api_key_configured = has_api_key(&*backend, prefs.provider);
     let has_accessibility = backend.has_accessibility_permission();
+    let stt_status = LocalSttStatus::detect();
 
     let _ = event_tx.send(RuntimeEvent::ConfigLoaded {
         settings,
         prefs,
         api_key_configured,
         has_accessibility,
+        stt_status,
     });
 
     let pending_confirms: PendingConfirmMap = Arc::new(Mutex::new(HashMap::new()));
@@ -390,15 +465,49 @@ async fn run_runtime_loop(
             RuntimeCommand::SetAlwaysOnTop(always_on_top) => {
                 let _ = backend.apply_hints(OverlayHints {
                     always_on_top,
+                    non_activating: always_on_top,
+                    notch_attached: always_on_top,
                     ..OverlayHints::default()
                 });
+                let _ = backend.apply_floating_hud_style(always_on_top);
                 let _ = event_tx.send(RuntimeEvent::Log {
                     message: if always_on_top {
-                        "Always-on-top Floating HUD enabled.".to_string()
+                        "Floating Dynamic Island / Notch HUD enabled across all Spaces.".to_string()
                     } else {
                         "Standard window layering restored.".to_string()
                     },
                 });
+            }
+            RuntimeCommand::RefreshSttStatus => {
+                let status = LocalSttStatus::detect();
+                let _ = event_tx.send(RuntimeEvent::SttStatus(status));
+            }
+            RuntimeCommand::CheckForUpdates => {
+                let update_tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let checker = UpdateChecker::for_current_app();
+                    let result = match checker.check_for_updates().await {
+                        Ok(UpdateStatus::UpToDate) => UpdateCheckResult::UpToDate {
+                            current_version: checker.current_version().to_string(),
+                        },
+                        Ok(UpdateStatus::UpdateAvailable(info)) => {
+                            UpdateCheckResult::UpdateAvailable {
+                                tag_name: info.tag_name,
+                                release_url: info.html_url,
+                                asset_name: info.asset_name,
+                            }
+                        }
+                        Err(err) => UpdateCheckResult::Error(err.to_string()),
+                    };
+                    let _ = update_tx.send(RuntimeEvent::UpdateCheckFinished(result));
+                });
+            }
+            RuntimeCommand::OpenUrl(url) => {
+                if let Err(err) = open_url_native(&url).await {
+                    let _ = event_tx.send(RuntimeEvent::Log {
+                        message: format!("Could not open URL {url}: {err}"),
+                    });
+                }
             }
             RuntimeCommand::ResolveConfirmation {
                 request_id,
@@ -1248,5 +1357,90 @@ mod tests {
         assert!(
             matches!(plain, PlannerOutput::Done { summary, .. } if summary == "Here is your answer.")
         );
+    }
+
+    #[test]
+    fn runtime_bridge_toggles_floating_hud_style_and_refreshes_stt_status() {
+        let dir = std::env::temp_dir().join(format!(
+            "cue-gpui-hud-stt-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ConfigStore::new(dir.join("settings.json"));
+        let mock = Arc::new(MockPlatform::new());
+        let audio = CueAudioPlayer::with_cache_dir(dir.join("sounds"));
+        audio.set_muted(true);
+
+        let bridge =
+            RuntimeBridge::spawn_with(store, Arc::clone(&mock) as Arc<dyn PlatformBackend>, audio);
+
+        let _ = wait_for_event(&bridge, Duration::from_secs(3), |ev| {
+            matches!(ev, RuntimeEvent::ConfigLoaded { .. })
+        });
+        assert!(!mock.is_floating_hud_enabled());
+
+        // Toggle Floating HUD ON
+        bridge.send(RuntimeCommand::SetAlwaysOnTop(true));
+        let _ = wait_for_event(
+            &bridge,
+            Duration::from_secs(3),
+            |ev| matches!(ev, RuntimeEvent::Log { message } if message.contains("Dynamic Island")),
+        );
+        assert!(mock.is_floating_hud_enabled());
+
+        // Toggle Floating HUD OFF
+        bridge.send(RuntimeCommand::SetAlwaysOnTop(false));
+        let _ = wait_for_event(
+            &bridge,
+            Duration::from_secs(3),
+            |ev| matches!(ev, RuntimeEvent::Log { message } if message.contains("Standard window")),
+        );
+        assert!(!mock.is_floating_hud_enabled());
+
+        // Refresh STT status emits SttStatus
+        bridge.send(RuntimeCommand::RefreshSttStatus);
+        let stt_ev = wait_for_event(&bridge, Duration::from_secs(3), |ev| {
+            matches!(ev, RuntimeEvent::SttStatus(_))
+        });
+        assert!(matches!(stt_ev, RuntimeEvent::SttStatus(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_stt_status_distinguishes_local_whisper_and_cloud_api() {
+        let dir = std::env::temp_dir().join(format!(
+            "cue-gpui-stt-status-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let unavailable =
+            HybridSttProvider::new(LocalWhisperStt::unavailable(), WhisperApiStt::new(""));
+        let cloud_status = LocalSttStatus::from_hybrid(&unavailable, Some(dir.clone()));
+        assert!(!cloud_status.local_available);
+        assert_eq!(cloud_status.active_engine_label(), "Cloud Whisper API");
+
+        let bin = dir.join("whisper-cli");
+        let model = dir.join("ggml-base.en.bin");
+        fs::write(&bin, b"bin").unwrap();
+        fs::write(&model, b"model").unwrap();
+        let available =
+            HybridSttProvider::new(LocalWhisperStt::new(&bin, &model), WhisperApiStt::new(""));
+        let local_status = LocalSttStatus::from_hybrid(&available, Some(dir.clone()));
+        assert!(local_status.local_available);
+        assert_eq!(
+            local_status.active_engine_label(),
+            "Local On-Device Whisper"
+        );
+        assert!(local_status.binary_path.is_some());
+        assert!(local_status.model_path.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

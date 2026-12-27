@@ -34,6 +34,15 @@ pub enum SttError {
 
     #[error("failed to parse STT response: {0}")]
     ParseError(String),
+
+    #[error("STT provider unavailable: {0}")]
+    Unavailable(String),
+
+    #[error("STT I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("STT process failed: {0}")]
+    ProcessFailed(String),
 }
 
 /// Configuration for a speech-to-text transcription request.

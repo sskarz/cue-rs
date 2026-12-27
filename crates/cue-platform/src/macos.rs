@@ -2228,11 +2228,15 @@ end tell
                         return Ok(());
                     }
                 }
-                // Clean fallback: focus via CGEvent click (when bounds are non-empty) and type text.
-                if !bounds.is_empty() {
-                    let (cx, cy) = bounds.center();
-                    self.click(cx, cy, MouseButton::Left)?;
+                // SetValue replaces the field; the fallback must do the same.
+                if bounds.is_empty() {
+                    return Err(PlatformError::Backend(format!(
+                        "Cannot focus AX node {node_id} for value replacement"
+                    )));
                 }
+                let (cx, cy) = bounds.center();
+                self.click(cx, cy, MouseButton::Left)?;
+                self.press_keys("Cmd+A")?;
                 self.type_text(&value)
             }
             AxAction::ShowMenu => {

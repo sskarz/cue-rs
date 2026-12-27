@@ -525,7 +525,9 @@ impl LlmClient {
             return Err(LlmError::MissingApiKey(provider.label()));
         }
         let endpoint_url = provider.endpoint_url()?;
-        let http = reqwest::Client::builder().build()?;
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(90))
+            .build()?;
         Ok(Self {
             http,
             provider,

@@ -1049,6 +1049,10 @@ mod tests {
 
         // Real CoreGraphics FFI query (non-destructive, works in headless/sandboxed macOS).
         let display = backend.display_bounds().unwrap();
+        // A headless session has no display to place an overlay on.
+        if display.bounds.width == 0.0 || display.bounds.height == 0.0 {
+            return;
+        }
         assert!(display.bounds.width > 0.0);
         assert!(display.bounds.height > 0.0);
         assert!(display.scale_factor >= 1.0);

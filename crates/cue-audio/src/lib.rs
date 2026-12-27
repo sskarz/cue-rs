@@ -110,3 +110,6 @@ mod tests {
         assert!(wav_info.duration_ms >= 50);
     }
 }
+
+pub mod controller;
+pub use controller::{ControllerEvent, ListeningMode, VoiceController};

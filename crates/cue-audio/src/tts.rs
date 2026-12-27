@@ -230,7 +230,7 @@ impl SystemTts {
 
     /// Create a [`SystemTts`] backed by a custom command spec (useful for deterministic
     /// headless testing of subprocess lifecycle and cancellation without audible output).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_custom_command(spec: SpeechCommandSpec) -> Self {
         Self {
             active_child: Mutex::new(None),

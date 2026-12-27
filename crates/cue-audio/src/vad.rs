@@ -1,0 +1,350 @@
+//! Pure-Rust real-time Voice Activity Detector (VAD) using RMS energy, zero-crossing rate,
+//! pre-speech ring buffering, and turn-end hangover timing.
+
+use serde::{Deserialize, Serialize};
+
+use crate::capture::{AudioFrame, PcmRingBuffer, pcm_rms, pcm_zero_crossing_rate};
+
+/// Configuration parameters for [`VoiceActivityDetector`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VadConfig {
+    /// Expected mono sample rate in Hz (default: `16_000`).
+    pub sample_rate: u32,
+    /// Minimum normalized RMS energy (`0.0..=1.0`) for a frame to be considered speech.
+    pub energy_threshold: f32,
+    /// Minimum zero-crossing rate (`0.0..=1.0`) to reject DC offset / rumble.
+    pub min_zcr: f32,
+    /// Maximum zero-crossing rate (`0.0..=1.0`) to reject broadband hiss / static.
+    pub max_zcr: f32,
+    /// Number of consecutive active frames required before emitting [`VadEvent::SpeechStart`].
+    pub min_speech_frames: usize,
+    /// Trailing silence duration in milliseconds before emitting [`VadEvent::TurnEnded`].
+    pub hangover_ms: u64,
+    /// Pre-speech ring buffer duration in milliseconds preserved ahead of [`VadEvent::SpeechStart`].
+    pub pre_roll_ms: u32,
+}
+
+impl Default for VadConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: 16_000,
+            energy_threshold: 0.015,
+            min_zcr: 0.005,
+            max_zcr: 0.45,
+            min_speech_frames: 2,
+            hangover_ms: 600,
+            pre_roll_ms: 300,
+        }
+    }
+}
+
+/// Real-time events emitted by [`VoiceActivityDetector::process_frame`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VadEvent {
+    /// Speech onset detected; carries pre-roll PCM captured just before speech started.
+    SpeechStart { pre_roll_pcm: Vec<i16> },
+    /// Ongoing speech (or brief pause within hangover window).
+    SpeechContinue,
+    /// End of spoken turn after the hangover silence timer elapsed.
+    TurnEnded {
+        /// Complete mono 16-bit PCM utterance (pre-roll + speech + hangover tail).
+        utterance_pcm: Vec<i16>,
+        /// Approximate utterance duration in milliseconds.
+        duration_ms: u64,
+    },
+    /// No active speech.
+    Silence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VadState {
+    Idle,
+    PendingSpeech,
+    Speaking,
+}
+
+/// Pure-Rust streaming Voice Activity Detector.
+#[derive(Debug)]
+pub struct VoiceActivityDetector {
+    config: VadConfig,
+    pre_roll: PcmRingBuffer,
+    state: VadState,
+    pending_frames: usize,
+    pending_pcm: Vec<i16>,
+    utterance_pcm: Vec<i16>,
+    hangover_elapsed_ms: u64,
+}
+
+impl VoiceActivityDetector {
+    /// Create a new VAD instance with the given configuration.
+    pub fn new(config: VadConfig) -> Self {
+        let pre_roll = PcmRingBuffer::for_duration_ms(config.sample_rate, 1, config.pre_roll_ms);
+        Self {
+            config,
+            pre_roll,
+            state: VadState::Idle,
+            pending_frames: 0,
+            pending_pcm: Vec::new(),
+            utterance_pcm: Vec::new(),
+            hangover_elapsed_ms: 0,
+        }
+    }
+
+    /// Create a new VAD instance with [`VadConfig::default`].
+    pub fn with_default_config() -> Self {
+        Self::new(VadConfig::default())
+    }
+
+    /// Borrow the active VAD configuration.
+    pub fn config(&self) -> &VadConfig {
+        &self.config
+    }
+
+    /// Returns `true` while the detector is actively in a spoken turn.
+    pub fn is_speaking(&self) -> bool {
+        self.state == VadState::Speaking
+    }
+
+    /// Reset internal detector state and clear buffers.
+    pub fn reset(&mut self) {
+        self.pre_roll.clear();
+        self.state = VadState::Idle;
+        self.pending_frames = 0;
+        self.pending_pcm.clear();
+        self.utterance_pcm.clear();
+        self.hangover_elapsed_ms = 0;
+    }
+
+    /// Classify a mono 16-bit PCM frame as speech or non-speech using RMS energy and ZCR.
+    pub fn is_speech_samples(&self, mono: &[i16]) -> bool {
+        if mono.is_empty() {
+            return false;
+        }
+        let rms = pcm_rms(mono);
+        if rms < self.config.energy_threshold {
+            return false;
+        }
+        let zcr = pcm_zero_crossing_rate(mono);
+        zcr >= self.config.min_zcr && zcr <= self.config.max_zcr
+    }
+
+    /// Process a single [`AudioFrame`] and return the resulting [`VadEvent`].
+    pub fn process_frame(&mut self, frame: &AudioFrame) -> VadEvent {
+        let mono = frame.mono_samples();
+        let frame_ms = frame.duration_ms().max(1);
+        let is_speech = self.is_speech_samples(&mono);
+        let min_frames = self.config.min_speech_frames.max(1);
+
+        match self.state {
+            VadState::Idle => {
+                if is_speech {
+                    self.pending_frames = 1;
+                    self.pending_pcm.clear();
+                    self.pending_pcm.extend_from_slice(&mono);
+                    if self.pending_frames >= min_frames {
+                        self.promote_to_speaking()
+                    } else {
+                        self.state = VadState::PendingSpeech;
+                        VadEvent::Silence
+                    }
+                } else {
+                    self.pre_roll.push(&mono);
+                    VadEvent::Silence
+                }
+            }
+            VadState::PendingSpeech => {
+                if is_speech {
+                    self.pending_frames += 1;
+                    self.pending_pcm.extend_from_slice(&mono);
+                    if self.pending_frames >= min_frames {
+                        self.promote_to_speaking()
+                    } else {
+                        VadEvent::Silence
+                    }
+                } else {
+                    // False positive transient: fold pending audio into pre-roll and return to idle.
+                    self.pre_roll.push(&self.pending_pcm);
+                    self.pre_roll.push(&mono);
+                    self.pending_pcm.clear();
+                    self.pending_frames = 0;
+                    self.state = VadState::Idle;
+                    VadEvent::Silence
+                }
+            }
+            VadState::Speaking => {
+                self.utterance_pcm.extend_from_slice(&mono);
+                if is_speech {
+                    self.hangover_elapsed_ms = 0;
+                    VadEvent::SpeechContinue
+                } else {
+                    self.hangover_elapsed_ms = self.hangover_elapsed_ms.saturating_add(frame_ms);
+                    if self.hangover_elapsed_ms >= self.config.hangover_ms {
+                        let utterance_pcm = std::mem::take(&mut self.utterance_pcm);
+                        let sr = u64::from(frame.sample_rate.max(1));
+                        let duration_ms = ((utterance_pcm.len() as u64) * 1000) / sr;
+                        self.state = VadState::Idle;
+                        self.hangover_elapsed_ms = 0;
+                        VadEvent::TurnEnded {
+                            utterance_pcm,
+                            duration_ms,
+                        }
+                    } else {
+                        VadEvent::SpeechContinue
+                    }
+                }
+            }
+        }
+    }
+
+    fn promote_to_speaking(&mut self) -> VadEvent {
+        let pre_roll_pcm = self.pre_roll.drain();
+        self.utterance_pcm.clear();
+        self.utterance_pcm.extend_from_slice(&pre_roll_pcm);
+        self.utterance_pcm.extend_from_slice(&self.pending_pcm);
+        self.pending_pcm.clear();
+        self.pending_frames = 0;
+        self.hangover_elapsed_ms = 0;
+        self.state = VadState::Speaking;
+        VadEvent::SpeechStart { pre_roll_pcm }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config() -> VadConfig {
+        VadConfig {
+            sample_rate: 16_000,
+            energy_threshold: 0.02,
+            min_zcr: 0.005,
+            max_zcr: 0.45,
+            min_speech_frames: 2,
+            hangover_ms: 100,
+            pre_roll_ms: 60,
+        }
+    }
+
+    #[test]
+    fn silence_stream_never_triggers_speech() {
+        let mut vad = VoiceActivityDetector::new(test_config());
+        for i in 0..20 {
+            let frame = AudioFrame::silence(16_000, 20, i * 20);
+            assert_eq!(vad.process_frame(&frame), VadEvent::Silence);
+            assert!(!vad.is_speaking());
+        }
+    }
+
+    #[test]
+    fn synthetic_sine_speech_triggers_start_continue_and_turn_end() {
+        let mut vad = VoiceActivityDetector::new(test_config());
+        let mut ts = 0u64;
+
+        // 4 frames (80ms) of silence -> fills 60ms pre-roll buffer (960 samples).
+        for _ in 0..4 {
+            let frame = AudioFrame::silence(16_000, 20, ts);
+            assert_eq!(vad.process_frame(&frame), VadEvent::Silence);
+            ts += 20;
+        }
+
+        // 1st speech frame -> pending (min_speech_frames = 2).
+        let speech1 = AudioFrame::sine_wave(16_000, 20, 350.0, 0.3, ts);
+        assert_eq!(vad.process_frame(&speech1), VadEvent::Silence);
+        ts += 20;
+
+        // 2nd speech frame -> SpeechStart with 60ms pre-roll (960 samples).
+        let speech2 = AudioFrame::sine_wave(16_000, 20, 350.0, 0.3, ts);
+        match vad.process_frame(&speech2) {
+            VadEvent::SpeechStart { pre_roll_pcm } => {
+                assert_eq!(pre_roll_pcm.len(), 960);
+            }
+            other => panic!("expected SpeechStart, got {other:?}"),
+        }
+        assert!(vad.is_speaking());
+        ts += 20;
+
+        // 3 more speech frames -> SpeechContinue.
+        for _ in 0..3 {
+            let speech = AudioFrame::sine_wave(16_000, 20, 420.0, 0.35, ts);
+            assert_eq!(vad.process_frame(&speech), VadEvent::SpeechContinue);
+            ts += 20;
+        }
+
+        // 4 frames (80ms) of trailing silence -> still within 100ms hangover.
+        for _ in 0..4 {
+            let silence = AudioFrame::silence(16_000, 20, ts);
+            assert_eq!(vad.process_frame(&silence), VadEvent::SpeechContinue);
+            ts += 20;
+        }
+
+        // 5th silence frame hits 100ms hangover -> TurnEnded.
+        let final_silence = AudioFrame::silence(16_000, 20, ts);
+        match vad.process_frame(&final_silence) {
+            VadEvent::TurnEnded {
+                utterance_pcm,
+                duration_ms,
+            } => {
+                // 60ms pre-roll + 5*20ms speech + 5*20ms hangover = 260ms (4160 samples).
+                assert_eq!(utterance_pcm.len(), 4_160);
+                assert_eq!(duration_ms, 260);
+            }
+            other => panic!("expected TurnEnded, got {other:?}"),
+        }
+        assert!(!vad.is_speaking());
+    }
+
+    #[test]
+    fn single_frame_transient_does_not_trigger_speech() {
+        let mut vad = VoiceActivityDetector::new(test_config());
+        let burst = AudioFrame::sine_wave(16_000, 20, 400.0, 0.4, 0);
+        let quiet = AudioFrame::silence(16_000, 20, 20);
+
+        assert_eq!(vad.process_frame(&burst), VadEvent::Silence);
+        assert_eq!(vad.process_frame(&quiet), VadEvent::Silence);
+        assert!(!vad.is_speaking());
+    }
+
+    #[test]
+    fn brief_mid_speech_pause_does_not_end_turn() {
+        let mut vad = VoiceActivityDetector::new(test_config());
+        let mut ts = 0u64;
+
+        // Trigger SpeechStart.
+        for _ in 0..2 {
+            let f = AudioFrame::sine_wave(16_000, 20, 300.0, 0.3, ts);
+            let _ = vad.process_frame(&f);
+            ts += 20;
+        }
+        assert!(vad.is_speaking());
+
+        // 60ms pause (< 100ms hangover).
+        for _ in 0..3 {
+            let f = AudioFrame::silence(16_000, 20, ts);
+            assert_eq!(vad.process_frame(&f), VadEvent::SpeechContinue);
+            ts += 20;
+        }
+
+        // Resume speech -> resets hangover timer.
+        let resume = AudioFrame::sine_wave(16_000, 20, 300.0, 0.3, ts);
+        assert_eq!(vad.process_frame(&resume), VadEvent::SpeechContinue);
+        ts += 20;
+
+        // Another 60ms pause should still NOT end the turn because hangover reset.
+        for _ in 0..3 {
+            let f = AudioFrame::silence(16_000, 20, ts);
+            assert_eq!(vad.process_frame(&f), VadEvent::SpeechContinue);
+            ts += 20;
+        }
+        assert!(vad.is_speaking());
+    }
+
+    #[test]
+    fn high_frequency_alternating_noise_rejected_by_zcr() {
+        let vad = VoiceActivityDetector::new(test_config());
+        // Nyquist square wave: ZCR = 1.0 > max_zcr (0.45).
+        let samples: Vec<i16> = (0..320)
+            .map(|i| if i % 2 == 0 { 10_000 } else { -10_000 })
+            .collect();
+        assert!(!vad.is_speech_samples(&samples));
+    }
+}

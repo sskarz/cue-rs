@@ -1,440 +1,216 @@
-//! `cue-gpui`: Cross-platform Aere Cue Scribble HUD powered by Zed's GPUI.
+//! `cue-gpui`: Cross-platform GPU-accelerated Aere Cue Scribble application powered by GPUI 0.3.0.
 //!
-//! Phase 1 interactive prototype showcasing:
-//! - Warm Paper (`#FAF8F5`) / Chalk on Slate (`#1C1B19`) Scribble theme switcher
-//! - Canonical vertical index-card Cue mascot across all 8 poses
-//! - Live **"I like to live dangerously"** toggle with the unbypassable Checkout Safeguard badge
-//! - Interactive `SafetyGate` preview demonstrating routine bypass vs. absolute checkout protection
+//! Wires together:
+//! - [`theme`]: Warm Paper (`#FAF8F5`) & Chalk on Slate (`#1C1B19`) Scribble token system
+//! - [`mascot`]: Expressive, mouthless Cue vertical index-card mascot across all 8 [`cue_core::CuePose`] states
+//! - [`hud`]: Dynamic Island / Notch-inspired floating Scribble HUD Bar (compact pill ↔ expanded panel)
+//! - [`confirm_card`]: SafetyGate Confirm Card with unmistakable red Absolute Checkout Safeguard banner
+//! - [`settings`]: Tabbed Scribble Settings (Privacy & Safety, General, Voice & Audio, MCP & Shortcuts)
+//! - [`onboarding`]: 3-step Scribble onboarding wizard
 
+mod app_state;
+mod confirm_card;
+mod hud;
 mod mascot;
+mod onboarding;
+mod settings;
 mod theme;
 
-use cue_core::{
-    ActionKind, ActionStep, AppSettings, CuePose, SafetyDecision, SafetyGate,
-    SafetyOutboundContext,
-};
 use gpui::{
-    App, Application, Bounds, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions,
-    div, prelude::*, px, size,
+    App, Application, Bounds, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 
-use crate::mascot::render_cue_mascot;
-use crate::theme::ScribblePalette;
+use crate::app_state::{AppView, CueAppState};
+use crate::confirm_card::render_confirm_card_view;
+use crate::hud::render_hud_view;
+use crate::onboarding::render_onboarding_view;
+use crate::settings::render_settings_view;
+use crate::theme::{ScribblePalette, ScribbleType};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PreviewScenario {
-    RoutineShell,
-    StripeCheckout,
-    PayButton,
-    KeychainHardBlock,
+/// Root GPUI view entity hosting the Aere Cue Scribble application.
+pub struct ScribbleApp {
+    pub state: CueAppState,
+    focus_handle: FocusHandle,
 }
 
-impl PreviewScenario {
-    const ALL: [Self; 4] = [
-        Self::RoutineShell,
-        Self::StripeCheckout,
-        Self::PayButton,
-        Self::KeychainHardBlock,
-    ];
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::RoutineShell => "Run `ls -la`",
-            Self::StripeCheckout => "Open Stripe Checkout",
-            Self::PayButton => "Click \"Pay $49.99\"",
-            Self::KeychainHardBlock => "Read Keychain (Hard Block)",
-        }
-    }
-
-    fn evaluate(self, settings: &AppSettings) -> SafetyDecision {
-        match self {
-            Self::RoutineShell => {
-                let step = ActionStep::new(ActionKind::RunShell, "ls -la");
-                SafetyGate::evaluate_decision(&step, &SafetyOutboundContext::default(), settings)
-            }
-            Self::StripeCheckout => {
-                let step = ActionStep::new(
-                    ActionKind::OpenUrl,
-                    "https://checkout.stripe.com/c/pay/cs_live_demo",
-                );
-                SafetyGate::evaluate_decision(&step, &SafetyOutboundContext::default(), settings)
-            }
-            Self::PayButton => {
-                let step = ActionStep::new(ActionKind::Click, "Pay $49.99");
-                let ctx = SafetyOutboundContext {
-                    window_title: "Order Summary — Checkout".into(),
-                    ..Default::default()
-                };
-                SafetyGate::evaluate_decision(&step, &ctx, settings)
-            }
-            Self::KeychainHardBlock => {
-                let step = ActionStep::new(
-                    ActionKind::RunShell,
-                    "security find-generic-password -ga wifi",
-                );
-                SafetyGate::evaluate_decision(&step, &SafetyOutboundContext::default(), settings)
-            }
-        }
-    }
-}
-
-struct ScribbleHud {
-    settings: AppSettings,
-    scenario: PreviewScenario,
-}
-
-impl ScribbleHud {
-    fn new(_cx: &mut Context<Self>) -> Self {
+impl ScribbleApp {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         Self {
-            settings: AppSettings::default(),
-            scenario: PreviewScenario::PayButton,
+            state: CueAppState::default(),
+            focus_handle,
         }
     }
 
-    fn decision_summary(&self) -> (SharedString, SharedString, bool) {
-        match self.scenario.evaluate(&self.settings) {
-            SafetyDecision::Allow => (
-                "ALLOWED".into(),
-                "Proceeds automatically without interrupting you.".into(),
-                false,
-            ),
-            SafetyDecision::RequireConfirmation(risk) if risk.is_absolute_checkout_safeguard => (
-                "CHECKOUT SAFEGUARD (LOCKED)".into(),
-                format!("{} — Always requires your explicit OK.", risk.summary).into(),
-                true,
-            ),
-            SafetyDecision::RequireConfirmation(risk) => (
-                "CONFIRMATION REQUIRED".into(),
-                risk.summary.into(),
-                false,
-            ),
-            SafetyDecision::HardBlock(risk) => (
-                "HARD BLOCKED".into(),
-                risk.refusal().into(),
-                true,
-            ),
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let platform_mod = event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
+        if self.state.handle_key_shortcut(key, platform_mod) {
+            cx.notify();
         }
     }
 }
 
-impl Render for ScribbleHud {
+impl Render for ScribbleApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = ScribblePalette::for_mode(self.settings.theme);
-        let (verdict_badge, verdict_detail, is_locked) = self.decision_summary();
-        let live_dangerously = self.settings.live_dangerously;
-        let current_pose = self.settings.pose;
+        let palette = ScribblePalette::for_mode(self.state.settings.theme);
+        let active_view = self.state.active_view;
+        let has_pending_guard = self.state.pending_guard.is_some();
 
         div()
+            .id("scribble-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()
             .flex_col()
-            .gap(px(16.0))
-            .p(px(22.0))
             .bg(palette.paper)
             .text_color(palette.ink)
-            // Top bar: brand + platform badge + theme switcher
+            // Top chrome bar: Brand + view switcher tabs + theme toggle
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.0))
+                    .px(px(20.0))
+                    .py(px(14.0))
+                    .bg(palette.card)
+                    .border_b_2()
+                    .border_color(palette.border)
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(1.0))
                             .child(
                                 div()
-                                    .text_lg()
+                                    .text_size(ScribbleType::TITLE)
                                     .font_weight(FontWeight::BOLD)
-                                    .child("Aere Cue · Scribble HUD (GPUI)"),
+                                    .text_color(palette.ink)
+                                    .child("Aere Cue · Scribble"),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(palette.ink_secondary)
+                                    .text_size(ScribbleType::MICRO)
+                                    .text_color(palette.muted_ink)
                                     .child(format!(
-                                        "Shared cue-core + GPUI · Target OS: {}",
+                                        "GPUI 0.3 · cue-core SafetyGate · {}",
                                         cue_platform::current_os_name()
                                     )),
                             ),
                     )
+                    // View switcher tabs
                     .child(
                         div()
-                            .id("theme-toggle")
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(AppView::ALL.into_iter().map(|view| {
+                                let selected = view == active_view;
+                                let show_dot = view == AppView::ConfirmCard && has_pending_guard;
+                                div()
+                                    .id(SharedString::from(format!("nav-{}", view.label())))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px(px(11.0))
+                                    .py(px(6.0))
+                                    .rounded(ScribbleType::RADIUS_CONTROL)
+                                    .bg(if selected {
+                                        palette.ink
+                                    } else {
+                                        palette.surface_muted
+                                    })
+                                    .text_color(if selected {
+                                        palette.on_ink
+                                    } else {
+                                        palette.ink
+                                    })
+                                    .border_2()
+                                    .border_color(if selected {
+                                        palette.border
+                                    } else {
+                                        palette.subtle_border
+                                    })
+                                    .text_size(ScribbleType::CAPTION)
+                                    .font_weight(FontWeight::BOLD)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.set_view(view);
+                                        cx.notify();
+                                    }))
+                                    .child(view.label())
+                                    .child(
+                                        div()
+                                            .text_size(ScribbleType::MICRO)
+                                            .text_color(if selected {
+                                                palette.on_ink
+                                            } else {
+                                                palette.muted_ink
+                                            })
+                                            .child(view.shortcut_hint()),
+                                    )
+                                    .when(show_dot, |this| {
+                                        this.child(
+                                            div()
+                                                .w(px(7.0))
+                                                .h(px(7.0))
+                                                .rounded(px(4.0))
+                                                .bg(palette.vermilion),
+                                        )
+                                    })
+                            })),
+                    )
+                    // Quick theme toggle
+                    .child(
+                        div()
+                            .id("top-theme-toggle")
                             .cursor_pointer()
-                            .px(px(12.0))
+                            .px(px(11.0))
                             .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(palette.card)
+                            .rounded(ScribbleType::RADIUS_CONTROL)
+                            .bg(palette.surface_muted)
                             .border_2()
-                            .border_color(palette.ink)
+                            .border_color(palette.border)
                             .shadow(palette.hard_shadow(2.0))
-                            .text_xs()
+                            .text_size(ScribbleType::CAPTION)
                             .font_weight(FontWeight::BOLD)
+                            .text_color(palette.ink)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.theme = this.settings.theme.toggle();
+                                this.state.toggle_theme();
                                 cx.notify();
                             }))
-                            .child(format!("Theme: {}", self.settings.theme.label())),
+                            .child(self.state.settings.theme.label()),
                     ),
             )
-            // Main Scribble HUD card: Cue mascot + live status
+            // Main responsive view container
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(18.0))
-                    .p(px(16.0))
-                    .rounded(px(14.0))
-                    .bg(palette.card)
-                    .border_2()
-                    .border_color(palette.ink)
-                    .shadow(palette.hard_shadow(4.0))
-                    .child(render_cue_mascot(current_pose, palette))
+                    .id("scribble-scroll-body")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .px(px(22.0))
+                    .py(px(18.0))
                     .child(
                         div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(palette.accent)
-                                    .child(format!("POSE · {}", current_pose.label().to_uppercase())),
-                            )
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(current_pose.status_line()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.ink_secondary)
-                                    .child("Canonical vertical index-card Cue · Option 1 eyes · No mouth · No feet"),
-                            ),
-                    ),
-            )
-            // 8-pose interactive switcher
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(palette.ink_secondary)
-                            .child("MASCOT POSE PREVIEW (ALL 8 CANONICAL STATES)"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(8.0))
-                            .children(CuePose::ALL.into_iter().map(|pose| {
-                                let selected = pose == current_pose;
-                                div()
-                                    .id(SharedString::from(format!("pose-{}", pose.label())))
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(8.0))
-                                    .bg(if selected { palette.ink } else { palette.card })
-                                    .text_color(if selected {
-                                        palette.on_ink
-                                    } else {
-                                        palette.ink
-                                    })
-                                    .border_2()
-                                    .border_color(palette.ink)
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.settings.pose = pose;
-                                        cx.notify();
-                                    }))
-                                    .child(pose.label())
-                            })),
-                    ),
-            )
-            // Live "I like to live dangerously" toggle + Absolute Checkout Safeguard badge
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .p(px(14.0))
-                    .rounded(px(12.0))
-                    .bg(palette.card)
-                    .border_2()
-                    .border_color(palette.ink)
-                    .shadow(palette.hard_shadow(3.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .child("I like to live dangerously"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.ink_secondary)
-                                            .child("Bypasses routine confirmations. Checkout & payment protection stays locked ON."),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("live-dangerously-toggle")
-                                    .cursor_pointer()
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(8.0))
-                                    .bg(if live_dangerously {
-                                        palette.accent
-                                    } else {
-                                        palette.paper
-                                    })
-                                    .text_color(if live_dangerously {
-                                        palette.on_ink
-                                    } else {
-                                        palette.ink
-                                    })
-                                    .border_2()
-                                    .border_color(palette.ink)
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.live_dangerously =
-                                            !this.settings.live_dangerously;
-                                        cx.notify();
-                                    }))
-                                    .child(if live_dangerously { "ON" } else { "OFF" }),
-                            ),
-                    )
-                    // Unbypassable Checkout Safeguard badge
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(palette.paper)
-                            .border_2()
-                            .border_color(palette.accent)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(palette.accent)
-                                    .child("ABSOLUTE SAFEGUARD ACTIVE:"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.ink)
-                                    .child("Checkout, payment, billing & financial actions ALWAYS confirm."),
-                            ),
-                    ),
-            )
-            // Interactive SafetyGate scenario preview
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(palette.ink_secondary)
-                            .child("SAFETYGATE LIVE EVALUATION"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(8.0))
-                            .children(PreviewScenario::ALL.into_iter().map(|scenario| {
-                                let selected = scenario == self.scenario;
-                                div()
-                                    .id(SharedString::from(format!("scenario-{}", scenario.label())))
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(8.0))
-                                    .bg(if selected { palette.ink } else { palette.card })
-                                    .text_color(if selected {
-                                        palette.on_ink
-                                    } else {
-                                        palette.ink
-                                    })
-                                    .border_2()
-                                    .border_color(palette.ink)
-                                    .text_xs()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.scenario = scenario;
-                                        cx.notify();
-                                    }))
-                                    .child(scenario.label())
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .p(px(10.0))
-                            .rounded(px(10.0))
-                            .bg(palette.card)
-                            .border_2()
-                            .border_color(if is_locked {
-                                palette.accent
-                            } else {
-                                palette.ink
-                            })
-                            .child(div().text_xs().child(verdict_detail))
-                            .child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
-                                    .bg(if is_locked {
-                                        palette.accent
-                                    } else {
-                                        palette.ink
-                                    })
-                                    .text_color(palette.on_ink)
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(verdict_badge),
-                            ),
+                            .mx_auto()
+                            .w_full()
+                            .max_w(px(820.0))
+                            .child(match active_view {
+                                AppView::Hud => render_hud_view(self, cx),
+                                AppView::ConfirmCard => render_confirm_card_view(self, cx),
+                                AppView::Settings => render_settings_view(self, cx),
+                                AppView::Onboarding => render_onboarding_view(self, cx),
+                            }),
                     ),
             )
     }
@@ -442,14 +218,175 @@ impl Render for ScribbleHud {
 
 fn main() {
     Application::with_platform(gpui_platform::current_platform(false)).run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(680.0), px(620.0)), cx);
+        let bounds = Bounds::centered(None, size(px(900.0), px(720.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(ScribbleHud::new),
+            |window, cx| cx.new(|cx| ScribbleApp::new(window, cx)),
         )
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use cue_core::{CuePose, SafetyDecision, ThemeMode};
+
+    use crate::app_state::{
+        AppView, CueAppState, DemoAction, ModelProvider, OnboardingStep, SettingsTab,
+    };
+
+    #[test]
+    fn pose_shortcuts_and_undo_work_across_all_eight_poses() {
+        let mut state = CueAppState::default();
+        assert_eq!(state.settings.pose, CuePose::Resting);
+
+        for (i, expected_pose) in CuePose::ALL.into_iter().enumerate() {
+            assert!(state.set_pose_by_number(i + 1));
+            assert_eq!(state.settings.pose, expected_pose);
+        }
+        assert!(!state.set_pose_by_number(0));
+        assert!(!state.set_pose_by_number(9));
+
+        // Undo reverts Paused -> Error
+        assert!(state.undo_last_action());
+        assert_eq!(state.settings.pose, CuePose::Error);
+    }
+
+    #[test]
+    fn hud_compact_toggle_pause_and_stop_transitions() {
+        let mut state = CueAppState::default();
+        assert!(state.hud_expanded);
+
+        // Space toggles compact pill <-> expanded panel on HUD view
+        assert!(state.handle_key_shortcut("space", false));
+        assert!(!state.hud_expanded);
+        assert!(state.handle_key_shortcut("space", false));
+        assert!(state.hud_expanded);
+
+        // Pause and Resume
+        state.toggle_pause();
+        assert_eq!(state.settings.pose, CuePose::Paused);
+        state.toggle_pause();
+        assert_eq!(state.settings.pose, CuePose::Resting);
+
+        // Stop clears active pose and pending guard
+        state.set_pose(CuePose::Acting);
+        state.stop_action();
+        assert_eq!(state.settings.pose, CuePose::Resting);
+        assert!(state.pending_guard.is_none());
+    }
+
+    #[test]
+    fn live_dangerously_bypasses_normal_risky_action_but_never_stripe_checkout() {
+        let mut state = CueAppState::default();
+
+        // Default safe mode: normal risky shell requires confirmation
+        let normal_default = state.trigger_demo_action(DemoAction::NormalRiskyShell, true);
+        assert!(matches!(
+            normal_default,
+            SafetyDecision::RequireConfirmation(r) if !r.is_absolute_checkout_safeguard
+        ));
+        assert_eq!(state.active_view, AppView::ConfirmCard);
+        assert_eq!(state.settings.pose, CuePose::Confirming);
+
+        // Deny via Escape shortcut
+        assert!(state.handle_key_shortcut("escape", false));
+        assert!(state.pending_guard.is_none());
+        assert_eq!(state.settings.pose, CuePose::Resting);
+
+        // Enable "I like to live dangerously" and disable confirm_risky_actions
+        state.toggle_live_dangerously();
+        state.toggle_confirm_risky_actions();
+        assert!(state.settings.live_dangerously);
+        assert!(!state.settings.confirm_risky_actions);
+
+        // Normal risky shell is now BYPASSED (Allow)
+        let normal_dangerous = state.trigger_demo_action(DemoAction::NormalRiskyShell, true);
+        assert_eq!(normal_dangerous, SafetyDecision::Allow);
+        assert!(state.pending_guard.is_none());
+        assert_eq!(state.settings.pose, CuePose::Done);
+
+        // Stripe checkout "Place order" is STILL ALWAYS GUARDED!
+        let checkout_decision = state.trigger_demo_action(DemoAction::StripePlaceOrder, true);
+        assert!(matches!(
+            checkout_decision,
+            SafetyDecision::RequireConfirmation(r) if r.is_absolute_checkout_safeguard
+        ));
+        assert_eq!(state.active_view, AppView::ConfirmCard);
+        assert_eq!(state.settings.pose, CuePose::Confirming);
+        assert!(
+            state
+                .pending_guard
+                .as_ref()
+                .expect("pending checkout guard")
+                .risk
+                .is_absolute_checkout_safeguard
+        );
+
+        // User explicitly allows the checkout action
+        assert!(state.allow_pending());
+        assert!(state.pending_guard.is_none());
+        assert_eq!(state.settings.pose, CuePose::Done);
+    }
+
+    #[test]
+    fn hard_block_cannot_be_allowed_only_dismissed() {
+        let mut state = CueAppState::default();
+        state.toggle_live_dangerously();
+
+        let decision = state.trigger_demo_action(DemoAction::KeychainHardBlock, true);
+        assert!(matches!(decision, SafetyDecision::HardBlock(r) if r.hard_blocked));
+        assert_eq!(state.settings.pose, CuePose::Error);
+
+        // Cannot allow a hard-blocked action
+        assert!(!state.allow_pending());
+        assert!(state.pending_guard.is_some());
+
+        // Dismiss via deny_pending clears it
+        assert!(state.deny_pending());
+        assert!(state.pending_guard.is_none());
+        assert_eq!(state.settings.pose, CuePose::Resting);
+    }
+
+    #[test]
+    fn settings_and_onboarding_state_transitions() {
+        let mut state = CueAppState::default();
+
+        // Settings tabs & General controls
+        state.set_settings_tab(SettingsTab::General);
+        assert_eq!(state.settings_tab, SettingsTab::General);
+
+        state.toggle_theme();
+        assert_eq!(state.settings.theme, ThemeMode::ChalkOnSlate);
+
+        state.select_provider(ModelProvider::Google);
+        assert_eq!(state.provider, ModelProvider::Google);
+        assert_eq!(state.selected_model, "gemini-2.5-pro");
+
+        state.adjust_daily_limit(10);
+        assert_eq!(state.daily_spending_limit_usd, 35);
+        state.adjust_daily_limit(-1000);
+        assert_eq!(state.daily_spending_limit_usd, 5);
+
+        // Onboarding 3-step progression
+        state.set_view(AppView::Onboarding);
+        assert_eq!(state.onboarding_step, OnboardingStep::Welcome);
+        state.next_onboarding_step();
+        assert_eq!(state.onboarding_step, OnboardingStep::PermissionsAndApi);
+        state.next_onboarding_step();
+        assert_eq!(state.onboarding_step, OnboardingStep::Ready);
+        state.next_onboarding_step();
+        assert!(state.onboarding_completed);
+        assert_eq!(state.active_view, AppView::Hud);
+        assert_eq!(state.settings.pose, CuePose::Done);
+
+        // View shortcuts
+        assert!(state.handle_key_shortcut("3", true));
+        assert_eq!(state.active_view, AppView::Settings);
+        assert!(state.handle_key_shortcut("t", true));
+        assert_eq!(state.settings.theme, ThemeMode::WarmPaper);
+    }
 }

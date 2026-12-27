@@ -4,7 +4,7 @@
 //! with a strict 4 MB line cap and integrated `SafetyGate` enforcement.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
 use crate::safety::{ActionKind, ActionStep, SafetyDecision, SafetyGate, SafetyOutboundContext};
@@ -188,7 +188,10 @@ impl McpServer {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
             return Self::error_response(id, -32602, "Invalid params: missing tool `name`");
         };
-        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
 
         match name {
             "cue_status" => {
@@ -332,9 +335,11 @@ mod tests {
 
     #[test]
     fn mcp_tools_call_enforces_checkout_safeguard_even_when_live_dangerously() {
-        let mut settings = AppSettings::default();
-        settings.live_dangerously = true;
-        settings.confirm_risky_actions = false;
+        let settings = AppSettings {
+            live_dangerously: true,
+            confirm_risky_actions: false,
+            ..Default::default()
+        };
         let mut server = McpServer::new(settings);
 
         let req = json!({

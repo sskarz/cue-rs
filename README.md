@@ -1,21 +1,115 @@
-# Aere Cue — Shared Rust Core + GPUI Workspace
+# Aere Cue (`cue-rs`)
 
-This Cargo workspace implements the cross-platform Rust architecture for **Aere Cue** (macOS, Windows, Linux):
+[![CI](https://github.com/sskarz/cue-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/sskarz/cue-rs/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-- **`crates/cue-core`**: Platform-agnostic core — canonical `CuePose` (8 states), `AppSettings`, `SafetyGate` (including **"I like to live dangerously"** mode and **absolute, unbypassable checkout/payment/billing/financial safeguards**), and an MCP (`2024-11-05`) JSON-RPC 2.0 stdio server.
-- **`crates/cue-platform`**: Cross-platform OS trait abstractions (`ScreenCapture`, `AccessibilityProvider`, `InputInjector`, `AudioCapture`, `SystemTray`, `WindowOverlay`) with `#[cfg(target_os = "...")]` backends for macOS, Windows, and Linux.
-- **`crates/cue-gpui`**: GPU-accelerated desktop UI powered by Zed's `gpui` crate, implementing the Aere Scribble HUD (Warm Paper `#FAF8F5` / Chalk on Slate `#1C1B19`), the canonical vertical index-card Cue mascot across all 8 poses, and a live **"I like to live dangerously"** toggle with the unbypassable checkout-safeguard badge.
+**Aere Cue** is a cross-platform desktop automation HUD built on a **shared Rust core** and a GPU-accelerated **[Zed GPUI](https://www.gpui.rs/)** interface for **macOS, Windows, and Linux**.
 
-## Commands
+It renders the Aere Scribble HUD (Warm Paper `#FAF8F5` and Chalk on Slate `#1C1B19`) with the canonical vertical index-card Cue mascot across all 8 poses, enforces deterministic action safety rules, and exposes a zero-dependency **MCP (`2024-11-05`) JSON-RPC 2.0** stdio server.
+
+---
+
+## Architecture
+
+`cue-rs` is organized as a 4-crate Cargo workspace so core safety, protocol, audio, and OS backends stay cleanly separated from the GPUI presentation layer:
+
+| Crate | Responsibility |
+| --- | --- |
+| **`crates/cue-core`** | Platform-agnostic core: canonical `CuePose` (8 states), `AppSettings`, deterministic `SafetyGate` (including **"I like to live dangerously"** mode and absolute checkout protection), and the MCP (`2024-11-05`) JSON-RPC 2.0 stdio server. |
+| **`crates/cue-platform`** | Cross-platform OS trait abstractions (`ScreenCapture`, `AccessibilityProvider`, `InputInjector`, `AudioCapture`, `SystemTray`, `WindowOverlay`) with `#[cfg(target_os = "...")]` backends for macOS, Windows, and Linux. |
+| **`crates/cue-audio`** | Cross-platform audio capture, voice activity detection (VAD), tactile WAV feedback cues (`assets/sounds/`), and STT/TTS provider interfaces. |
+| **`crates/cue-gpui`** | GPU-accelerated desktop HUD powered by Zed's `gpui` crate, featuring the Scribble theme switcher, animated 8-pose Cue mascot, and live `SafetyGate` preview. |
+
+---
+
+## "I like to live dangerously" Mode & Absolute Checkout Safeguards
+
+Aere Cue ships with an opt-in **"I like to live dangerously"** mode (**off by default**):
+
+- **When off (default):** Routine desktop automation steps (shell commands, clicks, navigation, form submission) are evaluated under standard confirmation rules.
+- **When enabled:** Routine confirmation prompts are bypassed for fast, uninterrupted local workflows.
+- **Unbypassable Checkout & Payment Protection:** Checking out on websites or performing any payment, purchase, billing, or financial transaction (e.g., Stripe Checkout, PayPal, "Pay $…" buttons, order-confirmation dialogs) **always remains an absolute, unbypassable safeguard**—even when *"I like to live dangerously"* is turned on. Hard-blocked security operations (such as reading system keychains or credential stores) likewise remain unconditionally blocked.
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+- **Rust** (stable toolchain with Edition 2024 support, `rustfmt`, and `clippy`)
+- **macOS:** Xcode Command Line Tools (macOS 13+)
+- **Windows:** Visual Studio Build Tools (MSVC)
+- **Linux (Ubuntu/Debian):** GPUI & ALSA development libraries:
+  ```bash
+  sudo apt-get update && sudo apt-get install -y \
+    pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+    libwayland-dev libvulkan-dev libasound2-dev \
+    libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+    libfontconfig1-dev libssl-dev
+  ```
+
+### Build, Test & Run
 
 ```bash
-# Run all workspace unit tests
+# Check formatting and lints
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Run all workspace tests
 cargo test --workspace
 
-# Type-check all crates
-cargo check --workspace
-
-# Build and launch the GPUI Scribble HUD prototype
-cargo build -p cue-gpui
+# Run the GPUI Scribble HUD
 cargo run -p cue-gpui
+
+# Build optimized release binary
+cargo build --release -p cue-gpui
 ```
+
+---
+
+## Packaging & Releases
+
+Cross-platform release artifacts are built automatically on `v*` tags via [`.github/workflows/release.yml`](.github/workflows/release.yml) and published with `SHA256SUMS.txt` on [`sskarz/cue-rs`](https://github.com/sskarz/cue-rs/releases).
+
+You can also package locally using the scripts in `scripts/`:
+
+```bash
+# macOS (.app bundle + .dmg; supports optional CUE_SIGN_IDENTITY / notarization env vars)
+./scripts/package_macos.sh
+
+# Linux (cue binary + assets + aere-cue.desktop in .tar.gz)
+./scripts/package_linux.sh
+```
+
+```powershell
+# Windows (Cue.exe + assets + LICENSE in .zip)
+./scripts/package_windows.ps1
+```
+
+---
+
+## MCP Stdio Server
+
+`cue-core` implements a zero-dependency **Model Context Protocol (`2024-11-05`)** JSON-RPC 2.0 server (`cue_core::McpServer::run_stdio`) with a strict 4 MB per-line cap and built-in `SafetyGate` enforcement.
+
+### Supported Methods & Tools
+
+- **Protocol methods:** `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`
+- **Tools:**
+  - `cue_status` — returns the active `AppSettings` JSON (including whether live-dangerously mode is enabled).
+  - `cue_evaluate_safety` — evaluates an `ActionStep` (`kind`, `target`, optional `label`, `window_title`, `page_host`, `page_url`, `web_tainted`) against `SafetyGate` and returns the deterministic `SafetyDecision`.
+
+### Example JSON-RPC Exchange
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"example-client","version":"1.0"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cue_evaluate_safety","arguments":{"kind":"open_url","target":"https://checkout.stripe.com/c/pay/cs_live_demo"}}}
+```
+
+Even when `live_dangerously` is enabled in `AppSettings`, `cue_evaluate_safety` enforces the unbypassable checkout safeguard on payment and billing targets.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

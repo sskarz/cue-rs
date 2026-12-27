@@ -593,10 +593,7 @@ fn strip_format_characters(input: &str) -> String {
 fn canonical_host(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
     let trimmed = trimmed.trim_end_matches('.');
-    trimmed
-        .strip_prefix("www.")
-        .unwrap_or(trimmed)
-        .to_string()
+    trimmed.strip_prefix("www.").unwrap_or(trimmed).to_string()
 }
 
 fn is_word_char(c: char) -> bool {
@@ -641,10 +638,11 @@ fn try_normalize_http_url(raw: &str) -> Option<Url> {
         }
         return None;
     }
-    if !trimmed.contains("://") && trimmed.contains('.') {
-        if let Ok(url) = Url::parse(&format!("https://{trimmed}")) {
-            return Some(url);
-        }
+    if !trimmed.contains("://")
+        && trimmed.contains('.')
+        && let Ok(url) = Url::parse(&format!("https://{trimmed}"))
+    {
+        return Some(url);
     }
     None
 }
@@ -671,10 +669,10 @@ impl SafetyGate {
         if Self::is_checkout_host(&host) {
             return true;
         }
-        if let Some(first_label) = host.split('.').next() {
-            if NON_CHECKOUT_CONTENT_PREFIXES.contains(&first_label) {
-                return false;
-            }
+        if let Some(first_label) = host.split('.').next()
+            && NON_CHECKOUT_CONTENT_PREFIXES.contains(&first_label)
+        {
+            return false;
         }
         let path_low = url.path().to_ascii_lowercase();
         if host == "paypal.com" || host.ends_with(".paypal.com") {
@@ -693,10 +691,10 @@ impl SafetyGate {
             }
         }
         let segments: Vec<&str> = path_low.split('/').filter(|s| !s.is_empty()).collect();
-        if let Some(&first) = segments.first() {
-            if NON_CHECKOUT_CONTENT_PREFIXES.contains(&first) {
-                return false;
-            }
+        if let Some(&first) = segments.first()
+            && NON_CHECKOUT_CONTENT_PREFIXES.contains(&first)
+        {
+            return false;
         }
         if CHECKOUT_URL_MULTI_SEGMENT_PREFIXES
             .iter()
@@ -1035,12 +1033,8 @@ impl SafetyGate {
             ),
 
             ActionKind::DeleteFile => Some(
-                SafetyRisk::new(
-                    "Deleting a file or folder.",
-                    "Delete file",
-                    &step.target,
-                )
-                .with_ignores_global_toggle(step.web_tainted),
+                SafetyRisk::new("Deleting a file or folder.", "Delete file", &step.target)
+                    .with_ignores_global_toggle(step.web_tainted),
             ),
         }
     }
@@ -1057,11 +1051,24 @@ impl SafetyGate {
         if risk.hard_blocked {
             return SafetyDecision::HardBlock(risk);
         }
-        if Self::should_ask(&risk, settings.confirm_risky_actions, settings.live_dangerously) {
+        if Self::should_ask(
+            &risk,
+            settings.confirm_risky_actions,
+            settings.live_dangerously,
+        ) {
             SafetyDecision::RequireConfirmation(risk)
         } else {
             SafetyDecision::Allow
         }
+    }
+
+    /// Alias for [`SafetyGate::evaluate_decision`].
+    pub fn evaluate(
+        step: &ActionStep,
+        ctx: &SafetyOutboundContext,
+        settings: &AppSettings,
+    ) -> SafetyDecision {
+        Self::evaluate_decision(step, ctx, settings)
     }
 }
 
@@ -1143,8 +1150,10 @@ mod tests {
     fn live_dangerously_never_bypasses_hard_blocks() {
         let settings = live_dangerously_settings();
 
-        let keychain =
-            ActionStep::new(ActionKind::RunShell, "security find-generic-password -ga wifi");
+        let keychain = ActionStep::new(
+            ActionKind::RunShell,
+            "security find-generic-password -ga wifi",
+        );
         assert!(matches!(
             SafetyGate::evaluate_decision(&keychain, &SafetyOutboundContext::default(), &settings),
             SafetyDecision::HardBlock(_)

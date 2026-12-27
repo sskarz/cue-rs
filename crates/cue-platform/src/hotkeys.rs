@@ -463,13 +463,15 @@ mod macos_hotkeys {
     }
 
     /// Native macOS global hotkey listener using a `CGEventTap` on a dedicated `CFRunLoop`
-    /// thread, with a clean dormant monitor-thread fallback when Accessibility / Input Monitoring
-    /// permissions are unavailable.
+    /// thread. Startup returns an error when the tap cannot be created; check Accessibility
+    /// and Input Monitoring permissions.
     pub struct MacOsHotkeyListener {
         window: Duration,
         running: Arc<AtomicBool>,
         event_tap_active: Arc<AtomicBool>,
         handle: Mutex<Option<RunningHandle>>,
+        #[cfg(test)]
+        force_tap_failure: bool,
     }
 
     impl Default for MacOsHotkeyListener {
@@ -502,11 +504,13 @@ mod macos_hotkeys {
                 running: Arc::new(AtomicBool::new(false)),
                 event_tap_active: Arc::new(AtomicBool::new(false)),
                 handle: Mutex::new(None),
+                #[cfg(test)]
+                force_tap_failure: false,
             }
         }
 
         /// Returns `true` if the native `CGEventTap` is currently attached and receiving events
-        /// (as opposed to the fallback monitor thread when OS permissions are missing).
+        /// after successful startup.
         pub fn is_event_tap_active(&self) -> bool {
             self.event_tap_active.load(Ordering::Acquire)
         }
@@ -531,6 +535,10 @@ mod macos_hotkeys {
             let stop_pair_bg = Arc::clone(&stop_pair);
             let ready_pair_bg = Arc::clone(&ready_pair);
             let window = self.window;
+            #[cfg(test)]
+            let force_tap_failure = self.force_tap_failure;
+            #[cfg(not(test))]
+            let force_tap_failure = false;
             let callback_arc: Arc<dyn Fn(HotkeyEvent) + Send + Sync> = Arc::from(callback);
 
             running.store(true, Ordering::Release);
@@ -545,15 +553,19 @@ mod macos_hotkeys {
                     }));
 
                     let mask: CGEventMask = 1u64 << K_CG_EVENT_KEY_DOWN;
-                    let tap = unsafe {
-                        CGEventTapCreate(
-                            K_CG_SESSION_EVENT_TAP,
-                            K_CG_HEAD_INSERT_EVENT_TAP,
-                            K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
-                            mask,
-                            event_tap_callback,
-                            ctx_ptr as *mut c_void,
-                        )
+                    let tap = if force_tap_failure {
+                        std::ptr::null_mut()
+                    } else {
+                        unsafe {
+                            CGEventTapCreate(
+                                K_CG_SESSION_EVENT_TAP,
+                                K_CG_HEAD_INSERT_EVENT_TAP,
+                                K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                                mask,
+                                event_tap_callback,
+                                ctx_ptr as *mut c_void,
+                            )
+                        }
                     };
 
                     if !tap.is_null() {
@@ -594,38 +606,33 @@ mod macos_hotkeys {
                         }
                     }
 
-                    // Fallback monitor thread when CGEventTapCreate is unavailable (e.g. missing
-                    // Accessibility / Input Monitoring permission in headless/CI environments).
+                    // Failure can indicate missing permissions or another OS setup error.
                     unsafe {
                         drop(Box::from_raw(ctx_ptr));
                     }
                     event_tap_active.store(false, Ordering::Release);
-                    {
-                        let (lock, cvar) = &*ready_pair_bg;
-                        let mut ready = lock.lock().unwrap();
-                        *ready = true;
-                        cvar.notify_all();
-                    }
-
-                    let (lock, cvar) = &*stop_pair_bg;
-                    let mut stopped = lock.lock().unwrap();
-                    while !*stopped {
-                        stopped = cvar.wait(stopped).unwrap();
-                    }
                     running.store(false, Ordering::Release);
+                    let (lock, cvar) = &*ready_pair_bg;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
                 })
                 .map_err(|e| {
                     self.running.store(false, Ordering::Release);
                     PlatformError::Io(e)
                 })?;
 
-            // Wait briefly for the worker thread to finish tap setup or enter fallback mode.
+            // Wait for the worker thread to report whether tap setup succeeded.
             {
                 let (lock, cvar) = &*ready_pair;
                 let mut ready = lock.lock().unwrap();
                 while !*ready {
                     ready = cvar.wait(ready).unwrap();
                 }
+            }
+
+            if !self.event_tap_active.load(Ordering::Acquire) {
+                let _ = thread.join();
+                return Err(PlatformError::Backend("Unable to create macOS event tap; check Accessibility and Input Monitoring permissions".into()));
             }
 
             *slot = Some(RunningHandle {
@@ -668,6 +675,24 @@ mod macos_hotkeys {
     impl Drop for MacOsHotkeyListener {
         fn drop(&mut self) {
             let _ = self.stop();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn failed_tap_reports_error_and_can_retry() {
+            let mut listener = MacOsHotkeyListener::new();
+            listener.force_tap_failure = true;
+            for _ in 0..2 {
+                let error = listener.start(Box::new(|_| {})).unwrap_err();
+                assert!(error.to_string().contains("Input Monitoring"));
+                assert!(!listener.is_running());
+                assert!(!listener.is_event_tap_active());
+                assert!(listener.stop().is_ok());
+            }
         }
     }
 }
@@ -897,7 +922,13 @@ mod tests {
     fn macos_hotkey_listener_starts_and_stops_cleanly() {
         let listener = MacOsHotkeyListener::new();
         assert!(!listener.is_running());
-        listener.start(Box::new(|_| {})).unwrap();
+        if let Err(err) = listener.start(Box::new(|_| {})) {
+            assert!(err.to_string().contains("event tap"));
+            assert!(!listener.is_running());
+            assert!(!listener.is_event_tap_active());
+            assert!(listener.stop().is_ok());
+            return;
+        }
         assert!(listener.is_running());
         // Starting twice returns an error instead of leaking a second thread.
         assert!(listener.start(Box::new(|_| {})).is_err());

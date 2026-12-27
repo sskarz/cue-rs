@@ -804,7 +804,8 @@ fn render_mcp_tab(palette: ScribblePalette) -> Div {
             "⌘1 – ⌘4",
             "Switch views (HUD / Confirm / Settings / Onboarding)",
         ),
-        ("⌘T", "Toggle Warm Paper / Chalk on Slate theme"),
+        ("T / ⌘T", "Toggle Warm Paper / Chalk on Slate theme"),
+        ("D", "Toggle \"I like to live dangerously\" mode"),
         ("Esc", "Deny pending Confirm Card or stop active task"),
     ];
 
@@ -929,6 +930,7 @@ fn render_toggle_pill(
     div()
         .id(id)
         .cursor_pointer()
+        .flex_shrink_0()
         .px(px(12.0))
         .py(px(6.0))
         .rounded(ScribbleType::RADIUS_PILL)
@@ -1051,6 +1053,8 @@ fn render_api_key_card(
                         .id("settings-api-key-input")
                         .cursor_text()
                         .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .px(px(10.0))
                         .py(px(7.0))
                         .rounded(ScribbleType::RADIUS_CONTROL)
@@ -1077,6 +1081,7 @@ fn render_api_key_card(
                     div()
                         .id("settings-api-key-toggle-show")
                         .cursor_pointer()
+                        .flex_shrink_0()
                         .px(px(9.0))
                         .py(px(7.0))
                         .rounded(ScribbleType::RADIUS_CONTROL)
@@ -1096,6 +1101,7 @@ fn render_api_key_card(
                     div()
                         .id("settings-api-key-save")
                         .cursor_pointer()
+                        .flex_shrink_0()
                         .px(px(12.0))
                         .py(px(7.0))
                         .rounded(ScribbleType::RADIUS_CONTROL)
@@ -1117,6 +1123,7 @@ fn render_api_key_card(
                         div()
                             .id("settings-api-key-delete")
                             .cursor_pointer()
+                            .flex_shrink_0()
                             .px(px(9.0))
                             .py(px(7.0))
                             .rounded(ScribbleType::RADIUS_CONTROL)

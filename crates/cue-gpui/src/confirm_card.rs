@@ -83,6 +83,8 @@ fn render_active_confirm_card(
                         div()
                             .flex()
                             .flex_col()
+                            .flex_1()
+                            .min_w_0()
                             .gap(px(2.0))
                             .child(
                                 div()
@@ -102,6 +104,7 @@ fn render_active_confirm_card(
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px(px(8.0))
                             .py(px(4.0))
                             .rounded(ScribbleType::RADIUS_BADGE)
@@ -209,8 +212,10 @@ fn render_active_confirm_card(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(10.0))
                 .pt(px(4.0))
                 .child(
                     div()

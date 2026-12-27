@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::ScribbleApp;
-use crate::app_state::{AppView, OnboardingStep};
+use crate::app_state::{AppView, InputField, OnboardingStep, SettingsTab};
 use crate::mascot::render_cue_mascot;
 use crate::theme::{ScribblePalette, ScribbleType};
 
@@ -316,10 +316,13 @@ fn render_permissions_step(
         .child(perm_row(
             "perm-api-key",
             "Model API Key",
-            "Stored locally in your OS keychain — never logged.",
+            "Stored locally in your OS keychain — click to configure in Settings → General.",
             state.api_key_configured,
             Box::new(cx.listener(|this, _, _, cx| {
-                this.state.api_key_configured = !this.state.api_key_configured;
+                this.state.set_view(AppView::Settings);
+                this.state.set_settings_tab(SettingsTab::General);
+                this.state
+                    .set_focused_input(Some(InputField::SettingsApiKey));
                 cx.notify();
             })),
         ))

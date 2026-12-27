@@ -160,16 +160,25 @@ fn render_notch_header(
                 .items_center()
                 .gap(px(10.0))
                 .flex_1()
-                .child(render_cue_mascot_sized(pose, palette, MascotSize::Compact))
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(render_cue_mascot_sized(pose, palette, MascotSize::Compact)),
+                )
                 .child(
                     div()
                         .flex()
                         .flex_col()
+                        .flex_1()
+                        .min_w_0()
                         .gap(px(2.0))
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(
@@ -207,6 +216,7 @@ fn render_notch_header(
             div()
                 .flex()
                 .flex_row()
+                .flex_shrink_0()
                 .items_center()
                 .gap(px(8.0))
                 .child(
@@ -518,8 +528,10 @@ fn render_hud_safety_demo(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .child(
                     div()
                         .text_size(ScribbleType::CAPTION)
@@ -685,6 +697,8 @@ fn render_prompt_bar(
                         .id("hud-prompt-input")
                         .cursor_text()
                         .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .px(px(12.0))
                         .py(px(8.0))
                         .rounded(ScribbleType::RADIUS_CONTROL)
@@ -711,6 +725,7 @@ fn render_prompt_bar(
                     div()
                         .id("hud-prompt-run-btn")
                         .cursor_pointer()
+                        .flex_shrink_0()
                         .px(px(14.0))
                         .py(px(8.0))
                         .rounded(ScribbleType::RADIUS_CONTROL)

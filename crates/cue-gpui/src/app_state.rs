@@ -712,6 +712,14 @@ impl CueAppState {
             "6" => self.set_pose_by_number(6),
             "7" => self.set_pose_by_number(7),
             "8" => self.set_pose_by_number(8),
+            "t" => {
+                self.toggle_theme();
+                true
+            }
+            "d" => {
+                self.toggle_live_dangerously();
+                true
+            }
             "space" => {
                 if self.active_view == AppView::Hud {
                     self.toggle_hud_expanded();

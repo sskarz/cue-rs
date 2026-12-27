@@ -400,12 +400,15 @@ impl ScribbleApp {
 
         let prev_pose = self.state.settings.pose;
         let prev_theme = self.state.settings.theme;
+        let prev_live_dangerously = self.state.settings.live_dangerously;
         if self.state.handle_key_shortcut(key, platform_mod) {
             if self.state.settings.pose != prev_pose {
                 self.runtime
                     .send(RuntimeCommand::PlayPoseCue(self.state.settings.pose));
             }
-            if self.state.settings.theme != prev_theme {
+            if self.state.settings.theme != prev_theme
+                || self.state.settings.live_dangerously != prev_live_dangerously
+            {
                 self.persist_config();
             }
             cx.notify();
@@ -813,10 +816,15 @@ mod tests {
         assert_eq!(state.active_view, AppView::Hud);
         assert_eq!(state.settings.pose, CuePose::Done);
 
-        // View shortcuts
+        // View & quick shortcuts (Cmd+3, Cmd+T, plain T, plain D)
         assert!(state.handle_key_shortcut("3", true));
         assert_eq!(state.active_view, AppView::Settings);
         assert!(state.handle_key_shortcut("t", true));
         assert_eq!(state.settings.theme, ThemeMode::WarmPaper);
+        assert!(state.handle_key_shortcut("t", false));
+        assert_eq!(state.settings.theme, ThemeMode::ChalkOnSlate);
+        assert!(!state.settings.live_dangerously);
+        assert!(state.handle_key_shortcut("d", false));
+        assert!(state.settings.live_dangerously);
     }
 }

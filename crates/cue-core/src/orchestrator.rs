@@ -366,6 +366,7 @@ where
                             return Err(OrchestratorError::ExecutorError(output.summary));
                         }
                         steps_executed += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
                         state = match self.executor.observe().await {
                             Ok(s) => s,
                             Err(err) => {
@@ -567,6 +568,46 @@ mod tests {
             dialog_text: None,
             visible_controls: vec!["Search".into()],
         }
+    }
+
+    #[tokio::test]
+    async fn unsuccessful_execution_stops_without_planning_again() {
+        struct FailingExecutor;
+        impl StepExecutor for FailingExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                Box::pin(async { Ok(default_world()) })
+            }
+            fn execute_step(
+                &self,
+                _: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                Box::pin(async { Ok(StepOutput::failed("control missing")) })
+            }
+        }
+        let planner = MockPlanner::new(vec![
+            PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::Click, "Search")],
+                usage: None,
+            },
+            PlannerOutput::Done {
+                summary: "incorrect".into(),
+                usage: None,
+            },
+        ]);
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::default(),
+            FailingExecutor,
+            MockConfirmer::approving(),
+            planner,
+        );
+        assert!(matches!(
+            orch.run_goal("search").await,
+            Err(OrchestratorError::ExecutorError(_))
+        ));
+        assert_eq!(orch.planner.call_count(), 1);
+        assert_eq!(orch.pose(), CuePose::Error);
     }
 
     #[tokio::test]

@@ -137,6 +137,8 @@ impl SafetyRisk {
 #[serde(rename_all = "snake_case")]
 pub enum ActionKind {
     Click,
+    TypeText,
+    OpenApp,
     MenuAction,
     KeyCombo,
     SubmitForm,
@@ -883,7 +885,12 @@ impl SafetyGate {
 
             ActionKind::Click => {
                 // Absolute checkout safeguard is checked FIRST so it can never be shadowed.
-                if Self::is_checkout_action_label(candidate_label, in_checkout_ctx, 36) {
+                if (in_checkout_ctx
+                    && step.target.split_once(',').is_some_and(|(x, y)| {
+                        x.trim().parse::<f64>().is_ok() && y.trim().parse::<f64>().is_ok()
+                    }))
+                    || Self::is_checkout_action_label(candidate_label, in_checkout_ctx, 36)
+                {
                     let short: String = candidate_label.chars().take(40).collect();
                     return Some(SafetyRisk::absolute_checkout(
                         "Checkout, payment, purchase, or financial transaction requires explicit confirmation.",
@@ -1037,6 +1044,14 @@ impl SafetyGate {
                 )
             }
 
+            ActionKind::TypeText if in_checkout_ctx => Some(SafetyRisk::absolute_checkout(
+                "Entering text on a checkout or payment page requires explicit confirmation.",
+                "Enter checkout information",
+                "Checkout text entry",
+                step.label.clone(),
+            )),
+            ActionKind::TypeText | ActionKind::OpenApp => None,
+
             ActionKind::SendMessage => Some(
                 SafetyRisk::new(
                     "Sending an outbound message or email.",
@@ -1099,6 +1114,22 @@ mod tests {
             confirm_risky_actions: false,
             live_dangerously: true,
             ..AppSettings::default()
+        }
+    }
+
+    #[test]
+    fn checkout_typing_and_coordinate_click_require_confirmation_even_in_dangerous_mode() {
+        let ctx = SafetyOutboundContext {
+            page_url: "https://example.com/checkout".into(),
+            ..Default::default()
+        };
+        for step in [
+            ActionStep::new(ActionKind::TypeText, "example"),
+            ActionStep::new(ActionKind::Click, "20, 30"),
+        ] {
+            assert!(
+                matches!(SafetyGate::evaluate(&step, &ctx, &live_dangerously_settings()), SafetyDecision::RequireConfirmation(risk) if risk.is_absolute_checkout_safeguard)
+            );
         }
     }
 

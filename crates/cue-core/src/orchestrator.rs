@@ -346,7 +346,7 @@ where
                             self.set_pose(CuePose::Error, &mut pose_transitions);
                             return Err(OrchestratorError::MaxStepsExceeded(self.config.max_steps));
                         }
-                        if let Err(err) = self
+                        let output = match self
                             .execute_step_guarded(
                                 &step,
                                 &state,
@@ -355,8 +355,15 @@ where
                             )
                             .await
                         {
+                            Ok(output) => output,
+                            Err(err) => {
+                                self.set_pose(CuePose::Error, &mut pose_transitions);
+                                return Err(err);
+                            }
+                        };
+                        if !output.succeeded {
                             self.set_pose(CuePose::Error, &mut pose_transitions);
-                            return Err(err);
+                            return Err(OrchestratorError::ExecutorError(output.summary));
                         }
                         steps_executed += 1;
                         state = match self.executor.observe().await {

@@ -1010,6 +1010,21 @@ impl ActionPlanner for LlmActionPlanner {
                 }
             }
 
+            let trimmed = accumulated
+                .trim()
+                .trim_start_matches("```json")
+                .trim_start_matches("```")
+                .trim_end_matches("```")
+                .trim();
+            match serde_json::from_str::<RawPlannerJson>(trimmed) {
+                Ok(RawPlannerJson::Done { .. }) => {}
+                Ok(RawPlannerJson::Steps { ref steps }) if !steps.is_empty() => {}
+                _ => {
+                    return Err(OrchestratorError::PlannerError(
+                        "Invalid or empty model plan".into(),
+                    ));
+                }
+            }
             let usage_pair = usage.map(|u| (self.model.clone(), u));
             Ok(parse_planner_response(&accumulated, usage_pair))
         })

@@ -79,22 +79,79 @@ pub enum PlatformError {
 
 pub type PlatformResult<T> = Result<T, PlatformError>;
 
-/// Default maximum pixel width for downscaled screen captures (preserves aspect ratio).
+/// Default maximum pixel width for downscaled full-screen captures (preserves aspect ratio).
 pub const DEFAULT_CAPTURE_MAX_WIDTH: u32 = 1280;
 
-/// Captured primary-display frame encoded as JPEG or PNG.
+/// Default maximum pixel width for downscaled active-window cropped captures (preserves aspect
+/// ratio while keeping dense Electron/browser UI text sharp at sub-100 KB JPEG sizes).
+pub const ACTIVE_WINDOW_CAPTURE_MAX_WIDTH: u32 = 1024;
+
+/// Minimum clamped logical width (in points) for an active-window crop before falling back to
+/// full-screen capture.
+pub const MIN_WINDOW_CROP_WIDTH: f32 = 240.0;
+
+/// Minimum clamped logical height (in points) for an active-window crop before falling back to
+/// full-screen capture.
+pub const MIN_WINDOW_CROP_HEIGHT: f32 = 160.0;
+
+/// Maximum fraction of display area (`0.0..=1.0`) an active-window crop may cover before falling
+/// back to full-screen capture.
+pub const MAX_WINDOW_CROP_COVERAGE: f32 = 0.90;
+
+/// Expansion margin (in logical points) around the active window used to include overlapping
+/// higher-layer popovers, sheets, and dropdown menus without pulling in distant status items.
+const POPOVER_OVERLAP_MARGIN: f32 = 40.0;
+
+/// Captured display or active-window frame encoded as JPEG or PNG.
 ///
 /// Use [`PngFrame::mime_type`] to inspect whether [`Self::png_bytes`] contains a JPEG or PNG
-/// payload.
+/// payload, and [`PngFrame::pixel_to_logical`] to map image pixels `(px, py)` back to global
+/// logical screen coordinates `(origin_x + px / scale_factor, origin_y + py / scale_factor)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PngFrame {
     pub width: u32,
     pub height: u32,
     pub scale_factor: f32,
+    /// Global logical screen X origin of this frame (`0.0` for primary full-screen capture, or
+    /// `crop_rect.x` for an active-window crop).
+    pub origin_x: f32,
+    /// Global logical screen Y origin of this frame (`0.0` for primary full-screen capture, or
+    /// `crop_rect.y` for an active-window crop).
+    pub origin_y: f32,
     pub png_bytes: Vec<u8>,
 }
 
 impl PngFrame {
+    /// Constructs a frame anchored at logical origin `(0.0, 0.0)`.
+    pub fn new(width: u32, height: u32, scale_factor: f32, png_bytes: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            scale_factor,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            png_bytes,
+        }
+    }
+
+    /// Sets the global logical screen origin `(origin_x, origin_y)` of this frame.
+    pub fn with_origin(mut self, origin_x: f32, origin_y: f32) -> Self {
+        self.origin_x = origin_x;
+        self.origin_y = origin_y;
+        self
+    }
+
+    /// Maps an image pixel `(px, py)` to global logical screen coordinates
+    /// `(origin_x + px / scale_factor, origin_y + py / scale_factor)`.
+    pub fn pixel_to_logical(&self, px: f32, py: f32) -> (f32, f32) {
+        let scale = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            self.scale_factor
+        } else {
+            1.0
+        };
+        (self.origin_x + px / scale, self.origin_y + py / scale)
+    }
+
     /// Returns the MIME type of the encoded image payload by inspecting magic bytes
     /// (`"image/jpeg"` for `FF D8 FF`, otherwise `"image/png"`).
     pub fn mime_type(&self) -> &'static str {
@@ -104,6 +161,178 @@ impl PngFrame {
             "image/png"
         }
     }
+}
+
+/// Candidate on-screen window owned by the frontmost application, in front-to-back Z-order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowCandidate {
+    /// Global top-left logical bounds of the window.
+    pub rect: RectF,
+    /// Window layer (`0` for standard app windows, `> 0` for popovers, sheets, menus, panels).
+    pub layer: i32,
+}
+
+fn rect_is_valid(r: RectF) -> bool {
+    r.x.is_finite()
+        && r.y.is_finite()
+        && r.width.is_finite()
+        && r.height.is_finite()
+        && r.width > 0.0
+        && r.height > 0.0
+}
+
+fn rect_union(a: RectF, b: RectF) -> RectF {
+    let min_x = a.x.min(b.x);
+    let min_y = a.y.min(b.y);
+    let max_x = (a.x + a.width).max(b.x + b.width);
+    let max_y = (a.y + a.height).max(b.y + b.height);
+    RectF::new(
+        min_x,
+        min_y,
+        (max_x - min_x).max(0.0),
+        (max_y - min_y).max(0.0),
+    )
+}
+
+fn rect_intersect(a: RectF, b: RectF) -> Option<RectF> {
+    if !rect_is_valid(a) || !rect_is_valid(b) {
+        return None;
+    }
+    let min_x = a.x.max(b.x);
+    let min_y = a.y.max(b.y);
+    let max_x = (a.x + a.width).min(b.x + b.width);
+    let max_y = (a.y + a.height).min(b.y + b.height);
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    (w > 0.0 && h > 0.0).then_some(RectF::new(min_x, min_y, w, h))
+}
+
+fn rect_intersects_expanded(anchor: RectF, candidate: RectF, margin: f32) -> bool {
+    let expanded = RectF::new(
+        anchor.x - margin,
+        anchor.y - margin,
+        anchor.width + margin * 2.0,
+        anchor.height + margin * 2.0,
+    );
+    rect_intersect(expanded, candidate).is_some()
+}
+
+/// Validates and clamps a raw crop rectangle against `display_bounds`, returning `None`
+/// (signaling full-screen fallback) when the clamped crop is smaller than
+/// `MIN_WINDOW_CROP_WIDTH × MIN_WINDOW_CROP_HEIGHT` (`240×160`) or covers more than
+/// `MAX_WINDOW_CROP_COVERAGE` (`90%`) of the display area.
+pub fn validate_and_clamp_crop_rect(raw: RectF, display_bounds: RectF) -> Option<RectF> {
+    if !rect_is_valid(raw) || !rect_is_valid(display_bounds) {
+        return None;
+    }
+    let clamped = rect_intersect(raw, display_bounds)?;
+    if clamped.width < MIN_WINDOW_CROP_WIDTH || clamped.height < MIN_WINDOW_CROP_HEIGHT {
+        return None;
+    }
+    let display_area = (display_bounds.width as f64) * (display_bounds.height as f64);
+    let crop_area = (clamped.width as f64) * (clamped.height as f64);
+    if display_area <= 0.0 || (crop_area / display_area) > f64::from(MAX_WINDOW_CROP_COVERAGE) {
+        return None;
+    }
+    Some(clamped)
+}
+
+/// Computes the validated active-window crop rectangle from a slice of candidate rects (union of
+/// all valid rects, clamped to `display_bounds`, with tiny / `>90%` fallback to `None`).
+pub fn compute_active_window_crop_rect(
+    window_rects: &[RectF],
+    display_bounds: RectF,
+) -> Option<RectF> {
+    let mut union: Option<RectF> = None;
+    for &rect in window_rects {
+        if !rect_is_valid(rect) {
+            continue;
+        }
+        union = Some(match union {
+            Some(acc) => rect_union(acc, rect),
+            None => rect,
+        });
+    }
+    validate_and_clamp_crop_rect(union?, display_bounds)
+}
+
+/// Selects the frontmost active window from a front-to-back list of same-PID [`WindowCandidate`]s,
+/// unions any overlapping higher-layer popovers/sheets/menus (within `40pt` of the active window
+/// so distant menu-bar status icons or unrelated background windows are excluded), clamps to
+/// `display_bounds`, and returns `None` when the result is `< 240×160` or covers `> 90%` of the
+/// display.
+pub fn select_active_window_crop_rect(
+    candidates: &[WindowCandidate],
+    display_bounds: RectF,
+) -> Option<RectF> {
+    if !rect_is_valid(display_bounds) {
+        return None;
+    }
+
+    // Prefer the frontmost standard-layer (layer == 0) window that meets the minimum crop size
+    // after intersecting the display; fall back to the frontmost visible floating/panel window
+    // (e.g. Spotlight / Raycast) if no standard window exists.
+    let anchor_idx = candidates
+        .iter()
+        .position(|c| {
+            c.layer == 0
+                && rect_intersect(c.rect, display_bounds).is_some_and(|r| {
+                    r.width >= MIN_WINDOW_CROP_WIDTH && r.height >= MIN_WINDOW_CROP_HEIGHT
+                })
+        })
+        .or_else(|| {
+            candidates.iter().position(|c| {
+                c.layer >= 0
+                    && rect_intersect(c.rect, display_bounds).is_some_and(|r| {
+                        r.width >= MIN_WINDOW_CROP_WIDTH && r.height >= MIN_WINDOW_CROP_HEIGHT
+                    })
+            })
+        })?;
+
+    let anchor = candidates[anchor_idx];
+    let mut union = anchor.rect;
+
+    // Union overlapping higher-layer popovers, sheets, menus, or dialogs (and any smaller
+    // front-of-anchor sheet/alert at layer == 0) that overlap the active window.
+    for (idx, cand) in candidates.iter().enumerate() {
+        if idx == anchor_idx || !rect_is_valid(cand.rect) {
+            continue;
+        }
+        if cand.rect.width < 16.0 || cand.rect.height < 16.0 {
+            continue;
+        }
+        let is_overlay =
+            cand.layer > anchor.layer || (cand.layer == anchor.layer && idx < anchor_idx);
+        if is_overlay && rect_intersects_expanded(anchor.rect, cand.rect, POPOVER_OVERLAP_MARGIN) {
+            union = rect_union(union, cand.rect);
+        }
+    }
+
+    validate_and_clamp_crop_rect(union, display_bounds)
+}
+
+/// Computes the exact image-pixels-per-logical-point scale factor (`encoded_width / logical_rect.width`)
+/// for a full-screen or cropped frame so image-pixel coordinates map 1:1 back to logical screen
+/// points via `origin_x + px / scale_factor`.
+pub fn compute_rect_scale_factor(
+    logical_rect: RectF,
+    encoded_width: u32,
+    encoded_height: u32,
+    fallback_scale: f32,
+) -> f32 {
+    if encoded_width > 0 && logical_rect.width.is_finite() && logical_rect.width > 0.0 {
+        let scale = encoded_width as f32 / logical_rect.width;
+        if scale.is_finite() && scale > 0.0 {
+            return scale;
+        }
+    }
+    if encoded_height > 0 && logical_rect.height.is_finite() && logical_rect.height > 0.0 {
+        let scale = encoded_height as f32 / logical_rect.height;
+        if scale.is_finite() && scale > 0.0 {
+            return scale;
+        }
+    }
+    fallback_scale.max(1.0)
 }
 
 /// Computes aspect-preserving target dimensions capped at `max_width` pixels.
@@ -136,19 +365,12 @@ pub fn compute_capture_scale_factor(
     encoded_width: u32,
     encoded_height: u32,
 ) -> f32 {
-    if encoded_width > 0 && display.bounds.width.is_finite() && display.bounds.width > 0.0 {
-        let scale = encoded_width as f32 / display.bounds.width;
-        if scale.is_finite() && scale > 0.0 {
-            return scale;
-        }
-    }
-    if encoded_height > 0 && display.bounds.height.is_finite() && display.bounds.height > 0.0 {
-        let scale = encoded_height as f32 / display.bounds.height;
-        if scale.is_finite() && scale > 0.0 {
-            return scale;
-        }
-    }
-    display.scale_factor.max(1.0)
+    compute_rect_scale_factor(
+        display.bounds,
+        encoded_width,
+        encoded_height,
+        display.scale_factor,
+    )
 }
 
 /// Reads `(width, height)` from a JPEG byte stream by scanning for a Start-Of-Frame
@@ -532,6 +754,12 @@ pub enum MouseButton {
 pub trait ScreenCapture: Send + Sync {
     fn capture_primary_png(&self) -> PlatformResult<PngFrame>;
     fn display_bounds(&self) -> PlatformResult<DisplayBounds>;
+
+    /// Captures the active frontmost window (including overlapping popovers/sheets) when it forms
+    /// a meaningful sub-region of the primary display, falling back to [`Self::capture_primary_png`].
+    fn capture_active_window_or_primary(&self) -> PlatformResult<PngFrame> {
+        self.capture_primary_png()
+    }
 }
 
 /// Reads the focused application, window title, browser URL, and bounded accessibility tree,
@@ -1408,28 +1636,19 @@ mod tests {
 
     #[test]
     fn png_frame_mime_type_detects_jpeg_and_png_magic_bytes() {
-        let jpeg_frame = PngFrame {
-            width: 1280,
-            height: 831,
-            scale_factor: 1280.0 / 1512.0,
-            png_bytes: vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10],
-        };
+        let jpeg_frame = PngFrame::new(
+            1280,
+            831,
+            1280.0 / 1512.0,
+            vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10],
+        );
         assert_eq!(jpeg_frame.mime_type(), "image/jpeg");
+        assert_eq!((jpeg_frame.origin_x, jpeg_frame.origin_y), (0.0, 0.0));
 
-        let png_frame = PngFrame {
-            width: 1,
-            height: 1,
-            scale_factor: 2.0,
-            png_bytes: SAMPLE_1X1_PNG.to_vec(),
-        };
+        let png_frame = PngFrame::new(1, 1, 2.0, SAMPLE_1X1_PNG.to_vec());
         assert_eq!(png_frame.mime_type(), "image/png");
 
-        let empty_frame = PngFrame {
-            width: 0,
-            height: 0,
-            scale_factor: 1.0,
-            png_bytes: Vec::new(),
-        };
+        let empty_frame = PngFrame::new(0, 0, 1.0, Vec::new());
         assert_eq!(empty_frame.mime_type(), "image/png");
     }
 
@@ -1505,5 +1724,125 @@ mod tests {
         let fhd = DisplayBounds::new(RectF::new(0.0, 0.0, 1920.0, 1080.0), 1.0);
         let fhd_scale = compute_capture_scale_factor(&fhd, 1280, 720);
         assert!((fhd_scale - (1280.0 / 1920.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn png_frame_origin_and_pixel_to_logical_mapping() {
+        // Cropped 1100x760 window at (120, 80) downscaled to 1024x707 (scale = 1024 / 1100).
+        let crop = RectF::new(120.0, 80.0, 1100.0, 760.0);
+        let scale = compute_rect_scale_factor(crop, 1024, 707, 2.0);
+        let frame = PngFrame::new(1024, 707, scale, vec![0xFF, 0xD8, 0xFF, 0xE0])
+            .with_origin(crop.x, crop.y);
+
+        assert_eq!(frame.origin_x, 120.0);
+        assert_eq!(frame.origin_y, 80.0);
+        assert_eq!(frame.mime_type(), "image/jpeg");
+
+        // Top-left pixel (0, 0) maps to crop origin (120, 80).
+        let (x0, y0) = frame.pixel_to_logical(0.0, 0.0);
+        assert!((x0 - 120.0).abs() < 1e-4 && (y0 - 80.0).abs() < 1e-4);
+
+        // Right edge pixel (1024, 0) maps to crop right edge (1220, 80).
+        let (xr, yr) = frame.pixel_to_logical(1024.0, 0.0);
+        assert!((xr - 1220.0).abs() < 1e-3 && (yr - 80.0).abs() < 1e-3);
+
+        // Center pixel (512, 353.5) maps near logical center (670, 460).
+        let (xc, yc) = frame.pixel_to_logical(512.0, 353.5);
+        assert!((xc - 670.0).abs() < 0.5 && (yc - 460.0).abs() < 1.0);
+
+        // Non-positive scale falls back safely to 1.0 without NaN/inf.
+        let bad_scale = PngFrame::new(100, 100, 0.0, Vec::new()).with_origin(10.0, 20.0);
+        assert_eq!(bad_scale.pixel_to_logical(5.0, 7.0), (15.0, 27.0));
+    }
+
+    #[test]
+    fn active_window_crop_union_clamping_and_fallback() {
+        let display = RectF::new(0.0, 0.0, 1512.0, 982.0);
+
+        // 1. Single normal window inside display -> returns exact window rect.
+        let main_win = WindowCandidate {
+            rect: RectF::new(100.0, 60.0, 900.0, 650.0),
+            layer: 0,
+        };
+        assert_eq!(
+            select_active_window_crop_rect(&[main_win], display),
+            Some(main_win.rect)
+        );
+
+        // 2. Active window + overlapping popover (layer 101) -> union includes both;
+        //    distant menu-bar status icon (layer 25) and background layer-0 window are excluded.
+        let popover = WindowCandidate {
+            rect: RectF::new(880.0, 120.0, 240.0, 320.0),
+            layer: 101,
+        };
+        let status_icon = WindowCandidate {
+            rect: RectF::new(1420.0, 0.0, 28.0, 24.0),
+            layer: 25,
+        };
+        let background_win = WindowCandidate {
+            rect: RectF::new(20.0, 20.0, 500.0, 400.0),
+            layer: 0,
+        };
+        let selected = select_active_window_crop_rect(
+            &[popover, status_icon, main_win, background_win],
+            display,
+        )
+        .expect("should union active window and overlapping popover");
+        assert_eq!(selected, RectF::new(100.0, 60.0, 1020.0, 650.0));
+
+        // 3. Partially off-screen window is clamped to display bounds.
+        let offscreen = WindowCandidate {
+            rect: RectF::new(-100.0, 40.0, 700.0, 500.0),
+            layer: 0,
+        };
+        assert_eq!(
+            select_active_window_crop_rect(&[offscreen], display),
+            Some(RectF::new(0.0, 40.0, 600.0, 500.0))
+        );
+
+        // 4. Tiny window (< 240x160) falls back to full-screen (None).
+        let tiny = WindowCandidate {
+            rect: RectF::new(400.0, 300.0, 220.0, 150.0),
+            layer: 0,
+        };
+        assert_eq!(select_active_window_crop_rect(&[tiny], display), None);
+
+        // 5. Maximized / >90% coverage window falls back to full-screen (None).
+        let maximized = WindowCandidate {
+            rect: RectF::new(0.0, 25.0, 1512.0, 957.0),
+            layer: 0,
+        };
+        assert_eq!(select_active_window_crop_rect(&[maximized], display), None);
+
+        // 6. Floating-only app (no layer-0 window, e.g. Spotlight/Raycast) crops cleanly.
+        let floating = WindowCandidate {
+            rect: RectF::new(400.0, 200.0, 680.0, 420.0),
+            layer: 8,
+        };
+        assert_eq!(
+            select_active_window_crop_rect(&[floating], display),
+            Some(floating.rect)
+        );
+
+        // 7. Empty list and compute_active_window_crop_rect helper.
+        assert_eq!(select_active_window_crop_rect(&[], display), None);
+        assert_eq!(
+            compute_active_window_crop_rect(
+                &[
+                    RectF::new(100.0, 100.0, 500.0, 400.0),
+                    RectF::new(500.0, 200.0, 200.0, 350.0),
+                ],
+                display
+            ),
+            Some(RectF::new(100.0, 100.0, 600.0, 450.0))
+        );
+    }
+
+    #[test]
+    fn screen_capture_default_active_window_delegates_to_primary() {
+        let mock = MockPlatform::new();
+        let primary = mock.capture_primary_png().unwrap();
+        let active = mock.capture_active_window_or_primary().unwrap();
+        assert_eq!(active, primary);
     }
 }

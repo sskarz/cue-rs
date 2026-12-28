@@ -2,7 +2,10 @@
 //!
 //! Provides a deterministic, **strictly fail-closed** fast-path for high-confidence,
 //! verified desktop/browser skills:
-//! - **On by default** (`WorldModel::default().is_enabled() == false`).
+//! - **On by default** (`WorldModel::default().is_enabled() == true`).
+//! - **Zero-LLM built-in fast paths** for strictly single-intent `open <App>`, `open <URL>`,
+//!   and single-intent search commands.
+//! - **Live skill learning** from cleanly completed, safe, deterministic LLM workflows.
 //! - **Never repeats uncertain or already-attempted actions** in a session.
 //! - **Never bypasses `SafetyGate` or absolute checkout/payment safeguards** — every step
 //!   in a matched skill is checked through [`SafetyGate::evaluate`].
@@ -10,6 +13,7 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::safety::{
     ActionKind, ActionStep, SafetyDecision, SafetyGate, SafetyOutboundContext, SafetyRisk,
@@ -18,6 +22,50 @@ use crate::state::AppSettings;
 
 /// Default fail-closed confidence threshold required before a skill can fast-path.
 pub const DEFAULT_MIN_CONFIDENCE: f32 = 0.90;
+
+/// Maximum number of steps eligible for automatic live skill recording.
+pub const MAX_LEARNED_SKILL_STEPS: usize = 12;
+
+/// Initial confidence assigned to a newly learned verified skill (above [`DEFAULT_MIN_CONFIDENCE`]
+/// so the warm second run replays with zero LLM calls).
+pub const INITIAL_LEARNED_SKILL_CONFIDENCE: f32 = 0.92;
+
+/// Normalizes a user goal phrase into a canonical trigger string:
+/// trims outer whitespace, collapses internal whitespace runs to a single space,
+/// lowercases ASCII, and strips an optional leading `"please "` prefix.
+pub fn normalize_goal_trigger(goal: &str) -> String {
+    let collapsed: String = goal
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    collapsed
+        .strip_prefix("please ")
+        .unwrap_or(&collapsed)
+        .trim()
+        .to_string()
+}
+
+/// Strips outer whitespace and an optional case-insensitive `"please "` prefix
+/// while preserving the original casing of the remaining text.
+fn strip_polite_prefix(goal: &str) -> &str {
+    let trimmed = goal.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("please ") {
+        trimmed[7..].trim_start()
+    } else {
+        trimmed
+    }
+}
+
+/// Strips a case-insensitive ASCII prefix from `s`, returning the remaining slice
+/// with its original casing preserved.
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
 
 /// Snapshot of the observable desktop/browser environment used for precondition matching
 /// and `SafetyGate` context evaluation.
@@ -121,21 +169,412 @@ pub struct Skill {
 
 impl Skill {
     pub fn matches_goal(&self, goal: &str) -> bool {
-        let lower_goal = goal.trim().to_ascii_lowercase();
-        let lower_goal = lower_goal.strip_prefix("please ").unwrap_or(&lower_goal);
-        if lower_goal.is_empty() {
+        let norm_goal = normalize_goal_trigger(goal);
+        if norm_goal.is_empty() {
             return false;
         }
         self.intent_patterns.iter().any(|p| {
-            let pat = p.trim().to_ascii_lowercase();
-            !pat.is_empty() && lower_goal == pat
+            let pat = normalize_goal_trigger(p);
+            !pat.is_empty() && norm_goal == pat
         })
+    }
+}
+
+/// Words that indicate a multi-intent clause, action verb, or non-app phrasing inside
+/// an `open <AppName>` target and therefore force fail-closed fallback to the LLM planner.
+const APP_CLAUSE_FORBIDDEN_WORDS: &[&str] = &[
+    "and", "then", "next", "finally", "but", "so", "also", "please", "plus", "after", "before",
+    "to", "in", "on", "at", "of", "for", "with", "from", "by", "into", "onto", "about", "as", "or",
+    "if", "when", "while", "until", "where", "that", "this", "my", "the", "a", "an", "your", "our",
+    "their", "its", "me", "it", "up", "out", "off", "down", "back", "over", "open", "launch",
+    "start", "switch", "go", "navigate", "click", "press", "type", "save", "close", "quit",
+    "delete", "remove", "move", "copy", "create", "make", "set", "turn", "run", "send", "read",
+    "search", "find", "tell", "show", "write", "edit", "replace", "select", "scroll", "download",
+    "upload", "buy", "order", "pay", "call", "message", "email", "check", "add", "put", "fill",
+    "enter", "use", "try", "play", "pause", "stop", "watch", "listen", "visit", "browse", "login",
+    "sign", "log", "submit", "confirm", "cancel", "checkout", "billing", "cart", "payment",
+];
+
+/// Shell, scripting, terminal, privilege, and system/admin utilities that must NEVER
+/// fast-path via `builtin_open_app`.
+const UNSAFE_OR_SYSTEM_APP_WORDS: &[&str] = &[
+    "terminal",
+    "iterm",
+    "iterm2",
+    "warp",
+    "alacritty",
+    "kitty",
+    "wezterm",
+    "hyper",
+    "ghostty",
+    "console",
+    "shell",
+    "bash",
+    "zsh",
+    "sh",
+    "fish",
+    "dash",
+    "csh",
+    "tcsh",
+    "ksh",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wt",
+    "osascript",
+    "python",
+    "python3",
+    "ruby",
+    "perl",
+    "node",
+    "sudo",
+    "su",
+    "ssh",
+    "scp",
+    "sftp",
+    "curl",
+    "wget",
+    "rm",
+    "dd",
+    "chmod",
+    "chown",
+    "kill",
+    "killall",
+    "pkill",
+    "keychain",
+    "automator",
+    "shortcuts",
+    "regedit",
+    "settings",
+    "preferences",
+];
+
+/// Multi-word system/admin utilities rejected by `builtin_open_app`.
+const UNSAFE_OR_SYSTEM_APP_PHRASES: &[&str] = &[
+    "system settings",
+    "system preferences",
+    "disk utility",
+    "activity monitor",
+    "keychain access",
+    "migration assistant",
+    "boot camp assistant",
+    "directory utility",
+    "bluetooth file exchange",
+    "script editor",
+    "command prompt",
+    "windows terminal",
+    "registry editor",
+    "task manager",
+    "control panel",
+    "device manager",
+    "security agent",
+    "privacy settings",
+];
+
+/// Generic UI/document nouns that refer to in-app controls or resources rather than
+/// standalone desktop applications (e.g., `"open docs"`, `"open tab"`, `"open file"`).
+const GENERIC_UI_NOUNS: &[&str] = &[
+    "docs",
+    "doc",
+    "document",
+    "documents",
+    "tab",
+    "tabs",
+    "link",
+    "links",
+    "page",
+    "pages",
+    "file",
+    "files",
+    "folder",
+    "folders",
+    "window",
+    "windows",
+    "menu",
+    "menus",
+    "profile",
+    "profiles",
+    "inbox",
+    "chat",
+    "chats",
+    "help",
+    "home",
+    "dashboard",
+    "notifications",
+    "account",
+    "downloads",
+    "bookmarks",
+    "history",
+    "extensions",
+    "plugins",
+    "sidebar",
+    "inspector",
+    "devtools",
+    "sheet",
+    "slide",
+    "slides",
+    "presentation",
+    "image",
+    "photo",
+    "video",
+    "audio",
+    "pdf",
+    "report",
+    "reports",
+    "logs",
+    "config",
+    "env",
+    "url",
+    "website",
+    "site",
+    "app",
+    "application",
+    "browser",
+];
+
+/// Built-in zero-LLM fast path for strictly single-intent `open <AppName>`,
+/// `launch <AppName>`, and `switch to <AppName>` prompts.
+///
+/// Strictly rejects multi-intent clauses (`"and ..."`, `"then ..."`, `"to ..."`, `","`),
+/// unsafe/shell/system targets, hidden/private apps, URLs, and generic UI nouns.
+fn builtin_open_app(goal: &str) -> Option<Skill> {
+    let trimmed = strip_polite_prefix(goal);
+    let rest = strip_ascii_prefix_ignore_case(trimmed, "open ")
+        .or_else(|| strip_ascii_prefix_ignore_case(trimmed, "launch "))
+        .or_else(|| strip_ascii_prefix_ignore_case(trimmed, "switch to "))?;
+    let app = rest.trim();
+    if app.is_empty() || app.len() > 64 {
+        return None;
+    }
+
+    let app_lower = app.to_ascii_lowercase();
+    if app_lower.contains("://")
+        || app_lower.starts_with("http:")
+        || app_lower.starts_with("https:")
+        || app_lower.starts_with("www.")
+        || app_lower.starts_with("file:")
+        || app_lower.starts_with("javascript:")
+        || app_lower.starts_with("data:")
+    {
+        return None;
+    }
+
+    // Strip optional `.app` suffix (case-insensitive) for validation.
+    let app_base = if app.len() > 4 && app[app.len() - 4..].eq_ignore_ascii_case(".app") {
+        &app[..app.len() - 4]
+    } else {
+        app
+    };
+
+    if app_base.is_empty()
+        || !app_base.chars().next().is_some_and(char::is_alphanumeric)
+        || !app_base
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '+'))
+    {
+        return None;
+    }
+
+    let words: Vec<&str> = app_base.split_whitespace().collect();
+    if words.is_empty() || words.len() > 4 {
+        return None;
+    }
+
+    let collapsed_lower = words
+        .iter()
+        .map(|w| w.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if UNSAFE_OR_SYSTEM_APP_PHRASES.contains(&collapsed_lower.as_str()) {
+        return None;
+    }
+    if words.len() == 1 && GENERIC_UI_NOUNS.contains(&collapsed_lower.as_str()) {
+        return None;
+    }
+
+    for word in &words {
+        let clean = word
+            .trim_matches(|c| matches!(c, '-' | '\'' | '+'))
+            .to_ascii_lowercase();
+        if clean.is_empty()
+            || APP_CLAUSE_FORBIDDEN_WORDS.contains(&clean.as_str())
+            || UNSAFE_OR_SYSTEM_APP_WORDS.contains(&clean.as_str())
+        {
+            return None;
+        }
+    }
+
+    // Strictly reject Privacy Shield hidden/private apps (e.g. 1Password, Keychain, Signal).
+    if SafetyGate::is_hidden_app(app) || SafetyGate::is_hidden_app(app_base) {
+        return None;
+    }
+
+    Some(Skill {
+        id: "builtin.open_app".into(),
+        name: format!("Open {app}"),
+        intent_patterns: vec![normalize_goal_trigger(goal)],
+        precondition: StatePredicate::default(),
+        steps: vec![ActionStep::new(ActionKind::OpenApp, app)],
+        confidence: 0.95,
+        verified_runs: 0,
+        failed_runs: 0,
+    })
+}
+
+/// Built-in zero-LLM fast path for strictly single-intent `open <https://...>` and
+/// `go to <https://...>` prompts.
+///
+/// Accepts valid `http://` or `https://` URLs with a non-empty host, no embedded
+/// credentials, and zero trailing clauses or whitespace.
+fn builtin_open_url(goal: &str) -> Option<Skill> {
+    let trimmed = strip_polite_prefix(goal);
+    let rest = strip_ascii_prefix_ignore_case(trimmed, "open ")
+        .or_else(|| strip_ascii_prefix_ignore_case(trimmed, "go to "))?;
+    let raw_url = rest.trim();
+    if raw_url.is_empty()
+        || raw_url.len() > 2048
+        || raw_url.chars().any(char::is_whitespace)
+        || raw_url.ends_with(',')
+        || raw_url.ends_with(';')
+    {
+        return None;
+    }
+
+    let parsed = Url::parse(raw_url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+
+    Some(Skill {
+        id: "builtin.open_url".into(),
+        name: format!("Open {raw_url}"),
+        intent_patterns: vec![normalize_goal_trigger(goal)],
+        precondition: StatePredicate::default(),
+        steps: vec![ActionStep::new(ActionKind::OpenUrl, raw_url)],
+        confidence: 0.95,
+        verified_runs: 0,
+        failed_runs: 0,
+    })
+}
+
+fn builtin_skill(goal: &str) -> Option<Skill> {
+    builtin_search(goal)
+        .or_else(|| builtin_open_url(goal))
+        .or_else(|| builtin_open_app(goal))
+}
+
+/// Returns `true` if `raw` looks like raw screen coordinates (e.g. `"120,450"`,
+/// `"(120, 450)"`, `"x=120 y=450"`, `"120 450"`, `"120x450"`) rather than an AX control title.
+fn is_coordinate_target(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    fn strip_axis(tok: &str) -> &str {
+        let t = tok.trim();
+        t.strip_prefix("x=")
+            .or_else(|| t.strip_prefix("X="))
+            .or_else(|| t.strip_prefix("x:"))
+            .or_else(|| t.strip_prefix("X:"))
+            .or_else(|| t.strip_prefix("y="))
+            .or_else(|| t.strip_prefix("Y="))
+            .or_else(|| t.strip_prefix("y:"))
+            .or_else(|| t.strip_prefix("Y:"))
+            .unwrap_or(t)
+    }
+    let parts: Vec<&str> = trimmed
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() == 2
+        && strip_axis(parts[0]).parse::<f64>().is_ok()
+        && strip_axis(parts[1]).parse::<f64>().is_ok()
+    {
+        return true;
+    }
+    if parts.len() == 1
+        && let Some((lhs, rhs)) = parts[0].split_once(['x', 'X'])
+        && lhs.parse::<f64>().is_ok()
+        && rhs.parse::<f64>().is_ok()
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` iff `step` is deterministic and eligible for live skill learning.
+fn is_learnable_step(step: &ActionStep) -> bool {
+    if step.web_tainted {
+        return false;
+    }
+    let target = step.target.trim();
+    if target.is_empty() {
+        return false;
+    }
+    match step.kind {
+        ActionKind::OpenApp => !SafetyGate::is_hidden_app(target),
+        ActionKind::OpenUrl => Url::parse(target)
+            .ok()
+            .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some()),
+        ActionKind::KeyCombo | ActionKind::TypeText => true,
+        ActionKind::Click => {
+            if is_coordinate_target(target) {
+                return false;
+            }
+            if let Some(label) = step.label.as_deref()
+                && (label.trim().is_empty() || is_coordinate_target(label))
+            {
+                return false;
+            }
+            true
+        }
+        ActionKind::RunShell
+        | ActionKind::DeleteFile
+        | ActionKind::SendMessage
+        | ActionKind::BrowserScript
+        | ActionKind::SubmitForm
+        | ActionKind::DialogResponse
+        | ActionKind::MenuAction => false,
+    }
+}
+
+fn slugify_goal(normalized_goal: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in normalized_goal.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_end_matches('-').to_string();
+    if trimmed.is_empty() {
+        "skill".into()
+    } else {
+        trimmed
     }
 }
 
 // Built-in search commands accept one app and one single-intent query.
 fn builtin_search(goal: &str) -> Option<Skill> {
-    let goal = goal.trim();
+    let goal = strip_polite_prefix(goal);
     let lower = goal.to_ascii_lowercase();
     let (app, query) = if let Some(low) = lower.strip_prefix("open ") {
         let rest = &goal[5..];
@@ -211,7 +650,7 @@ fn builtin_search(goal: &str) -> Option<Skill> {
     Some(Skill {
         id: "builtin.search".into(),
         name: "Search in app".into(),
-        intent_patterns: vec![goal.into()],
+        intent_patterns: vec![normalize_goal_trigger(goal)],
         precondition: StatePredicate::default(),
         steps: vec![
             ActionStep::new(ActionKind::OpenApp, app),
@@ -241,13 +680,15 @@ pub fn action_signature(step: &ActionStep) -> String {
 
 /// Symbolic World Model Lite state container.
 ///
-/// **On by default** (`enabled == true`) so callers must explicitly opt in.
+/// **On by default** (`enabled == true`).
 #[derive(Debug, Clone)]
 pub struct WorldModel {
     enabled: bool,
     min_confidence: f32,
     skills: Vec<Skill>,
     attempted_signatures: HashSet<String>,
+    dirty: bool,
+    revision: u64,
 }
 
 impl Default for WorldModel {
@@ -264,6 +705,8 @@ impl WorldModel {
             min_confidence: DEFAULT_MIN_CONFIDENCE,
             skills: Vec::new(),
             attempted_signatures: HashSet::new(),
+            dirty: false,
+            revision: 0,
         }
     }
 
@@ -287,8 +730,38 @@ impl WorldModel {
         &self.skills
     }
 
+    /// Returns `true` if the skill catalog has unpersisted modifications (newly learned
+    /// skills, confidence updates, or newly registered skills).
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Returns whether the catalog was dirty and resets the dirty flag to `false`.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.dirty, false)
+    }
+
+    /// Monotonically increasing revision counter incremented on every skill catalog mutation.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Returns `true` if any registered skill matching `goal` requires `visible_controls`
+    /// in its precondition (indicating that a full AX observation is needed before matching).
+    pub fn has_matching_skill_requiring_controls(&self, goal: &str) -> bool {
+        self.skills.iter().any(|skill| {
+            !skill.precondition.required_controls.is_empty() && skill.matches_goal(goal)
+        })
+    }
+
     pub fn register_skill(&mut self, skill: Skill) {
         self.skills.push(skill);
+        self.mark_dirty();
     }
 
     /// Load learned skills from a JSON file; a missing file is an empty catalog.
@@ -297,7 +770,10 @@ impl WorldModel {
         path: &std::path::Path,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         match std::fs::read(path) {
-            Ok(bytes) => self.skills = serde_json::from_slice(&bytes)?,
+            Ok(bytes) => {
+                self.skills = serde_json::from_slice(&bytes)?;
+                self.dirty = false;
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
@@ -349,7 +825,123 @@ impl WorldModel {
                     .min(self.min_confidence - 0.25)
                     .max(0.0);
             }
+            self.mark_dirty();
         }
+    }
+
+    /// Records a cleanly completed, safe, deterministic LLM-planned workflow as a reusable
+    /// [`Skill`] (or boosts confidence of an existing matching skill) and marks the model dirty.
+    ///
+    /// Strictly fail-closed: refuses to record if SWM-Lite is disabled, the workflow is empty
+    /// or exceeds [`MAX_LEARNED_SKILL_STEPS`], any step is non-deterministic / web-tainted /
+    /// coordinate-only / hidden-app, or any step does not pass [`SafetyGate::evaluate`] with
+    /// [`SafetyDecision::Allow`] under strict default [`AppSettings`].
+    pub fn record_learned_skill(
+        &mut self,
+        goal: &str,
+        initial_state: &WorldState,
+        executed_steps: &[(ActionStep, WorldState)],
+    ) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let trigger = normalize_goal_trigger(goal);
+        if trigger.is_empty() || trigger.len() > 240 {
+            return None;
+        }
+        if executed_steps.is_empty() || executed_steps.len() > MAX_LEARNED_SKILL_STEPS {
+            return None;
+        }
+        if SafetyGate::is_hidden_app(&initial_state.frontmost_app)
+            || SafetyGate::is_private_browsing_title(&initial_state.window_title)
+        {
+            return None;
+        }
+
+        let strict_settings = AppSettings::default();
+        let default_ctx = SafetyOutboundContext::default();
+        for (step, step_state) in executed_steps {
+            if !is_learnable_step(step) {
+                return None;
+            }
+            if SafetyGate::is_hidden_app(&step_state.frontmost_app)
+                || SafetyGate::is_private_browsing_title(&step_state.window_title)
+            {
+                return None;
+            }
+            let step_ctx = step_state.to_safety_context();
+            if SafetyGate::evaluate(step, &step_ctx, &strict_settings) != SafetyDecision::Allow {
+                return None;
+            }
+            if SafetyGate::evaluate(step, &default_ctx, &strict_settings) != SafetyDecision::Allow {
+                return None;
+            }
+        }
+
+        let precondition = if matches!(
+            executed_steps[0].0.kind,
+            ActionKind::OpenApp | ActionKind::OpenUrl
+        ) {
+            StatePredicate::default()
+        } else {
+            StatePredicate {
+                app_contains: (!initial_state.frontmost_app.trim().is_empty())
+                    .then(|| initial_state.frontmost_app.trim().to_string()),
+                host_equals: (!initial_state.page_host.trim().is_empty())
+                    .then(|| initial_state.page_host.trim().to_string()),
+                title_contains: None,
+                required_controls: Vec::new(),
+            }
+        };
+
+        let steps: Vec<ActionStep> = executed_steps.iter().map(|(s, _)| s.clone()).collect();
+        let base_conf = self
+            .min_confidence
+            .clamp(INITIAL_LEARNED_SKILL_CONFIDENCE, 1.0);
+
+        if let Some(existing) = self
+            .skills
+            .iter_mut()
+            .find(|s| s.matches_goal(&trigger) && s.precondition == precondition)
+        {
+            existing.verified_runs = existing.verified_runs.saturating_add(1);
+            if existing.steps == steps {
+                existing.confidence = (existing.confidence + 0.02).clamp(base_conf, 1.0);
+            } else {
+                existing.steps = steps;
+                existing.confidence = base_conf;
+            }
+            let id = existing.id.clone();
+            self.mark_dirty();
+            return Some(id);
+        }
+
+        let base_id = format!("learned.{}", slugify_goal(&trigger));
+        let mut id = base_id.clone();
+        let mut suffix = 2u32;
+        while self.skills.iter().any(|s| s.id == id) {
+            id = format!("{base_id}-{suffix}");
+            suffix = suffix.saturating_add(1);
+        }
+
+        let trimmed_goal = goal.trim();
+        let name: String = trimmed_goal.chars().take(64).collect();
+        self.skills.push(Skill {
+            id: id.clone(),
+            name: if name.is_empty() {
+                trigger.clone()
+            } else {
+                name
+            },
+            intent_patterns: vec![trigger],
+            precondition,
+            steps,
+            confidence: base_conf,
+            verified_runs: 1,
+            failed_runs: 0,
+        });
+        self.mark_dirty();
+        Some(id)
     }
 }
 
@@ -391,18 +983,39 @@ impl SkillComposer {
             return ComposerOutcome::Disabled;
         }
 
-        let builtin = builtin_search(goal);
-        let candidates: Vec<&Skill> = model
+        // Registered/learned skills take precedence over built-ins (avoiding false
+        // ambiguity and preserving fail-closed decay on previously failed skills).
+        let matching_registered: Vec<&Skill> = model
             .skills
             .iter()
-            .chain(builtin.iter())
             .filter(|skill| {
                 !skill.steps.is_empty()
-                    && skill.confidence >= model.min_confidence
                     && skill.matches_goal(goal)
                     && state.matches_precondition(&skill.precondition)
             })
             .collect();
+
+        let builtin: Option<Skill> = if matching_registered.is_empty() {
+            builtin_skill(goal)
+        } else {
+            None
+        };
+        let candidates: Vec<&Skill> = if !matching_registered.is_empty() {
+            matching_registered
+                .into_iter()
+                .filter(|skill| skill.confidence >= model.min_confidence)
+                .collect()
+        } else {
+            builtin
+                .iter()
+                .filter(|skill| {
+                    !skill.steps.is_empty()
+                        && skill.confidence >= model.min_confidence
+                        && skill.matches_goal(goal)
+                        && state.matches_precondition(&skill.precondition)
+                })
+                .collect()
+        };
 
         if candidates.is_empty() {
             return ComposerOutcome::FallbackToLlm {
@@ -697,5 +1310,261 @@ mod tests {
             },
         );
         assert!(matches!(outcome, ComposerOutcome::HardBlocked { .. }));
+    }
+
+    #[test]
+    fn builtin_open_app_matches_single_intent_and_rejects_multistep_unsafe_and_hidden() {
+        let model = WorldModel::new();
+        let state = safari_state();
+        let settings = AppSettings::default();
+
+        for (goal, expected_app) in [
+            ("Open Calculator", "Calculator"),
+            ("open discord", "discord"),
+            ("Open Safari", "Safari"),
+            ("launch Slack", "Slack"),
+            ("switch to Notes", "Notes"),
+            ("Please open Visual Studio Code", "Visual Studio Code"),
+            ("Open Calculator.app", "Calculator.app"),
+        ] {
+            match SkillComposer::compose(&model, goal, &state, &settings) {
+                ComposerOutcome::Ready { skill_id, steps } => {
+                    assert_eq!(skill_id, "builtin.open_app", "goal={goal}");
+                    assert_eq!(steps.len(), 1, "goal={goal}");
+                    assert_eq!(steps[0].kind, ActionKind::OpenApp, "goal={goal}");
+                    assert_eq!(steps[0].target, expected_app, "goal={goal}");
+                }
+                other => panic!("expected Ready for '{goal}', got {other:?}"),
+            }
+        }
+
+        // Must strictly reject multi-step clauses, unsafe/shell/system targets, hidden apps,
+        // and generic UI nouns.
+        for rejected in [
+            "open discord and go to #san-tics",
+            "open Safari then search",
+            "open Calculator to compute 2+2",
+            "open Discord, check messages",
+            "launch Slack and message Alice",
+            "switch to Chrome, open tab",
+            "open Terminal",
+            "open iTerm2",
+            "open bash",
+            "open zsh",
+            "open PowerShell",
+            "open osascript",
+            "open System Settings",
+            "open Activity Monitor",
+            "open Keychain Access",
+            "open 1Password",
+            "open Bitwarden",
+            "open Signal",
+            "open KeePassXC",
+            "open docs",
+            "open search",
+            "open settings",
+            "open checkout",
+            "open tab",
+            "open file",
+            "open /Applications/Calculator.app",
+        ] {
+            let outcome = SkillComposer::compose(&model, rejected, &state, &settings);
+            assert!(
+                matches!(outcome, ComposerOutcome::FallbackToLlm { .. }),
+                "expected FallbackToLlm for '{rejected}', got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_open_url_matches_valid_http_urls_and_enforces_safety_gate() {
+        let model = WorldModel::new();
+        let state = safari_state();
+        let settings = AppSettings::default();
+
+        for (goal, expected_url) in [
+            ("Open https://github.com", "https://github.com"),
+            (
+                "go to https://example.com/docs?q=1",
+                "https://example.com/docs?q=1",
+            ),
+            ("Please open http://localhost:3000", "http://localhost:3000"),
+        ] {
+            match SkillComposer::compose(&model, goal, &state, &settings) {
+                ComposerOutcome::Ready { skill_id, steps } => {
+                    assert_eq!(skill_id, "builtin.open_url", "goal={goal}");
+                    assert_eq!(steps.len(), 1, "goal={goal}");
+                    assert_eq!(steps[0].kind, ActionKind::OpenUrl, "goal={goal}");
+                    assert_eq!(steps[0].target, expected_url, "goal={goal}");
+                }
+                other => panic!("expected Ready for '{goal}', got {other:?}"),
+            }
+        }
+
+        // Reject extra clauses, non-http(s) schemes, and embedded credentials.
+        for rejected in [
+            "open https://github.com and search",
+            "go to https://github.com then click login",
+            "open https://github.com, check PRs",
+            "open javascript:alert(1)",
+            "open file:///etc/passwd",
+            "open data:text/html,<h1>hi</h1>",
+            "open https://user:pass@example.com",
+        ] {
+            let outcome = SkillComposer::compose(&model, rejected, &state, &settings);
+            assert!(
+                matches!(outcome, ComposerOutcome::FallbackToLlm { .. }),
+                "expected FallbackToLlm for '{rejected}', got {outcome:?}"
+            );
+        }
+
+        // Checkout URL still goes through SafetyGate and requires absolute confirmation,
+        // even under live_dangerously: true.
+        let dangerous = AppSettings {
+            confirm_risky_actions: false,
+            live_dangerously: true,
+            ..AppSettings::default()
+        };
+        match SkillComposer::compose(
+            &model,
+            "open https://checkout.stripe.com/c/pay/cs_test_123",
+            &state,
+            &dangerous,
+        ) {
+            ComposerOutcome::RequiresSafetyCheck {
+                skill_id,
+                flagged_risks,
+                ..
+            } => {
+                assert_eq!(skill_id, "builtin.open_url");
+                assert_eq!(flagged_risks.len(), 1);
+                assert!(flagged_risks[0].is_absolute_checkout_safeguard);
+            }
+            other => panic!("expected RequiresSafetyCheck for checkout URL, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_skill_recording_tracks_dirty_and_rejects_unsafe_or_brittle_steps() {
+        let mut model = WorldModel::new();
+        assert!(!model.is_dirty());
+        assert_eq!(model.revision(), 0);
+
+        let finder = WorldState {
+            frontmost_app: "Finder".into(),
+            window_title: "Desktop".into(),
+            ..WorldState::default()
+        };
+        let discord = WorldState {
+            frontmost_app: "Discord".into(),
+            window_title: "Discord".into(),
+            ..WorldState::default()
+        };
+
+        // Safe OpenApp-starting workflow records with wildcard precondition and marks dirty.
+        let steps = vec![
+            (
+                ActionStep::new(ActionKind::OpenApp, "Discord"),
+                finder.clone(),
+            ),
+            (
+                ActionStep::new(ActionKind::KeyCombo, "cmd+k"),
+                discord.clone(),
+            ),
+            (
+                ActionStep::new(ActionKind::TypeText, "san-tics"),
+                discord.clone(),
+            ),
+            (
+                ActionStep::new(ActionKind::KeyCombo, "return"),
+                discord.clone(),
+            ),
+        ];
+        let id = model
+            .record_learned_skill("Open Discord and go to #san-tics", &finder, &steps)
+            .expect("safe workflow should be learned");
+        assert!(id.starts_with("learned."));
+        assert!(model.is_dirty());
+        assert_eq!(model.revision(), 1);
+        assert!(model.take_dirty());
+        assert!(!model.is_dirty());
+
+        let learned = &model.skills()[0];
+        assert_eq!(learned.precondition, StatePredicate::default());
+        assert_eq!(learned.steps.len(), 4);
+        assert!(learned.confidence >= DEFAULT_MIN_CONFIDENCE);
+        assert_eq!(learned.verified_runs, 1);
+
+        // Recording the same workflow again boosts existing skill instead of duplicating it.
+        let id2 = model
+            .record_learned_skill("  open  discord and go to #san-tics ", &finder, &steps)
+            .expect("boost should succeed");
+        assert_eq!(id2, id);
+        assert_eq!(model.skills().len(), 1);
+        assert_eq!(model.skills()[0].verified_runs, 2);
+        assert!(model.take_dirty());
+
+        // Unsafe / non-deterministic / hidden / checkout / coordinate steps must NEVER be recorded.
+        let rejected_cases: Vec<(&str, Vec<(ActionStep, WorldState)>)> = vec![
+            (
+                "run shell",
+                vec![(
+                    ActionStep::new(ActionKind::RunShell, "echo hi"),
+                    finder.clone(),
+                )],
+            ),
+            (
+                "delete note",
+                vec![(
+                    ActionStep::new(ActionKind::DeleteFile, "/tmp/a.txt"),
+                    finder.clone(),
+                )],
+            ),
+            (
+                "send msg",
+                vec![(
+                    ActionStep::new(ActionKind::SendMessage, "hello"),
+                    discord.clone(),
+                )],
+            ),
+            (
+                "checkout click",
+                vec![(
+                    ActionStep::new(ActionKind::Click, "Place order").with_label("Place order"),
+                    safari_state(),
+                )],
+            ),
+            (
+                "hidden app",
+                vec![(
+                    ActionStep::new(ActionKind::OpenApp, "1Password"),
+                    finder.clone(),
+                )],
+            ),
+            (
+                "coord click",
+                vec![(
+                    ActionStep::new(ActionKind::Click, "120, 450"),
+                    safari_state(),
+                )],
+            ),
+            (
+                "web tainted click",
+                vec![(
+                    ActionStep::new(ActionKind::Click, "Docs")
+                        .with_label("Docs")
+                        .with_web_tainted(true),
+                    safari_state(),
+                )],
+            ),
+        ];
+        for (goal, trace) in rejected_cases {
+            assert!(
+                model.record_learned_skill(goal, &finder, &trace).is_none(),
+                "must refuse to learn '{goal}'"
+            );
+        }
+        assert!(!model.is_dirty());
+        assert_eq!(model.skills().len(), 1);
     }
 }

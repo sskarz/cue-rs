@@ -12,14 +12,15 @@ use std::time::{Duration, Instant};
 use cue_core::CuePose;
 
 use crate::{
-    AccessibilityProvider, AppInfo, AxAction, AxNode, AxSnapshot, DEFAULT_CAPTURE_MAX_WIDTH,
-    DisplayBounds, InputInjector, KeyChord, KeyCode, MouseButton, NotchGeometry, OverlayHints,
-    OverlayPlacement, PlatformBackend, PlatformError, PlatformResult, PngFrame, RectF,
-    ScreenCapture, SecretStore, SystemTray, TrayCommand, TrayState, WindowOverlay,
-    appkit_point_to_top_left, browser_ax_unlock_attribute, compute_capture_scale_factor,
-    compute_downscaled_dimensions, compute_notch_geometry, compute_overlay_placement,
-    format_tray_title, format_tray_tooltip, is_transparent_container_node, normalize_browser_url,
-    parse_key_chord, parse_png_dimensions, tray_pose_label,
+    ACTIVE_WINDOW_CAPTURE_MAX_WIDTH, AccessibilityProvider, AppInfo, AxAction, AxNode, AxSnapshot,
+    DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds, InputInjector, KeyChord, KeyCode, MouseButton,
+    NotchGeometry, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult,
+    PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, TrayCommand, TrayState,
+    WindowCandidate, WindowOverlay, appkit_point_to_top_left, browser_ax_unlock_attribute,
+    compute_capture_scale_factor, compute_downscaled_dimensions, compute_notch_geometry,
+    compute_overlay_placement, compute_rect_scale_factor, format_tray_title, format_tray_tooltip,
+    is_transparent_container_node, normalize_browser_url, parse_key_chord, parse_png_dimensions,
+    select_active_window_crop_rect, tray_pose_label,
 };
 
 /// Default macOS Keychain service name for Aere Cue secrets.
@@ -58,6 +59,8 @@ struct NSEdgeInsets {
 }
 
 type CGDirectDisplayID = u32;
+type CGWindowListOption = u32;
+type CGWindowID = u32;
 type CGEventRef = *mut c_void;
 type CGEventSourceRef = *const c_void;
 type CGEventType = u32;
@@ -78,7 +81,11 @@ type AXError = i32;
 type AXValueType = u32;
 
 const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+const K_CF_NUMBER_SINT64_TYPE: i32 = 4;
 const K_CF_NUMBER_DOUBLE_TYPE: i32 = 13;
+const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: CGWindowListOption = 1 << 0;
+const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: CGWindowListOption = 1 << 4;
+const K_CG_NULL_WINDOW_ID: CGWindowID = 0;
 const K_AX_ERROR_SUCCESS: AXError = 0;
 const K_AX_VALUE_TYPE_CG_POINT: AXValueType = 1;
 const K_AX_VALUE_TYPE_CG_SIZE: AXValueType = 2;
@@ -105,7 +112,7 @@ const AX_BROWSER_URL_TIME_BUDGET: Duration = Duration::from_millis(20);
 const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.05;
 
 /// Native in-memory screen capture JPEG quality (`0.0..=1.0`).
-const MACOS_CAPTURE_JPEG_QUALITY: f64 = 0.72;
+const MACOS_CAPTURE_JPEG_QUALITY: f64 = 0.65;
 /// CoreGraphics opaque 32-bit little-endian BGRX pixel format (no alpha channel for JPEG).
 const K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST: u32 = 6;
 const K_CG_BITMAP_BYTE_ORDER_32_LITTLE: u32 = 2 << 12;
@@ -248,11 +255,23 @@ unsafe extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
+    static kCGWindowOwnerPID: CFTypeRef;
+    static kCGWindowLayer: CFTypeRef;
+    static kCGWindowBounds: CFTypeRef;
+    static kCGWindowAlpha: CFTypeRef;
+    static kCGWindowIsOnscreen: CFTypeRef;
+
     fn CGMainDisplayID() -> CGDirectDisplayID;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
     fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
     fn CGDisplayCreateImage(display: CGDirectDisplayID) -> CFTypeRef;
+    fn CGDisplayCreateImageForRect(display: CGDirectDisplayID, rect: CGRect) -> CFTypeRef;
+    fn CGWindowListCopyWindowInfo(
+        option: CGWindowListOption,
+        relative_to_window: CGWindowID,
+    ) -> CFTypeRef;
+    fn CGRectMakeWithDictionaryRepresentation(dict: CFTypeRef, rect: *mut CGRect) -> bool;
     fn CGImageGetWidth(image: CFTypeRef) -> usize;
     fn CGImageGetHeight(image: CFTypeRef) -> usize;
     /// Returns whether this process already holds Screen Recording permission.
@@ -396,6 +415,8 @@ unsafe extern "C" {
     fn CFDataCreateMutable(allocator: CFTypeRef, capacity: CFIndex) -> *mut c_void;
     fn CFDataGetLength(the_data: CFTypeRef) -> CFIndex;
     fn CFDataGetBytePtr(the_data: CFTypeRef) -> *const u8;
+    fn CFDictionaryGetTypeID() -> CFTypeID;
+    fn CFDictionaryGetValue(the_dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
     fn CFDictionaryCreate(
         allocator: CFTypeRef,
         keys: *const CFTypeRef,
@@ -511,6 +532,42 @@ fn cf_string_or_url_to_rust(cf: CFTypeRef) -> Option<String> {
         }
     }
     None
+}
+
+fn cf_number_to_i64(cf: CFTypeRef) -> Option<i64> {
+    if cf.is_null() {
+        return None;
+    }
+    unsafe {
+        if CFGetTypeID(cf) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut value: i64 = 0;
+        CFNumberGetValue(
+            cf,
+            K_CF_NUMBER_SINT64_TYPE,
+            (&mut value as *mut i64).cast::<c_void>(),
+        )
+        .then_some(value)
+    }
+}
+
+fn cf_number_to_f64(cf: CFTypeRef) -> Option<f64> {
+    if cf.is_null() {
+        return None;
+    }
+    unsafe {
+        if CFGetTypeID(cf) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut value: f64 = 0.0;
+        (CFNumberGetValue(
+            cf,
+            K_CF_NUMBER_DOUBLE_TYPE,
+            (&mut value as *mut f64).cast::<c_void>(),
+        ) && value.is_finite())
+        .then_some(value)
+    }
 }
 
 fn cf_number_to_string(cf: CFTypeRef) -> Option<String> {
@@ -3577,18 +3634,134 @@ fn encode_cg_image_to_jpeg(image: CFTypeRef, quality: f64) -> Option<Vec<u8>> {
     }
 }
 
-/// Captures the primary macOS display directly in memory via CoreGraphics + ImageIO,
-/// downscaling to `max_width = 1280` and encoding as JPEG at quality `0.72` with zero disk I/O
-/// and zero subprocess spawns.
-fn capture_primary_cg_jpeg(display: &DisplayBounds) -> Option<PngFrame> {
-    let raw_image = unsafe { CfRef::from_owned(CGDisplayCreateImage(CGMainDisplayID())) }?;
+/// Queries `CGWindowListCopyWindowInfo` for all visible normal/popover/sheet windows owned by
+/// `frontmost_pid`, returning a display-clamped union crop rect or `None` when full-screen
+/// capture should be used instead.
+fn active_window_crop_rect_for_pid(frontmost_pid: u32, display: &DisplayBounds) -> Option<RectF> {
+    let list = unsafe {
+        CfRef::from_owned(CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            K_CG_NULL_WINDOW_ID,
+        ))
+    }?;
+
+    let mut candidates = Vec::new();
+    unsafe {
+        if CFGetTypeID(list.as_ptr()) != CFArrayGetTypeID() {
+            return None;
+        }
+        let count = CFArrayGetCount(list.as_ptr()).max(0) as usize;
+        let dict_tid = CFDictionaryGetTypeID();
+        let bool_tid = CFBooleanGetTypeID();
+
+        for i in 0..count {
+            let entry = CFArrayGetValueAtIndex(list.as_ptr(), i as CFIndex);
+            if entry.is_null() || CFGetTypeID(entry) != dict_tid {
+                continue;
+            }
+            let pid_val = CFDictionaryGetValue(entry, kCGWindowOwnerPID);
+            let Some(pid) = cf_number_to_i64(pid_val) else {
+                continue;
+            };
+            if pid != i64::from(frontmost_pid) {
+                continue;
+            }
+
+            let onscreen_val = CFDictionaryGetValue(entry, kCGWindowIsOnscreen);
+            if !onscreen_val.is_null()
+                && CFGetTypeID(onscreen_val) == bool_tid
+                && !CFBooleanGetValue(onscreen_val)
+            {
+                continue;
+            }
+
+            let alpha_val = CFDictionaryGetValue(entry, kCGWindowAlpha);
+            if let Some(alpha) = cf_number_to_f64(alpha_val)
+                && alpha <= 0.01
+            {
+                continue;
+            }
+
+            let layer_val = CFDictionaryGetValue(entry, kCGWindowLayer);
+            let layer = cf_number_to_i64(layer_val).unwrap_or(0);
+            if !(0..=101).contains(&layer) {
+                continue;
+            }
+
+            let bounds_val = CFDictionaryGetValue(entry, kCGWindowBounds);
+            if bounds_val.is_null() || CFGetTypeID(bounds_val) != dict_tid {
+                continue;
+            }
+            let mut rect = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: 0.0,
+                    height: 0.0,
+                },
+            };
+            if !CGRectMakeWithDictionaryRepresentation(bounds_val, &mut rect) {
+                continue;
+            }
+            if !rect.origin.x.is_finite()
+                || !rect.origin.y.is_finite()
+                || !rect.size.width.is_finite()
+                || !rect.size.height.is_finite()
+                || rect.size.width < 16.0
+                || rect.size.height < 16.0
+            {
+                continue;
+            }
+
+            candidates.push(WindowCandidate {
+                rect: RectF::new(
+                    rect.origin.x as f32,
+                    rect.origin.y as f32,
+                    rect.size.width as f32,
+                    rect.size.height as f32,
+                ),
+                layer: layer as i32,
+            });
+        }
+    }
+
+    select_active_window_crop_rect(&candidates, display.bounds)
+}
+
+/// Captures either the primary macOS display (`crop_rect == None`, `max_width = 1280`) or a
+/// display-local active-window crop (`crop_rect == Some(rect)`, `max_width = 1024`) directly in
+/// memory via CoreGraphics + ImageIO JPEG at quality `0.65` with zero disk I/O and zero
+/// subprocess spawns.
+fn capture_rect_cg_jpeg(display: &DisplayBounds, crop_rect: Option<RectF>) -> Option<PngFrame> {
+    let display_id = unsafe { CGMainDisplayID() };
+    let (raw_image, logical_rect, max_width) = match crop_rect {
+        Some(crop) => {
+            let local_rect = CGRect {
+                origin: CGPoint {
+                    x: f64::from(crop.x - display.bounds.x),
+                    y: f64::from(crop.y - display.bounds.y),
+                },
+                size: CGSize {
+                    width: f64::from(crop.width),
+                    height: f64::from(crop.height),
+                },
+            };
+            let img =
+                unsafe { CfRef::from_owned(CGDisplayCreateImageForRect(display_id, local_rect)) }?;
+            (img, crop, ACTIVE_WINDOW_CAPTURE_MAX_WIDTH)
+        }
+        None => {
+            let img = unsafe { CfRef::from_owned(CGDisplayCreateImage(display_id)) }?;
+            (img, display.bounds, DEFAULT_CAPTURE_MAX_WIDTH)
+        }
+    };
+
     let src_w = unsafe { CGImageGetWidth(raw_image.as_ptr()) } as u32;
     let src_h = unsafe { CGImageGetHeight(raw_image.as_ptr()) } as u32;
     if src_w == 0 || src_h == 0 {
         return None;
     }
 
-    let (dst_w, dst_h) = compute_downscaled_dimensions(src_w, src_h, DEFAULT_CAPTURE_MAX_WIDTH);
+    let (dst_w, dst_h) = compute_downscaled_dimensions(src_w, src_h, max_width);
     let scaled_image = if dst_w < src_w || dst_h < src_h {
         Some(downscale_cg_image(raw_image.as_ptr(), dst_w, dst_h)?)
     } else {
@@ -3604,14 +3777,12 @@ fn capture_primary_cg_jpeg(display: &DisplayBounds) -> Option<PngFrame> {
     }
 
     let (width, height) = parse_png_dimensions(&jpeg_bytes).unwrap_or((dst_w, dst_h));
-    let scale_factor = resolve_capture_scale(display, width, height);
+    let scale_factor = compute_rect_scale_factor(logical_rect, width, height, display.scale_factor);
 
-    Some(PngFrame {
-        width,
-        height,
-        scale_factor,
-        png_bytes: jpeg_bytes,
-    })
+    Some(
+        PngFrame::new(width, height, scale_factor, jpeg_bytes)
+            .with_origin(logical_rect.x, logical_rect.y),
+    )
 }
 
 impl ScreenCapture for MacOsPlatform {
@@ -3627,7 +3798,7 @@ impl ScreenCapture for MacOsPlatform {
         let display = self.display_bounds()?;
 
         // Fast path: native in-memory CoreGraphics capture + 1280px downscale + ImageIO JPEG.
-        if let Some(frame) = capture_primary_cg_jpeg(&display) {
+        if let Some(frame) = capture_rect_cg_jpeg(&display, None) {
             return Ok(frame);
         }
 
@@ -3667,12 +3838,35 @@ impl ScreenCapture for MacOsPlatform {
         ));
         let scale_factor = resolve_capture_scale(&display, width, height);
 
-        Ok(PngFrame {
-            width,
-            height,
-            scale_factor,
-            png_bytes: image_bytes,
-        })
+        Ok(PngFrame::new(width, height, scale_factor, image_bytes)
+            .with_origin(display.bounds.x, display.bounds.y))
+    }
+
+    fn capture_active_window_or_primary(&self) -> PlatformResult<PngFrame> {
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            return Err(PlatformError::PermissionDenied(
+                "macOS Screen Recording permission is required (System Settings > Privacy & Security > Screen & System Audio Recording)".into(),
+            ));
+        }
+
+        let display = self.display_bounds()?;
+        let frontmost_pid = frontmost_app_via_ax()
+            .or_else(frontmost_app_via_workspace)
+            .and_then(|app| app.pid)
+            .filter(|&pid| pid != std::process::id());
+
+        if let Some(pid) = frontmost_pid
+            && let Some(crop_rect) = active_window_crop_rect_for_pid(pid, &display)
+            && let Some(frame) = capture_rect_cg_jpeg(&display, Some(crop_rect))
+        {
+            return Ok(frame);
+        }
+
+        if let Some(frame) = capture_rect_cg_jpeg(&display, None) {
+            return Ok(frame);
+        }
+
+        self.capture_primary_png()
     }
 
     fn display_bounds(&self) -> PlatformResult<DisplayBounds> {
@@ -5153,16 +5347,89 @@ mod tests {
         let frame = last_frame.unwrap();
         let avg_cap = capture_ms.iter().sum::<f64>() / capture_ms.len() as f64;
         eprintln!(
-            "BENCH capture_primary_png: avg={avg_cap:.1}ms runs={capture_ms:.1?} size={:.1}KB ({} bytes) dims={}x{} mime={} scale={:.4}",
+            "BENCH capture_primary_png: avg={avg_cap:.1}ms runs={capture_ms:.1?} size={:.1}KB ({} bytes) dims={}x{} origin=({:.1},{:.1}) mime={} scale={:.4}",
             frame.png_bytes.len() as f64 / 1024.0,
             frame.png_bytes.len(),
             frame.width,
             frame.height,
+            frame.origin_x,
+            frame.origin_y,
             frame.mime_type(),
             frame.scale_factor
         );
         assert_eq!(frame.mime_type(), "image/jpeg");
         assert!(frame.width <= DEFAULT_CAPTURE_MAX_WIDTH);
+
+        // Warm up once, then average 5 active-window captures.
+        let display = backend.display_bounds().expect("display_bounds");
+        let front_pid = frontmost_app_via_ax()
+            .or_else(frontmost_app_via_workspace)
+            .and_then(|a| a.pid);
+        let detected_crop =
+            front_pid.and_then(|pid| active_window_crop_rect_for_pid(pid, &display));
+        let _ = backend.capture_active_window_or_primary();
+        let mut active_ms = Vec::new();
+        let mut last_active = None;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let active_frame = backend
+                .capture_active_window_or_primary()
+                .expect("capture_active_window_or_primary");
+            active_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            last_active = Some(active_frame);
+        }
+        let active_frame = last_active.unwrap();
+        let avg_active = active_ms.iter().sum::<f64>() / active_ms.len() as f64;
+        eprintln!(
+            "BENCH capture_active_window_or_primary: avg={avg_active:.1}ms runs={active_ms:.1?} size={:.1}KB ({} bytes) dims={}x{} origin=({:.1},{:.1}) mime={} scale={:.4} detected_crop={detected_crop:?}",
+            active_frame.png_bytes.len() as f64 / 1024.0,
+            active_frame.png_bytes.len(),
+            active_frame.width,
+            active_frame.height,
+            active_frame.origin_x,
+            active_frame.origin_y,
+            active_frame.mime_type(),
+            active_frame.scale_factor
+        );
+        assert_eq!(active_frame.mime_type(), "image/jpeg");
+        assert!(active_frame.width <= DEFAULT_CAPTURE_MAX_WIDTH);
+
+        // Also benchmark a guaranteed sub-display active-window crop (60% of primary display)
+        // via `capture_rect_cg_jpeg` so we always measure cropped 1024px JPEG latency & size
+        // even when the frontmost window is maximized (>90% fallback).
+        let sample_crop = RectF::new(
+            display.bounds.x + (display.bounds.width * 0.15).round(),
+            display.bounds.y + (display.bounds.height * 0.10).round(),
+            (display.bounds.width * 0.65).round(),
+            (display.bounds.height * 0.72).round(),
+        );
+        let _ = capture_rect_cg_jpeg(&display, Some(sample_crop));
+        let mut crop_ms = Vec::new();
+        let mut last_crop = None;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let cropped = capture_rect_cg_jpeg(&display, Some(sample_crop))
+                .expect("capture_rect_cg_jpeg(Some(sample_crop))");
+            crop_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            last_crop = Some(cropped);
+        }
+        let cropped = last_crop.unwrap();
+        let avg_crop = crop_ms.iter().sum::<f64>() / crop_ms.len() as f64;
+        eprintln!(
+            "BENCH active_window_crop_1024: avg={avg_crop:.1}ms runs={crop_ms:.1?} size={:.1}KB ({} bytes) dims={}x{} origin=({:.1},{:.1}) mime={} scale={:.4}",
+            cropped.png_bytes.len() as f64 / 1024.0,
+            cropped.png_bytes.len(),
+            cropped.width,
+            cropped.height,
+            cropped.origin_x,
+            cropped.origin_y,
+            cropped.mime_type(),
+            cropped.scale_factor
+        );
+        assert_eq!(cropped.mime_type(), "image/jpeg");
+        assert!(cropped.width <= ACTIVE_WINDOW_CAPTURE_MAX_WIDTH);
+        assert!((cropped.origin_x - sample_crop.x).abs() < 1e-3);
+        assert!((cropped.origin_y - sample_crop.y).abs() < 1e-3);
 
         let mut snap_ms = Vec::new();
         let mut last_snap = None;

@@ -8,13 +8,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cue_core::CuePose;
 
 use crate::{
-    AccessibilityProvider, AppInfo, AxNode, AxSnapshot, DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds,
-    InputInjector, MouseButton, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError,
-    PlatformResult, PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, WindowOverlay,
-    compute_capture_scale_factor, compute_overlay_placement, parse_key_chord, parse_png_dimensions,
+    ACTIVE_WINDOW_CAPTURE_MAX_WIDTH, AccessibilityProvider, AppInfo, AxNode, AxSnapshot,
+    DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds, InputInjector, MouseButton, OverlayHints,
+    OverlayPlacement, PlatformBackend, PlatformError, PlatformResult, PngFrame, RectF,
+    ScreenCapture, SecretStore, SystemTray, WindowOverlay, compute_active_window_crop_rect,
+    compute_capture_scale_factor, compute_overlay_placement, compute_rect_scale_factor,
+    parse_key_chord, parse_png_dimensions,
 };
 
-const WINDOWS_CAPTURE_JPEG_QUALITY: u8 = 75;
+const WINDOWS_CAPTURE_JPEG_QUALITY: u8 = 65;
 
 static CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -91,12 +93,31 @@ impl WindowsPlatform {
     }
 
     fn build_capture_jpeg_script(path: &str, max_width: u32, quality: u8) -> String {
+        Self::build_capture_rect_jpeg_script(path, None, max_width, quality)
+    }
+
+    fn build_capture_rect_jpeg_script(
+        path: &str,
+        crop_rect: Option<RectF>,
+        max_width: u32,
+        quality: u8,
+    ) -> String {
         let path_ps = Self::ps_single_quote(path);
+        let bounds_setup = match crop_rect {
+            Some(r) => format!(
+                "$b = New-Object System.Drawing.Rectangle({}, {}, {}, {})",
+                r.x.round() as i32,
+                r.y.round() as i32,
+                (r.width.round() as i32).max(1),
+                (r.height.round() as i32).max(1),
+            ),
+            None => "$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds".to_string(),
+        };
         format!(
             r#"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+{bounds_setup}
 $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
@@ -127,6 +148,81 @@ $outBmp.Dispose()
         )
     }
 
+    fn parse_win32_rect_output(output: &str) -> Option<RectF> {
+        let parts: Vec<f32> = output
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f32>().ok())
+            .collect();
+        if parts.len() != 4 {
+            return None;
+        }
+        let (left, top, right, bottom) = (parts[0], parts[1], parts[2], parts[3]);
+        let width = right - left;
+        let height = bottom - top;
+        (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+            .then_some(RectF::new(left, top, width, height))
+    }
+
+    fn foreground_window_rect() -> Option<RectF> {
+        let script = r#"
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+[StructLayout(LayoutKind.Sequential)]
+public struct Win32Rect { public int Left; public int Top; public int Right; public int Bottom; }
+public static class Win32FgRect {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out Win32Rect lpRect);
+}
+"@
+$hwnd = [Win32FgRect]::GetForegroundWindow()
+if ($hwnd -ne [IntPtr]::Zero) {
+    $r = New-Object Win32Rect
+    if ([Win32FgRect]::GetWindowRect($hwnd, [ref]$r)) {
+        Write-Output "$($r.Left),$($r.Top),$($r.Right),$($r.Bottom)"
+    }
+}
+"#;
+        let out = Self::run_powershell(script).ok()?;
+        Self::parse_win32_rect_output(&out)
+    }
+
+    fn capture_jpeg_region(
+        &self,
+        display: &DisplayBounds,
+        crop_rect: Option<RectF>,
+        max_width: u32,
+    ) -> PlatformResult<PngFrame> {
+        let seq = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_path =
+            std::env::temp_dir().join(format!("aere-cue-capture-{}-{seq}.jpg", std::process::id()));
+        let script = Self::build_capture_rect_jpeg_script(
+            &temp_path.to_string_lossy(),
+            crop_rect,
+            max_width,
+            WINDOWS_CAPTURE_JPEG_QUALITY,
+        );
+        let run_res = Self::run_powershell(&script);
+        if let Err(err) = run_res {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
+
+        let image_bytes = std::fs::read(&temp_path)?;
+        let _ = std::fs::remove_file(&temp_path);
+
+        let logical_rect = crop_rect.unwrap_or(display.bounds);
+        let (width, height) = parse_png_dimensions(&image_bytes).unwrap_or((
+            logical_rect.width.round().max(1.0) as u32,
+            logical_rect.height.round().max(1.0) as u32,
+        ));
+        let scale_factor =
+            compute_rect_scale_factor(logical_rect, width, height, display.scale_factor);
+
+        Ok(PngFrame::new(width, height, scale_factor, image_bytes)
+            .with_origin(logical_rect.x, logical_rect.y))
+    }
+
     fn secret_file_path(&self, key: &str) -> PlatformResult<PathBuf> {
         if key.trim().is_empty() {
             return Err(PlatformError::InvalidInput(
@@ -149,34 +245,20 @@ $outBmp.Dispose()
 
 impl ScreenCapture for WindowsPlatform {
     fn capture_primary_png(&self) -> PlatformResult<PngFrame> {
-        let seq = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path =
-            std::env::temp_dir().join(format!("aere-cue-capture-{}-{seq}.jpg", std::process::id()));
-        let script = Self::build_capture_jpeg_script(
-            &temp_path.to_string_lossy(),
-            DEFAULT_CAPTURE_MAX_WIDTH,
-            WINDOWS_CAPTURE_JPEG_QUALITY,
-        );
-        let run_res = Self::run_powershell(&script);
-        if let Err(err) = run_res {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(err);
-        }
-
-        let image_bytes = std::fs::read(&temp_path)?;
-        let _ = std::fs::remove_file(&temp_path);
-
         let display = self.display_bounds()?;
-        let (width, height) = parse_png_dimensions(&image_bytes)
-            .unwrap_or((display.bounds.width as u32, display.bounds.height as u32));
-        let scale_factor = compute_capture_scale_factor(&display, width, height);
+        self.capture_jpeg_region(&display, None, DEFAULT_CAPTURE_MAX_WIDTH)
+    }
 
-        Ok(PngFrame {
-            width,
-            height,
-            scale_factor,
-            png_bytes: image_bytes,
-        })
+    fn capture_active_window_or_primary(&self) -> PlatformResult<PngFrame> {
+        let display = self.display_bounds()?;
+        if let Some(fg_rect) = Self::foreground_window_rect()
+            && let Some(crop) = compute_active_window_crop_rect(&[fg_rect], display.bounds)
+            && let Ok(frame) =
+                self.capture_jpeg_region(&display, Some(crop), ACTIVE_WINDOW_CAPTURE_MAX_WIDTH)
+        {
+            return Ok(frame);
+        }
+        self.capture_jpeg_region(&display, None, DEFAULT_CAPTURE_MAX_WIDTH)
     }
 
     fn display_bounds(&self) -> PlatformResult<DisplayBounds> {
@@ -764,7 +846,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_script_downscales_to_1280_jpeg_at_quality_75() {
+    fn capture_script_downscales_to_1280_jpeg_at_quality_65() {
         let script = WindowsPlatform::build_capture_jpeg_script(
             r"C:\Temp\aere-cue.jpg",
             DEFAULT_CAPTURE_MAX_WIDTH,
@@ -772,8 +854,29 @@ mod tests {
         );
         assert!(script.contains("$b.Width -gt 1280"));
         assert!(script.contains("image/jpeg"));
-        assert!(script.contains("[long]75"));
+        assert!(script.contains("[long]65"));
         assert!(script.contains(r"'C:\Temp\aere-cue.jpg'"));
+
+        // Verify active-window crop script targets exact rect at 1024px / quality 65.
+        let crop_script = WindowsPlatform::build_capture_rect_jpeg_script(
+            r"C:\Temp\aere-cue-crop.jpg",
+            Some(RectF::new(120.0, 80.0, 1100.0, 760.0)),
+            ACTIVE_WINDOW_CAPTURE_MAX_WIDTH,
+            WINDOWS_CAPTURE_JPEG_QUALITY,
+        );
+        assert!(crop_script.contains("New-Object System.Drawing.Rectangle(120, 80, 1100, 760)"));
+        assert!(crop_script.contains("$b.Width -gt 1024"));
+        assert!(crop_script.contains("[long]65"));
+
+        // Verify GetWindowRect parser.
+        assert_eq!(
+            WindowsPlatform::parse_win32_rect_output("100,50,1200,850"),
+            Some(RectF::new(100.0, 50.0, 1100.0, 800.0))
+        );
+        assert_eq!(
+            WindowsPlatform::parse_win32_rect_output("100,50,100,50"),
+            None
+        );
 
         // Verify downscaled 1920x1080 -> 1280x720 scale_factor math.
         let display = DisplayBounds::new(RectF::new(0.0, 0.0, 1920.0, 1080.0), 1.0);

@@ -23,7 +23,7 @@ use cue_core::{
     ConfigStore, ConfirmationHandler, ConfirmationResponse, CuePose, ImageAttachment,
     InstallContext, LlmClient, LlmError, LlmMessage, LlmProvider, LlmRequest, Orchestrator,
     OrchestratorConfig, OrchestratorError, PlannerOutput, PreparedUpdate, SafetyRisk,
-    SpendingGuard, StepExecutor, StepOutput, StepRecord, StreamEvent, TokenUsage,
+    SpendingGuard, StepExecutor, StepOutcome, StepOutput, StepRecord, StreamEvent, TokenUsage,
     UP_TO_DATE_AUTO_HIDE_SECS, UpdateCenter, UpdateChecker, UpdatePhase, UpdateSnapshot,
     WorldModel, WorldState, current_install_context, extract_staged_update, friendly_update_error,
     install_and_relaunch, unix_now, update_staging_dir,
@@ -1070,13 +1070,36 @@ impl ScreenMapping {
             && bounds.y.is_finite()
             && bounds.width.is_finite()
             && bounds.height.is_finite();
+        let is_cropped = frame.origin_x != 0.0
+            || frame.origin_y != 0.0
+            || (frame.scale_factor > 0.0
+                && frame.scale_factor.is_finite()
+                && frame.width >= 240
+                && frame.height >= 160
+                && frame.width <= cue_platform::ACTIVE_WINDOW_CAPTURE_MAX_WIDTH
+                && (pixel_width / frame.scale_factor) < bounds.width * 0.92);
+        let (origin_x, origin_y, logical_width, logical_height) = if is_cropped
+            && frame.scale_factor > 0.0
+            && frame.scale_factor.is_finite()
+            && frame.origin_x.is_finite()
+            && frame.origin_y.is_finite()
+        {
+            (
+                frame.origin_x,
+                frame.origin_y,
+                (pixel_width / frame.scale_factor).clamp(1.0, bounds.width),
+                (pixel_height / frame.scale_factor).clamp(1.0, bounds.height),
+            )
+        } else {
+            (bounds.x, bounds.y, bounds.width, bounds.height)
+        };
         valid.then_some(Self {
             pixel_width,
             pixel_height,
-            origin_x: bounds.x,
-            origin_y: bounds.y,
-            logical_width: bounds.width,
-            logical_height: bounds.height,
+            origin_x,
+            origin_y,
+            logical_width,
+            logical_height,
         })
     }
 
@@ -1856,6 +1879,10 @@ async fn execute_live_task(
 
     let screen_map: ScreenMapSlot = Arc::new(Mutex::new(None));
     let screenshot_cache: ScreenshotCacheSlot = Arc::new(Mutex::new(None));
+    let vision_state: VisionStateSlot = Arc::new(Mutex::new(VisionState {
+        goal: prompt.clone(),
+        ..Default::default()
+    }));
     let model = effective_task_model(&llm_provider, prefs.provider, &prefs.selected_model);
     let executor = PlatformStepExecutor {
         backend: Arc::clone(&backend),
@@ -1865,6 +1892,7 @@ async fn execute_live_task(
         screen_map: Arc::clone(&screen_map),
         snapshot_cache: Arc::new(Mutex::new(None)),
         screenshot_cache: Arc::clone(&screenshot_cache),
+        vision_state: Arc::clone(&vision_state),
         capture_screenshots: supports_images(&model),
     };
     let confirmer = ChannelConfirmationHandler {
@@ -1881,6 +1909,7 @@ async fn execute_live_task(
         event_tx: event_tx.clone(),
         screen_map,
         screenshot_cache,
+        vision_state,
     };
 
     let mut world_model = WorldModel::default();
@@ -1926,7 +1955,9 @@ async fn execute_live_task(
     });
 
     let result = orchestrator.run_goal(&prompt).await;
-    if skills_loaded && let Err(err) = orchestrator.world_model().save_skills(&skills_path) {
+    if (skills_loaded || orchestrator.world_model().is_dirty())
+        && let Err(err) = orchestrator.world_model().save_skills(&skills_path)
+    {
         let _ = event_tx.send(RuntimeEvent::Log {
             message: format!("Unable to save SWM skills: {err}"),
         });
@@ -2001,6 +2032,28 @@ struct CachedScreenshot {
 
 type ScreenshotCacheSlot = Arc<Mutex<Option<CachedScreenshot>>>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorldFingerprint {
+    frontmost_app: String,
+    window_title: String,
+    page_url: String,
+    visible_controls: Vec<String>,
+}
+
+/// Shared per-task vision state so `PlatformStepExecutor::observe` and
+/// `LlmActionPlanner::next_plan` agree on when screenshots can be skipped.
+#[derive(Debug, Default, Clone)]
+struct VisionState {
+    goal: String,
+    observe_count: usize,
+    last_step_failed: bool,
+    last_world_fingerprint: Option<WorldFingerprint>,
+    stalled: bool,
+    last_rich_app: Option<String>,
+}
+
+type VisionStateSlot = Arc<Mutex<VisionState>>;
+
 #[derive(Clone)]
 struct PlatformStepExecutor {
     backend: Arc<dyn PlatformBackend>,
@@ -2010,6 +2063,7 @@ struct PlatformStepExecutor {
     screen_map: ScreenMapSlot,
     snapshot_cache: Arc<Mutex<Option<CachedSnapshot>>>,
     screenshot_cache: ScreenshotCacheSlot,
+    vision_state: VisionStateSlot,
     capture_screenshots: bool,
 }
 
@@ -2300,29 +2354,63 @@ impl StepExecutor for PlatformStepExecutor {
                     "Accessibility permission is required".into(),
                 ));
             }
-            // Run AX tree walk, screenshot + display geometry capture, frontmost app lookup,
-            // and focused browser URL lookup concurrently inside a blocking worker so wall-clock
+            // Peek per-task vision state so we can skip `capture_primary_png` entirely on
+            // zero-image turns (e.g. Turn 0 app/URL launch or consecutive rich-AX turns).
+            let (goal, observe_count, last_step_failed, stalled, last_rich_app) = this
+                .vision_state
+                .lock()
+                .map(|vs| {
+                    (
+                        vs.goal.clone(),
+                        vs.observe_count,
+                        vs.last_step_failed,
+                        vs.stalled,
+                        vs.last_rich_app.clone(),
+                    )
+                })
+                .unwrap_or_default();
+
+            // Run AX tree walk, optional screenshot + display geometry capture, and focused
+            // browser URL lookup concurrently inside a blocking worker so wall-clock
             // observation time is max(...) instead of the sequential sum.
             let backend = Arc::clone(&this.backend);
             let capture_screenshots = this.capture_screenshots;
             let (snapshot_res, screenshot_pair, frontmost_res, browser_url_res) =
                 tokio::task::spawn_blocking(move || {
+                    let frontmost_res = backend.frontmost_app().ok();
+                    let current_app = frontmost_res
+                        .as_ref()
+                        .map(|app| app.name.as_str())
+                        .unwrap_or("");
+                    let should_capture = capture_screenshots
+                        && !should_skip_observe_capture(
+                            &goal,
+                            current_app,
+                            observe_count,
+                            last_step_failed,
+                            stalled,
+                            last_rich_app.as_deref(),
+                        );
+
                     std::thread::scope(|s| {
                         let snap_handle = s.spawn(|| backend.snapshot_tree(SNAPSHOT_DEPTH));
                         let screen_handle = s.spawn(|| {
-                            if !capture_screenshots {
+                            if !should_capture {
                                 return None;
                             }
-                            let frame = backend.capture_primary_png().ok().filter(|frame| {
-                                !frame.png_bytes.is_empty() && frame.width > 0 && frame.height > 0
-                            })?;
+                            let frame = backend.capture_active_window_or_primary().ok().filter(
+                                |frame| {
+                                    !frame.png_bytes.is_empty()
+                                        && frame.width > 0
+                                        && frame.height > 0
+                                },
+                            )?;
                             let mapping = backend
                                 .display_bounds()
                                 .ok()
                                 .and_then(|display| ScreenMapping::from_frame(&frame, &display));
                             Some((frame, mapping))
                         });
-                        let app_handle = s.spawn(|| backend.frontmost_app().ok());
                         let url_handle = s.spawn(|| backend.focused_browser_url().ok().flatten());
 
                         (
@@ -2332,7 +2420,7 @@ impl StepExecutor for PlatformStepExecutor {
                                 ))
                             }),
                             screen_handle.join().ok().flatten(),
-                            app_handle.join().ok().flatten(),
+                            frontmost_res,
                             url_handle.join().ok().flatten(),
                         )
                     })
@@ -2345,6 +2433,8 @@ impl StepExecutor for PlatformStepExecutor {
             this.store_snapshot(snapshot.clone());
             if let Some((frame, mapping)) = screenshot_pair {
                 this.store_screenshot(frame, mapping);
+            } else if let Ok(mut guard) = this.screenshot_cache.lock() {
+                *guard = None;
             }
 
             let app_name = if !snapshot.app.name.trim().is_empty() {
@@ -2367,6 +2457,27 @@ impl StepExecutor for PlatformStepExecutor {
             let focused = find_focused_node(&snapshot.nodes);
             let focused_role = focused.map(|node| node.role.clone());
             let focused_value = focused.and_then(|node| node.value.clone());
+
+            if let Ok(mut vs) = this.vision_state.lock() {
+                let fp = WorldFingerprint {
+                    frontmost_app: app_name.clone(),
+                    window_title: window_title.clone(),
+                    page_url: page_url.clone(),
+                    visible_controls: visible_controls.clone(),
+                };
+                vs.stalled =
+                    vs.observe_count > 0 && vs.last_world_fingerprint.as_ref() == Some(&fp);
+                vs.last_world_fingerprint = Some(fp);
+                vs.observe_count += 1;
+                let is_rich = !is_visual_canvas_app(&app_name, &window_title)
+                    && count_titled_interactive_controls(&visible_controls)
+                        >= RICH_AX_MIN_INTERACTIVE_CONTROLS;
+                vs.last_rich_app = if is_rich && !app_name.is_empty() {
+                    Some(app_name.clone())
+                } else {
+                    None
+                };
+            }
 
             let _ = this.event_tx.send(RuntimeEvent::Log {
                 message: format!(
@@ -2448,6 +2559,13 @@ impl StepExecutor for PlatformStepExecutor {
         let step = step.clone();
         Box::pin(async move {
             let result = this.execute_step_inner(&step).await;
+            let failed = match &result {
+                Ok(out) => !out.succeeded,
+                Err(_) => true,
+            };
+            if let Ok(mut vs) = this.vision_state.lock() {
+                vs.last_step_failed = failed;
+            }
             // The UI may have changed; the next observation always refreshes the caches.
             this.invalidate_caches();
             result
@@ -2582,6 +2700,7 @@ struct LlmActionPlanner {
     event_tx: TaskEventSink,
     screen_map: ScreenMapSlot,
     screenshot_cache: ScreenshotCacheSlot,
+    vision_state: VisionStateSlot,
 }
 
 impl LlmActionPlanner {
@@ -2598,6 +2717,10 @@ impl LlmActionPlanner {
 
 /// Planner attempts per LLM turn (first try plus one repair/retry).
 const MAX_PLAN_ATTEMPTS: usize = 2;
+/// Compact output token cap for JSON action-plan turns so models respond crisply and stop fast.
+const PLANNER_MAX_TOKENS: u32 = 384;
+/// Minimum number of titled interactive AX controls required to plan without a screenshot.
+const RICH_AX_MIN_INTERACTIVE_CONTROLS: usize = 4;
 /// Backoff before retrying a transient transport / rate-limit error.
 const PLANNER_RETRY_DELAY: Duration = Duration::from_millis(400);
 
@@ -2614,28 +2737,28 @@ impl ActionPlanner for LlmActionPlanner {
                 .send(RuntimeEvent::PoseChanged(CuePose::Thinking));
 
             let history_summary = if history.is_empty() {
-                "None yet.".to_string()
+                "None".to_string()
             } else {
                 history
                     .iter()
                     .enumerate()
-                    .map(|(i, rec)| {
-                        format!(
-                            "{}. {:?}({}) -> {:?}",
-                            i + 1,
-                            rec.step.kind,
-                            rec.step.target,
-                            rec.outcome
-                        )
-                    })
+                    .map(|(i, rec)| format_step_record(i, rec))
                     .collect::<Vec<_>>()
                     .join("\n")
             };
 
+            let stalled = self
+                .vision_state
+                .lock()
+                .map(|vs| vs.stalled)
+                .unwrap_or(false);
+            let attach_screenshot = supports_images(&self.model)
+                && should_attach_screenshot(goal, state, history, stalled);
+
             // Reuse the screenshot already captured in parallel during `observe()` when fresh,
-            // falling back to an off-thread capture only when no cached screenshot is available.
+            // falling back to an off-thread capture only when needed and not already cached.
             let (screenshot, mapping): (Option<PngFrame>, Option<ScreenMapping>) =
-                if supports_images(&self.model) {
+                if attach_screenshot {
                     if let Some((frame, mapping)) = self.take_fresh_screenshot() {
                         (Some(frame), mapping)
                     } else {
@@ -2643,11 +2766,13 @@ impl ActionPlanner for LlmActionPlanner {
                         tokio::task::spawn_blocking(move || {
                             std::thread::scope(|s| {
                                 let frame_handle = s.spawn(|| {
-                                    backend.capture_primary_png().ok().filter(|frame| {
-                                        !frame.png_bytes.is_empty()
-                                            && frame.width > 0
-                                            && frame.height > 0
-                                    })
+                                    backend.capture_active_window_or_primary().ok().filter(
+                                        |frame| {
+                                            !frame.png_bytes.is_empty()
+                                                && frame.width > 0
+                                                && frame.height > 0
+                                        },
+                                    )
                                 });
                                 let bounds_handle = s.spawn(|| backend.display_bounds().ok());
                                 let frame = frame_handle.join().ok().flatten();
@@ -2663,6 +2788,7 @@ impl ActionPlanner for LlmActionPlanner {
                         .unwrap_or((None, None))
                     }
                 } else {
+                    let _ = self.take_fresh_screenshot();
                     (None, None)
                 };
             if let Ok(mut slot) = self.screen_map.lock() {
@@ -2671,27 +2797,44 @@ impl ActionPlanner for LlmActionPlanner {
 
             let screenshot_note = match (&screenshot, mapping) {
                 (Some(frame), Some(_)) => format!(
-                    "Screenshot attached: {}x{} pixels. Coordinate clicks (\"x,y\") use pixel coordinates in this screenshot.",
+                    "Screenshot: {}x{}px (click \"x,y\" in screenshot pixels).",
                     frame.width, frame.height
                 ),
                 (Some(frame), None) => format!(
-                    "Screenshot attached: {}x{} pixels (display geometry unavailable). Coordinate clicks (\"x,y\") use global logical screen points matching the bounds listed in Visible controls.",
+                    "Screenshot: {}x{}px (click \"x,y\" in logical points from Controls).",
                     frame.width, frame.height
                 ),
-                (None, _) => "No screenshot attached. Coordinate clicks (\"x,y\") use global logical screen points matching the bounds listed in Visible controls.".to_string(),
+                (None, _) => "No screenshot (AX-only turn; use exact control titles or coords from Controls).".to_string(),
             };
             let focused_note = match (&state.focused_role, &state.focused_value) {
                 (Some(role), Some(value)) if !value.is_empty() => {
-                    format!("Focused control: {role} value={value:?}\n")
+                    format!(
+                        "\nFocused: {role} val=\"{}\"",
+                        sanitize_compact_text(value, 80)
+                    )
                 }
-                (Some(role), _) => format!("Focused control: {role}\n"),
+                (Some(role), _) => format!("\nFocused: {role}"),
                 _ => String::new(),
             };
+            let controls_block = if state.visible_controls.is_empty() {
+                "None".to_string()
+            } else {
+                state.visible_controls.join("\n")
+            };
 
-            let user_text = format!(
-                "Goal: {goal}\nFrontmost app: {}\nWindow title: {}\nPage URL: {}\n{focused_note}Visible controls: {:?}\n{screenshot_note}\nHistory:\n{history_summary}",
-                state.frontmost_app, state.window_title, state.page_url, state.visible_controls,
-            );
+            let mut user_text = format!("Goal: {goal}\nApp: {}", state.frontmost_app);
+            if !state.window_title.is_empty() {
+                user_text.push_str(&format!("\nWindow: {}", state.window_title));
+            }
+            if !state.page_url.is_empty() {
+                user_text.push_str(&format!("\nURL: {}", state.page_url));
+            }
+            if !focused_note.is_empty() {
+                user_text.push_str(&focused_note);
+            }
+            user_text.push_str(&format!(
+                "\nControls:\n{controls_block}\n{screenshot_note}\nHistory:\n{history_summary}"
+            ));
 
             let mut messages = vec![LlmMessage::system(PLANNER_SYSTEM_PROMPT)];
             let mut user_message = LlmMessage::user(user_text);
@@ -2704,7 +2847,8 @@ impl ActionPlanner for LlmActionPlanner {
             let mut total_usage: Option<TokenUsage> = None;
 
             for attempt in 0..MAX_PLAN_ATTEMPTS {
-                let req = LlmRequest::new(self.model.clone(), messages.clone());
+                let req = LlmRequest::new(self.model.clone(), messages.clone())
+                    .with_max_tokens(PLANNER_MAX_TOKENS);
                 let response = match self.client.stream_chat(&req).await {
                     Ok(mut stream) => consume_plan_stream(&mut stream).await,
                     Err(err) => Err(err),
@@ -2793,6 +2937,372 @@ where
         }
     }
     Ok((accumulated, usage))
+}
+
+fn format_step_record(idx: usize, rec: &StepRecord) -> String {
+    let outcome = match &rec.outcome {
+        StepOutcome::Executed(out) if out.succeeded => {
+            if out.summary.is_empty() {
+                "ok".to_string()
+            } else {
+                format!("ok: {}", out.summary)
+            }
+        }
+        StepOutcome::Executed(out) => format!("failed: {}", out.summary),
+        StepOutcome::Denied { reason } => format!("denied: {reason}"),
+        StepOutcome::HardBlocked { reason } => format!("blocked: {reason}"),
+    };
+    format!(
+        "{}. {:?}({}) -> {outcome}",
+        idx + 1,
+        rec.step.kind,
+        rec.step.target
+    )
+}
+
+/// Returns `true` when the user's goal explicitly asks to read, inspect, or describe
+/// visual content on screen.
+fn goal_requires_visual_inspection(goal: &str) -> bool {
+    let lower = goal.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const PHRASES: &[&str] = &[
+        "what's on my screen",
+        "what is on my screen",
+        "whats on my screen",
+        "on my screen",
+        "on the screen",
+        "on screen",
+        "check the screen",
+        "look at",
+        "take a look",
+        "can you see",
+        "do you see",
+        "see what",
+        "show me what",
+        "what does it say",
+        "what does this say",
+        "what is shown",
+        "what's shown",
+        "screenshot",
+        "read this",
+        "read the ",
+        "read what",
+        "summarize",
+        "summarise",
+        "describe",
+        "inspect",
+        "transcribe",
+        "extract text",
+        "ocr",
+        "what color",
+        "what colour",
+        "visually",
+    ];
+    PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
+fn looks_like_url_token(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'));
+    if trimmed.is_empty() || trimmed.starts_with('.') {
+        return false;
+    }
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("www.")
+    {
+        return true;
+    }
+    let host_part = trimmed.split('/').next().unwrap_or("");
+    const TLDS: &[&str] = &[
+        ".com", ".org", ".net", ".io", ".dev", ".ai", ".co", ".edu", ".gov", ".app", ".gg", ".tv",
+    ];
+    TLDS.iter()
+        .any(|tld| host_part.ends_with(tld) && host_part.len() > tld.len())
+}
+
+fn extract_url_host(token: &str) -> String {
+    let trimmed = token
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'))
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let host = trimmed.split('/').next().unwrap_or("");
+    host.strip_prefix("www.").unwrap_or(host).to_string()
+}
+
+fn app_names_match(candidate: &str, frontmost: &str) -> bool {
+    let a = candidate.trim().to_ascii_lowercase();
+    let b = frontmost.trim().to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b || a.contains(&b) || b.contains(&a) {
+        return true;
+    }
+    const ALIASES: &[(&[&str], &[&str])] = &[
+        (&["calc", "calculator"], &["calculator", "calc"]),
+        (
+            &["vscode", "vs code", "code", "visual studio code"],
+            &["visual studio code", "code"],
+        ),
+        (&["chrome", "google chrome"], &["google chrome", "chrome"]),
+        (
+            &["settings", "system settings", "system preferences"],
+            &["system settings", "system preferences", "settings"],
+        ),
+    ];
+    ALIASES
+        .iter()
+        .any(|(left, right)| left.iter().any(|x| *x == a) && right.iter().any(|y| b.contains(y)))
+}
+
+/// Returns `true` when `goal` starts with an app-launch or URL-open intent whose target
+/// is not already the frontmost app / open URL.
+fn is_launch_intent_for_other_app(goal: &str, frontmost_app: &str, page_url: &str) -> bool {
+    let mut lower = goal.trim().to_ascii_lowercase();
+    for prefix in ["please ", "can you ", "could you ", "hey cue ", "cue "] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            lower = rest.trim_start().to_string();
+        }
+    }
+
+    let (is_app_verb, rest) = if let Some(r) = lower.strip_prefix("open ") {
+        (true, r)
+    } else if let Some(r) = lower.strip_prefix("launch ") {
+        (true, r)
+    } else if let Some(r) = lower.strip_prefix("start ") {
+        (true, r)
+    } else if let Some(r) = lower.strip_prefix("switch to ") {
+        (true, r)
+    } else if let Some(r) = lower.strip_prefix("go to ") {
+        (false, r)
+    } else if let Some(r) = lower.strip_prefix("navigate to ") {
+        (false, r)
+    } else if let Some(r) = lower.strip_prefix("visit ") {
+        (false, r)
+    } else if let Some(r) = lower.strip_prefix("browse to ") {
+        (false, r)
+    } else {
+        return false;
+    };
+
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return false;
+    }
+
+    // URL-open intent (e.g. "open https://github.com" or "go to github.com").
+    if let Some(first_token) = rest.split_whitespace().next()
+        && looks_like_url_token(first_token)
+    {
+        let host = extract_url_host(first_token);
+        if !host.is_empty() && page_url.to_ascii_lowercase().contains(&host) {
+            return false;
+        }
+        return true;
+    }
+
+    if !is_app_verb {
+        return false;
+    }
+
+    // Extract candidate app name before the next clause delimiter.
+    let mut end = rest.len();
+    for delim in [
+        " and ", " then ", " to ", " go ", " in ", " on ", " for ", ",", ";", ".", " - ", " -> ",
+        " — ",
+    ] {
+        if let Some(pos) = rest.find(delim) {
+            end = end.min(pos);
+        }
+    }
+    let mut candidate = rest[..end]
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '?' | '!'));
+    if let Some(stripped) = candidate.strip_prefix("the ") {
+        candidate = stripped.trim();
+    }
+    if let Some(stripped) = candidate.strip_suffix(" app") {
+        candidate = stripped.trim();
+    }
+    if candidate.is_empty() {
+        return false;
+    }
+
+    // Reject generic on-screen targets that refer to something in the current window.
+    if candidate.starts_with("this ")
+        || candidate.starts_with("that ")
+        || candidate.starts_with("my ")
+        || candidate.starts_with("a ")
+        || candidate.starts_with("an ")
+    {
+        return false;
+    }
+    const GENERIC_TARGETS: &[&str] = &[
+        "this", "it", "that", "link", "file", "folder", "page", "tab", "new tab", "menu", "dialog",
+        "window", "image", "video", "document", "email", "message", "channel",
+    ];
+    if GENERIC_TARGETS.contains(&candidate) {
+        return false;
+    }
+
+    !app_names_match(candidate, frontmost_app)
+}
+
+/// Returns `true` for Electron, canvas, design, PDF, and game apps where visual grounding
+/// should always remain enabled even if window chrome exposes several buttons.
+fn is_visual_canvas_app(frontmost_app: &str, window_title: &str) -> bool {
+    let app = frontmost_app.trim().to_ascii_lowercase();
+    let title = window_title.trim().to_ascii_lowercase();
+    if title.ends_with(".pdf") || title.contains(".pdf ") || title.contains(".pdf)") {
+        return true;
+    }
+    const VISUAL_APPS: &[&str] = &[
+        "discord",
+        "slack",
+        "figma",
+        "canva",
+        "photoshop",
+        "illustrator",
+        "blender",
+        "unity",
+        "unreal",
+        "steam",
+        "minecraft",
+        "preview",
+        "acrobat",
+        "photos",
+        "pixelmator",
+        "sketch",
+        "miro",
+        "excalidraw",
+        "electron",
+    ];
+    VISUAL_APPS.iter().any(|name| app.contains(name))
+}
+
+/// Counts high-signal titled interactive controls in `visible_controls` (excluding generic
+/// macOS traffic-light window chrome buttons).
+fn count_titled_interactive_controls(visible_controls: &[String]) -> usize {
+    const INTERACTIVE_TAGS: &[&str] = &[
+        "[btn] ",
+        "[link] ",
+        "[menu] ",
+        "[check] ",
+        "[radio] ",
+        "[tab] ",
+        "[switch] ",
+        "[input] ",
+        "[search] ",
+        "[combo] ",
+        "[slider] ",
+        "[item] ",
+    ];
+    const WINDOW_CHROME: &[&str] = &[
+        "close",
+        "minimize",
+        "zoom",
+        "full screen",
+        "close button",
+        "minimize button",
+        "zoom button",
+    ];
+    visible_controls
+        .iter()
+        .filter(|line| {
+            let Some(rest) = INTERACTIVE_TAGS
+                .iter()
+                .find_map(|tag| line.strip_prefix(tag))
+            else {
+                return false;
+            };
+            let Some(after_open) = rest.strip_prefix('"') else {
+                return false;
+            };
+            let Some(close_idx) = after_open.find('"') else {
+                return false;
+            };
+            let title = after_open[..close_idx].trim();
+            if title.is_empty() {
+                return false;
+            }
+            let lower = title.to_ascii_lowercase();
+            !WINDOW_CHROME.contains(&lower.as_str())
+        })
+        .count()
+}
+
+fn last_step_failed_or_repeated(history: &[StepRecord]) -> bool {
+    let Some(last) = history.last() else {
+        return false;
+    };
+    match &last.outcome {
+        StepOutcome::Executed(out) if out.succeeded => {}
+        _ => return true,
+    }
+    if history.len() >= 2 {
+        let prev = &history[history.len() - 2];
+        if prev.step.kind == last.step.kind
+            && prev.step.target == last.step.target
+            && prev.step.label == last.step.label
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fast pre-capture decision used by `PlatformStepExecutor::observe` to skip
+/// `capture_primary_png` completely when we already know this turn will be AX-only.
+fn should_skip_observe_capture(
+    goal: &str,
+    frontmost_app: &str,
+    observe_count: usize,
+    last_step_failed: bool,
+    stalled: bool,
+    last_rich_app: Option<&str>,
+) -> bool {
+    if last_step_failed || stalled || goal_requires_visual_inspection(goal) {
+        return false;
+    }
+    if observe_count == 0 && is_launch_intent_for_other_app(goal, frontmost_app, "") {
+        return true;
+    }
+    if observe_count > 0
+        && let Some(prev_rich) = last_rich_app
+        && !frontmost_app.is_empty()
+        && prev_rich.eq_ignore_ascii_case(frontmost_app)
+        && !is_visual_canvas_app(frontmost_app, "")
+    {
+        return true;
+    }
+    false
+}
+
+/// Deterministic AX-first heuristic deciding whether the current planner turn needs a
+/// desktop screenshot attached.
+fn should_attach_screenshot(
+    goal: &str,
+    state: &WorldState,
+    history: &[StepRecord],
+    stalled: bool,
+) -> bool {
+    if goal_requires_visual_inspection(goal) {
+        return true;
+    }
+    if stalled || last_step_failed_or_repeated(history) {
+        return true;
+    }
+    if history.is_empty()
+        && is_launch_intent_for_other_app(goal, &state.frontmost_app, &state.page_url)
+    {
+        return false;
+    }
+    if is_visual_canvas_app(&state.frontmost_app, &state.window_title) {
+        return true;
+    }
+    count_titled_interactive_controls(&state.visible_controls) < RICH_AX_MIN_INTERACTIVE_CONTROLS
 }
 
 fn supports_images(model: &str) -> bool {
@@ -3205,26 +3715,115 @@ pub fn parse_planner_response(raw: &str, usage: Option<(String, TokenUsage)>) ->
     })
 }
 
-fn collect_control_titles(nodes: &[AxNode], limit: usize) -> Vec<String> {
-    fn describe(node: &AxNode) -> String {
-        let value = if node.role.to_ascii_lowercase().contains("secure")
-            || node
-                .subrole
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .contains("secure")
-        {
-            "[redacted]"
+fn compact_role_tag(node: &AxNode) -> &'static str {
+    if matches!(node.subrole.as_deref(), Some("AXSearchField")) {
+        return "search";
+    }
+    let role = node.role.to_ascii_lowercase();
+    let role = role.strip_prefix("ax").unwrap_or(role.as_str());
+    let role = role.strip_prefix("controltype.").unwrap_or(role);
+    match role {
+        "button" | "toolbarbutton" | "menubutton" | "popupbutton" | "disclosuretriangle" => "btn",
+        "link" | "hyperlink" => "link",
+        "menuitem" => "menu",
+        "checkbox" => "check",
+        "radiobutton" => "radio",
+        "tab" => "tab",
+        "switch" => "switch",
+        "searchfield" => "search",
+        "textfield" | "textarea" | "securetextfield" | "edit" => "input",
+        "combobox" => "combo",
+        "slider" | "incrementor" => "slider",
+        "statictext" | "heading" => "text",
+        "image" => "img",
+        _ if control_press_priority(node) > 0 => "item",
+        _ => "el",
+    }
+}
+
+fn sanitize_compact_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut prev_ws = false;
+    for ch in raw.trim().chars() {
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
         } else {
-            node.value.as_deref().unwrap_or("")
-        };
-        format!(
-            "role={} title={:?} value={:?} placeholder={:?} focused={} bounds={:?}",
-            node.role, node.title, value, node.placeholder, node.focused, node.bounds
-        )
+            prev_ws = false;
+            if ch == '"' {
+                out.push('\'');
+            } else {
+                out.push(ch);
+            }
+            count += 1;
+        }
+    }
+    out
+}
+
+fn format_compact_control(node: &AxNode) -> String {
+    use std::fmt::Write as _;
+
+    let tag = compact_role_tag(node);
+    let mut out = String::with_capacity(48);
+    out.push('[');
+    out.push_str(tag);
+    out.push(']');
+
+    let title = sanitize_compact_text(&node.title, 120);
+    if !title.is_empty() {
+        out.push_str(" \"");
+        out.push_str(&title);
+        out.push('"');
     }
 
+    let is_secure = node.role.to_ascii_lowercase().contains("secure")
+        || node
+            .subrole
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("secure");
+    if is_secure {
+        out.push_str(" val=\"[redacted]\"");
+    } else if let Some(val) = node.value.as_deref() {
+        let clean_val = sanitize_compact_text(val, 80);
+        if !clean_val.is_empty() && clean_val != title {
+            out.push_str(" val=\"");
+            out.push_str(&clean_val);
+            out.push('"');
+        }
+    }
+
+    if let Some(ph) = node.placeholder.as_deref() {
+        let clean_ph = sanitize_compact_text(ph, 80);
+        if !clean_ph.is_empty() && clean_ph != title {
+            out.push_str(" ph=\"");
+            out.push_str(&clean_ph);
+            out.push('"');
+        }
+    }
+
+    if node.focused {
+        out.push_str(" [focused]");
+    }
+
+    if let Some((cx, cy)) = anchor_point(&node.bounds) {
+        let _ = write!(out, " ({cx:.0},{cy:.0})");
+    }
+
+    out
+}
+
+fn collect_control_titles(nodes: &[AxNode], limit: usize) -> Vec<String> {
     fn visit(nodes: &[AxNode], out: &mut Vec<String>, limit: usize, interactive_pass: bool) {
         for node in nodes {
             if out.len() >= limit {
@@ -3243,7 +3842,7 @@ fn collect_control_titles(nodes: &[AxNode], limit: usize) -> Vec<String> {
                     !is_interactive
                 })
             {
-                out.push(describe(node));
+                out.push(format_compact_control(node));
             }
             visit(&node.children, out, limit, interactive_pass);
         }
@@ -4581,12 +5180,7 @@ mod tests {
 
     #[test]
     fn screenshot_pixels_scale_to_logical_points() {
-        let frame = PngFrame {
-            width: 3024,
-            height: 1964,
-            scale_factor: 2.0,
-            png_bytes: Vec::new(),
-        };
+        let frame = PngFrame::new(3024, 1964, 2.0, Vec::new());
         let display = DisplayBounds::new(RectF::new(0.0, 0.0, 1512.0, 982.0), 2.0);
         let mapping = ScreenMapping::from_frame(&frame, &display).unwrap();
         let (x, y) = resolve_click_point(1512.0, 982.0, Some(mapping)).unwrap();
@@ -4596,12 +5190,7 @@ mod tests {
         );
 
         // Offset primary display origin + fractional pixel scale.
-        let frame2 = PngFrame {
-            width: 2000,
-            height: 1000,
-            scale_factor: 1.0,
-            png_bytes: Vec::new(),
-        };
+        let frame2 = PngFrame::new(2000, 1000, 1.0, Vec::new());
         let display2 = DisplayBounds::new(RectF::new(100.0, 50.0, 1000.0, 500.0), 1.0);
         let mapping2 = ScreenMapping::from_frame(&frame2, &display2).unwrap();
         let (x, y) = resolve_click_point(1000.0, 500.0, Some(mapping2)).unwrap();
@@ -4618,16 +5207,7 @@ mod tests {
         assert_eq!(resolve_click_point(f32::NAN, 10.0, None), None);
         assert_eq!(resolve_click_point(-1.0, 10.0, None), None);
         assert!(
-            ScreenMapping::from_frame(
-                &PngFrame {
-                    width: 0,
-                    height: 0,
-                    scale_factor: 1.0,
-                    png_bytes: Vec::new()
-                },
-                &display
-            )
-            .is_none()
+            ScreenMapping::from_frame(&PngFrame::new(0, 0, 1.0, Vec::new()), &display).is_none()
         );
         assert_eq!(parse_xy("10,20"), Some((10.0, 20.0)));
         assert_eq!(parse_xy("(300, 400)"), Some((300.0, 400.0)));
@@ -4850,6 +5430,7 @@ mod tests {
             screen_map: Arc::new(Mutex::new(screen_map)),
             snapshot_cache: Arc::new(Mutex::new(None)),
             screenshot_cache: Arc::new(Mutex::new(None)),
+            vision_state: Arc::new(Mutex::new(VisionState::default())),
             capture_screenshots: false,
         }
     }
@@ -4973,8 +5554,11 @@ mod tests {
         );
         let titles = collect_control_titles(&[heading.clone(), disabled, button], 10);
         assert_eq!(titles.len(), 2, "{titles:?}");
-        assert!(titles[0].contains("title=\"Search\""), "{titles:?}");
-        assert!(titles[1].contains("Welcome to the page"), "{titles:?}");
+        assert_eq!(titles[0], "[btn] \"Search\" (40,70)", "{titles:?}");
+        assert_eq!(
+            titles[1], "[text] \"Welcome to the page\" (150,10)",
+            "{titles:?}"
+        );
         assert!(!titles.iter().any(|line| line.contains("Disabled")));
         // The limit applies across both passes, and controls keep priority within it.
         let limited = collect_control_titles(&[heading], 1);
@@ -5353,6 +5937,7 @@ mod tests {
                 },
                 screen_map: Arc::clone(&screen_map),
                 screenshot_cache: Arc::new(Mutex::new(None)),
+                vision_state: Arc::new(Mutex::new(VisionState::default())),
             },
             screen_map,
         )
@@ -5768,12 +6353,12 @@ mod tests {
             fn capture_primary_png(&self) -> PlatformResult<PngFrame> {
                 self.capture_calls.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(self.delay);
-                Ok(PngFrame {
-                    width: 1280,
-                    height: 800,
-                    scale_factor: 1.0,
-                    png_bytes: vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10],
-                })
+                Ok(PngFrame::new(
+                    1280,
+                    800,
+                    1.0,
+                    vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10],
+                ))
             }
             fn display_bounds(&self) -> PlatformResult<DisplayBounds> {
                 self.inner.display_bounds()
@@ -5889,5 +6474,488 @@ mod tests {
             cue_core::llm::detect_image_media_type(&cached.frame.png_bytes),
             "image/jpeg"
         );
+    }
+
+    fn rich_calculator_controls() -> Vec<String> {
+        vec![
+            "[btn] \"1\" (120,340)".into(),
+            "[btn] \"2\" (170,340)".into(),
+            "[btn] \"+\" (270,340)".into(),
+            "[btn] \"=\" (270,400)".into(),
+        ]
+    }
+
+    #[test]
+    fn should_attach_screenshot_skips_turn_zero_launch_and_url_intents() {
+        let finder_state = WorldState {
+            frontmost_app: "Finder".into(),
+            window_title: "Desktop".into(),
+            ..Default::default()
+        };
+        assert!(
+            !should_attach_screenshot(
+                "open discord go to #san-tics and say hi",
+                &finder_state,
+                &[],
+                false,
+            ),
+            "Turn 0 app launch for non-frontmost Discord should skip screenshot"
+        );
+        assert!(
+            !should_attach_screenshot(
+                "open calculator and calculate 12 + 34",
+                &finder_state,
+                &[],
+                false,
+            ),
+            "Turn 0 app launch for non-frontmost Calculator should skip screenshot"
+        );
+        assert!(
+            !should_attach_screenshot("open safari and search for rust", &finder_state, &[], false,),
+            "Turn 0 app launch for non-frontmost Safari should skip screenshot"
+        );
+        assert!(
+            !should_attach_screenshot(
+                "go to https://github.com/rust-lang/rust",
+                &finder_state,
+                &[],
+                false
+            ),
+            "Turn 0 URL launch should skip screenshot"
+        );
+        assert!(
+            !should_attach_screenshot("open rust-lang.org", &finder_state, &[], false),
+            "Turn 0 bare domain launch should skip screenshot"
+        );
+
+        // Generic on-screen targets refer to the current window and must keep vision when AX is sparse.
+        assert!(
+            should_attach_screenshot("open this link", &finder_state, &[], false),
+            "on-screen target 'open this link' must attach screenshot when AX is sparse"
+        );
+        assert!(
+            should_attach_screenshot("open the file", &finder_state, &[], false),
+            "on-screen target 'open the file' must attach screenshot when AX is sparse"
+        );
+    }
+
+    #[test]
+    fn should_attach_screenshot_skips_rich_ax_and_attaches_for_sparse_or_canvas_apps() {
+        let calc_state = WorldState {
+            frontmost_app: "Calculator".into(),
+            window_title: "Calculator".into(),
+            visible_controls: rich_calculator_controls(),
+            ..Default::default()
+        };
+        assert!(
+            !should_attach_screenshot("calculate 12 + 34", &calc_state, &[], false),
+            "rich native AX tree (>= 4 titled interactive controls) should skip screenshot"
+        );
+
+        // Sparse AX tree (< 4 titled interactive controls) must attach screenshot.
+        let sparse_state = WorldState {
+            frontmost_app: "Safari".into(),
+            window_title: "Canvas Demo".into(),
+            visible_controls: vec![
+                "[btn] \"Close\" (14,14)".into(),
+                "[btn] \"Minimize\" (34,14)".into(),
+                "[btn] \"Zoom\" (54,14)".into(),
+                "[btn] \"Back\" (80,40)".into(),
+                "[text] \"Canvas Title\" (400,40)".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(
+            should_attach_screenshot("click start", &sparse_state, &[], false),
+            "window chrome + static text + 1 button is sparse and must attach screenshot"
+        );
+
+        // Electron / visual canvas / PDF apps always attach even with 4+ buttons.
+        for (app, title) in [
+            ("Discord", "#san-tics — Discord"),
+            ("Slack", "Workspace — Slack"),
+            ("Figma", "Design.fig"),
+            ("Preview", "quarterly-report.pdf"),
+            ("Safari", "spec.pdf"),
+        ] {
+            let state = WorldState {
+                frontmost_app: app.into(),
+                window_title: title.into(),
+                visible_controls: rich_calculator_controls(),
+                ..Default::default()
+            };
+            assert!(
+                should_attach_screenshot("click send", &state, &[], false),
+                "visual canvas / Electron / PDF app ({app} / {title}) must attach screenshot"
+            );
+        }
+    }
+
+    #[test]
+    fn should_attach_screenshot_always_attaches_for_visual_inspection_and_failures() {
+        let calc_state = WorldState {
+            frontmost_app: "Calculator".into(),
+            window_title: "Calculator".into(),
+            visible_controls: rich_calculator_controls(),
+            ..Default::default()
+        };
+
+        for prompt in [
+            "what's on my screen?",
+            "read this document",
+            "summarize the visible email",
+            "look at the chart and tell me the peak",
+            "inspect the layout",
+        ] {
+            assert!(
+                should_attach_screenshot(prompt, &calc_state, &[], false),
+                "visual inspection prompt {prompt:?} must always attach screenshot"
+            );
+        }
+
+        // Failed prior step -> attach screenshot for visual recovery.
+        let failed_history = vec![StepRecord {
+            step: ActionStep::new(ActionKind::Click, "1"),
+            outcome: StepOutcome::Executed(StepOutput::failed("control not found")),
+        }];
+        assert!(
+            should_attach_screenshot("calculate 12 + 34", &calc_state, &failed_history, false),
+            "failed previous step must trigger screenshot fallback"
+        );
+
+        // Denied prior step -> attach screenshot.
+        let denied_history = vec![StepRecord {
+            step: ActionStep::new(ActionKind::Click, "Send"),
+            outcome: StepOutcome::Denied {
+                reason: "user denied".into(),
+            },
+        }];
+        assert!(
+            should_attach_screenshot("calculate 12 + 34", &calc_state, &denied_history, false),
+            "denied previous step must trigger screenshot fallback"
+        );
+
+        // Repeated identical step -> attach screenshot.
+        let repeated_history = vec![
+            StepRecord {
+                step: ActionStep::new(ActionKind::Click, "1"),
+                outcome: StepOutcome::Executed(StepOutput::ok("clicked")),
+            },
+            StepRecord {
+                step: ActionStep::new(ActionKind::Click, "1"),
+                outcome: StepOutcome::Executed(StepOutput::ok("clicked")),
+            },
+        ];
+        assert!(
+            should_attach_screenshot("calculate 12 + 34", &calc_state, &repeated_history, false),
+            "repeated identical step must trigger screenshot fallback"
+        );
+
+        // Stalled observation (no state change) -> attach screenshot.
+        let ok_history = vec![StepRecord {
+            step: ActionStep::new(ActionKind::Click, "1"),
+            outcome: StepOutcome::Executed(StepOutput::ok("clicked")),
+        }];
+        assert!(
+            should_attach_screenshot("calculate 12 + 34", &calc_state, &ok_history, true),
+            "stalled state must trigger screenshot fallback"
+        );
+    }
+
+    #[test]
+    fn compact_ax_formatting_is_concise_and_redacts_secure_fields() {
+        let btn = ax_node(
+            "AXButton",
+            "1",
+            rect(100.0, 320.0, 40.0, 40.0),
+            false,
+            vec![],
+        );
+        let formatted_btn = format_compact_control(&btn);
+        assert_eq!(formatted_btn, "[btn] \"1\" (120,340)");
+        assert!(!formatted_btn.contains("placeholder=None"));
+        assert!(!formatted_btn.contains("focused=false"));
+        assert!(!formatted_btn.contains("RectF"));
+
+        let mut search = ax_node(
+            "AXTextField",
+            "Search",
+            rect(160.0, 120.0, 80.0, 24.0),
+            true,
+            vec![],
+        );
+        search.subrole = Some("AXSearchField".into());
+        search.placeholder = Some("Search docs".into());
+        assert_eq!(
+            format_compact_control(&search),
+            "[search] \"Search\" ph=\"Search docs\" [focused] (200,132)"
+        );
+
+        let mut pw = ax_node(
+            "AXSecureTextField",
+            "Password",
+            rect(100.0, 160.0, 200.0, 30.0),
+            false,
+            vec![],
+        );
+        pw.value = Some("super-secret-value".into());
+        let formatted_pw = format_compact_control(&pw);
+        assert_eq!(
+            formatted_pw,
+            "[input] \"Password\" val=\"[redacted]\" (200,175)"
+        );
+        assert!(!formatted_pw.contains("super-secret-value"));
+    }
+
+    #[tokio::test]
+    async fn observe_skips_screenshot_capture_on_turn_zero_launch_and_consecutive_rich_ax() {
+        use cue_platform::{
+            AccessibilityProvider, AppInfo, InputInjector, PlatformResult, ScreenCapture,
+            SecretStore, SystemTray, WindowOverlay,
+        };
+
+        struct CountingCapturePlatform {
+            inner: NoAxPlatform,
+            capture_calls: AtomicU64,
+        }
+
+        impl ScreenCapture for CountingCapturePlatform {
+            fn capture_primary_png(&self) -> PlatformResult<PngFrame> {
+                self.capture_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(PngFrame {
+                    width: 1280,
+                    height: 800,
+                    scale_factor: 1.0,
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    png_bytes: vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10],
+                })
+            }
+            fn display_bounds(&self) -> PlatformResult<DisplayBounds> {
+                self.inner.display_bounds()
+            }
+        }
+        impl AccessibilityProvider for CountingCapturePlatform {
+            fn has_accessibility_permission(&self) -> bool {
+                true
+            }
+            fn frontmost_app(&self) -> PlatformResult<AppInfo> {
+                self.inner.frontmost_app()
+            }
+            fn focused_window_title(&self) -> PlatformResult<String> {
+                self.inner.focused_window_title()
+            }
+            fn focused_browser_url(&self) -> PlatformResult<Option<String>> {
+                self.inner.focused_browser_url()
+            }
+            fn snapshot_tree(&self, max_depth: usize) -> PlatformResult<AxSnapshot> {
+                self.inner.snapshot_tree(max_depth)
+            }
+        }
+        impl InputInjector for CountingCapturePlatform {
+            fn click(&self, x: f32, y: f32, button: MouseButton) -> PlatformResult<()> {
+                self.inner.click(x, y, button)
+            }
+            fn double_click(&self, x: f32, y: f32, button: MouseButton) -> PlatformResult<()> {
+                self.inner.double_click(x, y, button)
+            }
+            fn move_mouse(&self, x: f32, y: f32) -> PlatformResult<()> {
+                self.inner.move_mouse(x, y)
+            }
+            fn type_text(&self, text: &str) -> PlatformResult<()> {
+                self.inner.type_text(text)
+            }
+            fn press_keys(&self, combo: &str) -> PlatformResult<()> {
+                self.inner.press_keys(combo)
+            }
+            fn scroll(&self, x: f32, y: f32, dx: i32, dy: i32) -> PlatformResult<()> {
+                self.inner.scroll(x, y, dx, dy)
+            }
+        }
+        impl SecretStore for CountingCapturePlatform {
+            fn get_secret(&self, key: &str) -> PlatformResult<Option<String>> {
+                self.inner.get_secret(key)
+            }
+            fn set_secret(&self, key: &str, value: &str) -> PlatformResult<()> {
+                self.inner.set_secret(key, value)
+            }
+            fn delete_secret(&self, key: &str) -> PlatformResult<()> {
+                self.inner.delete_secret(key)
+            }
+        }
+        impl SystemTray for CountingCapturePlatform {
+            fn set_pose(&self, pose: CuePose) -> PlatformResult<()> {
+                self.inner.set_pose(pose)
+            }
+            fn current_pose(&self) -> CuePose {
+                self.inner.current_pose()
+            }
+            fn set_tooltip(&self, tooltip: &str) -> PlatformResult<()> {
+                self.inner.set_tooltip(tooltip)
+            }
+        }
+        impl WindowOverlay for CountingCapturePlatform {
+            fn apply_hints(&self, hints: OverlayHints) -> PlatformResult<()> {
+                self.inner.apply_hints(hints)
+            }
+            fn compute_placement(
+                &self,
+                width: f32,
+                height: f32,
+                hints: &OverlayHints,
+            ) -> PlatformResult<cue_platform::OverlayPlacement> {
+                self.inner.compute_placement(width, height, hints)
+            }
+            fn apply_floating_hud_style(&self, always_on_top: bool) -> PlatformResult<()> {
+                self.inner.apply_floating_hud_style(always_on_top)
+            }
+        }
+        impl PlatformBackend for CountingCapturePlatform {
+            fn os_name(&self) -> &'static str {
+                "test"
+            }
+        }
+
+        // Case 1: Turn 0 app launch for non-frontmost Calculator skips capture_primary_png completely.
+        let platform = Arc::new(CountingCapturePlatform {
+            inner: NoAxPlatform::new(),
+            capture_calls: AtomicU64::new(0),
+        });
+        let mut executor = test_executor(platform.clone(), None);
+        executor.capture_screenshots = true;
+        executor.vision_state.lock().unwrap().goal = "open calculator and calculate 12 + 34".into();
+
+        let _ = executor.observe().await.unwrap();
+        assert_eq!(
+            platform.capture_calls.load(Ordering::SeqCst),
+            0,
+            "Turn 0 launch intent must not call capture_primary_png"
+        );
+        assert!(executor.screenshot_cache.lock().unwrap().is_none());
+
+        // Case 2: Rich native AX tree skips capture_primary_png on subsequent turns in the same app.
+        let rich_platform = Arc::new(CountingCapturePlatform {
+            inner: NoAxPlatform::new(),
+            capture_calls: AtomicU64::new(0),
+        });
+        rich_platform.inner.inner.set_ax_nodes(vec![
+            ax_node(
+                "AXButton",
+                "1",
+                rect(100.0, 320.0, 40.0, 40.0),
+                false,
+                vec![],
+            ),
+            ax_node(
+                "AXButton",
+                "2",
+                rect(150.0, 320.0, 40.0, 40.0),
+                false,
+                vec![],
+            ),
+            ax_node(
+                "AXButton",
+                "+",
+                rect(200.0, 320.0, 40.0, 40.0),
+                false,
+                vec![],
+            ),
+            ax_node(
+                "AXButton",
+                "=",
+                rect(250.0, 320.0, 40.0, 40.0),
+                false,
+                vec![],
+            ),
+        ]);
+        let mut rich_executor = test_executor(rich_platform.clone(), None);
+        rich_executor.capture_screenshots = true;
+        rich_executor.vision_state.lock().unwrap().goal = "calculate 12 + 34".into();
+
+        // Turn 0 captures in parallel while learning the app has a rich AX tree.
+        let _ = rich_executor.observe().await.unwrap();
+        assert_eq!(rich_platform.capture_calls.load(Ordering::SeqCst), 1);
+
+        // Simulate a UI change (button added) so the next turn is not flagged as stalled.
+        rich_platform.inner.inner.set_ax_nodes(vec![
+            ax_node(
+                "AXButton",
+                "1",
+                rect(100.0, 320.0, 40.0, 40.0),
+                false,
+                vec![],
+            ),
+            ax_node(
+                "AXButton",
+                "2",
+                rect(150.0, 320.0, 40.0, 40.0),
+                false,
+                vec![],
+            ),
+            ax_node(
+                "AXButton",
+                "+",
+                rect(200.0, 320.0, 40.0, 40.0),
+                false,
+                vec![],
+            ),
+            ax_node(
+                "AXButton",
+                "=",
+                rect(250.0, 320.0, 40.0, 40.0),
+                false,
+                vec![],
+            ),
+            ax_node(
+                "AXStaticText",
+                "12",
+                rect(100.0, 260.0, 150.0, 40.0),
+                false,
+                vec![],
+            ),
+        ]);
+        let _ = rich_executor.observe().await.unwrap();
+        assert_eq!(
+            rich_platform.capture_calls.load(Ordering::SeqCst),
+            1,
+            "second turn in same rich-AX app must skip capture_primary_png"
+        );
+    }
+
+    #[tokio::test]
+    async fn planner_sends_zero_image_compact_request_with_384_max_tokens_on_rich_ax_turn() {
+        let server = MockLlmServer::start(vec![MockSseResponse::Sse {
+            body: "{\"status\":\"steps\",\"steps\":[{\"op\":\"press\",\"target\":\"1\"}]}".into(),
+            input_tokens: 90,
+            output_tokens: 18,
+        }]);
+        let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatform::new());
+        let (planner, screen_map) = test_planner(&server, "gpt-4o-mini", backend);
+        let state = WorldState {
+            frontmost_app: "Calculator".into(),
+            window_title: "Calculator".into(),
+            visible_controls: rich_calculator_controls(),
+            ..Default::default()
+        };
+        let plan = planner
+            .next_plan("calculate 12 + 34", &state, &[])
+            .await
+            .unwrap();
+        assert!(matches!(plan, PlannerOutput::Steps { .. }));
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["max_tokens"], 384);
+        // Zero-image turn: user content is plain text (not multimodal array with image_url).
+        let user_content = requests[0]["messages"][1]["content"]
+            .as_str()
+            .expect("AX-only turn must send plain string user content with no image");
+        assert!(
+            user_content.contains("[btn] \"1\" (120,340)"),
+            "{user_content}"
+        );
+        assert!(user_content.contains("No screenshot"), "{user_content}");
+        assert!(screen_map.lock().unwrap().is_none());
+        server.join();
     }
 }

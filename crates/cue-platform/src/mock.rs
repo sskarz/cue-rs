@@ -83,12 +83,7 @@ impl Default for MockPlatform {
             .with_notch(NotchGeometry::new(180.0, 32.0, 38.0));
         let state = MockState {
             display,
-            png_frame: PngFrame {
-                width: 1,
-                height: 1,
-                scale_factor: 2.0,
-                png_bytes: SAMPLE_1X1_PNG.to_vec(),
-            },
+            png_frame: PngFrame::new(1, 1, 2.0, SAMPLE_1X1_PNG.to_vec()),
             frontmost_app: AppInfo {
                 name: "Aere Browser".to_string(),
                 bundle_id: Some("com.aere.browser".to_string()),

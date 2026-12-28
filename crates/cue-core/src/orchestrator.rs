@@ -253,7 +253,14 @@ where
         self.world_model.reset_session();
         self.set_pose(CuePose::Thinking, &mut pose_transitions);
 
-        let mut state = match self.executor.observe().await {
+        let used_initial_light_observe = self.world_model.is_enabled()
+            && self.executor.uses_light_observe()
+            && !self.world_model.has_matching_skill_requiring_controls(goal);
+        let mut state = match if used_initial_light_observe {
+            self.executor.observe_light().await
+        } else {
+            self.executor.observe().await
+        } {
             Ok(s) => s,
             Err(err) => {
                 self.set_pose(CuePose::Error, &mut pose_transitions);
@@ -276,6 +283,7 @@ where
             } => {
                 debug!(%run_id, %skill_id, step_count = steps.len(), "Executing SWM-Lite skill");
                 let mut all_ok = true;
+                let mut failure_reason: Option<String> = None;
                 for step in steps {
                     if steps_executed >= self.config.max_steps {
                         self.world_model.record_skill_outcome(&skill_id, false);
@@ -303,7 +311,16 @@ where
                     // way the LLM loop does. Observing immediately after OpenApp returned the
                     // previous frontmost app, so the next skill step (e.g. Cmd+F) went to the
                     // wrong app.
-                    let after = match observe_settled(&self.executor, &step, &state).await {
+                    let need_full_post_observe =
+                        step.kind == ActionKind::KeyCombo && is_submit_key_target(&step.target);
+                    let after = match observe_settled_with_mode(
+                        &self.executor,
+                        &step,
+                        &state,
+                        need_full_post_observe || !self.executor.uses_light_observe(),
+                    )
+                    .await
+                    {
                         Ok(after) => after,
                         Err(err) => {
                             self.world_model.record_skill_outcome(&skill_id, false);
@@ -311,11 +328,16 @@ where
                             return Err(err);
                         }
                     };
+                    if step.kind == ActionKind::OpenApp && !open_app_target_reached(&step, &after) {
+                        failure_reason = Some(format!(
+                            "OpenApp '{}' did not become frontmost (frontmost: '{}'); failing closed",
+                            step.target, after.frontmost_app
+                        ));
+                        all_ok = false;
+                        break;
+                    }
                     if step.kind == ActionKind::KeyCombo
-                        && matches!(
-                            step.target.trim().to_ascii_lowercase().as_str(),
-                            "return" | "enter" | "ret"
-                        )
+                        && is_submit_key_target(&step.target)
                         && return_outcome_unverified(&state, &after)
                     {
                         all_ok = false;
@@ -339,11 +361,28 @@ where
                 // An invoked action may have had side effects even when it reports failure.
                 self.set_pose(CuePose::Error, &mut pose_transitions);
                 return Err(OrchestratorError::ExecutorError(
-                    "skill step failed or has an uncertain outcome; refusing to replay".into(),
+                    failure_reason.unwrap_or_else(|| {
+                        "skill step failed or has an uncertain outcome; refusing to replay".into()
+                    }),
                 ));
             }
             ComposerOutcome::Disabled | ComposerOutcome::FallbackToLlm { .. } => {}
         }
+
+        // If we skipped the full initial observation for the SWM-Lite fast-path probe,
+        // capture the full desktop state (including screenshot / AX tree) now before planning.
+        if used_initial_light_observe {
+            state = match self.executor.observe().await {
+                Ok(s) => s,
+                Err(err) => {
+                    self.set_pose(CuePose::Error, &mut pose_transitions);
+                    return Err(err);
+                }
+            };
+        }
+
+        let initial_llm_state = state.clone();
+        let mut executed_trace: Vec<(ActionStep, WorldState)> = Vec::new();
 
         // 2. Main LLM planning & guarded execution loop.
         for _iteration in 0..self.config.max_steps {
@@ -370,6 +409,18 @@ where
                     if let Some((model, tokens)) = usage {
                         self.spending.record_usage_now(&model, tokens);
                     }
+                    if let Some(learned_id) = self.world_model.record_learned_skill(
+                        goal,
+                        &initial_llm_state,
+                        &executed_trace,
+                    ) {
+                        debug!(
+                            %run_id,
+                            skill_id = %learned_id,
+                            step_count = executed_trace.len(),
+                            "Recorded/updated learned SWM-Lite skill"
+                        );
+                    }
                     self.set_pose(CuePose::Done, &mut pose_transitions);
                     return Ok(RunResult {
                         run_id,
@@ -391,6 +442,7 @@ where
                             self.set_pose(CuePose::Error, &mut pose_transitions);
                             return Err(OrchestratorError::MaxStepsExceeded(self.config.max_steps));
                         }
+                        let state_before_step = state.clone();
                         let output = match self
                             .execute_step_guarded(
                                 &step,
@@ -410,6 +462,7 @@ where
                             self.set_pose(CuePose::Error, &mut pose_transitions);
                             return Err(OrchestratorError::ExecutorError(output.summary));
                         }
+                        executed_trace.push((step.clone(), state_before_step));
                         steps_executed += 1;
                         let is_last_in_batch = idx + 1 >= total_steps;
                         state = if !is_last_in_batch
@@ -593,21 +646,40 @@ async fn observe_settled<E: StepExecutor>(
     step: &ActionStep,
     before: &WorldState,
 ) -> Result<WorldState, OrchestratorError> {
+    observe_settled_with_mode(executor, step, before, true).await
+}
+
+async fn observe_settled_with_mode<E: StepExecutor>(
+    executor: &E,
+    step: &ActionStep,
+    before: &WorldState,
+    full_final_observe: bool,
+) -> Result<WorldState, OrchestratorError> {
+    let light_poll = executor.uses_light_observe();
     if !waits_for_desktop_change(step) {
         tokio::time::sleep(settle_delay(step)).await;
-        return executor.observe().await;
+        return if !full_final_observe && light_poll {
+            executor.observe_light().await
+        } else {
+            executor.observe().await
+        };
     }
     let deadline = Instant::now() + settle_delay(step);
     tokio::time::sleep(SETTLE_FIRST_POLL).await;
-    let light_poll = executor.uses_light_observe();
     loop {
         let observed = if light_poll {
             executor.observe_light().await?
         } else {
             executor.observe().await?
         };
-        if open_app_target_reached(step, &observed) || launch_state_changed(before, &observed) {
-            return if light_poll {
+        let settled = if step.kind == ActionKind::OpenApp {
+            open_app_target_reached(step, &observed)
+                || before.frontmost_app != observed.frontmost_app
+        } else {
+            launch_state_changed(before, &observed)
+        };
+        if settled {
+            return if light_poll && full_final_observe {
                 executor.observe().await
             } else {
                 Ok(observed)
@@ -615,7 +687,7 @@ async fn observe_settled<E: StepExecutor>(
         }
         let now = Instant::now();
         if now >= deadline {
-            return if light_poll {
+            return if light_poll && full_final_observe {
                 executor.observe().await
             } else {
                 Ok(observed)
@@ -1534,5 +1606,254 @@ mod tests {
             1,
             "full observe should run exactly once after settle succeeds"
         );
+    }
+
+    #[tokio::test]
+    async fn builtin_open_calculator_completes_under_500ms_with_zero_llm_calls_and_verifies_frontmost()
+     {
+        struct CalculatorLaunchExecutor {
+            launched: AtomicBool,
+            full_observes: AtomicUsize,
+            light_observes: AtomicUsize,
+            executed: Mutex<Vec<ActionStep>>,
+        }
+
+        impl StepExecutor for CalculatorLaunchExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.full_observes.fetch_add(1, Ordering::SeqCst);
+                self.observe_light()
+            }
+
+            fn uses_light_observe(&self) -> bool {
+                true
+            }
+
+            fn observe_light(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.light_observes.fetch_add(1, Ordering::SeqCst);
+                let state = if self.launched.load(Ordering::SeqCst) {
+                    WorldState {
+                        frontmost_app: "Calculator".into(),
+                        window_title: "Calculator".into(),
+                        ..WorldState::default()
+                    }
+                } else {
+                    WorldState {
+                        frontmost_app: "Finder".into(),
+                        window_title: "Desktop".into(),
+                        ..WorldState::default()
+                    }
+                };
+                Box::pin(async move { Ok(state) })
+            }
+
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.executed.lock().unwrap().push(step.clone());
+                if step.kind == ActionKind::OpenApp
+                    && step.target.eq_ignore_ascii_case("Calculator")
+                {
+                    self.launched.store(true, Ordering::SeqCst);
+                }
+                Box::pin(async { Ok(StepOutput::ok("Opened Calculator")) })
+            }
+        }
+
+        let executor = CalculatorLaunchExecutor {
+            launched: AtomicBool::new(false),
+            full_observes: AtomicUsize::new(0),
+            light_observes: AtomicUsize::new(0),
+            executed: Mutex::new(Vec::new()),
+        };
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            executor,
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![]),
+        );
+
+        let started = Instant::now();
+        let res = orch.run_goal("Open Calculator").await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(res.used_swm_fast_path);
+        assert_eq!(res.final_pose, CuePose::Done);
+        assert_eq!(res.steps_executed, 1);
+        assert_eq!(orch.planner.call_count(), 0, "must make ZERO LLM calls");
+        assert_eq!(
+            orch.executor.full_observes.load(Ordering::SeqCst),
+            0,
+            "light-observe SWM fast-path must skip full screenshot observes"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "Open Calculator took {elapsed:?}, expected <500ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_open_app_fails_closed_if_target_never_becomes_frontmost() {
+        // Executor switches frontmost to the WRONG app (e.g. Finder -> Notes instead of
+        // Calculator), so observe_settled returns immediately and fail-closed verification
+        // rejects the unverified launch without calling the LLM planner.
+        struct WrongAppExecutor {
+            attempted: AtomicBool,
+        }
+
+        impl StepExecutor for WrongAppExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let app = if self.attempted.load(Ordering::SeqCst) {
+                    "Notes"
+                } else {
+                    "Finder"
+                };
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: app.into(),
+                        window_title: app.into(),
+                        ..WorldState::default()
+                    })
+                })
+            }
+
+            fn execute_step(
+                &self,
+                _step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.attempted.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(StepOutput::ok("launch issued")) })
+            }
+        }
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            WrongAppExecutor {
+                attempted: AtomicBool::new(false),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![PlannerOutput::Done {
+                summary: "must not fall back".into(),
+                usage: None,
+            }]),
+        );
+
+        let err = orch.run_goal("Open Calculator").await.unwrap_err();
+        assert!(
+            matches!(err, OrchestratorError::ExecutorError(ref msg) if msg.contains("frontmost")),
+            "expected frontmost verification failure, got {err:?}"
+        );
+        assert_eq!(orch.pose(), CuePose::Error);
+        assert_eq!(orch.planner.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn live_learning_records_llm_run_and_replays_warm_run_with_zero_llm_calls() {
+        struct DiscordFlowExecutor {
+            state: Mutex<WorldState>,
+            executed: Mutex<Vec<ActionStep>>,
+        }
+
+        impl DiscordFlowExecutor {
+            fn new(initial: WorldState) -> Self {
+                Self {
+                    state: Mutex::new(initial),
+                    executed: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl StepExecutor for DiscordFlowExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let s = self.state.lock().unwrap().clone();
+                Box::pin(async move { Ok(s) })
+            }
+
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.executed.lock().unwrap().push(step.clone());
+                let mut s = self.state.lock().unwrap();
+                match step.kind {
+                    ActionKind::OpenApp => {
+                        s.frontmost_app = step.target.clone();
+                        s.window_title = step.target.clone();
+                    }
+                    ActionKind::KeyCombo if step.target.eq_ignore_ascii_case("return") => {
+                        s.window_title = "#san-tics - Discord".into();
+                    }
+                    _ => {}
+                }
+                Box::pin(async { Ok(StepOutput::ok("ok")) })
+            }
+        }
+
+        let finder = WorldState {
+            frontmost_app: "Finder".into(),
+            window_title: "Desktop".into(),
+            ..WorldState::default()
+        };
+        let executor = DiscordFlowExecutor::new(finder);
+        let planner = MockPlanner::new(vec![
+            PlannerOutput::Steps {
+                steps: vec![
+                    ActionStep::new(ActionKind::OpenApp, "Discord"),
+                    ActionStep::new(ActionKind::KeyCombo, "cmd+k"),
+                    ActionStep::new(ActionKind::TypeText, "san-tics"),
+                    ActionStep::new(ActionKind::KeyCombo, "return"),
+                ],
+                usage: Some(("openai/gpt-4o-mini".into(), TokenUsage::new(500, 100))),
+            },
+            PlannerOutput::Done {
+                summary: "Navigated to #san-tics in Discord".into(),
+                usage: None,
+            },
+        ]);
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            executor,
+            MockConfirmer::approving(),
+            planner,
+        );
+
+        // Run #1 (cold): multi-step goal must NOT match builtin.open_app; uses LLM planner
+        // and records a learned skill in WorldModel.
+        let cold = orch
+            .run_goal("open discord and go to #san-tics")
+            .await
+            .unwrap();
+        assert!(!cold.used_swm_fast_path);
+        assert_eq!(cold.steps_executed, 4);
+        assert_eq!(orch.planner.call_count(), 2);
+        assert!(orch.world_model().is_dirty());
+        assert_eq!(orch.world_model().skills().len(), 1);
+        assert!(orch.world_model_mut().take_dirty());
+
+        // Switch starting app to Safari to verify wildcard precondition on OpenApp-starting skill.
+        *orch.executor.state.lock().unwrap() = default_world();
+
+        // Run #2 (warm): replays learned skill with ZERO LLM calls!
+        let warm = orch
+            .run_goal("Open Discord and go to #san-tics")
+            .await
+            .unwrap();
+        assert!(warm.used_swm_fast_path);
+        assert_eq!(warm.final_pose, CuePose::Done);
+        assert_eq!(warm.steps_executed, 4);
+        assert_eq!(
+            orch.planner.call_count(),
+            2,
+            "warm run must make ZERO additional LLM calls"
+        );
+        assert_eq!(orch.world_model().skills()[0].verified_runs, 2);
+        assert!(orch.world_model().is_dirty());
     }
 }

@@ -355,6 +355,19 @@ impl LlmRequest {
             temperature: None,
         }
     }
+
+    /// Sets the maximum number of output tokens for this request (e.g. `384` for
+    /// compact JSON action-plan turns).
+    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
+    /// Sets the sampling temperature for this request.
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
 }
 
 /// Normalized streaming event emitted by all supported LLM providers.
@@ -4157,5 +4170,32 @@ mod tests {
         let c2 = LlmClient::new(LlmProvider::Anthropic, "sk-ant-2").unwrap();
         assert!(SHARED_HTTP_CLIENT.get().is_some());
         assert_eq!(c1.options(), c2.options());
+    }
+
+    #[test]
+    fn compact_planner_request_applies_max_tokens_with_prompt_caching() {
+        let msgs = vec![
+            LlmMessage::system("Static planner system prompt"),
+            LlmMessage::user("Goal: Open Calculator"),
+        ];
+        let req = LlmRequest::new("anthropic/claude-sonnet-4", msgs.clone()).with_max_tokens(384);
+        assert_eq!(req.max_tokens, 384);
+
+        let or = LlmClient::new(LlmProvider::OpenRouter, "sk-or").unwrap();
+        let or_body = or.build_request_body(&req, true);
+        assert_eq!(or_body["max_tokens"], 384);
+        assert_eq!(
+            or_body["messages"][0]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+
+        let anth = LlmClient::new(LlmProvider::Anthropic, "sk-ant").unwrap();
+        let anth_req = LlmRequest::new("claude-sonnet-4", msgs).with_max_tokens(384);
+        let anth_body = anth.build_request_body(&anth_req, true);
+        assert_eq!(anth_body["max_tokens"], 384);
+        assert_eq!(
+            anth_body["system"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
     }
 }

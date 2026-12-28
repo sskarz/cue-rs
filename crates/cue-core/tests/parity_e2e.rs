@@ -1039,6 +1039,200 @@ async fn swm_lite_never_falls_back_after_hard_block_or_user_decline_and_never_sk
     assert_eq!(plan_c.call_count(), 0);
 }
 
+#[tokio::test]
+async fn swm_lite_builtin_open_app_and_url_fast_paths_and_live_learning_roundtrip() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct DynamicExecutor {
+        state: Mutex<WorldState>,
+        executed: Mutex<Vec<ActionStep>>,
+    }
+
+    impl DynamicExecutor {
+        fn new(initial: WorldState) -> Self {
+            Self {
+                state: Mutex::new(initial),
+                executed: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn set_state(&self, next: WorldState) {
+            *self.state.lock().unwrap() = next;
+        }
+
+        fn executed_steps(&self) -> Vec<ActionStep> {
+            self.executed.lock().unwrap().clone()
+        }
+    }
+
+    struct SharedDynamicExecutor(Arc<DynamicExecutor>);
+    impl StepExecutor for SharedDynamicExecutor {
+        fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+            let s = self.0.state.lock().unwrap().clone();
+            Box::pin(async move { Ok(s) })
+        }
+
+        fn execute_step(
+            &self,
+            step: &ActionStep,
+        ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+            self.0.executed.lock().unwrap().push(step.clone());
+            let mut s = self.0.state.lock().unwrap();
+            match step.kind {
+                ActionKind::OpenApp => {
+                    s.frontmost_app = step.target.clone();
+                    s.window_title = step.target.clone();
+                }
+                ActionKind::OpenUrl => {
+                    s.page_url = step.target.clone();
+                    s.window_title = format!("Loaded {}", step.target);
+                }
+                ActionKind::KeyCombo if step.target.eq_ignore_ascii_case("return") => {
+                    s.window_title = "Submitted".into();
+                }
+                _ => {}
+            }
+            let target = step.target.clone();
+            Box::pin(async move { Ok(StepOutput::ok(format!("Executed {target}"))) })
+        }
+    }
+
+    struct SharedPlanner(Arc<ScriptedPlanner>);
+    impl ActionPlanner for SharedPlanner {
+        fn next_plan<'a>(
+            &'a self,
+            goal: &'a str,
+            state: &'a WorldState,
+            history: &'a [StepRecord],
+        ) -> BoxFuture<'a, Result<PlannerOutput, OrchestratorError>> {
+            self.0.next_plan(goal, state, history)
+        }
+    }
+
+    // 1. Built-in `Open Calculator` & `Open https://github.com` complete in <500ms with 0 LLM calls.
+    let exec = Arc::new(DynamicExecutor::new(docs_world()));
+    let plan = Arc::new(ScriptedPlanner::new(vec![
+        // Used only for the multi-step cold run below:
+        PlannerOutput::Steps {
+            steps: vec![
+                ActionStep::new(ActionKind::OpenApp, "Discord"),
+                ActionStep::new(ActionKind::KeyCombo, "cmd+k"),
+                ActionStep::new(ActionKind::TypeText, "san-tics"),
+                ActionStep::new(ActionKind::KeyCombo, "return"),
+            ],
+            usage: Some(("openai/gpt-4o-mini".into(), TokenUsage::new(400, 80))),
+        },
+        PlannerOutput::Done {
+            summary: "Opened #san-tics in Discord".into(),
+            usage: None,
+        },
+    ]));
+
+    let mut orch = Orchestrator::new(
+        default_settings(),
+        SpendingGuard::default(),
+        WorldModel::new(),
+        SharedDynamicExecutor(Arc::clone(&exec)),
+        RecordingConfirmer::approving(),
+        SharedPlanner(Arc::clone(&plan)),
+    );
+
+    let t0 = Instant::now();
+    let calc_res = orch.run_goal("Open Calculator").await.unwrap();
+    assert!(calc_res.used_swm_fast_path);
+    assert_eq!(calc_res.steps_executed, 1);
+    assert_eq!(plan.call_count(), 0);
+    assert!(t0.elapsed() < Duration::from_millis(500));
+
+    let url_res = orch.run_goal("Open https://github.com").await.unwrap();
+    assert!(url_res.used_swm_fast_path);
+    assert_eq!(url_res.steps_executed, 1);
+    assert_eq!(plan.call_count(), 0);
+
+    // 2. Multi-step prompt is NOT swallowed by builtin.open_app; runs via LLM and learns skill.
+    exec.set_state(docs_world());
+    let cold_res = orch
+        .run_goal("open discord and go to #san-tics")
+        .await
+        .unwrap();
+    assert!(!cold_res.used_swm_fast_path);
+    assert_eq!(cold_res.steps_executed, 4);
+    assert_eq!(plan.call_count(), 2);
+    assert!(orch.world_model().is_dirty());
+    assert_eq!(orch.world_model().skills().len(), 1);
+
+    // 3. Persist learned skill to disk, reload into a fresh WorldModel, and verify warm zero-LLM replay.
+    let skills_path =
+        std::env::temp_dir().join(format!("cue-parity-swm-{}.json", uuid::Uuid::new_v4()));
+    orch.world_model().save_skills(&skills_path).unwrap();
+    assert!(orch.world_model_mut().take_dirty());
+    assert!(!orch.world_model().is_dirty());
+
+    let mut reloaded = WorldModel::new();
+    reloaded.load_skills(&skills_path).unwrap();
+    let _ = std::fs::remove_file(&skills_path);
+    assert_eq!(reloaded.skills().len(), 1);
+    assert!(!reloaded.is_dirty());
+
+    let exec_warm = Arc::new(DynamicExecutor::new(docs_world()));
+    let plan_warm = Arc::new(ScriptedPlanner::new(vec![]));
+    let mut orch_warm = Orchestrator::new(
+        default_settings(),
+        SpendingGuard::default(),
+        reloaded,
+        SharedDynamicExecutor(Arc::clone(&exec_warm)),
+        RecordingConfirmer::approving(),
+        SharedPlanner(Arc::clone(&plan_warm)),
+    );
+
+    let warm_res = orch_warm
+        .run_goal("open discord and go to #san-tics")
+        .await
+        .unwrap();
+    assert!(warm_res.used_swm_fast_path);
+    assert_eq!(warm_res.final_pose, CuePose::Done);
+    assert_eq!(warm_res.steps_executed, 4);
+    assert_eq!(plan_warm.call_count(), 0);
+    assert_eq!(exec_warm.executed_steps().len(), 4);
+    assert_eq!(orch_warm.world_model().skills()[0].verified_runs, 2);
+}
+
+#[tokio::test]
+async fn live_learning_never_records_checkout_or_shell_steps_even_in_live_dangerously() {
+    let executor = RecordingExecutor::new(checkout_world());
+    let planner = ScriptedPlanner::new(vec![
+        PlannerOutput::Steps {
+            steps: vec![
+                ActionStep::new(ActionKind::RunShell, "echo hello"),
+                ActionStep::new(ActionKind::Click, "Place order").with_label("Place order"),
+            ],
+            usage: None,
+        },
+        PlannerOutput::Done {
+            summary: "Done".into(),
+            usage: None,
+        },
+    ]);
+
+    let mut orch = Orchestrator::new(
+        live_dangerously_settings(),
+        SpendingGuard::default(),
+        WorldModel::new(),
+        executor,
+        RecordingConfirmer::approving(),
+        planner,
+    );
+
+    let res = orch.run_goal("run echo and place order").await.unwrap();
+    assert_eq!(res.final_pose, CuePose::Done);
+    assert!(
+        orch.world_model().skills().is_empty(),
+        "must never record skills containing shell or checkout steps"
+    );
+    assert!(!orch.world_model().is_dirty());
+}
+
 // ============================================================================
 // 3. MCP Stdio & Browser Bridge Parity
 // ============================================================================

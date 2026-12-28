@@ -10,14 +10,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cue_core::CuePose;
 
 use crate::{
-    AccessibilityProvider, AppInfo, AxSnapshot, DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds,
-    HUD_WINDOW_TITLE, InputInjector, MouseButton, OverlayHints, OverlayPlacement, PlatformBackend,
-    PlatformError, PlatformResult, PngFrame, RectF, ScreenCapture, SecretStore, SystemTray,
-    WindowOverlay, compute_capture_scale_factor, compute_overlay_placement, normalize_browser_url,
-    parse_key_chord, parse_png_dimensions,
+    ACTIVE_WINDOW_CAPTURE_MAX_WIDTH, AccessibilityProvider, AppInfo, AxSnapshot,
+    DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds, HUD_WINDOW_TITLE, InputInjector, MouseButton,
+    OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult, PngFrame,
+    RectF, ScreenCapture, SecretStore, SystemTray, WindowOverlay, compute_active_window_crop_rect,
+    compute_capture_scale_factor, compute_overlay_placement, compute_rect_scale_factor,
+    normalize_browser_url, parse_key_chord, parse_png_dimensions,
 };
 
-const LINUX_CAPTURE_JPEG_QUALITY: u8 = 75;
+const LINUX_CAPTURE_JPEG_QUALITY: u8 = 65;
 
 /// Secret Service attribute namespace for Aere Cue on Linux.
 pub const SECRET_SERVICE_NAME: &str = "com.aere.cue";
@@ -147,6 +148,58 @@ impl LinuxPlatform {
             path.to_string(),
         ]
     }
+
+    /// Builds `import` (ImageMagick) arguments for an X11 active-window cropped JPEG capture.
+    fn build_x11_crop_import_args(
+        crop: RectF,
+        max_width: u32,
+        quality: u8,
+        path: &str,
+    ) -> Vec<String> {
+        let w = (crop.width.round() as i32).max(1);
+        let h = (crop.height.round() as i32).max(1);
+        let x = crop.x.round() as i32;
+        let y = crop.y.round() as i32;
+        let x_sign = if x >= 0 { "+" } else { "" };
+        let y_sign = if y >= 0 { "+" } else { "" };
+        vec![
+            "-window".to_string(),
+            "root".to_string(),
+            "-crop".to_string(),
+            format!("{w}x{h}{x_sign}{x}{y_sign}{y}"),
+            "+repage".to_string(),
+            "-resize".to_string(),
+            format!("{max_width}x>"),
+            "-quality".to_string(),
+            quality.to_string(),
+            path.to_string(),
+        ]
+    }
+
+    /// Parses `xdotool getactivewindow getwindowgeometry` output into a logical [`RectF`].
+    fn parse_xdotool_window_geometry(output: &str) -> Option<RectF> {
+        let mut pos: Option<(f32, f32)> = None;
+        let mut size: Option<(f32, f32)> = None;
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("Position:") {
+                let coords = rest.split_whitespace().next()?;
+                let (x_str, y_str) = coords.split_once(',')?;
+                let x = x_str.trim().parse::<f32>().ok()?;
+                let y = y_str.trim().parse::<f32>().ok()?;
+                pos = Some((x, y));
+            } else if let Some(rest) = trimmed.strip_prefix("Geometry:") {
+                let dims = rest.split_whitespace().next()?;
+                let (w_str, h_str) = dims.split_once('x')?;
+                let w = w_str.trim().parse::<f32>().ok()?;
+                let h = h_str.trim().parse::<f32>().ok()?;
+                size = Some((w, h));
+            }
+        }
+        let ((x, y), (w, h)) = (pos?, size?);
+        (x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
+            .then_some(RectF::new(x, y, w, h))
+    }
 }
 
 impl ScreenCapture for LinuxPlatform {
@@ -191,12 +244,48 @@ impl ScreenCapture for LinuxPlatform {
             .unwrap_or((display.bounds.width as u32, display.bounds.height as u32));
         let scale_factor = compute_capture_scale_factor(&display, width, height);
 
-        Ok(PngFrame {
-            width,
-            height,
-            scale_factor,
-            png_bytes: image_bytes,
-        })
+        Ok(PngFrame::new(width, height, scale_factor, image_bytes)
+            .with_origin(display.bounds.x, display.bounds.y))
+    }
+
+    fn capture_active_window_or_primary(&self) -> PlatformResult<PngFrame> {
+        if !Self::is_wayland()
+            && let Ok(display) = self.display_bounds()
+            && let Ok(geom_out) =
+                Self::run_cmd("xdotool", &["getactivewindow", "getwindowgeometry"])
+            && let Some(win_rect) = Self::parse_xdotool_window_geometry(&geom_out)
+            && let Some(crop) = compute_active_window_crop_rect(&[win_rect], display.bounds)
+        {
+            let seq = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let temp_path: PathBuf = std::env::temp_dir()
+                .join(format!("aere-cue-crop-{}-{seq}.jpg", std::process::id()));
+            let path_str = temp_path.to_string_lossy().to_string();
+            let import_args = Self::build_x11_crop_import_args(
+                crop,
+                ACTIVE_WINDOW_CAPTURE_MAX_WIDTH,
+                LINUX_CAPTURE_JPEG_QUALITY,
+                &path_str,
+            );
+            let import_refs: Vec<&str> = import_args.iter().map(String::as_str).collect();
+            if Self::run_cmd("import", &import_refs).is_ok()
+                && let Ok(image_bytes) = std::fs::read(&temp_path)
+            {
+                let _ = std::fs::remove_file(&temp_path);
+                if !image_bytes.is_empty() {
+                    let (width, height) = parse_png_dimensions(&image_bytes).unwrap_or((
+                        crop.width.round().max(1.0) as u32,
+                        crop.height.round().max(1.0) as u32,
+                    ));
+                    let scale_factor =
+                        compute_rect_scale_factor(crop, width, height, display.scale_factor);
+                    return Ok(PngFrame::new(width, height, scale_factor, image_bytes)
+                        .with_origin(crop.x, crop.y));
+                }
+            }
+            let _ = std::fs::remove_file(&temp_path);
+        }
+
+        self.capture_primary_png()
     }
 
     fn display_bounds(&self) -> PlatformResult<DisplayBounds> {
@@ -629,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn linux_capture_args_use_jpeg_quality_75_and_downscale_wide_displays() {
+    fn linux_capture_args_use_jpeg_quality_65_and_downscale_wide_displays() {
         let fhd = DisplayBounds::new(RectF::new(0.0, 0.0, 1920.0, 1080.0), 1.0);
         let grim_wide = LinuxPlatform::build_wayland_grim_args(
             &fhd,
@@ -639,7 +728,7 @@ mod tests {
         );
         assert_eq!(
             grim_wide,
-            vec!["-t", "jpeg", "-q", "75", "-s", "0.6667", "/tmp/cap.jpg"]
+            vec!["-t", "jpeg", "-q", "65", "-s", "0.6667", "/tmp/cap.jpg"]
         );
 
         let small = DisplayBounds::new(RectF::new(0.0, 0.0, 1280.0, 720.0), 1.0);
@@ -649,7 +738,7 @@ mod tests {
             LINUX_CAPTURE_JPEG_QUALITY,
             "/tmp/cap.jpg",
         );
-        assert_eq!(grim_small, vec!["-t", "jpeg", "-q", "75", "/tmp/cap.jpg"]);
+        assert_eq!(grim_small, vec!["-t", "jpeg", "-q", "65", "/tmp/cap.jpg"]);
 
         let import_args = LinuxPlatform::build_x11_import_args(
             DEFAULT_CAPTURE_MAX_WIDTH,
@@ -664,9 +753,41 @@ mod tests {
                 "-resize",
                 "1280x>",
                 "-quality",
-                "75",
+                "65",
                 "/tmp/cap.jpg"
             ]
+        );
+
+        let crop_args = LinuxPlatform::build_x11_crop_import_args(
+            RectF::new(120.0, 80.0, 960.0, 640.0),
+            ACTIVE_WINDOW_CAPTURE_MAX_WIDTH,
+            LINUX_CAPTURE_JPEG_QUALITY,
+            "/tmp/crop.jpg",
+        );
+        assert_eq!(
+            crop_args,
+            vec![
+                "-window",
+                "root",
+                "-crop",
+                "960x640+120+80",
+                "+repage",
+                "-resize",
+                "1024x>",
+                "-quality",
+                "65",
+                "/tmp/crop.jpg"
+            ]
+        );
+
+        let xdo = "Window 41943047\n  Position: 120,80 (screen: 0)\n  Geometry: 960x640\n";
+        assert_eq!(
+            LinuxPlatform::parse_xdotool_window_geometry(xdo),
+            Some(RectF::new(120.0, 80.0, 960.0, 640.0))
+        );
+        assert_eq!(
+            LinuxPlatform::parse_xdotool_window_geometry("Window 1\n  Position: bad\n"),
+            None
         );
     }
 }

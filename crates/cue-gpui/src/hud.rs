@@ -65,8 +65,9 @@ pub const HUD_COLLAPSED_W: f32 = HUD_NOTCH_W;
 pub const HUD_EXPANDED_W: f32 = 456.0;
 /// Collapsed docked surface height: hardware notch (32) + 40 pt content row below it.
 pub const HUD_COLLAPSED_H: f32 = HUD_NOTCH_H + HUD_ROW_H;
-/// Expanded surface height: bar + reply overlay (Swift reply card max 360, capped here to fit
-/// the ambient window contract; `main.rs` requires expanded > collapsed + 150).
+/// Expanded reply-overlay surface height: Ready bar + reply card canvas (`456 × 224`). The
+/// visible typing / steering row is shorter (`HUD_TYPING_H`); its window only reaches this
+/// height while the reply overlay is on screen.
 pub const HUD_EXPANDED_H: f32 = 224.0;
 /// Horizontal transparent margin inside the ambient window so shadows are never clipped.
 pub const HUD_SHADOW_PAD_X: f32 = 20.0;
@@ -85,6 +86,10 @@ pub const HUD_PAUSED_W: f32 = 344.0;
 pub const HUD_ROW_H: f32 = 40.0;
 /// Typing / steering row height.
 pub const HUD_TYPING_ROW_H: f32 = 48.0;
+/// Docked typing / steering surface height: hardware notch (32) + 48 pt typing row. The ambient
+/// window hugs this height so no transparent strip below the bar intercepts clicks on the app
+/// underneath.
+pub const HUD_TYPING_H: f32 = HUD_NOTCH_H + HUD_TYPING_ROW_H;
 /// Smooth bottom corner radius of the notch-docked shell (`expandedNotchCornerRadius = 15`).
 pub const HUD_NOTCH_BOTTOM_RADIUS: f32 = 15.0;
 /// Open-top U border width (`NotchBarLayout.notchExpandedStrokeWidth = 1.5`).
@@ -361,11 +366,25 @@ pub fn resolve_hud_mode(state: &CueAppState) -> HudMode {
     }
 }
 
-/// Visible size `(width, height)` of the HUD surface (collapsed resting surface or expanded
-/// bar + reply-overlay surface).
+/// Target height of the visible ambient surface for `state`:
+/// * `HUD_COLLAPSED_H` (72) for the notch-docked Ready / Working / Paused / confirming bars,
+/// * `HUD_TYPING_H` (80) for the inline typing / steering row (no reply overlay),
+/// * `HUD_EXPANDED_H` (224) while the finished-task reply overlay is on screen.
+pub fn ambient_surface_height_target(state: &CueAppState) -> f32 {
+    if ambient_reply_display(state).is_some() {
+        HUD_EXPANDED_H
+    } else if ambient_expanded(state) {
+        HUD_TYPING_H
+    } else {
+        HUD_COLLAPSED_H
+    }
+}
+
+/// Visible size `(width, height)` of the HUD surface (collapsed resting surface, the 456 × 80
+/// typing / steering bar, or the 456 × 224 expanded reply overlay).
 pub fn ambient_surface_size(state: &CueAppState) -> (f32, f32) {
     if ambient_expanded(state) {
-        (HUD_EXPANDED_W, HUD_EXPANDED_H)
+        (HUD_EXPANDED_W, ambient_surface_height_target(state))
     } else {
         (HUD_COLLAPSED_W, HUD_COLLAPSED_H)
     }
@@ -408,7 +427,12 @@ pub fn ambient_surface_size_animated(state: &CueAppState, notch_p: f32) -> (f32,
         HUD_COLLAPSED_W.max(target_bar_w)
     };
     let w = base_w + (HUD_EXPANDED_W - base_w) * p;
-    let h = HUD_COLLAPSED_H + (HUD_EXPANDED_H - HUD_COLLAPSED_H) * p;
+    let target_h = if ambient_reply_display(state).is_some() {
+        HUD_EXPANDED_H
+    } else {
+        HUD_TYPING_H
+    };
+    let h = HUD_COLLAPSED_H + (target_h - HUD_COLLAPSED_H) * p;
     (w, h)
 }
 
@@ -433,7 +457,13 @@ pub fn ambient_window_size_animated(
     } else {
         bar_w.max(HUD_COLLAPSED_W)
     };
-    let surface_h = HUD_COLLAPSED_H + (HUD_EXPANDED_H - HUD_COLLAPSED_H) * p;
+    // The notch transition grows only to the 80 pt typing row; the extra 144 pt reply canvas
+    // is added in step with the reply card's own fade so inline typing never holds open a
+    // transparent 456 × 224 hit-target below the bar.
+    let reply_p = anim.reply.value().clamp(0.0, 1.0);
+    let surface_h = HUD_COLLAPSED_H
+        + (HUD_TYPING_H - HUD_COLLAPSED_H) * p
+        + (HUD_EXPANDED_H - HUD_TYPING_H) * reply_p;
     let card_h = anim.card_height.max(0.0);
     let visible_w = if card_h > 0.0 {
         surface_w.max(HUD_EXPANDED_W)
@@ -664,6 +694,10 @@ pub fn render_ambient_hud(
         bar.into_any_element()
     };
     div()
+        // Span the full ambient window width so an attached 340 pt Confirm Card (and the reply
+        // canvas) are laid out inside the 456 pt visible surface instead of being clipped to the
+        // 185 pt notch-docked bar's intrinsic width.
+        .w_full()
         .flex()
         .flex_col()
         .items_center()
@@ -1903,7 +1937,7 @@ mod tests {
             HudMode::Typing { steering: false }
         );
         let (w, h) = ambient_surface_size(&state);
-        assert_eq!((w, h), (HUD_EXPANDED_W, HUD_EXPANDED_H));
+        assert_eq!((w, h), (HUD_EXPANDED_W, HUD_TYPING_H));
 
         state.prepare_type_mode();
         assert_eq!(
@@ -2053,7 +2087,7 @@ mod tests {
     }
 
     #[test]
-    fn expanded_window_passes_main_contract_height() {
+    fn expanded_typing_window_hugs_the_typing_row_and_reply_keeps_drawer_height() {
         let mut state = CueAppState::default();
         let (collapsed_w, collapsed_h) = ambient_window_size(&state);
         assert_eq!(collapsed_w, HUD_COLLAPSED_W + HUD_SHADOW_PAD_X * 2.0);
@@ -2062,10 +2096,32 @@ mod tests {
             hud_top_inset() + HUD_COLLAPSED_H + HUD_SHADOW_PAD_BOTTOM
         );
 
+        // Typing: the window hugs the 456 × 80 bar (+ shadow margin) instead of reserving the
+        // 224 pt reply drawer as a transparent click-blocking hit-target.
         state.expand_hud();
         let (expanded_w, expanded_h) = ambient_window_size(&state);
         assert_eq!(expanded_w, HUD_EXPANDED_W + HUD_SHADOW_PAD_X * 2.0);
-        assert!(expanded_h > collapsed_h + 150.0);
+        assert_eq!(
+            expanded_h,
+            hud_top_inset() + HUD_TYPING_H + HUD_SHADOW_PAD_BOTTOM
+        );
+        assert_eq!(expanded_h - collapsed_h, 8.0);
+        assert_eq!(ambient_surface_size(&state), (HUD_EXPANDED_W, HUD_TYPING_H));
+
+        // A finished-task reply overlay still expands to the full 456 × 224 drawer.
+        let mut reply = CueAppState::default();
+        reply.settings.pose = CuePose::Done;
+        reply.status_message = "Opened Calculator.".to_string();
+        let (reply_w, reply_h) = ambient_window_size(&reply);
+        assert_eq!(reply_w, HUD_EXPANDED_W + HUD_SHADOW_PAD_X * 2.0);
+        assert_eq!(
+            reply_h,
+            hud_top_inset() + HUD_EXPANDED_H + HUD_SHADOW_PAD_BOTTOM
+        );
+        assert_eq!(
+            ambient_surface_size(&reply),
+            (HUD_EXPANDED_W, HUD_EXPANDED_H)
+        );
     }
 
     #[test]
@@ -2075,13 +2131,14 @@ mod tests {
             ambient_surface_size_animated(&collapsed, 0.0),
             (HUD_COLLAPSED_W, HUD_COLLAPSED_H)
         );
+        // Without reply copy the drawer only grows to the 80 pt typing row.
         assert_eq!(
             ambient_surface_size_animated(&collapsed, 1.0),
-            (HUD_EXPANDED_W, HUD_EXPANDED_H)
+            (HUD_EXPANDED_W, HUD_TYPING_H)
         );
         let mid = ambient_surface_size_animated(&collapsed, 0.5);
         assert!((mid.0 - 320.5).abs() < 0.01);
-        assert!((mid.1 - 148.0).abs() < 0.01);
+        assert!((mid.1 - 76.0).abs() < 0.01);
 
         let mut expanded = CueAppState::default();
         expanded.expand_hud();
@@ -2091,15 +2148,159 @@ mod tests {
         );
         assert_eq!(
             ambient_surface_size_animated(&expanded, 1.0),
-            (HUD_EXPANDED_W, HUD_EXPANDED_H)
+            (HUD_EXPANDED_W, HUD_TYPING_H)
         );
         // Retracting (expanded state still requested while progress falls): same glide curve.
         assert_eq!(
             ambient_surface_size_animated(&expanded, 0.25),
             (
                 HUD_COLLAPSED_W + (HUD_EXPANDED_W - HUD_COLLAPSED_W) * 0.25,
-                HUD_COLLAPSED_H + (HUD_EXPANDED_H - HUD_COLLAPSED_H) * 0.25
+                HUD_COLLAPSED_H + (HUD_TYPING_H - HUD_COLLAPSED_H) * 0.25
             )
+        );
+
+        // Done reply: the drawer reaches the full 456 × 224 reply canvas.
+        let mut reply = CueAppState::default();
+        reply.settings.pose = CuePose::Done;
+        reply.status_message = "Opened Calculator.".to_string();
+        assert_eq!(
+            ambient_surface_size_animated(&reply, 0.0),
+            (HUD_COLLAPSED_W, HUD_COLLAPSED_H)
+        );
+        assert_eq!(
+            ambient_surface_size_animated(&reply, 1.0),
+            (HUD_EXPANDED_W, HUD_EXPANDED_H)
+        );
+        let mid_reply = ambient_surface_size_animated(&reply, 0.5);
+        assert!((mid_reply.0 - 320.5).abs() < 0.01);
+        assert!((mid_reply.1 - 148.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn typing_window_stays_hugged_and_reply_canvas_tracks_reply_fade() {
+        use crate::motion::FRAME_60FPS_DT;
+
+        // Settled typing window: 456 × 80 surface (+ shadow margins), never 456 × 224.
+        let mut typing = CueAppState::default();
+        typing.prepare_type_mode();
+        let mut anim = HudAnimationState::default();
+        anim.tick(
+            0.0,
+            ambient_expanded(&typing),
+            None,
+            None,
+            None,
+            false,
+            false,
+        );
+        for _ in 0..16 {
+            anim.tick(
+                FRAME_60FPS_DT,
+                ambient_expanded(&typing),
+                None,
+                None,
+                None,
+                false,
+                false,
+            );
+        }
+        let settled_typing = ambient_window_size_animated(&typing, &anim);
+        assert_eq!(settled_typing, ambient_window_size(&typing));
+        assert_eq!(
+            settled_typing.1,
+            hud_top_inset() + HUD_TYPING_H + HUD_SHADOW_PAD_BOTTOM
+        );
+
+        // Mid-expand the typing window stays bounded by the 80 pt row (no early ballooning).
+        let mut mid_anim = HudAnimationState::default();
+        for _ in 0..4 {
+            mid_anim.tick(
+                FRAME_60FPS_DT,
+                ambient_expanded(&typing),
+                None,
+                None,
+                None,
+                false,
+                false,
+            );
+        }
+        let (_, mid_h) = ambient_window_size_animated(&typing, &mid_anim);
+        assert!(mid_h > hud_top_inset() + HUD_COLLAPSED_H + HUD_SHADOW_PAD_BOTTOM);
+        assert!(mid_h <= hud_top_inset() + HUD_TYPING_H + HUD_SHADOW_PAD_BOTTOM);
+
+        // Done reply: the reply card fade grows the window to the full 224 pt drawer.
+        let reply_copy = "Opened Calculator.".to_string();
+        let mut reply = CueAppState::default();
+        reply.settings.pose = CuePose::Done;
+        reply.status_message = reply_copy.clone();
+        let mut anim = HudAnimationState::default();
+        anim.tick(
+            0.0,
+            ambient_expanded(&reply),
+            None,
+            None,
+            Some(reply_copy.clone()),
+            false,
+            false,
+        );
+        for _ in 0..20 {
+            anim.tick(
+                FRAME_60FPS_DT,
+                ambient_expanded(&reply),
+                None,
+                None,
+                Some(reply_copy.clone()),
+                false,
+                false,
+            );
+        }
+        assert_eq!(
+            ambient_window_size_animated(&reply, &anim),
+            ambient_window_size(&reply)
+        );
+        assert_eq!(
+            ambient_window_size_animated(&reply, &anim).1,
+            hud_top_inset() + HUD_EXPANDED_H + HUD_SHADOW_PAD_BOTTOM
+        );
+
+        // Clicking into typing fades the reply away: the window shrinks monotonically from the
+        // 224 pt drawer to the 80 pt typing row and never blocks a larger transparent strip.
+        reply.prepare_type_mode();
+        let mut heights = vec![ambient_window_size_animated(&reply, &anim).1];
+        anim.tick(
+            0.0,
+            ambient_expanded(&reply),
+            None,
+            None,
+            None,
+            false,
+            false,
+        );
+        for _ in 0..20 {
+            anim.tick(
+                FRAME_60FPS_DT,
+                ambient_expanded(&reply),
+                None,
+                None,
+                None,
+                false,
+                false,
+            );
+            heights.push(ambient_window_size_animated(&reply, &anim).1);
+        }
+        let typing_floor = hud_top_inset() + HUD_TYPING_H + HUD_SHADOW_PAD_BOTTOM;
+        assert!(
+            heights.iter().all(|h| *h >= typing_floor - 0.01),
+            "reply fade-out must never undershoot the typing row: {heights:?}"
+        );
+        assert!(
+            heights.windows(2).all(|pair| pair[1] <= pair[0] + 0.01),
+            "reply fade-out heights must shrink monotonically: {heights:?}"
+        );
+        assert_eq!(*heights.last().unwrap(), typing_floor);
+        assert_eq!(
+            ambient_window_size_animated(&reply, &anim),
+            ambient_window_size(&reply)
         );
     }
 

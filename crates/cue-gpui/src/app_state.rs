@@ -1819,10 +1819,16 @@ impl HudAnimationState {
             || self.reply.is_active()
             || self.pose_blend.is_active()
             || self.bar.get().is_active();
-        if !still_transitioning && !live_pose {
-            // The last transition just settled and the HUD is back at idle rest: clear exit holds
-            // and zero the mascot clock on this same final frame so no ticker is needed again.
+        if !still_transitioning {
+            // Clear card/reply exit holds as soon as their slide/fade finishes even while a live
+            // mascot pose (e.g. Done with a reply) keeps the 60 fps clock running — otherwise a
+            // task that finishes Done right after a Confirm Card keeps reserving the dismissed
+            // card's height as a transparent strip below the reply.
             self.settle_holds();
+        }
+        if !still_transitioning && !live_pose {
+            // The last transition just settled and the HUD is back at idle rest: zero the mascot
+            // clock on this same final frame so no ticker is needed again.
             self.elapsed_secs = 0.0;
             self.running = false;
             return true;
@@ -2116,6 +2122,60 @@ mod animation_tests {
         assert!(!anim.card.is_active());
         assert!(anim.card_risk.is_none());
         assert_eq!(anim.card_height, 0.0);
+    }
+
+    #[test]
+    fn confirm_card_height_clears_when_live_done_pose_keeps_clock_running() {
+        let risk = sample_risk();
+        let card_h = 212.0;
+        let mut anim = HudAnimationState::default();
+        let reply = Some("Closed the Untitled document.".to_string());
+
+        // Confirming: the card is fully slid in while the live Confirming pose runs the clock.
+        anim.tick(0.0, true, Some(&risk), Some(card_h), None, true, false);
+        for _ in 0..12 {
+            anim.tick(
+                FRAME_60FPS_DT,
+                true,
+                Some(&risk),
+                Some(card_h),
+                None,
+                true,
+                false,
+            );
+        }
+        assert!(anim.card_risk.is_some());
+        assert_eq!(anim.card_height, card_h);
+        assert!(!anim.card.is_active());
+
+        // Allow → guard clears and the task finishes Done with a reply. The Done mascot is a live
+        // pose, so the ticker keeps running; the dismissed card's held height must still clear.
+        anim.tick(0.0, true, None, None, reply.clone(), true, false);
+        for _ in 0..12 {
+            anim.tick(FRAME_60FPS_DT, true, None, None, reply.clone(), true, false);
+        }
+        assert!(!anim.card.is_active());
+        assert!(
+            anim.card_risk.is_none(),
+            "dismissed card risk must clear even while the Done pose animates"
+        );
+        assert_eq!(
+            anim.card_height, 0.0,
+            "dismissed card height must not stay reserved under the reply"
+        );
+
+        // The settled ambient window is the reply canvas (456 × 224), not reply + stale card.
+        let mut state = CueAppState::default();
+        state.settings.pose = CuePose::Done;
+        state.status_message = "Closed the Untitled document.".to_string();
+        let window = crate::hud::ambient_window_size_animated(&state, &anim);
+        assert_eq!(window, crate::hud::ambient_window_size(&state));
+        assert_eq!(
+            window.1,
+            crate::hud::hud_top_inset()
+                + crate::hud::HUD_EXPANDED_H
+                + crate::hud::HUD_SHADOW_PAD_BOTTOM
+        );
     }
 
     #[test]

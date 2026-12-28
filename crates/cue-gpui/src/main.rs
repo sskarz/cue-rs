@@ -947,6 +947,14 @@ impl ScribbleApp {
                 let keep_going = this
                     .update(cx, |app, cx| {
                         let mut changed = false;
+                        // Track the user's active app continuously while Cue is running (ignored
+                        // whenever Cue itself is frontmost) so yielding activation after Esc /
+                        // task submission always returns to the right app, even on the first
+                        // interaction after launch.
+                        #[cfg(target_os = "macos")]
+                        if !app.dev_mode {
+                            mac_hud_window::remember_previous_app();
+                        }
                         let events = app.runtime.drain_events();
                         if !events.is_empty() {
                             for ev in events {
@@ -1267,6 +1275,8 @@ impl ScribbleApp {
             ..Default::default()
         };
 
+        #[cfg(target_os = "macos")]
+        mac_hud_window::remember_previous_app();
         cx.activate(true);
         self.popover_generation = self.popover_generation.wrapping_add(1);
         let generation = self.popover_generation;
@@ -1976,6 +1986,10 @@ impl ScribbleApp {
     /// Focuses the HUD window and places the text caret in the prompt bar.
     pub fn focus_prompt_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.set_focused_input(Some(InputField::HudPrompt));
+        #[cfg(target_os = "macos")]
+        if !self.dev_mode {
+            mac_hud_window::remember_previous_app();
+        }
         window.activate_window();
         window.focus(&self.focus_handle, cx);
         cx.activate(true);
@@ -2006,6 +2020,14 @@ impl ScribbleApp {
             settings: self.state.settings.clone(),
             prefs: self.state.ui_preferences(),
         });
+        // The ambient HUD is a non-activating panel, but focusing its inline prompt calls
+        // `cx.activate(true)`. Yield activation back to the user's previous app before the
+        // computer-use loop snapshots the screen, otherwise `frontmost_app` resolves to our own
+        // "Aere Cue HUD" window and the agent cannot see or click the app the user was using.
+        #[cfg(target_os = "macos")]
+        if !self.dev_mode {
+            mac_hud_window::deactivate_app();
+        }
     }
 
     pub fn stop_task(&mut self) {
@@ -2069,6 +2091,11 @@ impl ScribbleApp {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Every ambient/dev/aux keydown is handled manually against `CueAppState`; mark it
+        // handled so AppKit's key-equivalent pass never replays the same keyDown a second time
+        // (macOS delivers borderless non-activating HUD panels through both `performKeyEquivalent:`
+        // and `keyDown:`, which doubled every typed character without this).
+        cx.stop_propagation();
         let key = event.keystroke.key.as_str();
         let platform_mod = event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
 
@@ -2569,8 +2596,15 @@ impl Render for ScribbleApp {
 #[cfg(target_os = "macos")]
 mod mac_hud_window {
     use std::ffi::{CStr, c_char, c_void};
+    use std::sync::atomic::{AtomicI32, Ordering};
 
     type Id = *mut c_void;
+
+    /// PID of the most recent non-Cue frontmost application captured before Cue activates itself
+    /// from the ambient HUD or menu bar popover. `deactivate_app` hands activation back to it
+    /// (macOS 14+ cooperative activation) so Esc / task submission returns focus to the user's
+    /// app instead of leaving Cue frontmost.
+    static PREVIOUS_APP_PID: AtomicI32 = AtomicI32::new(0);
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -2694,11 +2728,55 @@ mod mac_hud_window {
         }
     }
 
-    /// Deactivates Cue so focus returns to the previously active app after closing the popover.
+    /// Records the currently frontmost non-Cue application before Cue activates itself. Safe to
+    /// call when Cue is already frontmost (keeps the last other app) or when AppKit is absent.
+    pub fn remember_previous_app() {
+        unsafe {
+            let workspace_cls = objc_getClass(c"NSWorkspace".as_ptr());
+            if workspace_cls.is_null() {
+                return;
+            }
+            let workspace = msg_send_id0(workspace_cls, c"sharedWorkspace");
+            if workspace.is_null() {
+                return;
+            }
+            let app = msg_send_id0(workspace, c"frontmostApplication");
+            if app.is_null() {
+                return;
+            }
+            let pid = msg_send_i32_0(app, c"processIdentifier");
+            if pid > 0 && pid != std::process::id() as i32 {
+                PREVIOUS_APP_PID.store(pid, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Deactivates Cue so focus returns to the previously active app after closing the popover
+    /// or submitting an ambient task. Uses macOS 14+ cooperative activation
+    /// (`yieldActivationToApplication:` + the target's `activateWithOptions:`) because plain
+    /// `-[NSApplication deactivate]` alone leaves Cue frontmost on current macOS.
     pub fn deactivate_app() {
         unsafe {
-            if !NSApp.is_null() {
-                msg_send_void0(NSApp, c"deactivate");
+            let app = NSApp;
+            let pid = PREVIOUS_APP_PID.load(Ordering::Relaxed);
+            if !app.is_null() && pid > 0 {
+                let running_cls = objc_getClass(c"NSRunningApplication".as_ptr());
+                if !running_cls.is_null() {
+                    let previous = msg_send_id_i32(
+                        running_cls,
+                        c"runningApplicationWithProcessIdentifier:",
+                        pid,
+                    );
+                    if !previous.is_null() {
+                        msg_send_void_id(app, c"yieldActivationToApplication:", previous);
+                        if msg_send_i8_usize(previous, c"activateWithOptions:", 0) != 0 {
+                            return;
+                        }
+                    }
+                }
+            }
+            if !app.is_null() {
+                msg_send_void0(app, c"deactivate");
             }
         }
     }
@@ -2926,6 +3004,24 @@ mod mac_hud_window {
             unsafe { std::mem::transmute(objc_msgSend as *const ()) };
         unsafe { send(obj, sel_registerName(selector.as_ptr()), arg) }
     }
+
+    unsafe fn msg_send_i32_0(obj: Id, selector: &CStr) -> i32 {
+        let send: unsafe extern "C" fn(Id, *mut c_void) -> i32 =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { send(obj, sel_registerName(selector.as_ptr())) }
+    }
+
+    unsafe fn msg_send_i8_usize(obj: Id, selector: &CStr, arg: usize) -> i8 {
+        let send: unsafe extern "C" fn(Id, *mut c_void, usize) -> i8 =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { send(obj, sel_registerName(selector.as_ptr()), arg) }
+    }
+
+    unsafe fn msg_send_id_i32(obj: Id, selector: &CStr, arg: i32) -> Id {
+        let send: unsafe extern "C" fn(Id, *mut c_void, i32) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { send(obj, sel_registerName(selector.as_ptr()), arg) }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3060,7 +3156,7 @@ mod tests {
     };
     use crate::confirm_card::attached_confirm_card_height;
     use crate::hud::{
-        HUD_COLLAPSED_W, HUD_EXPANDED_W, HUD_SHADOW_PAD_BOTTOM, HUD_SHADOW_PAD_X,
+        HUD_COLLAPSED_W, HUD_EXPANDED_W, HUD_SHADOW_PAD_BOTTOM, HUD_SHADOW_PAD_X, HUD_TYPING_H,
         ambient_surface_size, ambient_window_size, hud_top_inset,
     };
 
@@ -3131,11 +3227,16 @@ mod tests {
             hud_top_inset() + crate::hud::HUD_COLLAPSED_H + HUD_SHADOW_PAD_BOTTOM
         );
 
-        // Expanded: wider + taller panel.
+        // Expanded typing: wider 456 × 80 row, window height hugs the bar (+ shadow margins)
+        // so no transparent strip below the typing row blocks clicks on apps underneath.
         state.expand_hud();
         let (expanded_w, expanded_h) = ambient_window_size(&state);
         assert_eq!(expanded_w, HUD_EXPANDED_W + HUD_SHADOW_PAD_X * 2.0);
-        assert!(expanded_h > collapsed_h + 150.0);
+        assert_eq!(
+            expanded_h,
+            hud_top_inset() + HUD_TYPING_H + HUD_SHADOW_PAD_BOTTOM
+        );
+        assert_eq!(expanded_h, collapsed_h + 8.0);
 
         // Collapsed pill + attached Stripe checkout Confirm Card: window widens and grows.
         state.hud_expanded = false;

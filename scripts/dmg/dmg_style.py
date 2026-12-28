@@ -42,7 +42,7 @@ from mac_alias import Alias  # noqa: E402  (vendored)
 
 # ---------------------------------------------------------------------------
 # Cue DMG layout — keep in sync with scripts/package_macos.sh and
-# scripts/dmg/background.html (drop boxes are centred on the icon centres).
+# scripts/dmg/background.html (the backdrop's arrow sits between these icon centres).
 # ---------------------------------------------------------------------------
 DEFAULT_VOLUME_NAME = "Install Cue"
 DEFAULT_BACKGROUND = ".background/dmg-bg.png"

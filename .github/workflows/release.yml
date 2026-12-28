@@ -59,6 +59,9 @@ jobs:
       CUE_SIGN_APPLE_ID: ${{ secrets.CUE_SIGN_APPLE_ID }}
       CUE_SIGN_TEAM_ID: ${{ secrets.CUE_SIGN_TEAM_ID }}
       CUE_SIGN_APP_PASSWORD: ${{ secrets.CUE_SIGN_APP_PASSWORD }}
+      CUE_NOTARY_KEY_ID: ${{ secrets.CUE_NOTARY_KEY_ID }}
+      CUE_NOTARY_ISSUER_ID: ${{ secrets.CUE_NOTARY_ISSUER_ID }}
+      CUE_NOTARY_KEY_P8: ${{ secrets.CUE_NOTARY_KEY_P8 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -88,11 +91,50 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
 
+      - name: Write App Store Connect API key for notarization (optional)
+        if: env.CUE_NOTARY_KEY_ID != '' && env.CUE_NOTARY_ISSUER_ID != '' && env.CUE_NOTARY_KEY_P8 != ''
+        shell: bash
+        run: |
+          KEY_PATH="${RUNNER_TEMP}/AuthKey_${CUE_NOTARY_KEY_ID}.p8"
+          if printf '%s' "$CUE_NOTARY_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
+            printf '%s\n' "$CUE_NOTARY_KEY_P8" > "$KEY_PATH"
+          else
+            printf '%s' "$CUE_NOTARY_KEY_P8" | base64 --decode > "$KEY_PATH"
+          fi
+          chmod 600 "$KEY_PATH"
+          echo "CUE_NOTARY_KEY_PATH=${KEY_PATH}" >> "$GITHUB_ENV"
+          echo "Notarization: App Store Connect API key ready (key id ${CUE_NOTARY_KEY_ID})."
+
       - name: Build and package macOS DMG
         shell: bash
         run: |
           chmod +x scripts/package_macos.sh
-          scripts/package_macos.sh --tag "$RELEASE_TAG" --target aarch64-apple-darwin
+          ARGS=(--tag "$RELEASE_TAG" --target aarch64-apple-darwin)
+          if [[ -n "${CUE_SIGN_IDENTITY:-}" ]]; then
+            ARGS+=(--require-notarize)
+          fi
+          scripts/package_macos.sh "${ARGS[@]}"
+
+      - name: Verify macOS DMG is Developer ID signed and notarized
+        shell: bash
+        run: |
+          DMG="dist/Cue-${RELEASE_TAG}-macos-arm64.dmg"
+          echo "==> Checking ${DMG}"
+          if ! codesign --verify --verbose=2 "$DMG"; then
+            echo "::error::macOS DMG is not signed. Configure the CUE_SIGN_* repository secrets (and a notarization credential) before tagging a release — refusing to publish an ad-hoc build." >&2
+            exit 1
+          fi
+          if ! codesign -dv --verbose=2 "$DMG" 2>&1 | grep -q "Authority=Developer ID Application"; then
+            echo "::error::macOS DMG is not signed with a Developer ID Application certificate — refusing to publish an ad-hoc build." >&2
+            exit 1
+          fi
+          codesign -dv --verbose=2 "$DMG" 2>&1 | grep -E "^(Identifier|Authority|Timestamp)="
+          if ! xcrun stapler validate "$DMG"; then
+            echo "::error::macOS DMG has no stapled notarization ticket. Configure CUE_NOTARY_KEY_ID + CUE_NOTARY_ISSUER_ID + CUE_NOTARY_KEY_P8 (or CUE_SIGN_APPLE_ID + CUE_SIGN_TEAM_ID + CUE_SIGN_APP_PASSWORD)." >&2
+            exit 1
+          fi
+          spctl --assess --type open --context context:primary-signature -v "$DMG"
+          echo "==> ${DMG} is Developer ID signed, notarized, and stapled."
 
       - name: Clean up temporary signing keychain
         if: always()
@@ -102,6 +144,7 @@ jobs:
           if [[ -f "$KEYCHAIN_PATH" ]]; then
             security delete-keychain "$KEYCHAIN_PATH" || true
           fi
+          rm -f "${RUNNER_TEMP}"/AuthKey_*.p8 || true
 
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v4

@@ -23,15 +23,17 @@ set -euo pipefail
 # Requirements for the styled DMG: macOS, python3 (Xcode Command Line Tools), hdiutil, diskutil.
 # No GUI login or Finder automation permission is needed.
 #
-# Optional signing & notarization environment variables:
+# Optional signing & notarization environment variables (explicit settings win over auto-detection):
 #   CUE_SIGN_IDENTITY     Developer ID Application identity (auto-detected if unset, unless --adhoc)
 #   CUE_NOTARY_PROFILE    notarytool keychain profile name (auto-detects "aere-notary" if unset)
-#   CUE_NOTARY_KEY_PATH   App Store Connect API private key (.p8) path
+#   CUE_NOTARY_KEY_PATH   App Store Connect API private key (.p8) path — preferred for CI
 #   CUE_NOTARY_KEY_ID     App Store Connect API key ID
 #   CUE_NOTARY_ISSUER_ID  App Store Connect API issuer UUID
 #   CUE_SIGN_APPLE_ID     Apple ID email for notarytool
 #   CUE_SIGN_TEAM_ID      Apple Developer Team ID for notarytool
 #   CUE_SIGN_APP_PASSWORD App-specific password for notarytool
+#
+# Notary preference: CUE_NOTARY_PROFILE → CUE_NOTARY_KEY_* (API key) → CUE_SIGN_APPLE_ID/TEAM_ID/APP_PASSWORD → auto-detected "aere-notary" profile.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -82,7 +84,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      sed -n '3,31p' "$0"
+      sed -n '3,34p' "$0"
       exit 0
       ;;
     *)
@@ -418,15 +420,19 @@ if [[ -n "$SIGN_IDENTITY" && "$SIGN_IDENTITY" != "-" ]]; then
   if [[ -n "${CUE_NOTARY_PROFILE:-}" ]]; then
     NOTARY_MODE="keychain profile (${CUE_NOTARY_PROFILE})"
     NOTARY_ARGS=(--keychain-profile "${CUE_NOTARY_PROFILE}")
-  elif xcrun notarytool history --keychain-profile "aere-notary" >/dev/null 2>&1; then
-    NOTARY_MODE="keychain profile (aere-notary)"
-    NOTARY_ARGS=(--keychain-profile "aere-notary")
   elif [[ -n "${CUE_NOTARY_KEY_PATH:-}" && -n "${CUE_NOTARY_KEY_ID:-}" && -n "${CUE_NOTARY_ISSUER_ID:-}" ]]; then
+    if [[ ! -f "${CUE_NOTARY_KEY_PATH}" ]]; then
+      echo "Error: CUE_NOTARY_KEY_PATH does not exist: ${CUE_NOTARY_KEY_PATH}" >&2
+      exit 1
+    fi
     NOTARY_MODE="App Store Connect API key (${CUE_NOTARY_KEY_ID})"
     NOTARY_ARGS=(--key "${CUE_NOTARY_KEY_PATH}" --key-id "${CUE_NOTARY_KEY_ID}" --issuer "${CUE_NOTARY_ISSUER_ID}")
   elif [[ -n "${CUE_SIGN_APPLE_ID:-}" && -n "${CUE_SIGN_TEAM_ID:-}" && -n "${CUE_SIGN_APP_PASSWORD:-}" ]]; then
     NOTARY_MODE="Apple ID (${CUE_SIGN_APPLE_ID})"
     NOTARY_ARGS=(--apple-id "${CUE_SIGN_APPLE_ID}" --team-id "${CUE_SIGN_TEAM_ID}" --password "${CUE_SIGN_APP_PASSWORD}")
+  elif xcrun notarytool history --keychain-profile "aere-notary" >/dev/null 2>&1; then
+    NOTARY_MODE="keychain profile (aere-notary)"
+    NOTARY_ARGS=(--keychain-profile "aere-notary")
   fi
 
   if [[ ${#NOTARY_ARGS[@]} -gt 0 ]]; then

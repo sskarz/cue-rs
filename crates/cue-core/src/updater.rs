@@ -5127,13 +5127,17 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
 
     #[test]
     fn linux_plan_commands_and_helper_scripts_cover_rename_and_swap_paths() {
-        let dir = Path::new("/home/me/.local/bin");
-        let exe = dir.join("cue");
+        // Literal POSIX paths (never host `Path::join`) so the Linux plan renders identically
+        // when this test runs on a Windows runner.
+        let exe = Path::new("/home/me/.local/bin/cue");
         let tar = Path::new("/tmp/updates/Cue-v0.2.0-linux-x64.tar.gz");
-        let staging = dir.join(".cue-update-321");
-        let staged = staging.join("cue");
-        let mut plan = linux_install_plan(tar, &exe, &staging, &staged, 321);
-        assert_eq!(plan.helper_script, staging.join("finish-update.sh"));
+        let staging = Path::new("/home/me/.local/bin/.cue-update-321");
+        let staged = Path::new("/home/me/.local/bin/.cue-update-321/cue");
+        let mut plan = linux_install_plan(tar, exe, staging, staged, 321);
+        assert_eq!(
+            plan.helper_script,
+            Path::new("/home/me/.local/bin/.cue-update-321/finish-update.sh")
+        );
         assert!(!plan.already_swapped);
 
         let extract = linux_extract_command(tar, Path::new("/tmp/cue-update-linux-321"));

@@ -92,6 +92,20 @@ You can also package locally using the scripts in `scripts/`:
 
 ---
 
+## Auto-updates
+
+Aere Cue updates itself from GitHub Releases (`sskarz/cue-rs`) with the same update-center flow as Aere Browser: one state machine (`Idle → Checking → Available → Downloading(progress) → Verifying → ReadyToInstall → Installing`, plus `UpToDate` and `Error`), real streaming progress, and mandatory `SHA256SUMS.txt` verification.
+
+- **When it checks:** shortly after launch (15 s grace period), at most once per hour, and whenever you click **Check for Updates** (Settings → General → Updates, the Updates card in Settings → About, or the update banner in the menu bar popover). The `auto_check_updates` preference and `last_checked_at` timestamp live in `ui_prefs.json`.
+- **What it verifies:** the download is hashed while it streams and must match the release's `SHA256SUMS.txt` entry **before** anything is staged. A missing manifest, an unlisted asset, a digest mismatch, or a partial download fails closed with a one-line error and removes the partial file.
+- **How it installs (only when you click Install & Restart):**
+  - **macOS:** mounts the verified `.dmg` privately (`hdiutil attach -nobrowse -readonly -mountpoint …`), checks `Cue.app` and `codesign --verify --deep --strict`, copies it with `ditto`, detaches the image, then a detached `/bin/sh` helper waits for Cue to quit, swaps the bundle into `/Applications/Cue.app` (or the current bundle), and reopens it.
+  - **Windows:** extracts the verified `.zip` with `Expand-Archive` and launches a detached PowerShell helper that waits for Cue's PID, renames `Cue.exe` aside, moves the new `Cue.exe` into place, copies the remaining bundle files, cleans up staging, and starts `Cue.exe` again.
+  - **Linux:** extracts the verified `.tar.gz`, atomically `rename(2)`s the new `cue` binary over the running one when possible, and launches a detached `/bin/sh` helper that waits for exit and relaunches it (falling back to a `mv -f` swap when the binary was busy or on another filesystem).
+- **Development builds:** a copy running from a Cargo `target/` directory never replaces itself. Clicking Install & Restart reports a clear message and keeps the release page one click away, so `cargo run` builds are never clobbered.
+
+---
+
 ## MCP Stdio Server
 
 `cue-core` implements a zero-dependency **Model Context Protocol (`2024-11-05`)** JSON-RPC 2.0 server (`cue_core::McpServer::run_stdio`) with a strict 4 MB per-line cap and built-in `SafetyGate` enforcement.

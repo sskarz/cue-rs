@@ -49,7 +49,19 @@ pub use swm::{
     WorldState, action_signature,
 };
 pub use updater::{
-    AppVersion, DEFAULT_GITHUB_RELEASES_URL, GitHubAsset, GitHubRelease, PreRelease, ReleaseInfo,
-    SHA256SUMS_ASSET_NAME, TargetOs, UpdateChecker, UpdateError, UpdateStatus, lookup_sha256sum,
-    parse_sha256sums,
+    AUTO_CHECK_INTERVAL_SECS, AUTO_CHECK_STARTUP_DELAY_SECS, AppVersion, CommandSpec,
+    DEFAULT_GITHUB_RELEASES_URL, DownloadProgress, GitHubAsset, GitHubRelease, InstallContext,
+    InstallOutcome, InstallOutcome as UpdateInstallOutcome, LINUX_EXECUTABLE_NAME,
+    LinuxInstallPlan, MACOS_APP_BUNDLE_NAME, MACOS_BUNDLE_EXECUTABLE, MacOsInstallPlan, PreRelease,
+    PreparedUpdate, ReleaseInfo, SHA256SUMS_ASSET_NAME, Sha256, TargetOs,
+    UP_TO_DATE_AUTO_HIDE_SECS, UpdateCenter, UpdateChecker, UpdateError, UpdatePhase,
+    UpdateSnapshot, UpdateStatus, VerifiedDownload, WINDOWS_EXECUTABLE_NAME, WindowsInstallPlan,
+    current_install_context, dev_build_reason, extract_staged_update, friendly_update_error,
+    install_and_relaunch, linux_extract_command, linux_helper_script, linux_install_plan,
+    linux_relaunch_script, linux_swap_script, lookup_sha256sum, macos_attach_command,
+    macos_codesign_verify_command, macos_destination_app, macos_detach_command,
+    macos_ditto_command, macos_install_plan, macos_open_command, macos_swap_script,
+    parse_sha256sums, posix_shell_quote, powershell_single_quote, prepare_macos_staging,
+    run_command_spec, truncate_message, unix_now, update_staging_dir, windows_extract_command,
+    windows_helper_command, windows_install_plan, windows_update_script,
 };

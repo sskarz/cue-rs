@@ -8,13 +8,14 @@ use std::fs;
 use std::path::PathBuf;
 
 use cue_core::{
-    ActionKind, ActionStep, AppSettings, ConfigStore, CuePose, SafetyDecision, SafetyGate,
-    SafetyOutboundContext, SafetyRisk, ThemeMode,
+    ActionKind, ActionStep, AppSettings, ConfigStore, CuePose, ReleaseInfo, SafetyDecision,
+    SafetyGate, SafetyOutboundContext, SafetyRisk, ThemeMode, UpdateCenter, UpdatePhase,
+    UpdateSnapshot,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::motion::{CueAnimation, TransitionProgress};
-use crate::runtime::{LocalSttStatus, UiPreferences, UpdateCheckResult};
+use crate::runtime::{LocalSttStatus, UiPreferences};
 
 /// File name of the tiny first-run marker persisted next to `ConfigStore::default_settings_path()`.
 pub const ONBOARDING_MARKER_FILE: &str = "onboarding_completed";
@@ -410,34 +411,35 @@ pub struct ActionHistoryEntry {
     pub previous_pose: CuePose,
 }
 
-/// Status of the asynchronous GitHub Releases update check.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum UpdateCheckState {
-    #[default]
-    Idle,
-    Checking,
-    UpToDate {
-        current_version: String,
-    },
-    UpdateAvailable {
-        tag_name: String,
-        release_url: String,
-        asset_name: String,
-    },
-    Error(String),
+/// Installed Cue version (marketing version from `Cargo.toml`).
+pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Human-readable status badge label for the updater phase (Settings → Updates / About).
+pub fn update_badge_label(snapshot: &UpdateSnapshot) -> String {
+    match &snapshot.phase {
+        UpdatePhase::Idle => format!("v{CURRENT_APP_VERSION}"),
+        UpdatePhase::Checking => "Checking…".to_string(),
+        UpdatePhase::UpToDate { .. } => format!("Up to date (v{CURRENT_APP_VERSION})"),
+        UpdatePhase::Available { release } => format!("Update available: {}", release.tag_name),
+        UpdatePhase::Downloading { progress, .. } => match progress {
+            Some(fraction) => format!("Downloading {}%", percent_label(*fraction)),
+            None => "Downloading…".to_string(),
+        },
+        UpdatePhase::Verifying { .. } => "Verifying…".to_string(),
+        UpdatePhase::ReadyToInstall { release, .. } => {
+            format!("Ready to install: {}", release.tag_name)
+        }
+        UpdatePhase::Installing => "Installing…".to_string(),
+        UpdatePhase::Error(_) => "Update failed".to_string(),
+    }
 }
 
-impl UpdateCheckState {
-    /// Human-readable status badge label shown in Settings → General.
-    pub fn badge_label(&self) -> String {
-        match self {
-            Self::Idle => format!("v{}", env!("CARGO_PKG_VERSION")),
-            Self::Checking => "Checking…".to_string(),
-            Self::UpToDate { current_version } => format!("Up to date (v{current_version})"),
-            Self::UpdateAvailable { tag_name, .. } => format!("Update available: {tag_name}"),
-            Self::Error(_) => "Update check failed".to_string(),
-        }
+/// Rounds a `0.0..=1.0` fraction to a whole percentage (`0..=100`).
+pub fn percent_label(fraction: f32) -> u32 {
+    if !fraction.is_finite() {
+        return 0;
     }
+    (fraction.clamp(0.0, 1.0) * 100.0).round() as u32
 }
 
 /// One day's estimated model spend in the privacy-safe rolling ledger (no prompts or
@@ -639,7 +641,8 @@ pub struct CueAppState {
     pub tactile_cues_enabled: bool,
     pub always_on_top_hud: bool,
     pub stt_status: LocalSttStatus,
-    pub update_state: UpdateCheckState,
+    /// Full updater snapshot (phase, progress, auto-check preference, last check, celebration).
+    pub update: UpdateSnapshot,
     pub prompt_input: String,
     pub api_key_input: String,
     pub show_api_key: bool,
@@ -702,7 +705,7 @@ impl Default for CueAppState {
             tactile_cues_enabled: true,
             always_on_top_hud: false,
             stt_status: LocalSttStatus::default(),
-            update_state: UpdateCheckState::Idle,
+            update: UpdateSnapshot::default(),
             prompt_input: String::new(),
             api_key_input: String::new(),
             show_api_key: false,
@@ -743,6 +746,8 @@ impl CueAppState {
             push_to_talk_shortcut: self.push_to_talk_shortcut.clone(),
             tactile_cues_enabled: self.tactile_cues_enabled,
             always_on_top_hud: self.always_on_top_hud,
+            auto_check_updates: self.update.auto_check_updates,
+            last_checked_at: self.update.last_checked_at,
         }
     }
 
@@ -766,25 +771,40 @@ impl CueAppState {
         self.api_key_configured = api_key_configured;
         self.perm_accessibility = has_accessibility;
         self.stt_status = stt_status;
+        self.update.auto_check_updates = prefs.auto_check_updates;
+        self.update.last_checked_at = prefs.last_checked_at;
         self.status_message = self.settings.pose.status_line().to_string();
     }
 
-    pub fn apply_update_result(&mut self, result: UpdateCheckResult) {
-        self.update_state = match result {
-            UpdateCheckResult::UpToDate { current_version } => {
-                UpdateCheckState::UpToDate { current_version }
-            }
-            UpdateCheckResult::UpdateAvailable {
-                tag_name,
-                release_url,
-                asset_name,
-            } => UpdateCheckState::UpdateAvailable {
-                tag_name,
-                release_url,
-                asset_name,
-            },
-            UpdateCheckResult::Error(msg) => UpdateCheckState::Error(msg),
-        };
+    /// Applies a snapshot pushed by the background updater service.
+    pub fn apply_update_snapshot(&mut self, snapshot: UpdateSnapshot) {
+        self.update = snapshot;
+    }
+
+    /// Status badge shown in Settings → Updates, the About page and the popover banner.
+    pub fn update_badge_label(&self) -> String {
+        update_badge_label(&self.update)
+    }
+
+    /// The release the user can act on now: the current phase's release, or the last one seen
+    /// (kept across errors so "Open release page" stays available).
+    pub fn update_release(&self) -> Option<&ReleaseInfo> {
+        self.update
+            .phase
+            .release()
+            .or(self.update.last_release.as_ref())
+    }
+
+    /// Replays a click optimistically on the UI copy of the state machine and returns the
+    /// resulting snapshot (the runtime confirms with the authoritative snapshot right after).
+    pub fn replay_update_action(&mut self, action: impl FnOnce(&mut UpdateCenter) -> bool) -> bool {
+        let mut center = UpdateCenter::from_snapshot(&self.update);
+        if action(&mut center) {
+            self.update = center.snapshot();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn push_log(&mut self, msg: impl Into<String>) {

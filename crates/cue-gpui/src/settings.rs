@@ -37,12 +37,13 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::{
-    CueAppState, InputField, ModelProvider, SettingsDestination, SettingsTab, UpdateCheckState,
+    CueAppState, InputField, ModelProvider, SettingsDestination, SettingsTab,
     current_utc_day_index, format_dollars,
 };
 use crate::confirm_card::checker_shadow_canvas;
 use crate::mascot::render_cue_mascot_at;
 use crate::theme::{ScribbleMetrics, ScribblePalette, scribble_pen, scribble_seed};
+use crate::update_card::{render_update_card, render_update_settings_row};
 use crate::{AppActions, ScribbleApp};
 
 // ---------------------------------------------------------------------------
@@ -2837,7 +2838,7 @@ pub fn render_settings_view(app: &ScribbleApp, actions: &AppActions) -> Div {
         SettingsSidebarPage::LocalModels => render_local_models_page(app, palette, actions),
         SettingsSidebarPage::Activity => render_activity_page(app, palette, actions),
         SettingsSidebarPage::Mcp => render_mcp_page(palette, actions),
-        SettingsSidebarPage::About => render_about_page(palette, actions),
+        SettingsSidebarPage::About => render_about_page(app, palette, actions),
     };
     let page = if reduced_motion_active(app) {
         div().w_full().child(page)
@@ -3199,82 +3200,6 @@ fn provider_short_label(provider: ModelProvider) -> &'static str {
 }
 
 const SPENDING_LIMITS: [u32; 5] = [5, 10, 25, 50, 100];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum UpdateAction {
-    Check,
-    Open(String),
-    None,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct UpdateCopy {
-    title: String,
-    detail: String,
-    detail_tint: Option<Hsla>,
-    badge: String,
-    badge_tint: Hsla,
-    action: UpdateAction,
-    action_label: &'static str,
-}
-
-fn update_copy(state: &UpdateCheckState, palette: ScribblePalette) -> UpdateCopy {
-    match state {
-        UpdateCheckState::Idle => UpdateCopy {
-            title: "Update check".to_string(),
-            detail:
-                "Cue looks for a newer release every hour. It installs nothing while you use it."
-                    .to_string(),
-            detail_tint: None,
-            badge: format!("Version {APP_VERSION}"),
-            badge_tint: palette.muted_ink,
-            action: UpdateAction::Check,
-            action_label: "Check for Updates",
-        },
-        UpdateCheckState::Checking => UpdateCopy {
-            title: "Update check".to_string(),
-            detail: "Looking for a newer release on GitHub. You can keep using Cue.".to_string(),
-            detail_tint: None,
-            badge: "Checking…".to_string(),
-            badge_tint: palette.amber,
-            action: UpdateAction::None,
-            action_label: "Checking…",
-        },
-        UpdateCheckState::UpToDate { current_version } => UpdateCopy {
-            title: "Cue is up to date".to_string(),
-            detail: format!(
-                "You have Cue {current_version}. Cue looks for a newer release every hour."
-            ),
-            detail_tint: None,
-            badge: "Up to date".to_string(),
-            badge_tint: palette.emerald,
-            action: UpdateAction::Check,
-            action_label: "Check Again",
-        },
-        UpdateCheckState::UpdateAvailable {
-            tag_name,
-            release_url,
-            ..
-        } => UpdateCopy {
-            title: format!("Update available: {tag_name}"),
-            detail: "Opens the release on GitHub, for you to download.".to_string(),
-            detail_tint: None,
-            badge: "New release".to_string(),
-            badge_tint: palette.vermilion,
-            action: UpdateAction::Open(release_url.clone()),
-            action_label: "Download",
-        },
-        UpdateCheckState::Error(message) => UpdateCopy {
-            title: "Update check failed".to_string(),
-            detail: message.clone(),
-            detail_tint: Some(palette.amber),
-            badge: "Offline".to_string(),
-            badge_tint: palette.amber,
-            action: UpdateAction::Check,
-            action_label: "Try Again",
-        },
-    }
-}
 
 fn segmented_control(children: Vec<Div>) -> Div {
     div()
@@ -3927,55 +3852,25 @@ fn render_general_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
         palette,
     ));
 
-    // ---- Updates
-    let copy = update_copy(&state.update_state, palette);
-    let badge = status_badge(copy.badge.clone(), None, copy.badge_tint, palette);
-    let action_button = match &copy.action {
-        UpdateAction::Check => form_button(
-            "settings-update-check",
-            copy.action_label,
+    // ---- Updates (status row with live progress + persisted auto-check toggle)
+    let update_rows = vec![
+        render_update_settings_row(&state.update, palette, actions),
+        toggle_row(
             palette,
-            true,
-            false,
-            false,
-            actions.click(|this, _window, _cx| {
-                this.check_for_updates();
-            }),
+            "settings-update-auto",
+            "Check for updates automatically",
+            Some(
+                "Cue checks GitHub Releases shortly after launch and about once an hour after that. It only downloads when you ask, and verifies every download against SHA256SUMS.txt before installing.",
+            ),
+            None,
+            state.update.auto_check_updates,
+            None,
+            actions,
+            |this, _window, _cx| {
+                this.toggle_auto_check_updates();
+            },
         ),
-        UpdateAction::Open(url) => {
-            let url = url.clone();
-            form_button(
-                "settings-update-download",
-                copy.action_label,
-                palette,
-                true,
-                false,
-                false,
-                actions.click(move |this, _window, _cx| {
-                    this.open_external_url(url.clone());
-                }),
-            )
-        }
-        UpdateAction::None => form_button(
-            "settings-update-checking",
-            copy.action_label,
-            palette,
-            false,
-            true,
-            false,
-            |_, _, _| {},
-        ),
-    };
-    let update_rows = vec![labeled_row(
-        setting_label(
-            copy.title.clone(),
-            Some(&copy.detail),
-            copy.detail_tint,
-            palette,
-        ),
-        vec![badge, action_button],
-        palette,
-    )];
+    ];
 
     // ---- World model (SWM-Lite: wired to settings.json's `swm_lite_enabled` via ConfigStore)
     let mut swm_rows = vec![toggle_row(
@@ -4031,7 +3926,7 @@ fn render_general_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
         .child(section_card("Shortcuts", None, palette, shortcut_rows))
         .child(section_card(
             "Updates",
-            Some("Cue checks GitHub Releases for a newer version and links you to it. It installs nothing on its own."),
+            Some("Cue verifies every download against the release's SHA256SUMS.txt before anything is staged, and installs only when you click Install & Restart."),
             palette,
             update_rows,
         ))
@@ -5842,7 +5737,7 @@ fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     }
 }
 
-fn render_about_page(palette: ScribblePalette, actions: &AppActions) -> Div {
+fn render_about_page(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions) -> Div {
     let hero = div()
         .flex()
         .flex_row()
@@ -5939,12 +5834,27 @@ fn render_about_page(palette: ScribblePalette, actions: &AppActions) -> Div {
         palette,
     ));
 
+    // Scribble update card (mirrors Aere Browser's UpdateCardView): Check for Updates → live
+    // progress → Verifying… → Install & Restart, with Try Again / Release Page on failure.
+    let update_rows = vec![div().px(px(14.0)).py(px(12.0)).child(render_update_card(
+        &app.state.update,
+        palette,
+        reduced_motion_active(app),
+        actions,
+    ))];
+
     div()
         .flex()
         .flex_col()
         .gap(px(18.0))
         .w_full()
         .child(section_card("", None, palette, vec![hero]))
+        .child(section_card(
+            "Updates",
+            Some("Cue downloads from GitHub Releases, checks SHA256SUMS.txt, then swaps itself in on restart."),
+            palette,
+            update_rows,
+        ))
         .child(section_card("Links", None, palette, links_rows))
         .child(section_card(
             "Credits and licences",
@@ -6157,45 +6067,113 @@ mod tests {
     }
 
     #[test]
-    fn update_copy_matches_update_checker_states() {
-        let palette = ScribblePalette::for_mode(ThemeMode::WarmPaper);
-        let idle = update_copy(&UpdateCheckState::Idle, palette);
-        assert_eq!(idle.title, "Update check");
-        assert_eq!(idle.action, UpdateAction::Check);
-        assert!(idle.badge.starts_with("Version "));
+    fn update_ui_replays_clicks_and_reports_badges_for_settings_and_about_cards() {
+        use crate::app_state::{CURRENT_APP_VERSION, update_badge_label};
+        use crate::update_card::{UpdateCardAction, update_card_copy};
+        use cue_core::{AppVersion, ReleaseInfo, UpdateCenter, UpdatePhase, UpdateStatus};
 
-        let checking = update_copy(&UpdateCheckState::Checking, palette);
-        assert_eq!(checking.action, UpdateAction::None);
-        assert_eq!(checking.badge, "Checking…");
+        let release = ReleaseInfo {
+            version: AppVersion::parse("v0.2.0").unwrap(),
+            tag_name: "v0.2.0".to_string(),
+            name: "Aere Cue v0.2.0".to_string(),
+            notes: "Faster ink.".to_string(),
+            html_url: "https://github.com/sskarz/cue-rs/releases/tag/v0.2.0".to_string(),
+            published_at: None,
+            prerelease: false,
+            asset_name: "Cue-v0.2.0-macos-arm64.dmg".to_string(),
+            asset_download_url: "https://example.test/Cue.dmg".to_string(),
+            asset_size: 10,
+            sha256sums_download_url: Some("https://example.test/SHA256SUMS.txt".to_string()),
+        };
 
-        let up_to_date = update_copy(
-            &UpdateCheckState::UpToDate {
-                current_version: "0.1.0-alpha.3".to_string(),
-            },
-            palette,
-        );
-        assert_eq!(up_to_date.title, "Cue is up to date");
-        assert!(up_to_date.detail.contains("0.1.0-alpha.3"));
-
-        let available = update_copy(
-            &UpdateCheckState::UpdateAvailable {
-                tag_name: "v0.2.0".to_string(),
-                release_url: "https://github.com/sskarz/cue-rs/releases/tag/v0.2.0".to_string(),
-                asset_name: "Cue.dmg".to_string(),
-            },
-            palette,
-        );
-        assert_eq!(available.title, "Update available: v0.2.0");
+        let mut state = CueAppState::default();
         assert_eq!(
-            available.action,
-            UpdateAction::Open("https://github.com/sskarz/cue-rs/releases/tag/v0.2.0".to_string())
+            state.update_badge_label(),
+            format!("v{CURRENT_APP_VERSION}")
         );
-        assert_eq!(available.action_label, "Download");
+        let idle_copy = update_card_copy(&state.update);
+        assert!(
+            !idle_copy.visible,
+            "Idle stays hidden in the popover banner"
+        );
 
-        let failed = update_copy(&UpdateCheckState::Error("offline".to_string()), palette);
-        assert_eq!(failed.title, "Update check failed");
-        assert_eq!(failed.detail, "offline");
-        assert_eq!(failed.action, UpdateAction::Check);
+        // "Check for Updates" → Checking (the UI replays the click locally first).
+        assert!(state.replay_update_action(|center| center.begin_check(true)));
+        assert_eq!(state.update.phase, UpdatePhase::Checking);
+        assert_eq!(state.update_badge_label(), "Checking…");
+        assert_eq!(
+            update_card_copy(&state.update).close,
+            Some((UpdateCardAction::Cancel, "Cancel"))
+        );
+        // A second click while busy is refused locally.
+        assert!(!state.replay_update_action(|center| center.begin_check(true)));
+
+        // Runtime pushes the found release.
+        let mut center = UpdateCenter::from_snapshot(&state.update);
+        center.apply_check_outcome(Ok(UpdateStatus::UpdateAvailable(release.clone())), 100);
+        state.apply_update_snapshot(center.snapshot());
+        assert_eq!(state.update_badge_label(), "Update available: v0.2.0");
+        assert_eq!(state.update_release(), Some(&release));
+        let copy = update_card_copy(&state.update);
+        assert_eq!(
+            copy.primary,
+            Some((UpdateCardAction::DownloadAndInstall, "Download & Install"))
+        );
+        assert_eq!(copy.secondary, Some((UpdateCardAction::Dismiss, "Later")));
+        assert!(copy.celebrates);
+
+        // "Download & Install" → Downloading with live percent, then Verifying.
+        assert!(state.replay_update_action(|center| center.begin_download()));
+        assert_eq!(state.update.phase.id(), "downloading");
+        assert!(state.replay_update_action(|center| center.download_progress(Some(0.42))));
+        assert_eq!(state.update_badge_label(), "Downloading 42%");
+        let copy = update_card_copy(&state.update);
+        assert_eq!(copy.percent_label.as_deref(), Some("42 %"));
+        assert_eq!(copy.close, Some((UpdateCardAction::Cancel, "Cancel")));
+        assert!(state.replay_update_action(|center| center.begin_verifying()));
+        assert_eq!(state.update_badge_label(), "Verifying…");
+        assert_eq!(
+            update_card_copy(&state.update).percent_label.as_deref(),
+            Some("Verifying…")
+        );
+
+        // Verifying → ReadyToInstall → "Install & Restart".
+        assert!(state.replay_update_action(|center| center.mark_ready("/tmp/Cue.dmg".into())));
+        assert_eq!(state.update_badge_label(), "Ready to install: v0.2.0");
+        let copy = update_card_copy(&state.update);
+        assert_eq!(
+            copy.primary,
+            Some((UpdateCardAction::InstallAndRestart, "Install & Restart"))
+        );
+        assert!(copy.celebrates);
+
+        // A failure surfaces the message and offers Retry + Release Page (release already known).
+        assert!(state.replay_update_action(|center| center.fail("offline")));
+        assert_eq!(state.update_badge_label(), "Update failed");
+        let copy = update_card_copy(&state.update);
+        assert_eq!(copy.title, "Couldn't update");
+        assert_eq!(copy.note, "offline");
+        assert_eq!(
+            copy.primary,
+            Some((UpdateCardAction::CheckNow, "Try Again"))
+        );
+        assert_eq!(
+            copy.secondary,
+            Some((
+                UpdateCardAction::OpenReleasePage(release.html_url.clone()),
+                "Release Page"
+            ))
+        );
+
+        // Later/Close dismisses non-busy states; the helper stays pure.
+        let mut dismissed = UpdateCenter::from_snapshot(&state.update);
+        assert!(dismissed.dismiss());
+        state.apply_update_snapshot(dismissed.snapshot());
+        assert_eq!(state.update.phase, UpdatePhase::Idle);
+        assert!(
+            update_badge_label(&state.update).starts_with('v'),
+            "idle badge shows the installed version"
+        );
     }
 
     #[test]

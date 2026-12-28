@@ -20,6 +20,7 @@ mod onboarding;
 mod runtime;
 mod settings;
 mod theme;
+mod update_card;
 
 use std::io;
 use std::sync::mpsc;
@@ -30,7 +31,9 @@ use cue_audio::{
     ControllerEvent, CpalAudioCapture, HybridSttProvider, ListeningMode, LocalWhisperStt,
     VoiceActivityDetector, VoiceController, WhisperApiStt,
 };
-use cue_core::{ConfigStore, CuePose, McpServer, SafetyDecision, ThemeMode};
+use cue_core::{
+    ConfigStore, CuePose, McpServer, SafetyDecision, ThemeMode, UpdatePhase, UpdateSnapshot,
+};
 use cue_platform::hotkeys::{HotkeyEvent, HotkeyListener, default_hotkey_listener};
 use cue_platform::{
     SystemTrayController, TrayCommand, TrayState, apply_to_front_app_windows, default_backend,
@@ -49,21 +52,20 @@ use tokio::sync::mpsc as tokio_mpsc;
 use crate::app_state::{
     ANIMATION_TICK_INTERVAL_MS, AppView, CueAppState, DemoAction, EffortLevel, HotkeyStatus,
     HudAnimationState, IDLE_POLL_INTERVAL_MS, IDLE_WAIT_INTERVAL_MS, InputField, ModelProvider,
-    SettingsDestination, UpdateCheckState, onboarding_completed_on_disk,
-    parse_estimated_model_cost, persist_onboarding_completed,
+    SettingsDestination, onboarding_completed_on_disk, parse_estimated_model_cost,
+    persist_onboarding_completed,
 };
 use crate::confirm_card::{attached_confirm_card_height, render_confirm_card_view};
 use crate::hud::{
     HUD_SHADOW_PAD_BOTTOM, ambient_expanded, ambient_reply_display, ambient_window_size,
     ambient_window_size_animated, hud_top_inset, render_ambient_hud, render_hud_view,
 };
-use crate::menu_popover::{
-    popover_placement, popover_shows_stop, popover_window_size_for, render_menu_popover,
-};
+use crate::menu_popover::{popover_placement, popover_window_size_for_state, render_menu_popover};
 use crate::onboarding::render_onboarding_view;
-use crate::runtime::{RuntimeBridge, RuntimeCommand, RuntimeEvent, UiWake, UpdateCheckResult};
+use crate::runtime::{RuntimeBridge, RuntimeCommand, RuntimeEvent, UiWake};
 use crate::settings::render_settings_view;
 use crate::theme::{ScribblePalette, ScribbleType};
+use crate::update_card::UpdateCardAction;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Native window title of the floating ambient pill (also used to locate its `NSWindow`).
@@ -80,6 +82,41 @@ pub fn tray_state_from_app(state: &CueAppState) -> TrayState {
         live_dangerously: state.settings.live_dangerously,
         tooltip: format!("Aere Cue — {}", tray_pose_label(pose)),
     }
+}
+
+/// One HUD activity-log line when the updater moves to a different phase (progress updates and
+/// identical snapshots produce no line, so the log stays quiet while a download streams).
+fn update_log_line(previous_phase_id: &str, next: &UpdateSnapshot) -> Option<String> {
+    if next.phase.id() == previous_phase_id {
+        return None;
+    }
+    Some(match &next.phase {
+        UpdatePhase::Idle => "Updates: dismissed".to_string(),
+        UpdatePhase::Checking => "Updates: Looking for a newer release…".to_string(),
+        UpdatePhase::UpToDate { .. } => format!(
+            "Updates: Up to date (v{})",
+            crate::app_state::CURRENT_APP_VERSION
+        ),
+        UpdatePhase::Available { release } => format!(
+            "Updates: {} is available ({})",
+            update_card::release_display_name(release),
+            release.html_url
+        ),
+        UpdatePhase::Downloading { release, .. } => format!(
+            "Updates: Downloading {}",
+            update_card::release_display_name(release)
+        ),
+        UpdatePhase::Verifying { release } => format!(
+            "Updates: Verifying {}",
+            update_card::release_display_name(release)
+        ),
+        UpdatePhase::ReadyToInstall { release, .. } => format!(
+            "Updates: {} is ready — Install & Restart when you're ready.",
+            update_card::release_display_name(release)
+        ),
+        UpdatePhase::Installing => "Updates: Installing and restarting Cue…".to_string(),
+        UpdatePhase::Error(message) => format!("Update failed: {message}"),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1060,10 +1097,7 @@ impl ScribbleApp {
                         // Keep the open popover's height in sync as the Stop row appears or
                         // disappears with the live task / pose state.
                         if app.menu_popover_open(cx) && !app.pending_popover_resize {
-                            let desired = popover_window_size_for(
-                                app.state.effort,
-                                popover_shows_stop(&app.state),
-                            );
+                            let desired = popover_window_size_for_state(&app.state);
                             if app.popover_layout_size != desired {
                                 app.pending_popover_resize = true;
                             }
@@ -1295,8 +1329,7 @@ impl ScribbleApp {
     }
 
     fn open_menu_popover(&mut self, anchor_x: f64, anchor_y: f64, cx: &mut Context<Self>) {
-        let (width, height) =
-            popover_window_size_for(self.state.effort, popover_shows_stop(&self.state));
+        let (width, height) = popover_window_size_for_state(&self.state);
 
         // `(0.0, 0.0)` = no anchor available (programmatic toggle): fall back beneath the menu
         // bar near the trailing edge of the primary display.
@@ -1438,8 +1471,7 @@ impl ScribbleApp {
     /// Resizes the open popover when switching effort captions or when the `Stop` row appears
     /// or disappears, keeping its top-left anchored beneath the icon.
     fn resize_menu_popover(&mut self, cx: &mut Context<Self>) {
-        let (width, height) =
-            popover_window_size_for(self.state.effort, popover_shows_stop(&self.state));
+        let (width, height) = popover_window_size_for_state(&self.state);
         self.popover_layout_size = (width, height);
         let mut resized = false;
         for any in cx.windows() {
@@ -1487,10 +1519,9 @@ impl ScribbleApp {
         if self.state.effort == effort {
             return;
         }
-        let show_stop = popover_shows_stop(&self.state);
-        let before = popover_window_size_for(self.state.effort, show_stop);
+        let before = popover_window_size_for_state(&self.state);
         self.state.set_effort(effort);
-        let after = popover_window_size_for(self.state.effort, show_stop);
+        let after = popover_window_size_for_state(&self.state);
         if (before.1 - after.1).abs() > 0.5 {
             self.pending_popover_resize = true;
         }
@@ -1693,20 +1724,19 @@ impl ScribbleApp {
             RuntimeEvent::SttStatus(stt_status) => {
                 self.state.stt_status = stt_status;
             }
-            RuntimeEvent::UpdateCheckFinished(result) => {
-                let log_msg = match &result {
-                    UpdateCheckResult::UpToDate { current_version } => {
-                        format!("Updates: Up to date (v{current_version})")
-                    }
-                    UpdateCheckResult::UpdateAvailable {
-                        tag_name,
-                        release_url,
-                        ..
-                    } => format!("Updates: Update available: {tag_name} ({release_url})"),
-                    UpdateCheckResult::Error(err) => format!("Update check failed: {err}"),
-                };
-                self.state.apply_update_result(result);
-                self.state.push_log(log_msg);
+            RuntimeEvent::UpdateStateChanged(snapshot) => {
+                let previous_phase = self.state.update.phase.id();
+                let previous_celebration = self.state.update.celebration_request;
+                let log_msg = update_log_line(previous_phase, &snapshot);
+                let celebrates = snapshot.phase.celebrates()
+                    && snapshot.celebration_request != previous_celebration;
+                self.state.apply_update_snapshot(*snapshot);
+                if let Some(message) = log_msg {
+                    self.state.push_log(message);
+                }
+                if celebrates {
+                    self.runtime.send(RuntimeCommand::PlayCue(TactileCue::Done));
+                }
             }
             RuntimeEvent::ApiKeyStatus {
                 provider,
@@ -2033,9 +2063,68 @@ impl ScribbleApp {
         let _ = self.voice_tx.send(VoiceCmd::SttChanged);
     }
 
+    /// "Check for Updates" (Settings → General / About, popover banner, error retry).
     pub fn check_for_updates(&mut self) {
-        self.state.update_state = UpdateCheckState::Checking;
-        self.runtime.send(RuntimeCommand::CheckForUpdates);
+        if self
+            .state
+            .replay_update_action(|center| center.begin_check(true))
+        {
+            self.runtime.send(RuntimeCommand::CheckForUpdates {
+                user_initiated: true,
+            });
+        }
+    }
+
+    /// "Download & Install": stream the offered release, verify SHA256SUMS.txt, and stage it.
+    pub fn download_update(&mut self) {
+        if self
+            .state
+            .replay_update_action(|center| center.begin_download())
+        {
+            self.runtime.send(RuntimeCommand::DownloadUpdate);
+        }
+    }
+
+    /// "Install & Restart": the runtime launches the platform helper and exits so it can swap
+    /// Cue and relaunch it (development builds report the guard error instead).
+    pub fn install_update(&mut self) {
+        self.runtime.send(RuntimeCommand::InstallUpdate);
+    }
+
+    /// "Later" / "×" on a finished result.
+    pub fn dismiss_update(&mut self) {
+        if self.state.replay_update_action(|center| center.dismiss()) {
+            self.runtime.send(RuntimeCommand::DismissUpdate);
+        }
+    }
+
+    /// "×" while checking, downloading or verifying.
+    pub fn cancel_update(&mut self) {
+        if self.state.replay_update_action(|center| center.cancel()) {
+            self.runtime.send(RuntimeCommand::CancelUpdateDownload);
+        }
+    }
+
+    /// Settings → Updates: "Check for updates automatically".
+    pub fn toggle_auto_check_updates(&mut self) {
+        let enabled = !self.state.update.auto_check_updates;
+        self.state.update.auto_check_updates = enabled;
+        self.runtime
+            .send(RuntimeCommand::SetAutoCheckUpdates(enabled));
+        self.persist_config();
+    }
+
+    /// Single dispatch point for every update card / row / banner button
+    /// (always invoked through `AppActions::click`, i.e. deferred via `Window::defer`).
+    pub fn perform_update_action(&mut self, action: UpdateCardAction) {
+        match action {
+            UpdateCardAction::CheckNow => self.check_for_updates(),
+            UpdateCardAction::DownloadAndInstall => self.download_update(),
+            UpdateCardAction::InstallAndRestart => self.install_update(),
+            UpdateCardAction::Dismiss => self.dismiss_update(),
+            UpdateCardAction::Cancel => self.cancel_update(),
+            UpdateCardAction::OpenReleasePage(url) => self.open_external_url(url),
+        }
     }
 
     pub fn open_external_url(&self, url: String) {
@@ -3592,35 +3681,123 @@ mod tests {
     }
 
     #[test]
-    fn update_check_state_formats_up_to_date_and_available_badges() {
-        use crate::app_state::UpdateCheckState;
-        use crate::runtime::UpdateCheckResult;
+    fn update_badges_and_activity_log_lines_follow_the_updater_phases() {
+        use super::update_log_line;
+        use crate::app_state::{CURRENT_APP_VERSION, update_badge_label};
+        use cue_core::{AppVersion, ReleaseInfo, UpdateCenter, UpdatePhase, UpdateStatus};
+
+        let release = ReleaseInfo {
+            version: AppVersion::parse("v0.2.0").unwrap(),
+            tag_name: "v0.2.0".to_string(),
+            name: "Aere Cue v0.2.0".to_string(),
+            notes: "Faster ink.".to_string(),
+            html_url: "https://github.com/sskarz/cue-rs/releases/tag/v0.2.0".to_string(),
+            published_at: None,
+            prerelease: false,
+            asset_name: "Cue-v0.2.0-macos-arm64.dmg".to_string(),
+            asset_download_url: "https://example.test/Cue.dmg".to_string(),
+            asset_size: 10,
+            sha256sums_download_url: Some("https://example.test/SHA256SUMS.txt".to_string()),
+        };
 
         let mut state = CueAppState::default();
         assert_eq!(
-            state.update_state.badge_label(),
-            format!("v{}", env!("CARGO_PKG_VERSION"))
+            update_badge_label(&state.update),
+            format!("v{CURRENT_APP_VERSION}")
         );
 
-        state.apply_update_result(UpdateCheckResult::UpToDate {
-            current_version: "0.1.0-alpha".to_string(),
-        });
+        let mut center = UpdateCenter::new(true, None);
+        let mut previous_phase = state.update.phase.id().to_string();
+        let mut apply = |center: &UpdateCenter, state: &mut CueAppState| -> Option<String> {
+            let snapshot = center.snapshot();
+            let line = update_log_line(&previous_phase, &snapshot);
+            previous_phase = snapshot.phase.id().to_string();
+            state.apply_update_snapshot(snapshot);
+            line
+        };
+
+        assert!(center.begin_check(true));
         assert_eq!(
-            state.update_state.badge_label(),
-            "Up to date (v0.1.0-alpha)"
+            apply(&center, &mut state).as_deref(),
+            Some("Updates: Looking for a newer release…")
+        );
+        assert_eq!(update_badge_label(&state.update), "Checking…");
+
+        center.apply_check_outcome(Ok(UpdateStatus::UpToDate), 10);
+        assert_eq!(
+            apply(&center, &mut state),
+            Some(format!("Updates: Up to date (v{CURRENT_APP_VERSION})"))
+        );
+        assert_eq!(
+            update_badge_label(&state.update),
+            format!("Up to date (v{CURRENT_APP_VERSION})")
         );
 
-        state.apply_update_result(UpdateCheckResult::UpdateAvailable {
-            tag_name: "v0.2.0".to_string(),
-            release_url: "https://github.com/sskarz/cue-rs/releases/tag/v0.2.0".to_string(),
-            asset_name: "Cue-v0.2.0-macos-arm64.dmg".to_string(),
-        });
-        assert_eq!(state.update_state.badge_label(), "Update available: v0.2.0");
-        assert!(matches!(
-            state.update_state,
-            UpdateCheckState::UpdateAvailable { ref release_url, .. }
-                if release_url == "https://github.com/sskarz/cue-rs/releases/tag/v0.2.0"
-        ));
+        assert!(center.begin_check(true));
+        let _ = apply(&center, &mut state);
+        center.apply_check_outcome(Ok(UpdateStatus::UpdateAvailable(release.clone())), 20);
+        let line = apply(&center, &mut state).expect("offer logged");
+        assert!(line.contains("v0.2.0 is available"), "{line}");
+        assert!(line.contains("releases/tag/v0.2.0"), "{line}");
+        assert_eq!(
+            update_badge_label(&state.update),
+            "Update available: v0.2.0"
+        );
+        assert_eq!(
+            state.update.phase,
+            UpdatePhase::Available {
+                release: release.clone()
+            }
+        );
+
+        // Download progress updates the badge but does not spam the activity log.
+        assert!(center.begin_download());
+        assert!(
+            apply(&center, &mut state)
+                .unwrap()
+                .contains("Downloading v0.2.0")
+        );
+        assert!(center.download_progress(Some(0.5)));
+        assert_eq!(apply(&center, &mut state), None, "progress is not logged");
+        assert_eq!(update_badge_label(&state.update), "Downloading 50%");
+
+        assert!(center.begin_verifying());
+        assert!(
+            apply(&center, &mut state)
+                .unwrap()
+                .contains("Verifying v0.2.0")
+        );
+        assert_eq!(update_badge_label(&state.update), "Verifying…");
+
+        assert!(center.mark_ready("/tmp/Cue.dmg".into()));
+        assert!(
+            apply(&center, &mut state)
+                .unwrap()
+                .contains("Install & Restart")
+        );
+        assert_eq!(
+            update_badge_label(&state.update),
+            "Ready to install: v0.2.0"
+        );
+
+        assert!(center.begin_installing());
+        assert!(
+            apply(&center, &mut state)
+                .unwrap()
+                .contains("Installing and restarting")
+        );
+        assert_eq!(update_badge_label(&state.update), "Installing…");
+        // Installing is terminal: late failures/checks change nothing and log nothing.
+        center.fail("too late");
+        assert_eq!(apply(&center, &mut state), None);
+        assert_eq!(state.update.phase, UpdatePhase::Installing);
+
+        let mut failing = UpdateCenter::new(true, None);
+        assert!(failing.begin_check(true));
+        failing.apply_check_outcome(Err("offline".to_string()), 30);
+        let line = update_log_line("checking", &failing.snapshot()).unwrap();
+        assert_eq!(line, "Update failed: offline");
+        assert_eq!(update_badge_label(&failing.snapshot()), "Update failed");
     }
 
     #[test]

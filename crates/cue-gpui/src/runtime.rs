@@ -19,11 +19,14 @@ use cue_audio::cues::{CueAudioPlayer, TactileCue};
 use cue_audio::local_stt::{HybridSttProvider, LocalWhisperStt, default_models_dir};
 use cue_audio::stt::WhisperApiStt;
 use cue_core::{
-    ActionKind, ActionPlanner, ActionStep, AppSettings, BoxFuture, ConfigStore,
-    ConfirmationHandler, ConfirmationResponse, CuePose, ImageAttachment, LlmClient, LlmError,
-    LlmMessage, LlmProvider, LlmRequest, Orchestrator, OrchestratorConfig, OrchestratorError,
-    PlannerOutput, SafetyRisk, SpendingGuard, StepExecutor, StepOutput, StepRecord, StreamEvent,
-    TokenUsage, UpdateChecker, UpdateStatus, WorldModel, WorldState,
+    AUTO_CHECK_STARTUP_DELAY_SECS, ActionKind, ActionPlanner, ActionStep, AppSettings, BoxFuture,
+    ConfigStore, ConfirmationHandler, ConfirmationResponse, CuePose, ImageAttachment,
+    InstallContext, LlmClient, LlmError, LlmMessage, LlmProvider, LlmRequest, Orchestrator,
+    OrchestratorConfig, OrchestratorError, PlannerOutput, PreparedUpdate, SafetyRisk,
+    SpendingGuard, StepExecutor, StepOutput, StepRecord, StreamEvent, TokenUsage,
+    UP_TO_DATE_AUTO_HIDE_SECS, UpdateCenter, UpdateChecker, UpdatePhase, UpdateSnapshot,
+    WorldModel, WorldState, current_install_context, extract_staged_update, friendly_update_error,
+    install_and_relaunch, unix_now, update_staging_dir,
 };
 use cue_platform::cursor_overlay::AiCursorOverlay;
 use cue_platform::{
@@ -78,20 +81,6 @@ impl LocalSttStatus {
     }
 }
 
-/// Outcome of an asynchronous GitHub Releases update check against `sskarz/cue-rs`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UpdateCheckResult {
-    UpToDate {
-        current_version: String,
-    },
-    UpdateAvailable {
-        tag_name: String,
-        release_url: String,
-        asset_name: String,
-    },
-    Error(String),
-}
-
 /// Additional UI preferences persisted alongside `ConfigStore`'s `settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPreferences {
@@ -103,6 +92,17 @@ pub struct UiPreferences {
     pub push_to_talk_shortcut: String,
     pub tactile_cues_enabled: bool,
     pub always_on_top_hud: bool,
+    /// Check GitHub Releases automatically in the background (Settings → General → Updates).
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    /// Unix timestamp of the last completed update check (throttles background checks).
+    #[serde(default)]
+    pub last_checked_at: Option<u64>,
+}
+
+/// Auto-update checks default to on for fresh and pre-existing preference files.
+fn default_auto_check_updates() -> bool {
+    true
 }
 
 impl Default for UiPreferences {
@@ -117,6 +117,8 @@ impl Default for UiPreferences {
             push_to_talk_shortcut: "⌥ Space".to_string(),
             tactile_cues_enabled: true,
             always_on_top_hud: false,
+            auto_check_updates: true,
+            last_checked_at: None,
         }
     }
 }
@@ -147,7 +149,19 @@ pub enum RuntimeCommand {
     /// Re-scan local `whisper.cpp` binary & GGML model availability.
     RefreshSttStatus,
     /// Query GitHub Releases (`sskarz/cue-rs`) asynchronously via [`UpdateChecker`].
-    CheckForUpdates,
+    /// `user_initiated` is `true` for "Check for Updates" (errors are shown) and `false` for the
+    /// background schedule (failures stay quiet).
+    CheckForUpdates { user_initiated: bool },
+    /// Persist "Check for updates automatically" and wake/sleep the background schedule.
+    SetAutoCheckUpdates(bool),
+    /// Stream the offered release to disk, verify `SHA256SUMS.txt`, and stage it for install.
+    DownloadUpdate,
+    /// Abort an in-flight download and return the updater to `Idle`.
+    CancelUpdateDownload,
+    /// Install the staged update with the platform helper and relaunch into it.
+    InstallUpdate,
+    /// "Later" / "×": hide the current non-busy update card.
+    DismissUpdate,
     /// Open an external URL (e.g. a GitHub Release page) in the OS default browser.
     OpenUrl(String),
     /// Launch a live computer-use task through `Orchestrator` + `LlmClient` + `SafetyGate`.
@@ -179,8 +193,9 @@ pub enum RuntimeEvent {
     },
     /// Updated local on-device Whisper STT availability.
     SttStatus(LocalSttStatus),
-    /// Completed GitHub Releases update check.
-    UpdateCheckFinished(UpdateCheckResult),
+    /// Full updater state after any transition (checking, available, downloading with real
+    /// progress, verifying, ready to install, installing, up to date, error, or idle).
+    UpdateStateChanged(Box<UpdateSnapshot>),
     /// Result of checking or saving a provider's API key in the OS keychain.
     ApiKeyStatus {
         provider: ModelProvider,
@@ -300,6 +315,381 @@ fn save_ui_prefs(settings_path: &Path, prefs: &UiPreferences) -> std::io::Result
     }
     let json = serde_json::to_string_pretty(prefs).unwrap_or_else(|_| "{}".to_string());
     fs::write(path, format!("{json}\n"))
+}
+
+// ---------------------------------------------------------------------------
+// Updater service (mirrors Aere Browser's `AereUpdateCenter` + `AereUpdater`)
+// ---------------------------------------------------------------------------
+
+/// Persists only the updater keys in `ui_prefs.json`, leaving every other preference untouched.
+fn persist_update_prefs(
+    settings_path: &Path,
+    auto_check_updates: bool,
+    last_checked_at: Option<u64>,
+) -> std::io::Result<()> {
+    let path = ui_prefs_path(settings_path);
+    let mut value: serde_json::Value = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_else(|| serde_json::to_value(UiPreferences::default()).unwrap_or_default());
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "auto_check_updates".to_string(),
+            serde_json::Value::Bool(auto_check_updates),
+        );
+        object.insert(
+            "last_checked_at".to_string(),
+            match last_checked_at {
+                Some(timestamp) => serde_json::Value::from(timestamp),
+                None => serde_json::Value::Null,
+            },
+        );
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
+    fs::write(path, format!("{json}\n"))
+}
+
+/// Directory where downloaded release archives and extraction staging live.
+fn updates_root_dir(settings_path: &Path) -> PathBuf {
+    settings_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("updates")
+}
+
+/// Filesystem-safe directory name for a release tag (`v0.2.0-beta.1` → `v0.2.0-beta.1`).
+fn sanitize_tag(tag: &str) -> String {
+    let cleaned: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "release".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Host operating system as understood by the core installer.
+fn host_target_os() -> cue_core::TargetOs {
+    cue_core::TargetOs::current().unwrap_or(cue_core::TargetOs::Linux)
+}
+
+/// Shared handle to the updater state machine held by the runtime loop, the background check
+/// ticker, and in-flight check/download tasks.
+#[derive(Clone)]
+struct UpdateRuntime {
+    center: Arc<Mutex<UpdateCenter>>,
+    emitter: EventEmitter,
+    settings_path: PathBuf,
+    updates_root: PathBuf,
+}
+
+impl UpdateRuntime {
+    fn new(prefs: &UiPreferences, store_path: &Path, emitter: EventEmitter) -> Self {
+        Self {
+            center: Arc::new(Mutex::new(UpdateCenter::new(
+                prefs.auto_check_updates,
+                prefs.last_checked_at,
+            ))),
+            emitter,
+            settings_path: store_path.to_path_buf(),
+            updates_root: updates_root_dir(store_path),
+        }
+    }
+
+    fn snapshot(&self) -> UpdateSnapshot {
+        self.center
+            .lock()
+            .map(|center| center.snapshot())
+            .unwrap_or_default()
+    }
+
+    fn publish(&self) {
+        let _ = self
+            .emitter
+            .send(RuntimeEvent::UpdateStateChanged(Box::new(self.snapshot())));
+    }
+
+    fn persist_and_publish(&self) {
+        let snapshot = self.snapshot();
+        let _ = persist_update_prefs(
+            &self.settings_path,
+            snapshot.auto_check_updates,
+            snapshot.last_checked_at,
+        );
+        let _ = self
+            .emitter
+            .send(RuntimeEvent::UpdateStateChanged(Box::new(snapshot)));
+    }
+
+    fn fail(&self, message: impl AsRef<str>) {
+        let snapshot = match self.center.lock() {
+            Ok(mut center) => {
+                if !center.fail(message) {
+                    return;
+                }
+                center.snapshot()
+            }
+            Err(_) => return,
+        };
+        let _ = self
+            .emitter
+            .send(RuntimeEvent::UpdateStateChanged(Box::new(snapshot)));
+    }
+
+    /// Starts a GitHub Releases check. Returns `false` when the state machine refuses (another
+    /// operation is busy, an install is staged, or a scheduled check would clobber an offer).
+    fn start_check(&self, user_initiated: bool) -> bool {
+        let started = match self.center.lock() {
+            Ok(mut center) => center.begin_check(user_initiated),
+            Err(_) => false,
+        };
+        if !started {
+            return false;
+        }
+        self.publish();
+        let update = self.clone();
+        tokio::spawn(async move {
+            let checker = UpdateChecker::for_current_app();
+            let outcome = checker
+                .check_for_updates()
+                .await
+                .map_err(|err| friendly_update_error(&err));
+            let now = unix_now();
+            let snapshot = match update.center.lock() {
+                Ok(mut center) => {
+                    // A check cancelled from the card ("×") is no longer `Checking`; drop the
+                    // late result so a cancelled check never resurfaces as an offer.
+                    if !matches!(center.phase(), UpdatePhase::Checking) {
+                        return;
+                    }
+                    center.apply_check_outcome(outcome, now);
+                    center.snapshot()
+                }
+                Err(_) => return,
+            };
+            let _ = persist_update_prefs(
+                &update.settings_path,
+                snapshot.auto_check_updates,
+                snapshot.last_checked_at,
+            );
+            let _ = update
+                .emitter
+                .send(RuntimeEvent::UpdateStateChanged(Box::new(snapshot.clone())));
+
+            // "You're up to date" hides itself after four seconds, unless a newer check replaced it.
+            if let UpdatePhase::UpToDate { checked_at } = snapshot.phase {
+                let update = update.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(UP_TO_DATE_AUTO_HIDE_SECS)).await;
+                    let changed = match update.center.lock() {
+                        Ok(mut center) => center.auto_hide_up_to_date(checked_at),
+                        Err(_) => false,
+                    };
+                    if changed {
+                        update.publish();
+                    }
+                });
+            }
+        });
+        true
+    }
+
+    /// Streams the offered release to disk with progress, verifies `SHA256SUMS.txt`, and stages
+    /// the platform archive. Returns the task handle so the runtime loop can cancel it.
+    fn start_download(&self) -> Option<JoinHandle<()>> {
+        let release = match self.center.lock() {
+            Ok(mut center) => {
+                if !center.begin_download() {
+                    return None;
+                }
+                center.phase().release().cloned()
+            }
+            Err(_) => None,
+        }?;
+        self.publish();
+
+        let update = self.clone();
+        Some(tokio::spawn(async move {
+            let checker = UpdateChecker::for_current_app();
+            let staging_dir =
+                update_staging_dir(&update.updates_root, host_target_os(), std::process::id());
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            let archive = update
+                .updates_root
+                .join(sanitize_tag(&release.tag_name))
+                .join(sanitize_tag(&release.asset_name));
+
+            let progress_update = update.clone();
+            let result = checker
+                .download_and_verify_asset_to_file(&release, &archive, move |progress| {
+                    let snapshot = match progress_update.center.lock() {
+                        Ok(mut center) => {
+                            if center.download_progress(progress.fraction()) {
+                                Some(center.snapshot())
+                            } else {
+                                None
+                            }
+                        }
+                        Err(_) => None,
+                    };
+                    if let Some(snapshot) = snapshot {
+                        let _ = progress_update
+                            .emitter
+                            .send(RuntimeEvent::UpdateStateChanged(Box::new(snapshot)));
+                    }
+                })
+                .await;
+            let verified = match result {
+                Ok(verified) => verified,
+                Err(err) => {
+                    update.fail(friendly_update_error(&err));
+                    return;
+                }
+            };
+
+            // Downloading -> Verifying: the SHA-256 matched; now unpack/stage the archive.
+            let verifying = match update.center.lock() {
+                Ok(mut center) => {
+                    if !center.begin_verifying() {
+                        return;
+                    }
+                    center.snapshot()
+                }
+                Err(_) => return,
+            };
+            let _ = update
+                .emitter
+                .send(RuntimeEvent::UpdateStateChanged(Box::new(verifying)));
+
+            let extract_dir =
+                update_staging_dir(&update.updates_root, host_target_os(), std::process::id());
+            let archive_path = verified.path.clone();
+            let staged = tokio::task::spawn_blocking(move || {
+                extract_staged_update(&archive_path, host_target_os(), &extract_dir)
+            })
+            .await;
+            let prepared = match staged {
+                Ok(Ok(prepared)) => prepared,
+                Ok(Err(err)) => {
+                    update.fail(friendly_update_error(&err));
+                    return;
+                }
+                Err(err) => {
+                    update.fail(format!("Update staging failed: {err}"));
+                    return;
+                }
+            };
+            let staged_path = match prepared {
+                PreparedUpdate::MacOsDmg { dmg_path } => dmg_path,
+                PreparedUpdate::WindowsBundle { staging_dir, .. }
+                | PreparedUpdate::LinuxBinary { staging_dir, .. } => staging_dir,
+            };
+            let ready = match update.center.lock() {
+                Ok(mut center) => {
+                    if !center.mark_ready(staged_path) {
+                        return;
+                    }
+                    center.snapshot()
+                }
+                Err(_) => return,
+            };
+            let _ = update
+                .emitter
+                .send(RuntimeEvent::UpdateStateChanged(Box::new(ready)));
+        }))
+    }
+
+    fn cancel(&self) {
+        let changed = match self.center.lock() {
+            Ok(mut center) => center.cancel(),
+            Err(_) => false,
+        };
+        if changed {
+            self.publish();
+        }
+    }
+
+    fn set_auto_check(&self, enabled: bool) {
+        if let Ok(mut center) = self.center.lock() {
+            center.set_auto_check_updates(enabled);
+        }
+        self.persist_and_publish();
+    }
+
+    fn dismiss(&self) {
+        let changed = match self.center.lock() {
+            Ok(mut center) => center.dismiss(),
+            Err(_) => false,
+        };
+        if changed {
+            self.publish();
+        }
+    }
+
+    /// Launches the platform installer for the staged update and exits so the detached helper can
+    /// swap Cue and relaunch it. Development builds never reach the swap: the guard message is
+    /// shown in the card and the release page stays one click away.
+    fn install_and_restart(&self) {
+        let staged_path = match self.center.lock() {
+            Ok(center) => match center.phase() {
+                UpdatePhase::ReadyToInstall { staged_path, .. } => Some(staged_path.clone()),
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        let Some(staged_path) = staged_path else {
+            return;
+        };
+        let context = current_install_context();
+        if matches!(context, InstallContext::Development { .. }) {
+            if let Err(err) = install_and_relaunch(&staged_path, &context, std::process::id()) {
+                self.fail(friendly_update_error(&err));
+            }
+            return;
+        }
+        let installing = match self.center.lock() {
+            Ok(mut center) => {
+                if !center.begin_installing() {
+                    return;
+                }
+                center.snapshot()
+            }
+            Err(_) => return,
+        };
+        let _ = self
+            .emitter
+            .send(RuntimeEvent::UpdateStateChanged(Box::new(installing)));
+        // Give the UI a beat to paint "Updating Cue…" before this process exits.
+        std::thread::sleep(Duration::from_millis(250));
+        match install_and_relaunch(&staged_path, &context, std::process::id()) {
+            Ok(outcome) => {
+                let _ = self.emitter.send(RuntimeEvent::Log {
+                    message: format!(
+                        "Update ready: restarting Cue with {}",
+                        outcome.relaunch_target.display()
+                    ),
+                });
+                std::thread::sleep(Duration::from_millis(400));
+                std::process::exit(0);
+            }
+            Err(err) => self.fail(friendly_update_error(&err)),
+        }
+    }
 }
 
 /// Host operating system targeted by a command builder. Kept as a plain value so tests on
@@ -947,6 +1337,9 @@ async fn run_runtime_loop(
     let has_accessibility = backend.has_accessibility_permission();
     let stt_status = LocalSttStatus::detect();
 
+    // Updater service seeded from persisted preferences (auto-check toggle + last check time).
+    let update = UpdateRuntime::new(&prefs, store.path(), event_tx.clone());
+
     let _ = event_tx.send(RuntimeEvent::ConfigLoaded {
         settings,
         prefs,
@@ -954,7 +1347,33 @@ async fn run_runtime_loop(
         has_accessibility,
         stt_status,
     });
+    let _ = event_tx.send(RuntimeEvent::UpdateStateChanged(Box::new(
+        update.snapshot(),
+    )));
 
+    // Background schedule: wait out the launch grace period, then check whenever the persisted
+    // preference is on and the throttle interval since `last_checked_at` has elapsed.
+    {
+        let update = update.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(AUTO_CHECK_STARTUP_DELAY_SECS)).await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let due = update
+                    .center
+                    .lock()
+                    .map(|center| center.auto_check_due(unix_now()))
+                    .unwrap_or(false);
+                if due {
+                    update.start_check(false);
+                }
+            }
+        });
+    }
+
+    let mut update_download_task: Option<JoinHandle<()>> = None;
     let pending_confirms: PendingConfirmMap = Arc::new(Mutex::new(HashMap::new()));
     let next_confirm_id = Arc::new(AtomicU64::new(1));
     let mut active_task: Option<JoinHandle<()>> = None;
@@ -1083,25 +1502,29 @@ async fn run_runtime_loop(
                 let status = LocalSttStatus::detect();
                 let _ = event_tx.send(RuntimeEvent::SttStatus(status));
             }
-            RuntimeCommand::CheckForUpdates => {
-                let update_tx = event_tx.clone();
-                tokio::spawn(async move {
-                    let checker = UpdateChecker::for_current_app();
-                    let result = match checker.check_for_updates().await {
-                        Ok(UpdateStatus::UpToDate) => UpdateCheckResult::UpToDate {
-                            current_version: checker.current_version().to_string(),
-                        },
-                        Ok(UpdateStatus::UpdateAvailable(info)) => {
-                            UpdateCheckResult::UpdateAvailable {
-                                tag_name: info.tag_name,
-                                release_url: info.html_url,
-                                asset_name: info.asset_name,
-                            }
-                        }
-                        Err(err) => UpdateCheckResult::Error(err.to_string()),
-                    };
-                    let _ = update_tx.send(RuntimeEvent::UpdateCheckFinished(result));
-                });
+            RuntimeCommand::CheckForUpdates { user_initiated } => {
+                update.start_check(user_initiated);
+            }
+            RuntimeCommand::SetAutoCheckUpdates(enabled) => {
+                update.set_auto_check(enabled);
+            }
+            RuntimeCommand::DownloadUpdate => {
+                if let Some(handle) = update_download_task.take() {
+                    handle.abort();
+                }
+                update_download_task = update.start_download();
+            }
+            RuntimeCommand::CancelUpdateDownload => {
+                if let Some(handle) = update_download_task.take() {
+                    handle.abort();
+                }
+                update.cancel();
+            }
+            RuntimeCommand::InstallUpdate => {
+                update.install_and_restart();
+            }
+            RuntimeCommand::DismissUpdate => {
+                update.dismiss();
             }
             RuntimeCommand::OpenUrl(url) => {
                 if let Err(err) = open_url_native(&url).await {
@@ -3154,6 +3577,20 @@ mod tests {
             .expect("startup event did not wake the UI loop");
         assert_eq!(wake, Some(()));
 
+        // Drain the two startup events (ConfigLoaded + the initial UpdateStateChanged snapshot)
+        // and any extra startup wake before testing a command-triggered wake below.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (mut saw_config, mut saw_update) = (false, false);
+        while (!saw_config || !saw_update) && Instant::now() < deadline {
+            for event in bridge.drain_events() {
+                saw_config |= matches!(event, RuntimeEvent::ConfigLoaded { .. });
+                saw_update |= matches!(event, RuntimeEvent::UpdateStateChanged(_));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(saw_config && saw_update);
+        while wake_rx.try_recv().is_ok() {}
+
         // Command-triggered events also wake it.
         bridge.send(RuntimeCommand::CheckApiKey {
             provider: ModelProvider::OpenRouter,
@@ -3170,6 +3607,253 @@ mod tests {
             }
         )));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cue-gpui-{label}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn update_preferences_default_on_and_persist_only_updater_keys() {
+        // Old ui_prefs.json files without the updater keys still load with auto-check on.
+        let legacy: UiPreferences = serde_json::from_str(
+            r#"{"provider":"OpenRouter","selected_model":"m","daily_spending_limit_usd":25,"wake_word_enabled":true,"wake_word":"Cue","push_to_talk_shortcut":"⌥ Space","tactile_cues_enabled":true,"always_on_top_hud":false}"#,
+        )
+        .unwrap();
+        assert!(legacy.auto_check_updates);
+        assert_eq!(legacy.last_checked_at, None);
+
+        let dir = unique_test_dir("update-prefs");
+        let settings_path = dir.join("settings.json");
+        let prefs = UiPreferences {
+            provider: ModelProvider::Anthropic,
+            selected_model: "claude".into(),
+            daily_spending_limit_usd: 40,
+            tactile_cues_enabled: false,
+            always_on_top_hud: true,
+            wake_word: "Hey".into(),
+            ..UiPreferences::default()
+        };
+        save_ui_prefs(&settings_path, &prefs).unwrap();
+
+        persist_update_prefs(&settings_path, false, Some(1_700_000_123)).unwrap();
+        let loaded = load_ui_prefs(&settings_path);
+        assert!(!loaded.auto_check_updates);
+        assert_eq!(loaded.last_checked_at, Some(1_700_000_123));
+        // Everything else is untouched.
+        assert_eq!(loaded.provider, ModelProvider::Anthropic);
+        assert_eq!(loaded.selected_model, "claude");
+        assert_eq!(loaded.daily_spending_limit_usd, 40);
+        assert!(!loaded.tactile_cues_enabled);
+        assert!(loaded.always_on_top_hud);
+        assert_eq!(loaded.wake_word, "Hey");
+
+        persist_update_prefs(&settings_path, true, None).unwrap();
+        let loaded = load_ui_prefs(&settings_path);
+        assert!(loaded.auto_check_updates);
+        assert_eq!(loaded.last_checked_at, None);
+        assert_eq!(loaded.selected_model, "claude");
+
+        // Updater keys are written even when no ui_prefs.json exists yet.
+        let fresh_path = dir.join("fresh").join("settings.json");
+        persist_update_prefs(&fresh_path, false, Some(42)).unwrap();
+        let fresh = load_ui_prefs(&fresh_path);
+        assert!(!fresh.auto_check_updates);
+        assert_eq!(fresh.last_checked_at, Some(42));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_staging_paths_are_sanitized_under_the_updates_root() {
+        assert_eq!(sanitize_tag("v0.2.0-beta.1"), "v0.2.0-beta.1");
+        assert_eq!(sanitize_tag("v0.2.0/../../etc"), "v0.2.0_.._.._etc");
+        assert_eq!(sanitize_tag(".."), "release");
+        assert_eq!(sanitize_tag(""), "release");
+        assert_eq!(sanitize_tag(" release candidate "), "_release_candidate_");
+        assert_eq!(
+            updates_root_dir(Path::new("/tmp/cue/settings.json")),
+            Path::new("/tmp/cue/updates")
+        );
+        assert_eq!(
+            updates_root_dir(Path::new("settings.json")),
+            Path::new("./updates")
+        );
+        // The updater's staging directory for this OS never escapes the updates root.
+        let root = Path::new("/tmp/cue/updates");
+        let staged = update_staging_dir(root, host_target_os(), 99);
+        assert!(staged.starts_with(root));
+        assert!(staged.to_string_lossy().ends_with("-99"));
+        assert_eq!(host_target_os(), cue_core::TargetOs::current().unwrap());
+    }
+
+    #[tokio::test]
+    async fn update_runtime_handles_cancel_fail_dismiss_and_auto_toggle() {
+        let dir = unique_test_dir("update-runtime");
+        let settings_path = dir.join("settings.json");
+        let (raw_tx, raw_rx) = mpsc::channel();
+        let (wake_raw, _wake_rx) = futures::channel::mpsc::unbounded();
+        let emitter = EventEmitter {
+            tx: raw_tx,
+            wake: UiWake(wake_raw),
+        };
+        let update = UpdateRuntime::new(&UiPreferences::default(), &settings_path, emitter);
+        assert_eq!(update.snapshot().phase, UpdatePhase::Idle);
+        assert!(update.snapshot().auto_check_updates);
+        assert_eq!(update.updates_root, dir.join("updates"));
+
+        // Begin a check on the state machine (no network), publish → Checking snapshot.
+        assert!(update.center.lock().unwrap().begin_check(true));
+        update.publish();
+        match raw_rx.try_recv().unwrap() {
+            RuntimeEvent::UpdateStateChanged(snapshot) => {
+                assert_eq!(snapshot.phase, UpdatePhase::Checking);
+                assert!(snapshot.user_initiated);
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+
+        // Cancel ("×") returns to Idle.
+        update.cancel();
+        match raw_rx.try_recv().unwrap() {
+            RuntimeEvent::UpdateStateChanged(snapshot) => {
+                assert_eq!(snapshot.phase, UpdatePhase::Idle)
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+
+        // Toggling auto-check publishes AND persists the preference.
+        update.set_auto_check(false);
+        match raw_rx.try_recv().unwrap() {
+            RuntimeEvent::UpdateStateChanged(snapshot) => {
+                assert!(!snapshot.auto_check_updates);
+                assert_eq!(snapshot.phase, UpdatePhase::Idle);
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        assert!(!load_ui_prefs(&settings_path).auto_check_updates);
+
+        // Dismissing Idle is a no-op and emits nothing; downloads need an offer.
+        update.dismiss();
+        assert!(raw_rx.try_recv().is_err());
+        assert!(update.start_download().is_none());
+
+        // A failure keeps the last release around so the UI can offer its Release Page.
+        let release = cue_core::UpdateStatus::UpdateAvailable(cue_core::ReleaseInfo {
+            version: cue_core::AppVersion::parse("v0.2.0").unwrap(),
+            tag_name: "v0.2.0".to_string(),
+            name: "Aere Cue v0.2.0".to_string(),
+            notes: String::new(),
+            html_url: "https://github.com/sskarz/cue-rs/releases/tag/v0.2.0".to_string(),
+            published_at: None,
+            prerelease: false,
+            asset_name: "Cue-v0.2.0-macos-arm64.dmg".to_string(),
+            asset_download_url: "https://example.test/Cue.dmg".to_string(),
+            asset_size: 10,
+            sha256sums_download_url: Some("https://example.test/SHA256SUMS.txt".to_string()),
+        });
+        {
+            let mut center = update.center.lock().unwrap();
+            assert!(center.begin_check(true));
+            center.apply_check_outcome(Ok(release), 5);
+        }
+        let _ = raw_rx.try_recv();
+        update.fail("Cue couldn't reach the update server. Check your connection.");
+        match raw_rx.try_recv().unwrap() {
+            RuntimeEvent::UpdateStateChanged(snapshot) => {
+                assert!(matches!(
+                    snapshot.phase,
+                    UpdatePhase::Error(ref message) if message.starts_with("Cue couldn't")
+                ));
+                assert_eq!(
+                    snapshot.last_release.as_ref().map(|r| r.tag_name.as_str()),
+                    Some("v0.2.0")
+                );
+                assert_eq!(snapshot.celebration_request, 1);
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_bridge_update_service_publishes_snapshots_for_commands() {
+        let dir = unique_test_dir("update-bridge");
+        let settings_path = dir.join("settings.json");
+        let store = ConfigStore::new(&settings_path);
+        let mock = Arc::new(MockPlatform::new());
+        let audio = CueAudioPlayer::with_cache_dir(dir.join("sounds"));
+        audio.set_muted(true);
+        let bridge =
+            RuntimeBridge::spawn_with(store, Arc::clone(&mock) as Arc<dyn PlatformBackend>, audio);
+
+        // Startup emits ConfigLoaded followed immediately by the initial updater snapshot; read
+        // both in one pass so neither is discarded.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (mut loaded_prefs, mut initial_snapshot) = (None, None);
+        while (loaded_prefs.is_none() || initial_snapshot.is_none()) && Instant::now() < deadline {
+            for event in bridge.drain_events() {
+                match event {
+                    RuntimeEvent::ConfigLoaded { prefs, .. } => loaded_prefs = Some(prefs),
+                    RuntimeEvent::UpdateStateChanged(snapshot) => initial_snapshot = Some(snapshot),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let prefs = loaded_prefs.expect("ConfigLoaded");
+        assert!(prefs.auto_check_updates);
+        assert_eq!(prefs.last_checked_at, None);
+        let initial = initial_snapshot.expect("initial UpdateStateChanged");
+        assert_eq!(initial.phase, UpdatePhase::Idle);
+        assert!(initial.auto_check_updates);
+        assert_eq!(initial.celebration_request, 0);
+
+        // Manual check → Checking snapshot; cancelling returns to Idle and the late result is
+        // dropped because the phase is no longer Checking.
+        bridge.send(RuntimeCommand::CheckForUpdates {
+            user_initiated: true,
+        });
+        let checking = wait_for_event(&bridge, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                RuntimeEvent::UpdateStateChanged(snapshot)
+                    if snapshot.phase == UpdatePhase::Checking && snapshot.user_initiated
+            )
+        });
+        assert!(matches!(checking, RuntimeEvent::UpdateStateChanged(_)));
+        bridge.send(RuntimeCommand::CancelUpdateDownload);
+        let cancelled = wait_for_event(&bridge, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                RuntimeEvent::UpdateStateChanged(snapshot) if snapshot.phase == UpdatePhase::Idle
+            )
+        });
+        assert!(matches!(cancelled, RuntimeEvent::UpdateStateChanged(_)));
+
+        // Turning automatic checks off emits a snapshot and persists ui_prefs.json.
+        bridge.send(RuntimeCommand::SetAutoCheckUpdates(false));
+        let toggled = wait_for_event(&bridge, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                RuntimeEvent::UpdateStateChanged(snapshot) if !snapshot.auto_check_updates
+            )
+        });
+        assert!(matches!(toggled, RuntimeEvent::UpdateStateChanged(_)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && load_ui_prefs(&settings_path).auto_check_updates {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let persisted = load_ui_prefs(&settings_path);
+        assert!(!persisted.auto_check_updates);
         let _ = fs::remove_dir_all(&dir);
     }
 

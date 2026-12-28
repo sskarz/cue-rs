@@ -10,13 +10,16 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, LINK, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::io::AsyncWriteExt as _;
 use tracing::debug;
 
 /// Default GitHub Releases API endpoint for Aere Cue.
@@ -62,6 +65,16 @@ pub enum UpdateError {
     MissingChecksumManifest(String),
     #[error("release asset '{asset}' exceeds the {max} byte download limit")]
     AssetTooLarge { asset: String, max: usize },
+    #[error("update staged file '{0}' is missing")]
+    StagedFileMissing(String),
+    #[error("{0}")]
+    DevelopmentBuild(String),
+    #[error("update installer step '{step}' failed: {detail}")]
+    InstallerStep { step: String, detail: String },
+    #[error("could not determine where to install the update")]
+    InstallLocationUnknown,
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// Pre-release channel and optional numeric suffix (e.g. `alpha`, `beta.2`, `rc.1`).
@@ -566,31 +579,86 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(h);
 }
 
+/// Incremental SHA-256 hasher (FIPS 180-4), used to hash streamed downloads in one pass.
+#[derive(Debug, Clone)]
+pub struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    /// Creates a new hasher initialized to the FIPS 180-4 IV.
+    pub const fn new() -> Self {
+        Self {
+            state: SHA256_INITIAL_STATE,
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
+    }
+
+    /// Feeds `data` into the hash.
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+
+        if self.buffer_len > 0 {
+            let needed = 64 - self.buffer_len;
+            let take = needed.min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+            self.buffer_len += take;
+            data = &data[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                sha256_compress(&mut self.state, &block);
+                self.buffer_len = 0;
+            }
+        }
+
+        let (blocks, remainder) = data.as_chunks::<64>();
+        for block in blocks {
+            sha256_compress(&mut self.state, block);
+        }
+        if !remainder.is_empty() {
+            self.buffer[..remainder.len()].copy_from_slice(remainder);
+            self.buffer_len = remainder.len();
+        }
+    }
+
+    /// Pads the message and returns the lowercase hexadecimal digest.
+    pub fn finalize_hex(mut self) -> String {
+        use std::fmt::Write as _;
+
+        let bit_len = self.total_len.wrapping_mul(8);
+        let mut tail = [0u8; 128];
+        tail[..self.buffer_len].copy_from_slice(&self.buffer[..self.buffer_len]);
+        tail[self.buffer_len] = 0x80;
+        let tail_len = if self.buffer_len < 56 { 64 } else { 128 };
+        tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
+        for block in tail[..tail_len].as_chunks::<64>().0 {
+            sha256_compress(&mut self.state, block);
+        }
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            let _ = write!(&mut out, "{word:08x}");
+        }
+        out
+    }
+}
+
 /// Computes the lowercase hexadecimal SHA-256 digest of `data` (FIPS 180-4).
 pub fn sha256_hex(data: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut state = SHA256_INITIAL_STATE;
-    let (blocks, remainder) = data.as_chunks::<64>();
-    for block in blocks {
-        sha256_compress(&mut state, block);
-    }
-
-    let mut tail = [0u8; 128];
-    tail[..remainder.len()].copy_from_slice(remainder);
-    tail[remainder.len()] = 0x80;
-    let tail_len = if remainder.len() < 56 { 64 } else { 128 };
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
-    for block in tail[..tail_len].as_chunks::<64>().0 {
-        sha256_compress(&mut state, block);
-    }
-
-    let mut out = String::with_capacity(64);
-    for word in state {
-        let _ = write!(&mut out, "{word:08x}");
-    }
-    out
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize_hex()
 }
 
 fn normalize_sha256_digest(expected: &str) -> Result<String, UpdateError> {
@@ -671,6 +739,34 @@ fn truncate_error_body(body: String) -> String {
         end -= 1;
     }
     format!("{}…", &trimmed[..end])
+}
+
+/// Byte progress of a streamed release-asset download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadProgress {
+    /// Bytes written so far.
+    pub received: u64,
+    /// Total size from `Content-Length` (or the GitHub asset metadata), if known.
+    pub total: Option<u64>,
+}
+
+impl DownloadProgress {
+    /// Completion in `0.0..=1.0`, or `None` while the total size is unknown.
+    pub fn fraction(&self) -> Option<f32> {
+        let total = self.total.filter(|total| *total > 0)?;
+        Some(((self.received as f64 / total as f64).clamp(0.0, 1.0)) as f32)
+    }
+}
+
+/// A release asset that was streamed to disk and matched `SHA256SUMS.txt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDownload {
+    /// Where the verified archive was written.
+    pub path: PathBuf,
+    /// Number of bytes written.
+    pub bytes: u64,
+    /// Lowercase hex SHA-256 digest that matched the manifest.
+    pub sha256: String,
 }
 
 /// Checks GitHub Releases for newer versions of Aere Cue and resolves the
@@ -1083,6 +1179,1708 @@ impl UpdateChecker {
         let bytes = self.download_asset(info).await?;
         verify_sha256(&bytes, &expected)?;
         Ok(bytes)
+    }
+
+    /// Streams `info`'s release asset to `dest`, hashing every chunk as it arrives, and fails
+    /// closed unless the finished file matches the digest listed for `info.asset_name` in the
+    /// release's `SHA256SUMS.txt` manifest.
+    ///
+    /// The manifest is fetched and checked first, so a release that does not publish
+    /// `SHA256SUMS.txt` (or does not list this asset) is rejected before any binary bytes are
+    /// downloaded. `on_progress` is called at the start, at most once per whole percent, and once
+    /// with the final size. On any failure the partial file at `dest` is removed.
+    pub async fn download_and_verify_asset_to_file<F>(
+        &self,
+        info: &ReleaseInfo,
+        dest: &Path,
+        mut on_progress: F,
+    ) -> Result<VerifiedDownload, UpdateError>
+    where
+        F: FnMut(DownloadProgress),
+    {
+        let manifest_url = info
+            .sha256sums_download_url
+            .as_deref()
+            .ok_or_else(|| UpdateError::MissingChecksumManifest(info.tag_name.clone()))?;
+        let manifest = self.fetch_sha256sums_text(manifest_url).await?;
+        let expected = lookup_sha256sum(&manifest, &info.asset_name)
+            .ok_or_else(|| UpdateError::MissingChecksum(info.asset_name.clone()))?;
+
+        let response = self
+            .client
+            .get(&info.asset_download_url)
+            .headers(self.asset_headers())
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            let message = response.text().await.unwrap_or_default();
+            return Err(UpdateError::ApiError {
+                status: status.as_u16(),
+                message: truncate_error_body(message),
+            });
+        }
+        if let Some(length) = response.content_length()
+            && length > MAX_RELEASE_ASSET_BYTES as u64
+        {
+            return Err(UpdateError::AssetTooLarge {
+                asset: info.asset_name.clone(),
+                max: MAX_RELEASE_ASSET_BYTES,
+            });
+        }
+        let total = response
+            .content_length()
+            .or_else(|| (info.asset_size > 0).then_some(info.asset_size));
+
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let _ = tokio::fs::remove_file(dest).await;
+        let mut file = tokio::fs::File::create(dest).await?;
+
+        on_progress(DownloadProgress { received: 0, total });
+        let mut hasher = Sha256::new();
+        let mut received: u64 = 0;
+        let mut last_reported: Option<f32> = None;
+        let mut failure: Option<UpdateError> = None;
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    failure = Some(UpdateError::Http(err));
+                    break;
+                }
+            };
+            let next_len = received.saturating_add(chunk.len() as u64);
+            if next_len > MAX_RELEASE_ASSET_BYTES as u64 {
+                failure = Some(UpdateError::AssetTooLarge {
+                    asset: info.asset_name.clone(),
+                    max: MAX_RELEASE_ASSET_BYTES,
+                });
+                break;
+            }
+            if let Err(err) = file.write_all(&chunk).await {
+                failure = Some(UpdateError::Io(err));
+                break;
+            }
+            hasher.update(&chunk);
+            received = next_len;
+
+            let progress = DownloadProgress { received, total };
+            if let Some(fraction) = progress.fraction() {
+                let due = match last_reported {
+                    None => true,
+                    Some(last) => fraction - last >= 0.01 || received >= total.unwrap_or(u64::MAX),
+                };
+                if due {
+                    last_reported = Some(fraction);
+                    on_progress(progress);
+                }
+            }
+        }
+
+        if let Some(err) = failure {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(err);
+        }
+        if let Err(err) = file.flush().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(UpdateError::Io(err));
+        }
+        drop(file);
+
+        let actual = hasher.finalize_hex();
+        if !constant_time_eq(expected.as_bytes(), actual.as_bytes()) {
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(UpdateError::ChecksumMismatch { expected, actual });
+        }
+
+        on_progress(DownloadProgress {
+            received,
+            total: Some(total.unwrap_or(received).max(received)),
+        });
+        Ok(VerifiedDownload {
+            path: dest.to_path_buf(),
+            bytes: received,
+            sha256: actual,
+        })
+    }
+}
+
+// ===========================================================================
+// Update state machine (mirrors Aere Browser's `AereUpdateCenter.Phase`)
+// ===========================================================================
+
+/// Minimum time between automatic background update checks (one hour).
+pub const AUTO_CHECK_INTERVAL_SECS: u64 = 60 * 60;
+
+/// Grace period after launch before the first automatic background check.
+pub const AUTO_CHECK_STARTUP_DELAY_SECS: u64 = 15;
+
+/// How long a "You're up to date" card stays before hiding itself.
+pub const UP_TO_DATE_AUTO_HIDE_SECS: u64 = 4;
+
+/// Maximum characters kept in a one-line update status message.
+pub const MAX_UPDATE_MESSAGE_CHARS: usize = 140;
+
+/// Seconds since the Unix epoch (0 if the clock is before 1970).
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Collapses whitespace, strips control characters, and truncates `message` to one short line.
+pub fn truncate_message(message: &str) -> String {
+    let collapsed: String = message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.chars().count() <= MAX_UPDATE_MESSAGE_CHARS {
+        return collapsed;
+    }
+    let mut out: String = collapsed
+        .chars()
+        .take(MAX_UPDATE_MESSAGE_CHARS.saturating_sub(1))
+        .collect();
+    out.push('…');
+    out
+}
+
+/// One-line, user-facing message for an [`UpdateError`] (mirrors Aere Browser's network copy).
+pub fn friendly_update_error(error: &UpdateError) -> String {
+    match error {
+        UpdateError::Http(http) if http.is_connect() || http.is_timeout() || http.is_request() => {
+            "Cue couldn't reach the update server. Check your connection.".to_string()
+        }
+        other => truncate_message(&other.to_string()),
+    }
+}
+
+/// Lifecycle phase of the updater, mirroring Aere Browser's `AereUpdateCenter.Phase`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpdatePhase {
+    /// Nothing to show; the app is idle.
+    Idle,
+    /// A GitHub Releases check is in flight.
+    Checking,
+    /// The check found nothing newer; `checked_at` is Unix seconds.
+    UpToDate { checked_at: u64 },
+    /// A newer release is on offer and can be downloaded.
+    Available { release: ReleaseInfo },
+    /// The verified archive is streaming to disk; `progress` is `None` while the size is unknown.
+    Downloading {
+        release: ReleaseInfo,
+        progress: Option<f32>,
+    },
+    /// The download finished and its checksum, signature and contents are being checked.
+    Verifying { release: ReleaseInfo },
+    /// The update is staged and verified, waiting for the user to restart.
+    ReadyToInstall {
+        release: ReleaseInfo,
+        staged_path: PathBuf,
+    },
+    /// The installer helper has been launched and Cue is about to restart.
+    Installing,
+    /// The last check, download, or install failed with a one-line message.
+    Error(String),
+}
+
+impl UpdatePhase {
+    /// Stable identifier for logs, accessibility values and tests (mirrors `Phase.id`).
+    pub const fn id(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Checking => "checking",
+            Self::UpToDate { .. } => "up_to_date",
+            Self::Available { .. } => "available",
+            Self::Downloading { .. } => "downloading",
+            Self::Verifying { .. } => "verifying",
+            Self::ReadyToInstall { .. } => "ready_to_install",
+            Self::Installing => "installing",
+            Self::Error(_) => "error",
+        }
+    }
+
+    /// The release this phase refers to, when there is one.
+    pub fn release(&self) -> Option<&ReleaseInfo> {
+        match self {
+            Self::Available { release }
+            | Self::Downloading { release, .. }
+            | Self::Verifying { release }
+            | Self::ReadyToInstall { release, .. } => Some(release),
+            _ => None,
+        }
+    }
+
+    /// Whether the updater is doing work the user must not interrupt (a new check is refused).
+    pub const fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking | Self::Downloading { .. } | Self::Verifying { .. } | Self::Installing
+        )
+    }
+
+    /// Phases that invite the user to update (they play the card's celebration).
+    pub const fn celebrates(&self) -> bool {
+        matches!(self, Self::Available { .. } | Self::ReadyToInstall { .. })
+    }
+}
+
+/// Immutable snapshot of the updater state shipped from the runtime to the UI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateSnapshot {
+    pub phase: UpdatePhase,
+    /// Persisted "Check for updates automatically" preference.
+    pub auto_check_updates: bool,
+    /// Persisted Unix timestamp of the last completed check attempt.
+    pub last_checked_at: Option<u64>,
+    /// Whether the current cycle began from an explicit "Check for Updates…".
+    pub user_initiated: bool,
+    /// Bumped whenever a new offer arrives or becomes ready (drives the celebration).
+    pub celebration_request: u64,
+    /// Most recent release the updater saw, kept for "Open release page" actions after errors.
+    pub last_release: Option<ReleaseInfo>,
+}
+
+impl Default for UpdateSnapshot {
+    fn default() -> Self {
+        Self {
+            phase: UpdatePhase::Idle,
+            auto_check_updates: true,
+            last_checked_at: None,
+            user_initiated: false,
+            celebration_request: 0,
+            last_release: None,
+        }
+    }
+}
+
+/// Pure update state machine shared by the background runtime and the UI.
+///
+/// All transitions take the caller's `now` (Unix seconds) instead of reading the clock so the
+/// full lifecycle is deterministic and unit-testable without network or timers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateCenter {
+    phase: UpdatePhase,
+    auto_check_updates: bool,
+    last_checked_at: Option<u64>,
+    user_initiated: bool,
+    celebration_request: u64,
+    last_release: Option<ReleaseInfo>,
+}
+
+impl Default for UpdateCenter {
+    fn default() -> Self {
+        Self::new(true, None)
+    }
+}
+
+impl UpdateCenter {
+    /// Creates a center with the persisted preference and last-check timestamp.
+    pub fn new(auto_check_updates: bool, last_checked_at: Option<u64>) -> Self {
+        Self {
+            phase: UpdatePhase::Idle,
+            auto_check_updates,
+            last_checked_at,
+            user_initiated: false,
+            celebration_request: 0,
+            last_release: None,
+        }
+    }
+
+    /// Rebuilds a center from a [`UpdateSnapshot`] (used by the UI to replay a click locally).
+    pub fn from_snapshot(snapshot: &UpdateSnapshot) -> Self {
+        Self {
+            phase: snapshot.phase.clone(),
+            auto_check_updates: snapshot.auto_check_updates,
+            last_checked_at: snapshot.last_checked_at,
+            user_initiated: snapshot.user_initiated,
+            celebration_request: snapshot.celebration_request,
+            last_release: snapshot.last_release.clone(),
+        }
+    }
+
+    /// Captures the current state as an immutable [`UpdateSnapshot`].
+    pub fn snapshot(&self) -> UpdateSnapshot {
+        UpdateSnapshot {
+            phase: self.phase.clone(),
+            auto_check_updates: self.auto_check_updates,
+            last_checked_at: self.last_checked_at,
+            user_initiated: self.user_initiated,
+            celebration_request: self.celebration_request,
+            last_release: self.last_release.clone(),
+        }
+    }
+
+    pub fn phase(&self) -> &UpdatePhase {
+        &self.phase
+    }
+
+    pub fn auto_check_updates(&self) -> bool {
+        self.auto_check_updates
+    }
+
+    pub fn last_checked_at(&self) -> Option<u64> {
+        self.last_checked_at
+    }
+
+    pub fn user_initiated(&self) -> bool {
+        self.user_initiated
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.phase.is_busy()
+    }
+
+    /// Updates the persisted "check automatically" preference.
+    pub fn set_auto_check_updates(&mut self, enabled: bool) {
+        self.auto_check_updates = enabled;
+    }
+
+    /// Restores the persisted last-check timestamp (e.g. after loading preferences).
+    pub fn set_last_checked_at(&mut self, checked_at: Option<u64>) {
+        self.last_checked_at = checked_at;
+    }
+
+    /// Starts a check. Returns `false` (and changes nothing) while another operation is busy,
+    /// while a verified update is staged and waiting for a restart, or when a **scheduled**
+    /// (`user_initiated == false`) check would clobber an offer the user has not acted on yet.
+    pub fn begin_check(&mut self, user_initiated: bool) -> bool {
+        if self.phase.is_busy() || matches!(self.phase, UpdatePhase::ReadyToInstall { .. }) {
+            return false;
+        }
+        if !user_initiated
+            && !matches!(
+                self.phase,
+                UpdatePhase::Idle | UpdatePhase::UpToDate { .. } | UpdatePhase::Error(_)
+            )
+        {
+            return false;
+        }
+        self.user_initiated = user_initiated;
+        self.phase = UpdatePhase::Checking;
+        true
+    }
+
+    /// Applies the result of a GitHub Releases check (mirrors the driver's show* callbacks).
+    ///
+    /// A failed scheduled check stays quiet (returns to `Idle`), while a check the user asked
+    /// for surfaces the one-line error. Every attempt records `last_checked_at`.
+    pub fn apply_check_outcome(&mut self, outcome: Result<UpdateStatus, String>, now: u64) {
+        self.last_checked_at = Some(now);
+        match outcome {
+            Ok(UpdateStatus::UpToDate) => {
+                if self.user_initiated {
+                    self.phase = UpdatePhase::UpToDate { checked_at: now };
+                } else {
+                    // A scheduled check that finds nothing stays quiet (mirrors Aere Browser).
+                    self.phase = UpdatePhase::Idle;
+                    self.user_initiated = false;
+                }
+            }
+            Ok(UpdateStatus::UpdateAvailable(release)) => {
+                self.last_release = Some(release.clone());
+                self.phase = UpdatePhase::Available { release };
+                self.celebration_request = self.celebration_request.wrapping_add(1);
+            }
+            Err(message) => {
+                if self.user_initiated {
+                    self.phase = UpdatePhase::Error(truncate_message(&message));
+                } else {
+                    self.phase = UpdatePhase::Idle;
+                    self.user_initiated = false;
+                }
+            }
+        }
+    }
+
+    /// Convenience wrapper around [`UpdateCenter::apply_check_outcome`] for typed errors.
+    pub fn apply_check_result(&mut self, result: Result<UpdateStatus, UpdateError>, now: u64) {
+        self.apply_check_outcome(result.map_err(|err| friendly_update_error(&err)), now);
+    }
+
+    /// Moves `Available` → `Downloading` (starting at unknown progress).
+    pub fn begin_download(&mut self) -> bool {
+        let UpdatePhase::Available { release } = &self.phase else {
+            return false;
+        };
+        let release = release.clone();
+        self.last_release = Some(release.clone());
+        self.phase = UpdatePhase::Downloading {
+            release,
+            progress: None,
+        };
+        true
+    }
+
+    /// Records streamed download progress (`0.0..=1.0`). Redraws are throttled to whole percent
+    /// steps, mirroring Aere Browser's "a redraw per percent is plenty". Returns `true` when the
+    /// snapshot changed and should be published.
+    pub fn download_progress(&mut self, fraction: Option<f32>) -> bool {
+        let UpdatePhase::Downloading { progress, .. } = &mut self.phase else {
+            return false;
+        };
+        let Some(new) = fraction
+            .filter(|f| f.is_finite())
+            .map(|f| f.clamp(0.0, 1.0))
+        else {
+            return false;
+        };
+        if let Some(old) = *progress {
+            if new <= old && new < 1.0 {
+                return false;
+            }
+            if new < 1.0 && new - old < 0.01 {
+                return false;
+            }
+        }
+        *progress = Some(new);
+        true
+    }
+
+    /// Moves `Downloading` → `Verifying`.
+    pub fn begin_verifying(&mut self) -> bool {
+        let UpdatePhase::Downloading { release, .. } = &self.phase else {
+            return false;
+        };
+        let release = release.clone();
+        self.phase = UpdatePhase::Verifying { release };
+        true
+    }
+
+    /// Moves `Verifying` → `ReadyToInstall` and bumps the celebration request.
+    pub fn mark_ready(&mut self, staged_path: PathBuf) -> bool {
+        let UpdatePhase::Verifying { release } = &self.phase else {
+            return false;
+        };
+        self.phase = UpdatePhase::ReadyToInstall {
+            release: release.clone(),
+            staged_path,
+        };
+        self.celebration_request = self.celebration_request.wrapping_add(1);
+        true
+    }
+
+    /// Moves `ReadyToInstall` → `Installing`.
+    pub fn begin_installing(&mut self) -> bool {
+        if !matches!(self.phase, UpdatePhase::ReadyToInstall { .. }) {
+            return false;
+        }
+        self.phase = UpdatePhase::Installing;
+        true
+    }
+
+    /// Records a failure as a one-line message. Ignored once `Installing` has started.
+    pub fn fail(&mut self, message: impl AsRef<str>) -> bool {
+        if matches!(self.phase, UpdatePhase::Installing) {
+            return false;
+        }
+        self.phase = UpdatePhase::Error(truncate_message(message.as_ref()));
+        true
+    }
+
+    /// "×" while checking, downloading or verifying: stop the in-flight work and return to `Idle`.
+    ///
+    /// A check result that arrives after cancelling is ignored by the caller, which only applies
+    /// results while the phase is still `Checking`.
+    pub fn cancel(&mut self) -> bool {
+        if matches!(
+            self.phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::Verifying { .. }
+        ) {
+            self.phase = UpdatePhase::Idle;
+            self.user_initiated = false;
+            return true;
+        }
+        false
+    }
+
+    /// Cancels an in-flight download only (the card's × on downloading / verifying).
+    pub fn cancel_download(&mut self) -> bool {
+        if matches!(
+            self.phase,
+            UpdatePhase::Downloading { .. } | UpdatePhase::Verifying { .. }
+        ) {
+            self.phase = UpdatePhase::Idle;
+            self.user_initiated = false;
+            return true;
+        }
+        false
+    }
+
+    /// "Later" / "×": hides any non-busy state and returns to `Idle`. A no-op while already `Idle`.
+    pub fn dismiss(&mut self) -> bool {
+        if self.phase.is_busy() || matches!(self.phase, UpdatePhase::Idle) {
+            return false;
+        }
+        self.phase = UpdatePhase::Idle;
+        self.user_initiated = false;
+        true
+    }
+
+    /// Hides "You're up to date" once its 4 second timer elapsed, unless a new check replaced it.
+    pub fn auto_hide_up_to_date(&mut self, checked_at: u64) -> bool {
+        match self.phase {
+            UpdatePhase::UpToDate {
+                checked_at: shown_at,
+            } if shown_at == checked_at => {
+                self.phase = UpdatePhase::Idle;
+                self.user_initiated = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the background service may start an automatic check at `now`.
+    pub fn auto_check_due(&self, now: u64) -> bool {
+        self.auto_check_updates
+            && self
+                .last_checked_at
+                .is_none_or(|last| now.saturating_sub(last) >= AUTO_CHECK_INTERVAL_SECS)
+    }
+}
+
+// ===========================================================================
+// Cross-platform installer: plans, command generation and execution
+// ===========================================================================
+
+/// Bundle name of the macOS app inside the `.dmg`.
+pub const MACOS_APP_BUNDLE_NAME: &str = "Cue.app";
+/// Executable path of Cue inside `Cue.app`.
+pub const MACOS_BUNDLE_EXECUTABLE: &str = "Contents/MacOS/Cue";
+/// Executable name of the Windows build inside its `.zip`.
+pub const WINDOWS_EXECUTABLE_NAME: &str = "Cue.exe";
+/// Executable name of the Linux build inside its `.tar.gz`.
+pub const LINUX_EXECUTABLE_NAME: &str = "cue";
+
+/// A single external command as data, so every platform's installer steps can be unit-tested
+/// on any host without running them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl CommandSpec {
+    /// Builds a command from a program and string-like arguments.
+    pub fn new<I, S>(program: impl Into<String>, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            program: program.into(),
+            args: args.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Single-line rendering for logs and diagnostics.
+    pub fn display(&self) -> String {
+        let mut parts = vec![posix_shell_quote(&self.program)];
+        parts.extend(self.args.iter().map(|arg| posix_shell_quote(arg)));
+        parts.join(" ")
+    }
+}
+
+/// Quotes `value` for POSIX `sh` (safe bare words stay readable, everything else is single-quoted).
+pub fn posix_shell_quote(value: &str) -> String {
+    let safe = !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'/' | b'.' | b'_' | b'-' | b':' | b'=' | b'@' | b'%' | b'+' | b','
+                )
+        });
+    if safe {
+        return value.to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Quotes `value` as a PowerShell single-quoted literal (embedded `'` doubles to `''`).
+pub fn powershell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Returns the trimmed path with its last component removed, understanding both `/` and `\`.
+fn path_parent_str(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let index = trimmed.rfind(['/', '\\'])?;
+    if index == 0 {
+        return Some(&trimmed[..1]);
+    }
+    Some(trimmed[..index].trim_end_matches(['/', '\\']))
+}
+
+/// Returns the final component of a path that may use either `/` or `\`.
+fn path_file_name_str(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    match trimmed.rfind(['/', '\\']) {
+        Some(index) => &trimmed[index + 1..],
+        None => trimmed,
+    }
+}
+
+/// Joins `child` onto `base` using the separator style of `base` (`\` for Windows-style paths,
+/// `/` otherwise), so generated plans and helpers look native on every host and in tests.
+fn join_path_like(base: &str, child: &str) -> String {
+    let trimmed = base.trim_end_matches(['/', '\\']);
+    let separator = if trimmed.contains('\\') && !trimmed.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let child = child.trim_start_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed == "." {
+        return child.to_string();
+    }
+    if trimmed.ends_with(':') {
+        return format!("{trimmed}{separator}{child}");
+    }
+    format!("{trimmed}{separator}{child}")
+}
+
+/// Splits a path (in either separator style) into `(segment, start, end)` byte ranges.
+fn path_segments(path: &str) -> Vec<(&str, usize, usize)> {
+    let bytes = path.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    for index in 0..=bytes.len() {
+        let at_end = index == bytes.len();
+        let is_separator = !at_end && (bytes[index] == b'/' || bytes[index] == b'\\');
+        if at_end || is_separator {
+            if index > start {
+                let segment = &path[start..index];
+                if segment != "." {
+                    segments.push((segment, start, index));
+                }
+            }
+            start = index + 1;
+        }
+    }
+    segments
+}
+
+/// Shortens a long path from the left so the informative tail stays visible.
+fn shorten_path(path: &str, max_chars: usize) -> String {
+    if path.chars().count() <= max_chars {
+        return path.to_string();
+    }
+    let tail: String = path
+        .chars()
+        .rev()
+        .take(max_chars.saturating_sub(1))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("…{tail}")
+}
+
+/// Returns a clear reason when `exe` lives inside a Cargo build tree (`target/...`), which the
+/// updater must never overwrite. Purely path-based so it works for any target OS in tests.
+pub fn dev_build_reason(exe: &Path) -> Option<String> {
+    let text = exe.to_string_lossy();
+    let segments = path_segments(&text);
+    let names: Vec<&str> = segments.iter().map(|(name, _, _)| *name).collect();
+    for (index, name) in names.iter().enumerate() {
+        if !name.eq_ignore_ascii_case("target") || index + 1 >= names.len() {
+            continue;
+        }
+        let rest = &names[index + 1..];
+        let in_profile_dir = |segment: &str| {
+            matches!(
+                segment.to_ascii_lowercase().as_str(),
+                "debug" | "release" | "deps" | "examples"
+            )
+        };
+        let profile_dir = in_profile_dir(rest[0]) || (rest.len() >= 2 && in_profile_dir(rest[1]));
+        let cargo_manifest_beside_target = index > 0 && {
+            let prefix_end = segments[index].1;
+            let parent = text[..prefix_end].trim_end_matches(['/', '\\']);
+            Path::new(parent).join("Cargo.toml").is_file()
+        };
+        if profile_dir || cargo_manifest_beside_target {
+            return Some(format!(
+                "Cue is running from a development build ({}) and won't replace itself. Download the release from GitHub instead.",
+                shorten_path(&text, 40)
+            ));
+        }
+    }
+    None
+}
+
+/// Where this copy of Cue lives, and therefore how (or whether) it can update itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallContext {
+    /// macOS: running inside an installed `.app` bundle.
+    MacOsBundle { bundle_path: PathBuf },
+    /// Windows: running from a packaged `Cue.exe` outside any Cargo build tree.
+    WindowsExe { exe_path: PathBuf },
+    /// Linux: running from a packaged `cue` binary outside any Cargo build tree.
+    LinuxExe { exe_path: PathBuf },
+    /// Development / unsupported layout: never self-install; show `reason` and offer the release page.
+    Development { reason: String },
+}
+
+impl InstallContext {
+    /// Classifies `exe` for `target_os` (pure; `target_os` may differ from the host in tests).
+    pub fn detect(exe: &Path, target_os: TargetOs) -> Self {
+        if let Some(reason) = dev_build_reason(exe) {
+            return Self::Development { reason };
+        }
+        let text = exe.to_string_lossy();
+        let segments = path_segments(&text);
+        match target_os {
+            TargetOs::MacOs => {
+                let bundle = segments
+                    .iter()
+                    .rev()
+                    .find(|(name, _, _)| name.to_ascii_lowercase().ends_with(".app"));
+                match bundle {
+                    Some((_, _, end)) => Self::MacOsBundle {
+                        bundle_path: PathBuf::from(&text[..*end]),
+                    },
+                    None => Self::Development {
+                        reason: "Cue is not running from a Cue.app bundle, so it won't replace itself. Download the release from GitHub instead.".to_string(),
+                    },
+                }
+            }
+            TargetOs::Windows => {
+                let name = path_file_name_str(&text).to_ascii_lowercase();
+                if name.ends_with(".exe") {
+                    Self::WindowsExe {
+                        exe_path: exe.to_path_buf(),
+                    }
+                } else {
+                    Self::Development {
+                        reason: "Cue is not running from a packaged Cue.exe, so it won't replace itself. Download the release from GitHub instead.".to_string(),
+                    }
+                }
+            }
+            TargetOs::Linux => {
+                let name = path_file_name_str(&text);
+                if name == LINUX_EXECUTABLE_NAME || name == "cue-gpui" {
+                    Self::LinuxExe {
+                        exe_path: exe.to_path_buf(),
+                    }
+                } else {
+                    Self::Development {
+                        reason: "Cue is not running from a packaged cue binary, so it won't replace itself. Download the release from GitHub instead.".to_string(),
+                    }
+                }
+            }
+        }
+    }
+
+    /// `true` when this process runs from a Cargo build or other non-installed layout.
+    pub const fn is_development(&self) -> bool {
+        matches!(self, Self::Development { .. })
+    }
+
+    /// The development-guard explanation, if this is a development layout.
+    pub fn development_reason(&self) -> Option<&str> {
+        match self {
+            Self::Development { reason } => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+/// Classifies the running executable on the current host.
+pub fn current_install_context() -> InstallContext {
+    let Ok(exe) = std::env::current_exe() else {
+        return InstallContext::Development {
+            reason: "Cue could not locate its own executable, so it won't replace itself. Download the release from GitHub instead.".to_string(),
+        };
+    };
+    match TargetOs::current() {
+        Some(target_os) => InstallContext::detect(&exe, target_os),
+        None => InstallContext::Development {
+            reason: "Automatic updates aren't supported on this platform. Download the release from GitHub instead.".to_string(),
+        },
+    }
+}
+
+// ---- macOS -----------------------------------------------------------------
+
+/// Everything the macOS updater helper needs to swap `Cue.app` after Cue quits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacOsInstallPlan {
+    /// Verified `.dmg` staged by the updater.
+    pub dmg_path: PathBuf,
+    /// Private read-only mount point inside `staging_dir`.
+    pub mount_point: PathBuf,
+    /// `.app` bundle that will be replaced (`/Applications/Cue.app`, `~/Applications/Cue.app`, or the current bundle).
+    pub destination_app: PathBuf,
+    /// Hidden working directory beside `destination_app` (same filesystem, so `mv` is atomic).
+    pub staging_dir: PathBuf,
+    /// Fully verified copy of the new bundle, ready to move into place.
+    pub staged_app: PathBuf,
+    /// Where the previous bundle is parked during the swap (restored if the swap fails).
+    pub backup_app: PathBuf,
+    /// Detached `/bin/sh` helper script written into `staging_dir`.
+    pub helper_script: PathBuf,
+    /// Executable inside the destination bundle that will be relaunched.
+    pub relaunch_binary: PathBuf,
+    /// PID of the Cue process the helper waits for.
+    pub current_pid: u32,
+}
+
+/// Chooses which `Cue.app` a macOS self-update replaces.
+///
+/// Bundles already in `/Applications` or `~/Applications` update in place. Copies launched from
+/// Downloads, the Desktop, Documents, a mounted disk image, or an App Translocation path move into
+/// `/Applications/Cue.app`, the canonical install location. Custom locations update in place.
+pub fn macos_destination_app(current_bundle: &Path, home: Option<&Path>) -> PathBuf {
+    let text = current_bundle.to_string_lossy().replace('\\', "/");
+    let lower = text.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('/');
+    let in_system_applications =
+        trimmed == "/applications" || trimmed.starts_with("/applications/");
+    let in_user_applications = home.is_some_and(|home| {
+        let home = home
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let home = home.trim_end_matches('/').to_string();
+        trimmed.starts_with(&format!("{home}/applications/"))
+    });
+    if in_system_applications || in_user_applications {
+        return current_bundle.to_path_buf();
+    }
+    let relocated = lower.contains("/apptranslocation/")
+        || ["/downloads/", "/desktop/", "/documents/", "/volumes/"]
+            .iter()
+            .any(|needle| lower.contains(needle));
+    if relocated {
+        return PathBuf::from("/Applications").join(MACOS_APP_BUNDLE_NAME);
+    }
+    current_bundle.to_path_buf()
+}
+
+/// Builds the macOS install plan for `dmg_path` replacing `current_bundle`.
+pub fn macos_install_plan(
+    dmg_path: &Path,
+    current_bundle: &Path,
+    home: Option<&Path>,
+    current_pid: u32,
+) -> MacOsInstallPlan {
+    let destination_app = macos_destination_app(current_bundle, home);
+    let destination_text = destination_app.to_string_lossy().into_owned();
+    let parent_text = path_parent_str(&destination_text).unwrap_or(".");
+    let staging_text = join_path_like(parent_text, &format!(".cue-update-{current_pid}"));
+    let mount_point = PathBuf::from(join_path_like(&staging_text, "mnt"));
+    let staged_app = PathBuf::from(join_path_like(&staging_text, MACOS_APP_BUNDLE_NAME));
+    let backup_app = PathBuf::from(join_path_like(&staging_text, "Cue.app.backup"));
+    let helper_script = PathBuf::from(join_path_like(&staging_text, "finish-update.sh"));
+    let staging_dir = PathBuf::from(&staging_text);
+    let relaunch_binary = PathBuf::from(join_path_like(&destination_text, MACOS_BUNDLE_EXECUTABLE));
+    MacOsInstallPlan {
+        dmg_path: dmg_path.to_path_buf(),
+        mount_point,
+        destination_app,
+        staging_dir,
+        staged_app,
+        backup_app,
+        helper_script,
+        relaunch_binary,
+        current_pid,
+    }
+}
+
+/// `hdiutil attach -nobrowse -readonly -mountpoint <mount> <dmg>`.
+pub fn macos_attach_command(plan: &MacOsInstallPlan) -> CommandSpec {
+    CommandSpec::new(
+        "hdiutil",
+        [
+            "attach".to_string(),
+            "-nobrowse".to_string(),
+            "-readonly".to_string(),
+            "-mountpoint".to_string(),
+            plan.mount_point.to_string_lossy().into_owned(),
+            plan.dmg_path.to_string_lossy().into_owned(),
+        ],
+    )
+}
+
+/// `hdiutil detach <mount> -quiet`.
+pub fn macos_detach_command(plan: &MacOsInstallPlan) -> CommandSpec {
+    CommandSpec::new(
+        "hdiutil",
+        [
+            "detach".to_string(),
+            plan.mount_point.to_string_lossy().into_owned(),
+            "-quiet".to_string(),
+        ],
+    )
+}
+
+/// `codesign --verify --deep --strict <app>`.
+pub fn macos_codesign_verify_command(mounted_app: &Path) -> CommandSpec {
+    CommandSpec::new(
+        "codesign",
+        [
+            "--verify".to_string(),
+            "--deep".to_string(),
+            "--strict".to_string(),
+            mounted_app.to_string_lossy().into_owned(),
+        ],
+    )
+}
+
+/// `ditto <from> <to>` (preserves signatures, symlinks and resource forks).
+pub fn macos_ditto_command(from: &Path, to: &Path) -> CommandSpec {
+    CommandSpec::new(
+        "ditto",
+        [
+            from.to_string_lossy().into_owned(),
+            to.to_string_lossy().into_owned(),
+        ],
+    )
+}
+
+/// `open -n <app>` (launches a fresh instance of the replaced bundle).
+pub fn macos_open_command(app: &Path) -> CommandSpec {
+    CommandSpec::new(
+        "open",
+        ["-n".to_string(), app.to_string_lossy().into_owned()],
+    )
+}
+
+/// Mounts the verified `.dmg` privately, checks `Cue.app` + its signature, copies it into
+/// `plan.staged_app` with `ditto`, and always detaches the image again.
+///
+/// Takes the command runner as a parameter so tests can drive the full sequence (including the
+/// detach on failure) without mounting a real image.
+pub fn prepare_macos_staging(
+    plan: &MacOsInstallPlan,
+    runner: &mut dyn FnMut(&CommandSpec) -> Result<(), UpdateError>,
+) -> Result<(), UpdateError> {
+    if !plan.dmg_path.is_file() {
+        return Err(UpdateError::StagedFileMissing(
+            plan.dmg_path.display().to_string(),
+        ));
+    }
+    if plan.staging_dir.exists() {
+        std::fs::remove_dir_all(&plan.staging_dir)?;
+    }
+    std::fs::create_dir_all(&plan.mount_point)?;
+
+    runner(&macos_attach_command(plan))?;
+
+    let mounted_app = plan.mount_point.join(MACOS_APP_BUNDLE_NAME);
+    let mounted_binary = mounted_app.join(MACOS_BUNDLE_EXECUTABLE);
+    let staged = (|| -> Result<(), UpdateError> {
+        if !mounted_app.is_dir() {
+            return Err(UpdateError::InstallerStep {
+                step: "verify bundle".to_string(),
+                detail: format!("{} is missing from the disk image", mounted_app.display()),
+            });
+        }
+        if !mounted_binary.is_file() {
+            return Err(UpdateError::InstallerStep {
+                step: "verify bundle".to_string(),
+                detail: format!(
+                    "{} is missing from the disk image",
+                    mounted_binary.display()
+                ),
+            });
+        }
+        runner(&macos_codesign_verify_command(&mounted_app))?;
+        runner(&macos_ditto_command(&mounted_app, &plan.staged_app))?;
+        if !plan.staged_app.join(MACOS_BUNDLE_EXECUTABLE).is_file() {
+            return Err(UpdateError::InstallerStep {
+                step: "stage app".to_string(),
+                detail: format!(
+                    "{} was not copied out of the disk image",
+                    plan.staged_app.display()
+                ),
+            });
+        }
+        Ok(())
+    })();
+
+    // Always unmount, even when verification failed, so no image is left attached.
+    let detach = runner(&macos_detach_command(plan));
+    let _ = std::fs::remove_dir(&plan.mount_point);
+    staged.and(detach)
+}
+
+/// Generates the detached POSIX `/bin/sh` helper that waits for Cue to exit, moves the staged
+/// bundle into place (restoring the backup if the move fails), reopens Cue, and removes staging.
+pub fn macos_swap_script(plan: &MacOsInstallPlan) -> String {
+    let quote_path = |path: &Path| posix_shell_quote(&path.to_string_lossy());
+    format!(
+        "#!/bin/sh\n\
+# Aere Cue update helper (macOS): waits for Cue to quit, swaps in the verified bundle, reopens Cue.\n\
+set -u\n\
+CUE_PID={pid}\n\
+CUE_DEST={dest}\n\
+CUE_STAGED={staged}\n\
+CUE_BACKUP={backup}\n\
+CUE_STAGE_DIR={stage_dir}\n\
+i=0\n\
+while kill -0 \"$CUE_PID\" 2>/dev/null && [ \"$i\" -lt 600 ]; do\n\
+  sleep 0.1\n\
+  i=$((i + 1))\n\
+done\n\
+if [ -e \"$CUE_BACKUP\" ]; then rm -rf \"$CUE_BACKUP\"; fi\n\
+if [ -e \"$CUE_DEST\" ]; then\n\
+  mv \"$CUE_DEST\" \"$CUE_BACKUP\" || exit 1\n\
+fi\n\
+if ! mv \"$CUE_STAGED\" \"$CUE_DEST\"; then\n\
+  if [ -e \"$CUE_BACKUP\" ]; then mv \"$CUE_BACKUP\" \"$CUE_DEST\"; fi\n\
+  exit 1\n\
+fi\n\
+rm -rf \"$CUE_BACKUP\"\n\
+open -n \"$CUE_DEST\"\n\
+rm -rf \"$CUE_STAGE_DIR\"\n\
+exit 0\n",
+        pid = plan.current_pid,
+        dest = quote_path(&plan.destination_app),
+        staged = quote_path(&plan.staged_app),
+        backup = quote_path(&plan.backup_app),
+        stage_dir = quote_path(&plan.staging_dir),
+    )
+}
+
+// ---- Windows ---------------------------------------------------------------
+
+/// Everything the Windows helper needs to swap the extracted bundle after Cue exits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsInstallPlan {
+    /// Verified `.zip` staged by the updater (already extracted before the helper launches).
+    pub zip_path: PathBuf,
+    /// Directory holding the extracted bundle and the generated `apply-update.ps1`.
+    pub staging_dir: PathBuf,
+    /// Extracted new `Cue.exe` inside `staging_dir`.
+    pub extracted_exe: PathBuf,
+    /// Install directory containing the running `Cue.exe`.
+    pub destination_dir: PathBuf,
+    /// Running `Cue.exe` that will be replaced.
+    pub destination_exe: PathBuf,
+    /// Backup name for the previous executable (restored if the swap fails).
+    pub backup_exe: PathBuf,
+    /// Generated PowerShell helper script.
+    pub helper_script: PathBuf,
+    /// Executable relaunched once the swap finishes.
+    pub relaunch_exe: PathBuf,
+    /// PID of the Cue process the helper waits for.
+    pub current_pid: u32,
+}
+
+/// Builds the Windows install plan for `current_exe` using files extracted into `staging_dir`.
+pub fn windows_install_plan(
+    zip_path: &Path,
+    current_exe: &Path,
+    staging_dir: &Path,
+    extracted_exe: &Path,
+    current_pid: u32,
+) -> WindowsInstallPlan {
+    let exe_text = current_exe.to_string_lossy();
+    let destination_dir_text = path_parent_str(&exe_text).unwrap_or(".");
+    let backup_text = join_path_like(
+        destination_dir_text,
+        &format!("{WINDOWS_EXECUTABLE_NAME}.old"),
+    );
+    let helper_text = join_path_like(&staging_dir.to_string_lossy(), "apply-update.ps1");
+    WindowsInstallPlan {
+        zip_path: zip_path.to_path_buf(),
+        staging_dir: staging_dir.to_path_buf(),
+        extracted_exe: extracted_exe.to_path_buf(),
+        destination_dir: PathBuf::from(destination_dir_text),
+        destination_exe: current_exe.to_path_buf(),
+        backup_exe: PathBuf::from(backup_text),
+        helper_script: PathBuf::from(helper_text),
+        relaunch_exe: current_exe.to_path_buf(),
+        current_pid,
+    }
+}
+
+/// `powershell.exe … Expand-Archive -LiteralPath <zip> -DestinationPath <staging> -Force`.
+pub fn windows_extract_command(zip_path: &Path, staging_dir: &Path) -> CommandSpec {
+    let script = format!(
+        "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
+        powershell_single_quote(&zip_path.to_string_lossy()),
+        powershell_single_quote(&staging_dir.to_string_lossy()),
+    );
+    CommandSpec::new(
+        "powershell.exe",
+        [
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-WindowStyle".to_string(),
+            "Hidden".to_string(),
+            "-Command".to_string(),
+            script,
+        ],
+    )
+}
+
+/// Command that launches the generated PowerShell helper detached from the dying app.
+pub fn windows_helper_command(plan: &WindowsInstallPlan) -> CommandSpec {
+    CommandSpec::new(
+        "powershell.exe",
+        [
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-WindowStyle".to_string(),
+            "Hidden".to_string(),
+            "-File".to_string(),
+            plan.helper_script.to_string_lossy().into_owned(),
+        ],
+    )
+}
+
+/// Generates the PowerShell helper that waits for Cue to exit, swaps `Cue.exe` (renaming the old
+/// one aside first and restoring it if anything fails), copies the rest of the bundle beside it,
+/// removes staging, and relaunches `Cue.exe`.
+pub fn windows_update_script(plan: &WindowsInstallPlan) -> String {
+    let quote = |path: &Path| powershell_single_quote(&path.to_string_lossy());
+    let staged_exe = quote(&plan.extracted_exe);
+    let staging_dir = quote(&plan.staging_dir);
+    let destination_dir = quote(&plan.destination_dir);
+    let destination_exe = quote(&plan.destination_exe);
+    let backup_exe = quote(&plan.backup_exe);
+    let relaunch_exe = quote(&plan.relaunch_exe);
+    let helper_name = path_file_name_str(&plan.helper_script.to_string_lossy()).to_string();
+    let helper_name = powershell_single_quote(&helper_name);
+    format!(
+        "# Aere Cue update helper (Windows): waits for Cue to quit, swaps in the extracted bundle, relaunches Cue.\n\
+$ErrorActionPreference = 'Stop'\n\
+$cuePid = {pid}\n\
+$cueStaging = {staging_dir}\n\
+$cueDestDir = {destination_dir}\n\
+$cueExe = {destination_exe}\n\
+$cueNewExe = {staged_exe}\n\
+$cueBackup = {backup_exe}\n\
+$cueDeadline = (Get-Date).AddSeconds(45)\n\
+while ((Get-Process -Id $cuePid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $cueDeadline)) {{ Start-Sleep -Milliseconds 150 }}\n\
+if (Test-Path -LiteralPath $cueBackup) {{ Remove-Item -LiteralPath $cueBackup -Force -ErrorAction SilentlyContinue }}\n\
+if (Test-Path -LiteralPath $cueExe) {{ Move-Item -LiteralPath $cueExe -Destination $cueBackup -Force }}\n\
+try {{\n\
+    if (-not (Test-Path -LiteralPath $cueNewExe)) {{ throw 'staged Cue.exe is missing' }}\n\
+    Move-Item -LiteralPath $cueNewExe -Destination $cueExe -Force\n\
+    Get-ChildItem -LiteralPath $cueStaging -Force | Where-Object {{ $_.Name -ne 'Cue.exe' -and $_.Name -ne {helper_name} }} | ForEach-Object {{\n\
+        if ($_.FullName -ne $cueNewExe) {{ Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $cueDestDir $_.Name) -Recurse -Force }}\n\
+    }}\n\
+}} catch {{\n\
+    if ((Test-Path -LiteralPath $cueBackup) -and -not (Test-Path -LiteralPath $cueExe)) {{ Move-Item -LiteralPath $cueBackup -Destination $cueExe -Force }}\n\
+    exit 1\n\
+}}\n\
+if (Test-Path -LiteralPath $cueBackup) {{ Remove-Item -LiteralPath $cueBackup -Force -ErrorAction SilentlyContinue }}\n\
+Remove-Item -LiteralPath $cueStaging -Recurse -Force -ErrorAction SilentlyContinue\n\
+Start-Process -FilePath {relaunch_exe}\n",
+        pid = plan.current_pid,
+    )
+}
+
+// ---- Linux -----------------------------------------------------------------
+
+/// Everything the Linux helper needs to replace and relaunch the `cue` binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxInstallPlan {
+    /// Verified `.tar.gz` staged by the updater.
+    pub tar_path: PathBuf,
+    /// Directory holding the extracted archive and the generated helper script.
+    pub staging_dir: PathBuf,
+    /// New `cue` binary (already moved into place when `already_swapped` is true).
+    pub staged_binary: PathBuf,
+    /// Installed binary being replaced.
+    pub destination_binary: PathBuf,
+    /// Detached `/bin/sh` helper script.
+    pub helper_script: PathBuf,
+    /// PID of the Cue process the helper waits for.
+    pub current_pid: u32,
+    /// `true` when the running binary was already replaced atomically with `rename(2)`.
+    pub already_swapped: bool,
+}
+
+/// Builds the Linux install plan for replacing `destination_binary`.
+pub fn linux_install_plan(
+    tar_path: &Path,
+    destination_binary: &Path,
+    staging_dir: &Path,
+    staged_binary: &Path,
+    current_pid: u32,
+) -> LinuxInstallPlan {
+    LinuxInstallPlan {
+        tar_path: tar_path.to_path_buf(),
+        staging_dir: staging_dir.to_path_buf(),
+        staged_binary: staged_binary.to_path_buf(),
+        destination_binary: destination_binary.to_path_buf(),
+        helper_script: PathBuf::from(join_path_like(
+            &staging_dir.to_string_lossy(),
+            "finish-update.sh",
+        )),
+        current_pid,
+        already_swapped: false,
+    }
+}
+
+/// `tar -xzf <archive> -C <staging_dir>`.
+pub fn linux_extract_command(tar_path: &Path, staging_dir: &Path) -> CommandSpec {
+    CommandSpec::new(
+        "tar",
+        [
+            "-xzf".to_string(),
+            tar_path.to_string_lossy().into_owned(),
+            "-C".to_string(),
+            staging_dir.to_string_lossy().into_owned(),
+        ],
+    )
+}
+
+/// Helper for the fast path: the binary was already replaced via `rename(2)`, so the helper only
+/// waits for the old process to exit and `exec`s the new binary.
+pub fn linux_relaunch_script(plan: &LinuxInstallPlan) -> String {
+    format!(
+        "#!/bin/sh\n\
+# Aere Cue update helper (Linux): waits for Cue to quit, then relaunches the new binary.\n\
+set -u\n\
+CUE_PID={pid}\n\
+CUE_BIN={bin}\n\
+CUE_STAGE_DIR={stage_dir}\n\
+i=0\n\
+while kill -0 \"$CUE_PID\" 2>/dev/null && [ \"$i\" -lt 600 ]; do\n\
+  sleep 0.1\n\
+  i=$((i + 1))\n\
+done\n\
+rm -rf \"$CUE_STAGE_DIR\"\n\
+exec \"$CUE_BIN\" \"$@\"\n",
+        pid = plan.current_pid,
+        bin = posix_shell_quote(&plan.destination_binary.to_string_lossy()),
+        stage_dir = posix_shell_quote(&plan.staging_dir.to_string_lossy()),
+    )
+}
+
+/// Helper for the fallback path: waits for Cue to exit, atomically renames the staged binary over
+/// the installed one (`mv -f`), and relaunches it.
+pub fn linux_swap_script(plan: &LinuxInstallPlan) -> String {
+    format!(
+        "#!/bin/sh\n\
+# Aere Cue update helper (Linux): waits for Cue to quit, swaps in the verified binary, relaunches Cue.\n\
+set -u\n\
+CUE_PID={pid}\n\
+CUE_BIN={bin}\n\
+CUE_STAGED={staged}\n\
+CUE_STAGE_DIR={stage_dir}\n\
+i=0\n\
+while kill -0 \"$CUE_PID\" 2>/dev/null && [ \"$i\" -lt 600 ]; do\n\
+  sleep 0.1\n\
+  i=$((i + 1))\n\
+done\n\
+chmod +x \"$CUE_STAGED\" || exit 1\n\
+mv -f \"$CUE_STAGED\" \"$CUE_BIN\" || exit 1\n\
+rm -rf \"$CUE_STAGE_DIR\"\n\
+exec \"$CUE_BIN\" \"$@\"\n",
+        pid = plan.current_pid,
+        bin = posix_shell_quote(&plan.destination_binary.to_string_lossy()),
+        staged = posix_shell_quote(&plan.staged_binary.to_string_lossy()),
+        stage_dir = posix_shell_quote(&plan.staging_dir.to_string_lossy()),
+    )
+}
+
+/// Picks the relaunch or swap helper script for `plan`.
+pub fn linux_helper_script(plan: &LinuxInstallPlan) -> String {
+    if plan.already_swapped {
+        linux_relaunch_script(plan)
+    } else {
+        linux_swap_script(plan)
+    }
+}
+
+/// Result of a successful [`install_and_relaunch`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallOutcome {
+    /// The detached helper script now waiting for this process to exit.
+    pub helper_script: PathBuf,
+    /// The app/binary the helper will relaunch.
+    pub relaunch_target: PathBuf,
+}
+
+/// Runs an external command to completion, folding a non-zero exit into a short error.
+pub fn run_command_spec(command: &CommandSpec) -> Result<(), UpdateError> {
+    let output = Command::new(&command.program)
+        .args(&command.args)
+        .output()
+        .map_err(|err| UpdateError::InstallerStep {
+            step: command.program.clone(),
+            detail: err.to_string(),
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    Err(UpdateError::InstallerStep {
+        step: command.program.clone(),
+        detail: truncate_message(detail.trim()),
+    })
+}
+
+/// Finds the first file named in `names` (case-insensitive on Windows-style names) under `root`.
+fn find_file_named(root: &Path, names: &[&str], max_depth: usize) -> Option<PathBuf> {
+    if max_depth == 0 {
+        return None;
+    }
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut directories = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_file()
+            && names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&file_name))
+        {
+            return Some(path);
+        }
+        if path.is_dir() {
+            directories.push(path);
+        }
+    }
+    directories
+        .into_iter()
+        .find_map(|directory| find_file_named(&directory, names, max_depth - 1))
+}
+
+/// Staging directory for one update attempt under `staging_root`.
+pub fn update_staging_dir(staging_root: &Path, target_os: TargetOs, current_pid: u32) -> PathBuf {
+    let os = match target_os {
+        TargetOs::MacOs => "macos",
+        TargetOs::Windows => "windows",
+        TargetOs::Linux => "linux",
+    };
+    staging_root.join(format!("cue-update-{os}-{current_pid}"))
+}
+
+/// The verified archive unpacked (or checked) for the current platform, before install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedUpdate {
+    /// macOS: the staged `.dmg` is ready to mount during install.
+    MacOsDmg { dmg_path: PathBuf },
+    /// Windows: the `.zip` was extracted into `staging_dir` and `exe_path` is the new `Cue.exe`.
+    WindowsBundle {
+        staging_dir: PathBuf,
+        exe_path: PathBuf,
+    },
+    /// Linux: the `.tar.gz` was extracted into `staging_dir` and `binary_path` is the new `cue`.
+    LinuxBinary {
+        staging_dir: PathBuf,
+        binary_path: PathBuf,
+    },
+}
+
+/// Verifies the archive is present and unpacks it into `staging_dir` for `target_os` (macOS needs
+/// no unpacking step: the `.dmg` is mounted at install time).
+pub fn extract_staged_update(
+    archive: &Path,
+    target_os: TargetOs,
+    staging_dir: &Path,
+) -> Result<PreparedUpdate, UpdateError> {
+    if !archive.is_file() {
+        return Err(UpdateError::StagedFileMissing(
+            archive.display().to_string(),
+        ));
+    }
+    if staging_dir.exists() {
+        std::fs::remove_dir_all(staging_dir)?;
+    }
+    std::fs::create_dir_all(staging_dir)?;
+    match target_os {
+        TargetOs::MacOs => Ok(PreparedUpdate::MacOsDmg {
+            dmg_path: archive.to_path_buf(),
+        }),
+        TargetOs::Windows => {
+            run_command_spec(&windows_extract_command(archive, staging_dir))?;
+            let exe_path = find_file_named(
+                staging_dir,
+                &[WINDOWS_EXECUTABLE_NAME, "cue.exe", "cue-gpui.exe"],
+                3,
+            )
+            .ok_or_else(|| UpdateError::InstallerStep {
+                step: "extract zip".to_string(),
+                detail: format!("{WINDOWS_EXECUTABLE_NAME} was not found inside the archive"),
+            })?;
+            Ok(PreparedUpdate::WindowsBundle {
+                staging_dir: staging_dir.to_path_buf(),
+                exe_path,
+            })
+        }
+        TargetOs::Linux => {
+            run_command_spec(&linux_extract_command(archive, staging_dir))?;
+            let binary_path = find_file_named(staging_dir, &[LINUX_EXECUTABLE_NAME, "cue-gpui"], 3)
+                .ok_or_else(|| UpdateError::InstallerStep {
+                    step: "extract tar.gz".to_string(),
+                    detail: format!("{LINUX_EXECUTABLE_NAME} was not found inside the archive"),
+                })?;
+            Ok(PreparedUpdate::LinuxBinary {
+                staging_dir: staging_dir.to_path_buf(),
+                binary_path,
+            })
+        }
+    }
+}
+
+/// Installs the verified, staged update and arranges for Cue to relaunch into the new version.
+///
+/// * macOS: mounts the `.dmg` privately (`hdiutil attach -nobrowse -readonly -mountpoint …`),
+///   verifies `Cue.app` and `codesign --verify --deep --strict`, copies the bundle out with
+///   `ditto`, detaches the image, then launches a detached helper that waits for this process to
+///   exit and swaps the bundle into place.
+/// * Windows: extracts the `.zip` with `Expand-Archive`, writes `apply-update.ps1`, and launches
+///   it detached; the helper waits for this PID, swaps `Cue.exe`, copies the remaining bundle
+///   files, and starts `Cue.exe`.
+/// * Linux: extracts the `.tar.gz`, tries an atomic `rename(2)` of the new binary over the running
+///   one, and launches a detached helper that waits for exit and either just `exec`s the new
+///   binary or swaps it in first when the rename was not possible.
+/// * Development builds (anything under a Cargo `target/` directory) refuse with
+///   [`UpdateError::DevelopmentBuild`] and never touch the build tree.
+pub fn install_and_relaunch(
+    staged_path: &Path,
+    context: &InstallContext,
+    current_pid: u32,
+) -> Result<InstallOutcome, UpdateError> {
+    match context {
+        InstallContext::Development { reason } => {
+            Err(UpdateError::DevelopmentBuild(reason.clone()))
+        }
+        InstallContext::MacOsBundle { bundle_path } => {
+            #[cfg(target_os = "macos")]
+            {
+                macos_install::install(staged_path, bundle_path, current_pid)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (staged_path, bundle_path, current_pid);
+                Err(UpdateError::UnsupportedPlatform)
+            }
+        }
+        InstallContext::WindowsExe { exe_path } => {
+            #[cfg(target_os = "windows")]
+            {
+                windows_install::install(staged_path, exe_path, current_pid)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (staged_path, exe_path, current_pid);
+                Err(UpdateError::UnsupportedPlatform)
+            }
+        }
+        InstallContext::LinuxExe { exe_path } => {
+            #[cfg(target_os = "linux")]
+            {
+                linux_install::install(staged_path, exe_path, current_pid)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (staged_path, exe_path, current_pid);
+                Err(UpdateError::UnsupportedPlatform)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_install {
+    use super::*;
+
+    pub(super) fn install(
+        staged_dmg: &Path,
+        current_bundle: &Path,
+        current_pid: u32,
+    ) -> Result<InstallOutcome, UpdateError> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let plan = macos_install_plan(staged_dmg, current_bundle, home.as_deref(), current_pid);
+        let result = (|| -> Result<InstallOutcome, UpdateError> {
+            prepare_macos_staging(&plan, &mut |command| {
+                let output = Command::new(&command.program)
+                    .args(&command.args)
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|err| UpdateError::InstallerStep {
+                        step: command.program.clone(),
+                        detail: err.to_string(),
+                    })?;
+                if output.status.success() {
+                    return Ok(());
+                }
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let detail = if stderr.trim().is_empty() {
+                    stdout
+                } else {
+                    stderr
+                };
+                Err(UpdateError::InstallerStep {
+                    step: command.program.clone(),
+                    detail: truncate_message(detail.trim()),
+                })
+            })?;
+            std::fs::write(&plan.helper_script, macos_swap_script(&plan))?;
+            spawn_detached_shell(&plan.helper_script)?;
+            Ok(InstallOutcome {
+                helper_script: plan.helper_script.clone(),
+                relaunch_target: plan.relaunch_binary.clone(),
+            })
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&plan.staging_dir);
+        }
+        result
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn spawn_detached_shell(script: &Path) -> Result<(), UpdateError> {
+    use std::os::unix::process::CommandExt as _;
+
+    Command::new("/bin/sh")
+        .arg(script)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| UpdateError::InstallerStep {
+            step: "launch update helper".to_string(),
+            detail: err.to_string(),
+        })
+}
+
+#[cfg(target_os = "windows")]
+mod windows_install {
+    use super::*;
+    use std::os::windows::process::CommandExt as _;
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    pub(super) fn install(
+        staged_zip: &Path,
+        current_exe: &Path,
+        current_pid: u32,
+    ) -> Result<InstallOutcome, UpdateError> {
+        let staging_root = std::env::temp_dir().join("aere-cue-updates");
+        let staging_dir = update_staging_dir(&staging_root, TargetOs::Windows, current_pid);
+        let prepared = extract_staged_update(staged_zip, TargetOs::Windows, &staging_dir)?;
+        let PreparedUpdate::WindowsBundle {
+            staging_dir,
+            exe_path,
+        } = prepared
+        else {
+            return Err(UpdateError::InstallLocationUnknown);
+        };
+        let plan = windows_install_plan(
+            staged_zip,
+            current_exe,
+            &staging_dir,
+            &exe_path,
+            current_pid,
+        );
+        std::fs::write(&plan.helper_script, windows_update_script(&plan))?;
+        let command = windows_helper_command(&plan);
+        Command::new(&command.program)
+            .args(&command.args)
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|err| UpdateError::InstallerStep {
+                step: "launch update helper".to_string(),
+                detail: err.to_string(),
+            })?;
+        Ok(InstallOutcome {
+            helper_script: plan.helper_script.clone(),
+            relaunch_target: plan.relaunch_exe.clone(),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_install {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    pub(super) fn install(
+        staged_tar: &Path,
+        current_exe: &Path,
+        current_pid: u32,
+    ) -> Result<InstallOutcome, UpdateError> {
+        let staging_root = std::env::temp_dir();
+        let extract_dir = update_staging_dir(&staging_root, TargetOs::Linux, current_pid);
+        let prepared = extract_staged_update(staged_tar, TargetOs::Linux, &extract_dir)?;
+        let PreparedUpdate::LinuxBinary {
+            binary_path: extracted_binary,
+            ..
+        } = prepared
+        else {
+            return Err(UpdateError::InstallLocationUnknown);
+        };
+
+        // Prefer a copy beside the installed binary so `rename(2)` stays on one filesystem and
+        // is atomic; fall back to the temp extraction directory when that directory is read-only.
+        let exe_text = current_exe.to_string_lossy();
+        let exe_parent = path_parent_str(&exe_text)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let binary_name = path_file_name_str(&exe_text).to_string();
+        let local_stage_dir = exe_parent.join(format!(".cue-update-{current_pid}"));
+        let local_copy = local_stage_dir.join(&binary_name);
+        let (staged_binary, stage_dir) = match std::fs::create_dir_all(&local_stage_dir)
+            .and_then(|_| std::fs::copy(&extracted_binary, &local_copy))
+            .and_then(|_| {
+                std::fs::set_permissions(&local_copy, std::fs::Permissions::from_mode(0o755))
+            }) {
+            Ok(()) => (local_copy, local_stage_dir),
+            // A read-only install directory still gets the detached swap fallback from temp.
+            Err(_) => (extracted_binary, extract_dir),
+        };
+
+        let mut plan = linux_install_plan(
+            staged_tar,
+            current_exe,
+            &stage_dir,
+            &staged_binary,
+            current_pid,
+        );
+        if std::fs::rename(&staged_binary, &plan.destination_binary).is_ok() {
+            plan.already_swapped = true;
+        }
+        std::fs::write(&plan.helper_script, linux_helper_script(&plan))?;
+        spawn_detached_shell(&plan.helper_script)?;
+        Ok(InstallOutcome {
+            helper_script: plan.helper_script.clone(),
+            relaunch_target: plan.destination_binary.clone(),
+        })
     }
 }
 
@@ -2212,5 +4010,1289 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
             err,
             UpdateError::ApiError { status: 404, message } if message == "missing asset"
         ));
+    }
+
+    // ---- helpers for the updater-service / installer tests --------------------------------
+
+    fn sample_release(tag: &str) -> ReleaseInfo {
+        ReleaseInfo {
+            version: AppVersion::parse(tag).unwrap(),
+            tag_name: tag.to_string(),
+            name: format!("Aere Cue {tag}"),
+            notes: "Faster ink, calmer cards.".to_string(),
+            html_url: format!("https://github.com/sskarz/cue-rs/releases/tag/{tag}"),
+            published_at: None,
+            prerelease: tag.contains('-'),
+            asset_name: format!("Cue-{tag}-macos-arm64.dmg"),
+            asset_download_url: format!(
+                "https://github.com/sskarz/cue-rs/releases/download/{tag}/Cue-{tag}-macos-arm64.dmg"
+            ),
+            asset_size: 1024,
+            sha256sums_download_url: Some(format!(
+                "https://github.com/sskarz/cue-rs/releases/download/{tag}/SHA256SUMS.txt"
+            )),
+        }
+    }
+
+    fn fresh_temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "cue-updater-test-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // ---- state machine --------------------------------------------------------------------
+
+    #[test]
+    fn update_center_runs_the_full_happy_path() {
+        let release = sample_release("v0.2.0");
+        let mut center = UpdateCenter::new(true, None);
+        assert_eq!(center.phase().id(), "idle");
+        assert!(center.auto_check_due(1_000));
+
+        // A manual check moves Idle -> Checking with user_initiated set.
+        assert!(center.begin_check(true));
+        assert_eq!(center.phase(), &UpdatePhase::Checking);
+        assert!(center.is_busy());
+        assert!(center.user_initiated());
+        // A second check while busy is refused and changes nothing.
+        assert!(!center.begin_check(false));
+
+        // Found an update -> Available + first celebration + recorded timestamp.
+        center.apply_check_outcome(Ok(UpdateStatus::UpdateAvailable(release.clone())), 1_100);
+        assert_eq!(
+            center.phase(),
+            &UpdatePhase::Available {
+                release: release.clone()
+            }
+        );
+        assert_eq!(center.last_checked_at(), Some(1_100));
+        assert_eq!(center.snapshot().celebration_request, 1);
+        assert_eq!(center.snapshot().last_release, Some(release.clone()));
+        assert!(center.phase().celebrates());
+
+        // Available -> Downloading starts with unknown progress.
+        assert!(center.begin_download());
+        assert_eq!(
+            center.phase(),
+            &UpdatePhase::Downloading {
+                release: release.clone(),
+                progress: None
+            }
+        );
+        assert!(!center.begin_download(), "cannot start a second download");
+
+        // Progress is clamped, monotonic and throttled to whole-percent steps.
+        assert!(!center.download_progress(None));
+        assert!(center.download_progress(Some(0.0)));
+        assert!(center.download_progress(Some(0.25)));
+        assert!(
+            !center.download_progress(Some(0.255)),
+            "sub-1% step is ignored"
+        );
+        assert!(
+            !center.download_progress(Some(0.20)),
+            "regressions are ignored"
+        );
+        assert!(center.download_progress(Some(0.505)));
+        assert!(center.download_progress(Some(7.5)), "clamped to 1.0");
+        assert_eq!(
+            center.phase(),
+            &UpdatePhase::Downloading {
+                release: release.clone(),
+                progress: Some(1.0)
+            }
+        );
+
+        // Downloading -> Verifying -> ReadyToInstall (second celebration) -> Installing.
+        assert!(center.begin_verifying());
+        assert_eq!(
+            center.phase(),
+            &UpdatePhase::Verifying {
+                release: release.clone()
+            }
+        );
+        let staged = PathBuf::from("/tmp/cue-updates/Cue-v0.2.0-macos-arm64.dmg");
+        assert!(center.mark_ready(staged.clone()));
+        assert_eq!(
+            center.phase(),
+            &UpdatePhase::ReadyToInstall {
+                release: release.clone(),
+                staged_path: staged
+            }
+        );
+        assert_eq!(center.snapshot().celebration_request, 2);
+        assert!(center.begin_installing());
+        assert_eq!(center.phase(), &UpdatePhase::Installing);
+        // Installing ignores failures and dismissals so the helper can finish the swap.
+        assert!(!center.fail("too late"));
+        assert!(!center.dismiss());
+        assert_eq!(center.phase(), &UpdatePhase::Installing);
+    }
+
+    #[test]
+    fn update_center_keeps_scheduled_failures_quiet_and_surfaces_manual_errors() {
+        let mut center = UpdateCenter::new(true, None);
+
+        // Scheduled check fails -> back to Idle, no error card, timestamp still recorded.
+        assert!(center.begin_check(false));
+        center.apply_check_outcome(Err("offline".to_string()), 2_000);
+        assert_eq!(center.phase(), &UpdatePhase::Idle);
+        assert_eq!(center.last_checked_at(), Some(2_000));
+        assert!(!center.auto_check_due(2_000 + AUTO_CHECK_INTERVAL_SECS - 1));
+        assert!(center.auto_check_due(2_000 + AUTO_CHECK_INTERVAL_SECS));
+
+        // Scheduled check finds nothing → quiet Idle (no "You're up to date" card), timestamp set.
+        assert!(center.begin_check(false));
+        center.apply_check_outcome(Ok(UpdateStatus::UpToDate), 2_050);
+        assert_eq!(center.phase(), &UpdatePhase::Idle);
+        assert_eq!(center.last_checked_at(), Some(2_050));
+        // A scheduled check that finds an update still offers it.
+        let release = sample_release("v0.2.0");
+        assert!(center.begin_check(false));
+        center.apply_check_outcome(Ok(UpdateStatus::UpdateAvailable(release.clone())), 2_060);
+        assert_eq!(
+            center.phase(),
+            &UpdatePhase::Available {
+                release: release.clone()
+            }
+        );
+        assert_eq!(center.snapshot().celebration_request, 1);
+        assert!(center.dismiss());
+        // Manual checks do show "You're up to date".
+        assert!(center.begin_check(true));
+        center.apply_check_outcome(Ok(UpdateStatus::UpToDate), 2_070);
+        assert_eq!(center.phase(), &UpdatePhase::UpToDate { checked_at: 2_070 });
+        assert!(center.dismiss());
+
+        // Manual check fails -> Error with the message kept to one short line.
+        assert!(center.begin_check(true));
+        center.apply_check_outcome(
+            Err("offline\n\n  check  your\tconnection".to_string()),
+            2_100,
+        );
+        assert_eq!(
+            center.phase(),
+            &UpdatePhase::Error("offline check your connection".to_string())
+        );
+        assert_eq!(
+            center.snapshot().phase,
+            UpdatePhase::Error("offline check your connection".to_string())
+        );
+        // Dismissing the error returns to Idle.
+        assert!(center.dismiss());
+        assert_eq!(center.phase(), &UpdatePhase::Idle);
+        assert!(!center.user_initiated());
+    }
+
+    #[test]
+    fn update_center_up_to_date_auto_hides_only_for_the_same_check() {
+        let mut center = UpdateCenter::new(true, None);
+        assert!(center.begin_check(true));
+        center.apply_check_outcome(Ok(UpdateStatus::UpToDate), 3_000);
+        assert_eq!(center.phase(), &UpdatePhase::UpToDate { checked_at: 3_000 });
+        assert!(!center.phase().is_busy());
+        // A stale timer from an older check does nothing.
+        assert!(!center.auto_hide_up_to_date(2_999));
+        assert_eq!(center.phase(), &UpdatePhase::UpToDate { checked_at: 3_000 });
+        // The matching timer hides the card and clears user_initiated.
+        assert!(center.auto_hide_up_to_date(3_000));
+        assert_eq!(center.phase(), &UpdatePhase::Idle);
+        assert!(!center.user_initiated());
+    }
+
+    #[test]
+    fn update_center_cancels_downloads_and_rejects_invalid_transitions() {
+        let release = sample_release("v0.2.0");
+        let mut center = UpdateCenter::new(true, None);
+        // Invalid transitions from Idle are no-ops.
+        assert!(!center.begin_download());
+        assert!(!center.begin_verifying());
+        assert!(!center.mark_ready(PathBuf::from("/tmp/x")));
+        assert!(!center.begin_installing());
+        assert!(!center.cancel_download());
+        assert!(!center.auto_hide_up_to_date(0));
+        assert!(!center.cancel());
+
+        // Cancelling a check in flight returns to Idle (the runtime drops the late result).
+        assert!(center.begin_check(true));
+        assert!(center.cancel());
+        assert_eq!(center.phase(), &UpdatePhase::Idle);
+        assert!(!center.user_initiated());
+
+        assert!(center.begin_check(true));
+        center.apply_check_outcome(Ok(UpdateStatus::UpdateAvailable(release.clone())), 10);
+        assert!(center.begin_download());
+        assert!(center.cancel_download());
+        assert_eq!(center.phase(), &UpdatePhase::Idle);
+        assert!(!center.user_initiated());
+
+        // A failure returns the phase to Error and release lookups still work meanwhile.
+        assert!(center.begin_check(true));
+        center.apply_check_outcome(Ok(UpdateStatus::UpdateAvailable(release.clone())), 20);
+        assert_eq!(center.phase().release(), Some(&release));
+        assert!(center.fail("disk full"));
+        assert_eq!(center.phase(), &UpdatePhase::Error("disk full".to_string()));
+        assert!(center.fail("still failing"));
+        assert!(center.dismiss());
+        assert_eq!(center.phase(), &UpdatePhase::Idle);
+    }
+
+    #[test]
+    fn scheduled_checks_never_clobber_an_offer_or_a_staged_install() {
+        let release = sample_release("v0.2.0");
+        let mut center = UpdateCenter::new(true, None);
+        assert!(center.begin_check(false));
+        center.apply_check_outcome(Ok(UpdateStatus::UpdateAvailable(release.clone())), 100);
+
+        // Automatic checks leave an untouched offer alone; an explicit check may refresh it.
+        assert!(!center.begin_check(false));
+        assert!(center.begin_check(true));
+        assert_eq!(center.phase(), &UpdatePhase::Checking);
+        center.apply_check_outcome(Ok(UpdateStatus::UpdateAvailable(release.clone())), 200);
+
+        // Once staged, even manual checks wait until the update is installed or dismissed.
+        assert!(center.begin_download());
+        assert!(center.begin_verifying());
+        assert!(center.mark_ready(PathBuf::from("/tmp/Cue.dmg")));
+        assert!(!center.begin_check(false));
+        assert!(!center.begin_check(true));
+        assert_eq!(center.phase().id(), "ready_to_install");
+        assert!(
+            !center.cancel_download(),
+            "a staged install is not a cancellation"
+        );
+        // "Later" hides the staged card; the next explicit check offers the update again.
+        assert!(center.dismiss());
+        assert_eq!(center.phase(), &UpdatePhase::Idle);
+        assert!(center.begin_check(true));
+    }
+
+    #[test]
+    fn auto_check_respects_preference_interval_and_persisted_timestamp() {
+        let mut center = UpdateCenter::new(true, Some(10_000));
+        assert!(!center.auto_check_due(10_000));
+        assert!(!center.auto_check_due(10_000 + AUTO_CHECK_INTERVAL_SECS - 1));
+        assert!(center.auto_check_due(10_000 + AUTO_CHECK_INTERVAL_SECS));
+        // Clock skew (timestamp in the future) simply waits for the interval to pass.
+        assert!(!center.auto_check_due(5_000));
+
+        center.set_auto_check_updates(false);
+        assert!(!center.auto_check_due(99_999_999));
+        let mut fresh = UpdateCenter::new(false, None);
+        assert!(!fresh.auto_check_due(unix_now()));
+        fresh.set_auto_check_updates(true);
+        assert!(fresh.auto_check_due(unix_now()));
+        fresh.set_last_checked_at(Some(500));
+        assert!(!fresh.auto_check_due(600));
+        assert_eq!(fresh.snapshot().last_checked_at, Some(500));
+    }
+
+    #[test]
+    fn snapshot_round_trips_through_from_snapshot_for_ui_replay() {
+        let release = sample_release("v0.3.0");
+        let mut center = UpdateCenter::new(false, Some(77));
+        assert!(center.begin_check(false));
+        center.apply_check_outcome(Ok(UpdateStatus::UpdateAvailable(release.clone())), 77);
+        let snapshot = center.snapshot();
+        assert_eq!(snapshot.phase.id(), "available");
+        assert!(!snapshot.auto_check_updates);
+        assert_eq!(snapshot.last_checked_at, Some(77));
+        assert_eq!(snapshot.celebration_request, 1);
+        assert_eq!(snapshot.last_release.as_ref(), Some(&release));
+
+        // The UI replays the "Download & Install" click on a copy of the snapshot.
+        let mut replay = UpdateCenter::from_snapshot(&snapshot);
+        assert!(replay.begin_download());
+        assert_eq!(replay.phase().id(), "downloading");
+        assert!(!replay.snapshot().auto_check_updates);
+        assert_eq!(replay.snapshot().last_checked_at, Some(77));
+        assert_eq!(replay.snapshot().celebration_request, 1);
+        // The original snapshot is untouched.
+        assert_eq!(center.phase().id(), "available");
+    }
+
+    #[tokio::test]
+    async fn friendly_errors_and_truncation_are_one_short_line() {
+        let long = format!("line one\nline two\t{}", "x".repeat(400));
+        let truncated = truncate_message(&long);
+        assert!(truncated.starts_with("line one line two "));
+        assert_eq!(truncated.chars().count(), MAX_UPDATE_MESSAGE_CHARS);
+        assert!(truncated.ends_with('…'));
+        assert!(!truncated.contains('\n'));
+        assert_eq!(truncate_message("  short \n message "), "short message");
+        assert_eq!(truncate_message(""), "");
+
+        let network_error = UpdateError::Http(
+            reqwest::Client::builder()
+                .timeout(Duration::from_millis(200))
+                .build()
+                .unwrap()
+                .get("http://127.0.0.1:1/never")
+                .send()
+                .await
+                .unwrap_err(),
+        );
+        // The error kind is connect/request/timeout; the friendly copy covers all three.
+        assert_eq!(
+            friendly_update_error(&network_error),
+            "Cue couldn't reach the update server. Check your connection."
+        );
+        assert_eq!(
+            friendly_update_error(&UpdateError::MissingChecksum("a.dmg".to_string())),
+            "release asset 'a.dmg' is not listed in SHA256SUMS.txt"
+        );
+    }
+
+    // ---- incremental SHA-256 + streaming download ---------------------------------------
+
+    #[test]
+    fn incremental_sha256_matches_one_shot_across_chunk_boundaries() {
+        let cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"abc".to_vec(),
+            vec![b'a'; 55],
+            vec![b'a'; 56],
+            vec![b'a'; 63],
+            vec![b'a'; 64],
+            vec![b'a'; 65],
+            vec![b'a'; 119],
+            vec![b'a'; 128],
+            (0..2000u32).map(|i| (i % 251) as u8).collect(),
+        ];
+        for data in cases {
+            let expected = sha256_hex(&data);
+            for chunk_size in [1usize, 2, 7, 55, 56, 63, 64, 65, 128, 1000] {
+                let mut hasher = Sha256::new();
+                for chunk in data.chunks(chunk_size) {
+                    hasher.update(chunk);
+                }
+                assert_eq!(
+                    hasher.finalize_hex(),
+                    expected,
+                    "chunk size {chunk_size} over {} bytes",
+                    data.len()
+                );
+            }
+        }
+        // Interleaved updates of unequal sizes and alternating zero-length writes.
+        let mut hasher = Sha256::new();
+        hasher.update(b"");
+        hasher.update(b" ab");
+        hasher.update(b"");
+        hasher.update(b"c ");
+        hasher.update(b"def");
+        assert_eq!(hasher.finalize_hex(), sha256_hex(b" abc def"));
+    }
+
+    #[test]
+    fn download_progress_fraction_handles_known_and_unknown_totals() {
+        assert_eq!(
+            DownloadProgress {
+                received: 50,
+                total: Some(200)
+            }
+            .fraction(),
+            Some(0.25)
+        );
+        assert_eq!(
+            DownloadProgress {
+                received: 300,
+                total: Some(200)
+            }
+            .fraction(),
+            Some(1.0)
+        );
+        assert_eq!(
+            DownloadProgress {
+                received: 5,
+                total: None
+            }
+            .fraction(),
+            None
+        );
+        assert_eq!(
+            DownloadProgress {
+                received: 5,
+                total: Some(0)
+            }
+            .fraction(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_download_reports_progress_and_writes_verified_file() {
+        let asset_bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+        let digest = sha256_hex(&asset_bytes);
+        let manifest = format!("{digest}  Cue-v0.2.0-macos-arm64.dmg\n");
+        let server = FakeHttpServer::start(|_| {
+            vec![
+                FakeResponse::text(&manifest),
+                FakeResponse::new(200, asset_bytes.clone()),
+            ]
+        });
+        let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
+            .with_client(local_client())
+            .with_target_os(TargetOs::MacOs);
+        let info = release_info(&server, "v0.2.0", "Cue-v0.2.0-macos-arm64.dmg");
+        let dir = fresh_temp_dir("stream-ok");
+        let dest = dir.join("nested").join("Cue-v0.2.0-macos-arm64.dmg");
+        let mut events: Vec<DownloadProgress> = Vec::new();
+        let verified = checker
+            .download_and_verify_asset_to_file(&info, &dest, |progress| events.push(progress))
+            .await
+            .unwrap();
+
+        assert_eq!(verified.path, dest);
+        assert_eq!(verified.bytes, asset_bytes.len() as u64);
+        assert_eq!(verified.sha256, digest);
+        assert_eq!(std::fs::read(&dest).unwrap(), asset_bytes);
+
+        // Progress: starts at 0, stays monotonic, reports whole-percent steps, ends at 100%.
+        assert_eq!(events.first().unwrap().received, 0);
+        assert!(
+            events.len() >= 2,
+            "expected progress callbacks, got {events:?}"
+        );
+        let mut last_percent = -1i32;
+        for event in &events {
+            assert_eq!(event.total, Some(asset_bytes.len() as u64));
+            let percent = (event.fraction().unwrap() * 100.0).round() as i32;
+            assert!(
+                percent >= last_percent,
+                "progress went backwards: {events:?}"
+            );
+            if last_percent >= 0 && percent < 100 {
+                assert!(
+                    percent - last_percent >= 1,
+                    "progress callbacks were not throttled to whole percent: {events:?}"
+                );
+            }
+            last_percent = percent;
+        }
+        let last = events.last().unwrap();
+        assert_eq!(last.received, asset_bytes.len() as u64);
+        assert_eq!(last.fraction(), Some(1.0));
+        let requests = server.request_lines();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("SHA256SUMS.txt"));
+        assert!(requests[1].contains("Cue-v0.2.0-macos-arm64.dmg"));
+    }
+
+    #[tokio::test]
+    async fn streaming_download_fails_closed_on_tampering_and_removes_partial_file() {
+        let expected = b"authentic payload".to_vec();
+        let tampered = b"tampered payload!".to_vec();
+        let digest = sha256_hex(&expected);
+        let manifest = format!("{digest}  Cue-v0.2.0-macos-arm64.dmg\n");
+        let server = FakeHttpServer::start(|_| {
+            vec![
+                FakeResponse::text(&manifest),
+                FakeResponse::new(200, tampered.clone()),
+            ]
+        });
+        let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
+            .with_client(local_client())
+            .with_target_os(TargetOs::MacOs);
+        let info = release_info(&server, "v0.2.0", "Cue-v0.2.0-macos-arm64.dmg");
+        let dir = fresh_temp_dir("stream-tamper");
+        let dest = dir.join("Cue.dmg");
+        let err = checker
+            .download_and_verify_asset_to_file(&info, &dest, |_| {})
+            .await
+            .unwrap_err();
+        match err {
+            UpdateError::ChecksumMismatch {
+                expected: expected_hex,
+                actual,
+            } => {
+                assert_eq!(expected_hex, digest);
+                assert_eq!(actual, sha256_hex(&tampered));
+            }
+            other => panic!("expected ChecksumMismatch, got {other:?}"),
+        }
+        assert!(!dest.exists(), "tampered download must be deleted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn streaming_download_fails_closed_without_manifest_or_matching_entry() {
+        // Manifest missing the asset: no asset download is attempted at all.
+        let manifest = format!("{}  other.bin\n", "c".repeat(64));
+        let server = FakeHttpServer::start(|_| vec![FakeResponse::text(&manifest)]);
+        let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
+            .with_client(local_client())
+            .with_target_os(TargetOs::MacOs);
+        let info = release_info(&server, "v0.2.0", "Cue-v0.2.0-macos-arm64.dmg");
+        let dir = fresh_temp_dir("stream-missing");
+        let dest = dir.join("Cue.dmg");
+        let err = checker
+            .download_and_verify_asset_to_file(&info, &dest, |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            UpdateError::MissingChecksum(name) if name == "Cue-v0.2.0-macos-arm64.dmg"
+        ));
+        assert!(!dest.exists());
+        assert_eq!(server.request_lines().len(), 1);
+
+        // Release without SHA256SUMS.txt: rejected before any HTTP request.
+        let mut no_manifest = info.clone();
+        no_manifest.sha256sums_download_url = None;
+        let err = checker
+            .download_and_verify_asset_to_file(&no_manifest, &dest, |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            UpdateError::MissingChecksumManifest(tag) if tag == "v0.2.0"
+        ));
+        assert!(!dest.exists());
+
+        // Manifest fetch failing with 404: also fails closed.
+        let server = FakeHttpServer::start(|_| vec![FakeResponse::new(404, "no such manifest")]);
+        let info = release_info(&server, "v0.2.0", "Cue-v0.2.0-macos-arm64.dmg");
+        let err = checker
+            .download_and_verify_asset_to_file(&info, &dest, |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UpdateError::ApiError { status: 404, .. }));
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn streaming_download_rejects_oversized_declared_length_before_writing() {
+        let server = FakeHttpServer::start(|_| {
+            vec![
+                FakeResponse::text(&format!("{}  big.dmg\n", "d".repeat(64))),
+                FakeResponse::new(200, Vec::<u8>::new())
+                    .with_declared_len(MAX_RELEASE_ASSET_BYTES as u64 + 1),
+            ]
+        });
+        let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
+            .with_client(local_client())
+            .with_target_os(TargetOs::MacOs);
+        let info = release_info(&server, "v0.2.0", "big.dmg");
+        let dir = fresh_temp_dir("stream-oversize");
+        let dest = dir.join("big.dmg");
+        let err = checker
+            .download_and_verify_asset_to_file(&info, &dest, |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UpdateError::AssetTooLarge { .. }));
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- install context + development guard --------------------------------------------
+
+    #[test]
+    fn dev_build_paths_are_detected_for_every_platform_layout() {
+        for path in [
+            "/Users/me/cue-rs/target/release/cue-gpui",
+            "/Users/me/cue-rs/target/debug/cue-gpui",
+            "/Users/me/cue-rs/target/aarch64-apple-darwin/release/cue-gpui",
+            "C:\\Users\\me\\cue-rs\\target\\release\\Cue.exe",
+            "C:\\Users\\me\\cue-rs\\target\\x86_64-pc-windows-msvc\\debug\\Cue.exe",
+            "/home/me/cue-rs/target/release/cue",
+            "/home/me/cue-rs/target/aarch64-unknown-linux-gnu/release/cue",
+            "target/release/cue",
+            "/Users/me/cue-rs/target/debug/deps/cue_gpui-abcdef",
+        ] {
+            let reason = dev_build_reason(Path::new(path)).unwrap_or_else(|| {
+                panic!("expected development build guard for {path}");
+            });
+            assert!(reason.contains("won't replace itself"), "{reason}");
+            assert!(reason.contains("GitHub"), "{reason}");
+        }
+
+        for path in [
+            "/Applications/Cue.app/Contents/MacOS/Cue",
+            "/Users/me/Applications/Cue.app/Contents/MacOS/Cue",
+            "C:\\Users\\me\\AppData\\Local\\Programs\\Cue\\Cue.exe",
+            "/home/me/.local/bin/cue",
+            "/usr/bin/cue",
+            "/opt/cue/targets/cue",
+        ] {
+            assert_eq!(dev_build_reason(Path::new(path)), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn dev_build_guard_also_flags_a_cargo_workspace_target_dir_with_custom_profile() {
+        let workspace = fresh_temp_dir("dev-guard");
+        std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let custom_profile = workspace.join("target").join("custom-profile");
+        std::fs::create_dir_all(&custom_profile).unwrap();
+        let exe = custom_profile.join("cue");
+        std::fs::write(&exe, b"binary").unwrap();
+
+        assert!(dev_build_reason(&exe).is_some());
+        assert!(matches!(
+            InstallContext::detect(&exe, TargetOs::Linux),
+            InstallContext::Development { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn install_context_detects_installed_layouts_per_platform() {
+        assert_eq!(
+            InstallContext::detect(
+                Path::new("/Applications/Cue.app/Contents/MacOS/Cue"),
+                TargetOs::MacOs
+            ),
+            InstallContext::MacOsBundle {
+                bundle_path: PathBuf::from("/Applications/Cue.app")
+            }
+        );
+        assert_eq!(
+            InstallContext::detect(
+                Path::new("/Users/me/Applications/Cue.app/Contents/MacOS/Cue"),
+                TargetOs::MacOs
+            ),
+            InstallContext::MacOsBundle {
+                bundle_path: PathBuf::from("/Users/me/Applications/Cue.app")
+            }
+        );
+        assert_eq!(
+            InstallContext::detect(
+                Path::new("C:\\Users\\me\\AppData\\Local\\Programs\\Cue\\Cue.exe"),
+                TargetOs::Windows
+            ),
+            InstallContext::WindowsExe {
+                exe_path: PathBuf::from("C:\\Users\\me\\AppData\\Local\\Programs\\Cue\\Cue.exe")
+            }
+        );
+        assert_eq!(
+            InstallContext::detect(Path::new("/home/me/.local/bin/cue"), TargetOs::Linux),
+            InstallContext::LinuxExe {
+                exe_path: PathBuf::from("/home/me/.local/bin/cue")
+            }
+        );
+
+        // Cargo builds are always classified as Development, never as installable layout.
+        for (path, os) in [
+            ("/Users/me/cue-rs/target/release/cue-gpui", TargetOs::MacOs),
+            (
+                "C:\\Users\\me\\cue-rs\\target\\release\\Cue.exe",
+                TargetOs::Windows,
+            ),
+            ("/home/me/cue-rs/target/release/cue", TargetOs::Linux),
+        ] {
+            let context = InstallContext::detect(Path::new(path), os);
+            assert!(context.is_development(), "{path}");
+            assert!(context.development_reason().is_some());
+            assert!(matches!(
+                install_and_relaunch(Path::new("/tmp/whatever"), &context, 42),
+                Err(UpdateError::DevelopmentBuild(_))
+            ));
+        }
+
+        // Bare binaries outside an .app bundle / with non-executable names are not installed layouts.
+        assert!(
+            InstallContext::detect(Path::new("/tmp/cue-gpui"), TargetOs::MacOs).is_development()
+        );
+        assert!(
+            InstallContext::detect(Path::new("/tmp/README.md"), TargetOs::Windows).is_development()
+        );
+        assert!(
+            InstallContext::detect(Path::new("/tmp/installer.sh"), TargetOs::Linux)
+                .is_development()
+        );
+        assert!(
+            !InstallContext::detect(Path::new("/tmp/cue-gpui"), TargetOs::Linux).is_development()
+        );
+    }
+
+    // ---- macOS installer ----------------------------------------------------------------
+
+    #[test]
+    fn macos_destination_updates_in_place_or_moves_relocated_copies_to_applications() {
+        let home = Path::new("/Users/me");
+        for (current, expected) in [
+            ("/Applications/Cue.app", "/Applications/Cue.app"),
+            (
+                "/Users/me/Applications/Cue.app",
+                "/Users/me/Applications/Cue.app",
+            ),
+            ("/Users/me/Downloads/Cue.app", "/Applications/Cue.app"),
+            ("/Users/me/Desktop/Cue.app", "/Applications/Cue.app"),
+            ("/Users/Volumes/Cue/Cue.app", "/Applications/Cue.app"),
+            (
+                "/private/var/folders/x/AppTranslocation/ABC/d/Cue.app",
+                "/Applications/Cue.app",
+            ),
+            ("/opt/custom/Cue.app", "/opt/custom/Cue.app"),
+        ] {
+            assert_eq!(
+                macos_destination_app(Path::new(current), Some(home)),
+                PathBuf::from(expected),
+                "{current}"
+            );
+        }
+        // Without a home directory the user-level Applications folder cannot be recognised,
+        // so the bundle updates in place rather than being guessed into /Applications.
+        assert_eq!(
+            macos_destination_app(Path::new("/Users/me/Applications/Cue.app"), None),
+            PathBuf::from("/Users/me/Applications/Cue.app")
+        );
+    }
+
+    #[test]
+    fn macos_plan_and_commands_match_the_documented_installer_sequence() {
+        let plan = macos_install_plan(
+            Path::new("/tmp/updates/Cue-v0.2.0-macos-arm64.dmg"),
+            Path::new("/Applications/Cue.app"),
+            Some(Path::new("/Users/me")),
+            4321,
+        );
+        assert_eq!(plan.destination_app, Path::new("/Applications/Cue.app"));
+        assert_eq!(
+            plan.staging_dir,
+            Path::new("/Applications/.cue-update-4321")
+        );
+        assert_eq!(
+            plan.mount_point,
+            Path::new("/Applications/.cue-update-4321/mnt")
+        );
+        assert_eq!(
+            plan.staged_app,
+            Path::new("/Applications/.cue-update-4321/Cue.app")
+        );
+        assert_eq!(
+            plan.backup_app,
+            Path::new("/Applications/.cue-update-4321/Cue.app.backup")
+        );
+        assert_eq!(
+            plan.relaunch_binary,
+            Path::new("/Applications/Cue.app/Contents/MacOS/Cue")
+        );
+        assert_eq!(plan.current_pid, 4321);
+
+        let attach = macos_attach_command(&plan);
+        assert_eq!(attach.program, "hdiutil");
+        assert_eq!(
+            attach.args,
+            vec![
+                "attach",
+                "-nobrowse",
+                "-readonly",
+                "-mountpoint",
+                "/Applications/.cue-update-4321/mnt",
+                "/tmp/updates/Cue-v0.2.0-macos-arm64.dmg",
+            ]
+        );
+        let detach = macos_detach_command(&plan);
+        assert_eq!(
+            detach.args,
+            vec!["detach", "/Applications/.cue-update-4321/mnt", "-quiet"]
+        );
+        let verify = macos_codesign_verify_command(Path::new("/mnt/Cue.app"));
+        assert_eq!(verify.program, "codesign");
+        assert_eq!(
+            verify.args,
+            vec!["--verify", "--deep", "--strict", "/mnt/Cue.app"]
+        );
+        assert_eq!(
+            macos_ditto_command(Path::new("/mnt/Cue.app"), Path::new("/stage/Cue.app")).args,
+            vec!["/mnt/Cue.app", "/stage/Cue.app"]
+        );
+        assert_eq!(
+            macos_open_command(Path::new("/Applications/Cue.app")).args,
+            vec!["-n", "/Applications/Cue.app"]
+        );
+        assert!(
+            attach
+                .display()
+                .contains("hdiutil attach -nobrowse -readonly")
+        );
+
+        // Paths with spaces and quotes are single-quoted for sh.
+        assert_eq!(
+            posix_shell_quote("/Users/me/My Apps/Cue.app"),
+            "'/Users/me/My Apps/Cue.app'"
+        );
+        assert_eq!(posix_shell_quote("/tmp/it's"), "'/tmp/it'\\''s'");
+        assert_eq!(
+            posix_shell_quote("/Applications/Cue.app"),
+            "/Applications/Cue.app"
+        );
+    }
+
+    #[test]
+    fn macos_swap_script_waits_for_exit_swaps_with_rollback_and_reopens() {
+        let plan = macos_install_plan(
+            Path::new("/tmp/Cue v0.2.0.dmg"),
+            Path::new("/Applications/Cue.app"),
+            None,
+            987,
+        );
+        let script = macos_swap_script(&plan);
+        assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(script.contains("CUE_PID=987"));
+        assert!(script.contains("CUE_DEST=/Applications/Cue.app"));
+        assert!(script.contains("CUE_STAGED=/Applications/.cue-update-987/Cue.app"));
+        assert!(script.contains("CUE_BACKUP=/Applications/.cue-update-987/Cue.app.backup"));
+        assert!(script.contains("while kill -0 \"$CUE_PID\" 2>/dev/null"));
+        assert!(script.contains("mv \"$CUE_DEST\" \"$CUE_BACKUP\" || exit 1"));
+        assert!(script.contains("if ! mv \"$CUE_STAGED\" \"$CUE_DEST\"; then"));
+        assert!(
+            script.contains("if [ -e \"$CUE_BACKUP\" ]; then mv \"$CUE_BACKUP\" \"$CUE_DEST\"; fi")
+        );
+        assert!(script.contains("open -n \"$CUE_DEST\""));
+        assert!(script.contains("rm -rf \"$CUE_STAGE_DIR\""));
+        // The staged disk image path never leaks into the swap script (already detached).
+        assert!(!script.contains("Cue v0.2.0.dmg"));
+
+        #[cfg(unix)]
+        {
+            let dir = fresh_temp_dir("mac-sh-syntax");
+            let path = dir.join("swap.sh");
+            std::fs::write(&path, &script).unwrap();
+            let status = Command::new("/bin/sh")
+                .arg("-n")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "generated macOS swap script has a syntax error"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_macos_staging_verifies_bundle_stages_it_and_detaches() {
+        let dir = fresh_temp_dir("mac-stage");
+        let dmg = dir.join("Cue-v0.2.0-macos-arm64.dmg");
+        std::fs::write(&dmg, b"dmg bytes").unwrap();
+        let plan = macos_install_plan(
+            &dmg,
+            Path::new(&dir.join("Applications").join("Cue.app")),
+            None,
+            55,
+        );
+
+        let mut calls: Vec<String> = Vec::new();
+        let mut runner = |command: &CommandSpec| -> Result<(), UpdateError> {
+            calls.push(if command.program == "hdiutil" {
+                format!("hdiutil {}", command.args[0])
+            } else if command.program == "codesign" {
+                format!(
+                    "codesign {}",
+                    command
+                        .args
+                        .iter()
+                        .find(|a| a.starts_with("--"))
+                        .map(String::as_str)
+                        .unwrap_or("")
+                )
+            } else {
+                command.program.clone()
+            });
+            if command.program == "hdiutil" && command.args[0] == "attach" {
+                // Simulate the mounted image containing a complete Cue.app bundle.
+                let binary = plan
+                    .mount_point
+                    .join(MACOS_APP_BUNDLE_NAME)
+                    .join(MACOS_BUNDLE_EXECUTABLE);
+                std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+                std::fs::write(&binary, b"new binary").unwrap();
+            } else if command.program == "ditto" {
+                let staged_binary = plan.staged_app.join(MACOS_BUNDLE_EXECUTABLE);
+                std::fs::create_dir_all(staged_binary.parent().unwrap()).unwrap();
+                std::fs::write(&staged_binary, b"new binary").unwrap();
+            } else if command.program == "hdiutil" && command.args[0] == "detach" {
+                // Simulate `hdiutil detach` emptying the mount point.
+                let _ = std::fs::remove_dir_all(&plan.mount_point);
+                std::fs::create_dir_all(&plan.mount_point).unwrap();
+            }
+            Ok(())
+        };
+        prepare_macos_staging(&plan, &mut runner).unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                "hdiutil attach",
+                "codesign --verify",
+                "ditto",
+                "hdiutil detach"
+            ]
+        );
+        // Staged app is in place and the private mount point was cleaned up.
+        assert!(plan.staged_app.join(MACOS_BUNDLE_EXECUTABLE).is_file());
+        assert!(!plan.mount_point.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_macos_staging_still_detaches_when_codesign_fails() {
+        let dir = fresh_temp_dir("mac-stage-badsig");
+        let dmg = dir.join("Cue.dmg");
+        std::fs::write(&dmg, b"dmg bytes").unwrap();
+        let plan = macos_install_plan(&dmg, Path::new(&dir.join("Cue.app")), None, 56);
+
+        let mut calls: Vec<String> = Vec::new();
+        let mut runner = |command: &CommandSpec| -> Result<(), UpdateError> {
+            calls.push(format!("{} {}", command.program, command.args[0]));
+            if command.program == "hdiutil" && command.args[0] == "attach" {
+                let binary = plan
+                    .mount_point
+                    .join(MACOS_APP_BUNDLE_NAME)
+                    .join(MACOS_BUNDLE_EXECUTABLE);
+                std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+                std::fs::write(&binary, b"unsigned binary").unwrap();
+            }
+            if command.program == "hdiutil" && command.args[0] == "detach" {
+                // Simulate `hdiutil detach` emptying the mount point.
+                let _ = std::fs::remove_dir_all(&plan.mount_point);
+                std::fs::create_dir_all(&plan.mount_point).unwrap();
+            }
+            if command.program == "codesign" {
+                return Err(UpdateError::InstallerStep {
+                    step: "codesign".to_string(),
+                    detail: "code object is not signed at all".to_string(),
+                });
+            }
+            Ok(())
+        };
+        let err = prepare_macos_staging(&plan, &mut runner).unwrap_err();
+        assert!(matches!(
+            err,
+            UpdateError::InstallerStep { ref step, ref detail }
+                if step == "codesign" && detail.contains("not signed")
+        ));
+        assert_eq!(
+            calls,
+            vec!["hdiutil attach", "codesign --verify", "hdiutil detach"],
+            "the image must be detached and ditto skipped when signature verification fails"
+        );
+        assert!(!plan.staged_app.exists());
+        assert!(!plan.mount_point.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_macos_staging_rejects_images_without_cue_app_or_missing_dmg() {
+        let dir = fresh_temp_dir("mac-stage-empty");
+        // Missing dmg: no command is run at all.
+        let missing = macos_install_plan(
+            &dir.join("missing.dmg"),
+            Path::new(&dir.join("Cue.app")),
+            None,
+            57,
+        );
+        let mut calls = 0usize;
+        let err = prepare_macos_staging(&missing, &mut |_| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, UpdateError::StagedFileMissing(_)));
+        assert_eq!(calls, 0);
+
+        // Image mounts but has no Cue.app: fails at "verify bundle" and still detaches.
+        let dmg = dir.join("Cue.dmg");
+        std::fs::write(&dmg, b"dmg").unwrap();
+        let plan = macos_install_plan(&dmg, Path::new(&dir.join("Cue.app")), None, 58);
+        let mut seen: Vec<String> = Vec::new();
+        let err = prepare_macos_staging(&plan, &mut |command| {
+            seen.push(command.args[0].clone());
+            Ok(())
+        })
+        .unwrap_err();
+        match err {
+            UpdateError::InstallerStep { step, detail } => {
+                assert_eq!(step, "verify bundle");
+                assert!(detail.contains("Cue.app"), "{detail}");
+            }
+            other => panic!("expected InstallerStep, got {other:?}"),
+        }
+        assert_eq!(seen, vec!["attach", "detach"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Windows installer --------------------------------------------------------------
+
+    #[test]
+    fn windows_plan_commands_and_powershell_helper_hold_together() {
+        let zip = Path::new("C:\\Users\\O'Brien\\AppData\\Local\\Cue\\updates\\Cue.zip");
+        let exe = Path::new("C:\\Users\\O'Brien\\AppData\\Local\\Programs\\Cue\\Cue.exe");
+        let staging = Path::new("C:\\Users\\O'Brien\\AppData\\Local\\Temp\\cue-update-windows-777");
+        let extracted = PathBuf::from(
+            "C:\\Users\\O'Brien\\AppData\\Local\\Temp\\cue-update-windows-777\\Cue.exe",
+        );
+        let plan = windows_install_plan(zip, exe, staging, &extracted, 777);
+
+        assert_eq!(
+            plan.destination_dir,
+            Path::new("C:\\Users\\O'Brien\\AppData\\Local\\Programs\\Cue")
+        );
+        assert_eq!(plan.destination_exe, exe);
+        assert_eq!(
+            plan.backup_exe,
+            Path::new("C:\\Users\\O'Brien\\AppData\\Local\\Programs\\Cue\\Cue.exe.old")
+        );
+        assert_eq!(
+            plan.helper_script,
+            Path::new(
+                "C:\\Users\\O'Brien\\AppData\\Local\\Temp\\cue-update-windows-777\\apply-update.ps1"
+            )
+        );
+        assert_eq!(plan.relaunch_exe, exe);
+        assert_eq!(plan.current_pid, 777);
+
+        assert_eq!(powershell_single_quote("O'Brien"), "'O''Brien'");
+
+        let extract = windows_extract_command(zip, staging);
+        assert_eq!(extract.program, "powershell.exe");
+        assert_eq!(
+            &extract.args[..6],
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden"
+            ]
+        );
+        let command_text = extract.args.last().unwrap();
+        assert!(command_text.starts_with("Expand-Archive -LiteralPath 'C:\\Users\\O''Brien\\AppData\\Local\\Cue\\updates\\Cue.zip'"));
+        assert!(command_text.contains("-DestinationPath 'C:\\Users\\O''Brien\\AppData\\Local\\Temp\\cue-update-windows-777' -Force"));
+
+        let helper = windows_helper_command(&plan);
+        assert_eq!(
+            &helper.args[..6],
+            extract.args[..6]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+        assert_eq!(helper.args[6], "-File");
+        assert!(helper.args[7].ends_with("apply-update.ps1"));
+
+        let script = windows_update_script(&plan);
+        assert!(script.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(
+            script.contains("$cuePid = 777"),
+            "PID must not collide with PowerShell's read-only $PID"
+        );
+        assert!(!script.contains("$pid ="));
+        assert!(script.contains(
+            "$cueStaging = 'C:\\Users\\O''Brien\\AppData\\Local\\Temp\\cue-update-windows-777'"
+        ));
+        assert!(
+            script.contains("$cueDestDir = 'C:\\Users\\O''Brien\\AppData\\Local\\Programs\\Cue'")
+        );
+        assert!(
+            script.contains(
+                "$cueExe = 'C:\\Users\\O''Brien\\AppData\\Local\\Programs\\Cue\\Cue.exe'"
+            )
+        );
+        assert!(script.contains("$cueNewExe = 'C:\\Users\\O''Brien\\AppData\\Local\\Temp\\cue-update-windows-777\\Cue.exe'"));
+        assert!(script.contains(
+            "$cueBackup = 'C:\\Users\\O''Brien\\AppData\\Local\\Programs\\Cue\\Cue.exe.old'"
+        ));
+        assert!(script.contains("Get-Process -Id $cuePid -ErrorAction SilentlyContinue"));
+        assert!(script.contains("Move-Item -LiteralPath $cueExe -Destination $cueBackup -Force"));
+        assert!(script.contains("Move-Item -LiteralPath $cueNewExe -Destination $cueExe -Force"));
+        assert!(script.contains("Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $cueDestDir $_.Name) -Recurse -Force"));
+        assert!(script.contains("Move-Item -LiteralPath $cueBackup -Destination $cueExe -Force"));
+        assert!(script.contains("Remove-Item -LiteralPath $cueStaging -Recurse -Force"));
+        assert!(script.contains(
+            "Start-Process -FilePath 'C:\\Users\\O''Brien\\AppData\\Local\\Programs\\Cue\\Cue.exe'"
+        ));
+        assert!(script.contains("$_.Name -ne 'apply-update.ps1'"));
+        // Balanced braces (the generator doubles literal braces).
+        assert_eq!(script.matches('{').count(), script.matches('}').count());
+    }
+
+    // ---- Linux installer ----------------------------------------------------------------
+
+    #[test]
+    fn linux_plan_commands_and_helper_scripts_cover_rename_and_swap_paths() {
+        let dir = Path::new("/home/me/.local/bin");
+        let exe = dir.join("cue");
+        let tar = Path::new("/tmp/updates/Cue-v0.2.0-linux-x64.tar.gz");
+        let staging = dir.join(".cue-update-321");
+        let staged = staging.join("cue");
+        let mut plan = linux_install_plan(tar, &exe, &staging, &staged, 321);
+        assert_eq!(plan.helper_script, staging.join("finish-update.sh"));
+        assert!(!plan.already_swapped);
+
+        let extract = linux_extract_command(tar, Path::new("/tmp/cue-update-linux-321"));
+        assert_eq!(extract.program, "tar");
+        assert_eq!(
+            extract.args,
+            vec![
+                "-xzf",
+                "/tmp/updates/Cue-v0.2.0-linux-x64.tar.gz",
+                "-C",
+                "/tmp/cue-update-linux-321"
+            ]
+        );
+
+        // Fallback: swap after the process exits.
+        let swap = linux_swap_script(&plan);
+        assert!(swap.starts_with("#!/bin/sh\n"));
+        assert!(swap.contains("CUE_PID=321"));
+        assert!(swap.contains("CUE_BIN=/home/me/.local/bin/cue"));
+        assert!(swap.contains("CUE_STAGED=/home/me/.local/bin/.cue-update-321/cue"));
+        assert!(swap.contains("while kill -0 \"$CUE_PID\" 2>/dev/null"));
+        assert!(swap.contains("chmod +x \"$CUE_STAGED\" || exit 1"));
+        assert!(swap.contains("mv -f \"$CUE_STAGED\" \"$CUE_BIN\" || exit 1"));
+        assert!(swap.contains("exec \"$CUE_BIN\" \"$@\""));
+        assert_eq!(linux_helper_script(&plan), swap);
+
+        // Fast path: the binary was already replaced atomically with rename(2).
+        plan.already_swapped = true;
+        let relaunch = linux_helper_script(&plan);
+        assert_eq!(relaunch, linux_relaunch_script(&plan));
+        assert!(relaunch.contains("exec \"$CUE_BIN\" \"$@\""));
+        assert!(!relaunch.contains("mv -f"));
+        assert!(!relaunch.contains("CUE_STAGED"));
+
+        #[cfg(unix)]
+        for (name, script) in [("swap.sh", swap), ("relaunch.sh", relaunch)] {
+            let dir = fresh_temp_dir("linux-sh-syntax");
+            let path = dir.join(name);
+            std::fs::write(&path, &script).unwrap();
+            let status = Command::new("/bin/sh")
+                .arg("-n")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "generated Linux helper {name} has a syntax error"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_staged_update_unpacks_a_linux_tarball_and_checks_for_the_binary() {
+        let dir = fresh_temp_dir("linux-extract");
+        let src = dir.join("src");
+        let package = src.join("cue-linux-x64");
+        std::fs::create_dir_all(package.join("assets")).unwrap();
+        std::fs::write(package.join("cue"), b"#!/bin/sh\necho cue\n").unwrap();
+        std::fs::write(package.join("assets").join("dmg-bg.png"), b"png").unwrap();
+        let archive = dir.join("Cue-v0.2.0-linux-x64.tar.gz");
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .arg("cue-linux-x64")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let staging = dir.join("extract");
+        let prepared = extract_staged_update(&archive, TargetOs::Linux, &staging).unwrap();
+        match prepared {
+            PreparedUpdate::LinuxBinary {
+                staging_dir,
+                binary_path,
+            } => {
+                assert_eq!(staging_dir, staging);
+                assert_eq!(binary_path, staging.join("cue-linux-x64").join("cue"));
+                assert_eq!(
+                    std::fs::read(&binary_path).unwrap(),
+                    b"#!/bin/sh\necho cue\n"
+                );
+                assert!(
+                    staging
+                        .join("cue-linux-x64")
+                        .join("assets")
+                        .join("dmg-bg.png")
+                        .is_file()
+                );
+            }
+            other => panic!("expected LinuxBinary, got {other:?}"),
+        }
+
+        // A tarball without a cue binary is rejected with a clear installer error.
+        let empty_src = dir.join("empty-src");
+        std::fs::create_dir_all(empty_src.join("cue-linux-x64")).unwrap();
+        std::fs::write(empty_src.join("cue-linux-x64").join("README"), b"nothing").unwrap();
+        let bad_archive = dir.join("bad.tar.gz");
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&bad_archive)
+            .arg("-C")
+            .arg(&empty_src)
+            .arg("cue-linux-x64")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let err = extract_staged_update(&bad_archive, TargetOs::Linux, &dir.join("extract-bad"))
+            .unwrap_err();
+        assert!(
+            matches!(err, UpdateError::InstallerStep { ref step, .. } if step == "extract tar.gz")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_staged_update_for_macos_requires_the_dmg_and_returns_it_for_mounting() {
+        let dir = fresh_temp_dir("mac-extract");
+        let dmg = dir.join("Cue-v0.2.0-macos-arm64.dmg");
+        let err = extract_staged_update(&dmg, TargetOs::MacOs, &dir.join("staging")).unwrap_err();
+        assert!(matches!(err, UpdateError::StagedFileMissing(_)));
+
+        std::fs::write(&dmg, b"dmg").unwrap();
+        assert_eq!(
+            extract_staged_update(&dmg, TargetOs::MacOs, &dir.join("staging")).unwrap(),
+            PreparedUpdate::MacOsDmg {
+                dmg_path: dmg.clone()
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_staging_dir_is_scoped_by_os_and_pid() {
+        let root = Path::new("/tmp/cue-updates");
+        assert_eq!(
+            update_staging_dir(root, TargetOs::MacOs, 12),
+            Path::new("/tmp/cue-updates/cue-update-macos-12")
+        );
+        assert_eq!(
+            update_staging_dir(root, TargetOs::Windows, 12),
+            Path::new("/tmp/cue-updates/cue-update-windows-12")
+        );
+        assert_eq!(
+            update_staging_dir(root, TargetOs::Linux, 12),
+            Path::new("/tmp/cue-updates/cue-update-linux-12")
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn install_and_relaunch_rejects_a_context_for_another_platform() {
+        let context = InstallContext::WindowsExe {
+            exe_path: PathBuf::from("C:\\Cue\\Cue.exe"),
+        };
+        let err = install_and_relaunch(Path::new("/tmp/whatever.zip"), &context, 1).unwrap_err();
+        assert!(matches!(err, UpdateError::UnsupportedPlatform));
     }
 }

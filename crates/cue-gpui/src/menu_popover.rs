@@ -34,6 +34,7 @@ use crate::confirm_card::{
     WobblyRect, checker_shadow_canvas, render_cue_mark, scribble_surface, wobbly_outline_canvas,
 };
 use crate::theme::{ScribbleMetrics, ScribblePalette, scribble_pen, scribble_seed};
+use crate::update_card::{popover_update_banner_extra_height, render_update_banner};
 use crate::{AppActions, PopoverCommand, ScribbleApp};
 
 // ---------------------------------------------------------------------------
@@ -121,6 +122,21 @@ pub fn popover_window_size_for(effort: EffortLevel, show_stop: bool) -> (f32, f3
 #[allow(dead_code)]
 pub fn popover_window_size(effort: EffortLevel) -> (f32, f32) {
     popover_window_size_for(effort, false)
+}
+
+/// Card face height including the update banner for `state.update.phase` (excludes shadow/caret).
+pub fn popover_face_height_for_state(state: &CueAppState) -> f32 {
+    popover_face_height_for(state.effort, popover_shows_stop(state))
+        + popover_update_banner_extra_height(&state.update.phase)
+}
+
+/// Full borderless GPUI window size `(width, height)` for `state`, including the update banner
+/// when an update is being checked, offered, downloaded, verified, staged, installed or reported.
+pub fn popover_window_size_for_state(state: &CueAppState) -> (f32, f32) {
+    (
+        POPOVER_OUTER_WIDTH,
+        POPOVER_CARET_HEIGHT + popover_face_height_for_state(state) + POPOVER_SHADOW,
+    )
 }
 
 /// Shortens a task command for the header subtitle the same way Swift's `shortTask` does:
@@ -220,7 +236,7 @@ pub fn render_menu_popover(
     let state = &app.state;
     let palette = ScribblePalette::for_mode(state.settings.theme);
     let show_stop = popover_shows_stop(state);
-    let face_h = popover_face_height_for(state.effort, show_stop);
+    let face_h = popover_face_height_for_state(state);
     let outer_h = face_h + POPOVER_SHADOW;
     let status = popover_status_text(state, app.popover_active_task());
 
@@ -245,8 +261,16 @@ pub fn render_menu_popover(
         .child(separator(palette))
         .child(section_header("MODEL", palette))
         .child(model_row(state, palette, actions))
-        .child(separator(palette))
-        .child(action_rows(state, palette, actions));
+        .child(separator(palette));
+    // Update banner (Aere Browser's sidebar update card, in the menu bar popover): shown between
+    // MODEL and the action rows whenever the updater has something to say.
+    let body = match render_update_banner(state, palette, app.reduce_motion, actions) {
+        Some(banner) => body
+            .child(banner)
+            .child(separator(palette))
+            .child(action_rows(state, palette, actions)),
+        None => body.child(action_rows(state, palette, actions)),
+    };
 
     let card = div()
         .absolute()
@@ -1121,6 +1145,77 @@ mod tests {
         assert_eq!(detail_line_count(EffortLevel::Thorough), 2);
         assert_eq!(popover_face_height(EffortLevel::Fast), 377.0);
         assert_eq!(popover_window_size(EffortLevel::Thorough), (315.0, 390.0));
+    }
+
+    #[test]
+    fn update_banner_grows_the_popover_only_while_an_update_is_showing() {
+        use crate::update_card::{
+            UPDATE_BANNER_PAD_BOTTOM, UPDATE_BANNER_PAD_TOP, UPDATE_BANNER_PROGRESS_H,
+            UPDATE_BANNER_ROW_H, UPDATE_BANNER_SEPARATOR_H, popover_update_banner_extra_height,
+        };
+        use cue_core::{AppVersion, ReleaseInfo, UpdatePhase};
+
+        let mut state = CueAppState::default();
+        // Idle: banner height is zero and the popover keeps its canonical geometry.
+        assert_eq!(state.effort, EffortLevel::Balanced);
+        assert_eq!(popover_window_size_for_state(&state), (315.0, 372.0));
+        assert_eq!(popover_face_height_for_state(&state), 359.0);
+
+        let release = ReleaseInfo {
+            version: AppVersion::parse("v0.2.0").unwrap(),
+            tag_name: "v0.2.0".to_string(),
+            name: "Aere Cue v0.2.0".to_string(),
+            notes: "Faster ink.".to_string(),
+            html_url: "https://example.test/tag".to_string(),
+            published_at: None,
+            prerelease: false,
+            asset_name: "Cue-v0.2.0-macos-arm64.dmg".to_string(),
+            asset_download_url: "https://example.test/Cue.dmg".to_string(),
+            asset_size: 10,
+            sha256sums_download_url: None,
+        };
+
+        // Text-only phases add separator + paddings + one row = 45 pt.
+        state.update.phase = UpdatePhase::Available {
+            release: release.clone(),
+        };
+        assert_eq!(
+            popover_update_banner_extra_height(&state.update.phase),
+            45.0
+        );
+        assert_eq!(
+            45.0,
+            UPDATE_BANNER_SEPARATOR_H
+                + UPDATE_BANNER_PAD_TOP
+                + UPDATE_BANNER_ROW_H
+                + UPDATE_BANNER_PAD_BOTTOM
+        );
+        assert_eq!(popover_face_height_for_state(&state), 404.0);
+        assert_eq!(popover_window_size_for_state(&state), (315.0, 417.0));
+
+        // Downloading adds the inked progress line (+9 pt).
+        state.update.phase = UpdatePhase::Downloading {
+            release,
+            progress: Some(0.25),
+        };
+        assert_eq!(
+            popover_update_banner_extra_height(&state.update.phase),
+            54.0
+        );
+        assert_eq!(54.0, 45.0 + UPDATE_BANNER_PROGRESS_H);
+        assert_eq!(popover_face_height_for_state(&state), 413.0);
+        assert_eq!(popover_window_size_for_state(&state), (315.0, 426.0));
+
+        // The Stop row and the banner stack additively.
+        state.task_running = true;
+        assert_eq!(popover_face_height_for_state(&state), 413.0 + 24.0);
+        state.update.phase = UpdatePhase::Idle;
+        assert_eq!(
+            popover_window_size_for_state(&state),
+            popover_window_size_for(EffortLevel::Balanced, true)
+        );
+        // Window width never changes.
+        assert_eq!(popover_window_size_for_state(&state).0, 315.0);
     }
 
     #[test]

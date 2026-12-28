@@ -37,8 +37,8 @@ use cue_core::{CuePose, ThemeMode};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Div, ElementId, FontWeight, Hsla,
     InteractiveElement, IntoElement, LineCap, LineJoin, ParentElement, PathStyle, Pixels, Point,
-    SharedString, Stateful, StatefulInteractiveElement, StrokeOptions, Styled, Window, canvas, div,
-    point, prelude::FluentBuilder, px, rgb,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, StrokeOptions, Styled,
+    Window, canvas, div, point, prelude::FluentBuilder, px, rgb,
 };
 
 use crate::app_state::{CueAppState, DemoAction, InputField};
@@ -95,12 +95,270 @@ pub const HUD_TYPING_W: f32 = 456.0;
 pub const HUD_PAUSED_W: f32 = 344.0;
 /// Docked full-row height (ready / working / undo).
 pub const HUD_ROW_H: f32 = 40.0;
-/// Typing / steering row height.
+/// Typing / steering single-line row height.
 pub const HUD_TYPING_ROW_H: f32 = 48.0;
-/// Docked typing / steering surface height: hardware notch (32) + 48 pt typing row. The ambient
-/// window hugs this height so no transparent strip below the bar intercepts clicks on the app
-/// underneath.
+/// Line height for each wrapped line in the multiline typing input (13.5 pt medium text).
+pub const HUD_TYPING_LINE_H: f32 = 20.0;
+/// Vertical padding above and below the typing text viewport (`20 + 14 * 2 = 48 == HUD_TYPING_ROW_H`).
+pub const HUD_TYPING_PAD_Y: f32 = 14.0;
+/// Maximum visible wrapped lines before the typing input caps its height and scrolls vertically.
+pub const HUD_TYPING_MAX_LINES: usize = 5;
+/// Maximum scrollable text viewport height (`5 * 20 = 100 pt`).
+pub const HUD_TYPING_MAX_TEXT_H: f32 = HUD_TYPING_LINE_H * HUD_TYPING_MAX_LINES as f32;
+/// Maximum multiline typing row height (`100 + 28 = 128 pt`).
+pub const HUD_TYPING_MAX_ROW_H: f32 = HUD_TYPING_MAX_TEXT_H + HUD_TYPING_PAD_Y * 2.0;
+/// Docked single-line typing / steering surface height: hardware notch (32) + 48 pt typing row.
+/// The ambient window hugs this height (growing smoothly up to `HUD_TYPING_MAX_H` as lines wrap)
+/// so no transparent strip below the bar intercepts clicks on the app underneath.
 pub const HUD_TYPING_H: f32 = HUD_NOTCH_H + HUD_TYPING_ROW_H;
+/// Maximum docked multiline typing / steering surface height (`32 + 128 = 160 pt`).
+pub const HUD_TYPING_MAX_H: f32 = HUD_NOTCH_H + HUD_TYPING_MAX_ROW_H;
+/// Safe inner wrap width (pt) for the 13.5 pt typing field inside the 456 pt bar
+/// (`456 - 9 - 30 - 10 - 10 - 28 - 10 - 28 - 10 = 321 pt` available; 17 pt right safety margin).
+pub const HUD_TYPING_INPUT_MAX_W: f32 = 304.0;
+/// Safe inner wrap width (pt) when the `live_dangerously` indicator dot is also shown.
+pub const HUD_TYPING_INPUT_MAX_W_LIVE_DOT: f32 = 284.0;
+
+// ---------------------------------------------------------------------------
+// Multiline typing wrap, caret positioning & auto-scroll math (pure Rust)
+// ---------------------------------------------------------------------------
+
+/// One wrapped visual line inside the notch typing / steering field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedPromptLine {
+    /// Text rendered on this visual line (never contains `'\n'`).
+    pub text: String,
+    /// Inclusive starting character index in the original `prompt_input`.
+    pub start_char: usize,
+    /// Exclusive ending character index in the original `prompt_input` (excluding any `'\n'`).
+    pub end_char: usize,
+}
+
+/// Complete wrapped line layout plus the exact `(caret_line, caret_col)` for `prompt_cursor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptLayout {
+    pub lines: Vec<WrappedPromptLine>,
+    /// 0-based visual line index containing the caret.
+    pub caret_line: usize,
+    /// 0-based character column within `lines[caret_line].text`.
+    pub caret_col: usize,
+}
+
+/// Conservative horizontal advance (pt) for a single character at `13.5 pt` Medium sans-serif.
+/// Slightly conservative so proportional font kerning variance never clips a line horizontally.
+fn char_advance_pt(ch: char) -> f32 {
+    match ch {
+        ' ' => 3.8,
+        'i' | 'l' | 'I' | 'j' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' | '1' => 4.2,
+        'f' | 'r' | 't' | '(' | ')' | '[' | ']' | '/' | '\\' | '-' => 5.2,
+        'M' | 'W' | 'Q' | 'O' | 'G' | 'D' | '@' | '%' | '&' => 10.5,
+        'A'..='Z' => 8.8,
+        'm' | 'w' => 11.0,
+        'a'..='z' | '0'..='9' => 7.4,
+        _ if (ch as u32) > 0x2E80 => 13.5,
+        _ if !ch.is_ascii() => 8.0,
+        _ => 7.5,
+    }
+}
+
+/// Wraps `text` into visual lines fitting within `max_width_pt`, respecting explicit `'\n'`
+/// line breaks, breaking at whitespace boundaries when possible, and breaking overly long
+/// unbroken tokens (such as URLs) mid-word so text never clips horizontally.
+pub fn wrap_prompt_lines(text: &str, max_width_pt: f32) -> Vec<WrappedPromptLine> {
+    let max_w = max_width_pt.max(24.0);
+    if text.is_empty() {
+        return vec![WrappedPromptLine {
+            text: String::new(),
+            start_char: 0,
+            end_char: 0,
+        }];
+    }
+
+    let mut lines = Vec::new();
+    let mut para_start_char = 0usize;
+
+    for para in text.split('\n') {
+        let para_char_len = para.chars().count();
+        if para.is_empty() {
+            lines.push(WrappedPromptLine {
+                text: String::new(),
+                start_char: para_start_char,
+                end_char: para_start_char,
+            });
+            para_start_char += 1; // account for '\n'
+            continue;
+        }
+
+        let mut line_start_byte = 0usize;
+        let mut line_start_char = para_start_char;
+        let mut line_width = 0.0f32;
+        // Byte/char position immediately after the most recent whitespace on the current line.
+        let mut last_break: Option<(usize, usize)> = None;
+
+        for (i, (byte_idx, ch)) in para.char_indices().enumerate() {
+            let global_char = para_start_char + i;
+            let adv = char_advance_pt(ch);
+
+            if line_width + adv > max_w && byte_idx > line_start_byte {
+                if let Some((brk_byte, brk_char)) = last_break
+                    && brk_byte > line_start_byte
+                    && brk_byte <= byte_idx
+                {
+                    // Word-boundary wrap: emit up to (and including) the whitespace.
+                    lines.push(WrappedPromptLine {
+                        text: para[line_start_byte..brk_byte].to_string(),
+                        start_char: line_start_char,
+                        end_char: brk_char,
+                    });
+                    line_start_byte = brk_byte;
+                    line_start_char = brk_char;
+                    // Recompute width of the carried-over word before `ch`.
+                    line_width = para[line_start_byte..byte_idx]
+                        .chars()
+                        .map(char_advance_pt)
+                        .sum();
+                    last_break = None;
+
+                    // If the carried-over word + `ch` STILL exceeds `max_w`, break before `ch`.
+                    if line_width + adv > max_w && byte_idx > line_start_byte {
+                        lines.push(WrappedPromptLine {
+                            text: para[line_start_byte..byte_idx].to_string(),
+                            start_char: line_start_char,
+                            end_char: global_char,
+                        });
+                        line_start_byte = byte_idx;
+                        line_start_char = global_char;
+                        line_width = adv;
+                    } else {
+                        line_width += adv;
+                    }
+                } else {
+                    // Single unbroken token exceeds `max_w`: hard-wrap before `ch`.
+                    lines.push(WrappedPromptLine {
+                        text: para[line_start_byte..byte_idx].to_string(),
+                        start_char: line_start_char,
+                        end_char: global_char,
+                    });
+                    line_start_byte = byte_idx;
+                    line_start_char = global_char;
+                    line_width = adv;
+                    last_break = None;
+                }
+            } else {
+                line_width += adv;
+            }
+
+            if ch.is_whitespace() {
+                last_break = Some((byte_idx + ch.len_utf8(), global_char + 1));
+            }
+        }
+
+        let para_end_char = para_start_char + para_char_len;
+        lines.push(WrappedPromptLine {
+            text: para[line_start_byte..].to_string(),
+            start_char: line_start_char,
+            end_char: para_end_char,
+        });
+
+        para_start_char = para_end_char + 1; // +1 for the '\n' delimiter
+    }
+
+    lines
+}
+
+/// Wraps `text` and resolves the exact `(caret_line, caret_col)` for `cursor_char`.
+pub fn layout_prompt_text(text: &str, cursor_char: usize, max_width_pt: f32) -> PromptLayout {
+    let lines = wrap_prompt_lines(text, max_width_pt);
+    let total_chars = text.chars().count();
+    let clamped_cursor = cursor_char.min(total_chars);
+
+    let mut caret_line = lines.len().saturating_sub(1);
+    let mut caret_col = lines
+        .last()
+        .map(|line| line.text.chars().count())
+        .unwrap_or(0);
+
+    // Search backwards so a cursor sitting on a soft-wrap boundary (`line_i.end == line_{i+1}.start`)
+    // lands naturally at column 0 of the next visual line, while a cursor before a hard `'\n'`
+    // (`line_i.end < line_{i+1}.start`) stays at the end of `line_i`.
+    for (idx, line) in lines.iter().enumerate().rev() {
+        if clamped_cursor >= line.start_char && clamped_cursor <= line.end_char {
+            caret_line = idx;
+            caret_col = clamped_cursor - line.start_char;
+            break;
+        }
+    }
+
+    PromptLayout {
+        lines,
+        caret_line,
+        caret_col,
+    }
+}
+
+/// Safe wrap width (pt) for the typing field given current indicator state.
+pub fn typing_input_max_width(state: &CueAppState) -> f32 {
+    if state.settings.live_dangerously {
+        HUD_TYPING_INPUT_MAX_W_LIVE_DOT
+    } else {
+        HUD_TYPING_INPUT_MAX_W
+    }
+}
+
+/// Number of visible lines (`1..=HUD_TYPING_MAX_LINES`) currently needed by `state.prompt_input`.
+pub fn typing_visible_lines(state: &CueAppState) -> usize {
+    let lines = wrap_prompt_lines(&state.prompt_input, typing_input_max_width(state));
+    lines.len().clamp(1, HUD_TYPING_MAX_LINES)
+}
+
+/// Scrollable text viewport height (pt): grows from `20 pt` (1 line) up to `100 pt` (5 lines).
+pub fn typing_text_viewport_height(state: &CueAppState) -> f32 {
+    typing_visible_lines(state) as f32 * HUD_TYPING_LINE_H
+}
+
+/// Dynamic typing row height (pt): `48 pt` (1 line) up to `128 pt` (5+ lines, capped + scrollable).
+pub fn typing_row_height(state: &CueAppState) -> f32 {
+    (typing_text_viewport_height(state) + HUD_TYPING_PAD_Y * 2.0)
+        .clamp(HUD_TYPING_ROW_H, HUD_TYPING_MAX_ROW_H)
+}
+
+/// Dynamic docked typing surface height (pt): `HUD_NOTCH_H + typing_row_height(state)` (`80..=160 pt`).
+pub fn typing_surface_height(state: &CueAppState) -> f32 {
+    (HUD_NOTCH_H + typing_row_height(state)).clamp(HUD_TYPING_H, HUD_TYPING_MAX_H)
+}
+
+/// Computes the non-negative vertical scroll offset (pt from top) required to keep `caret_line`
+/// visible inside the `max_visible_lines` viewport.
+pub fn compute_typing_scroll_offset(
+    current_scroll_top: f32,
+    caret_line: usize,
+    total_lines: usize,
+    max_visible_lines: usize,
+    line_height: f32,
+) -> f32 {
+    if !line_height.is_finite() || line_height <= 0.0 || max_visible_lines == 0 {
+        return 0.0;
+    }
+    let max_scroll = total_lines.saturating_sub(max_visible_lines) as f32 * line_height;
+    if max_scroll <= 0.0 {
+        return 0.0;
+    }
+    let visible_h = max_visible_lines as f32 * line_height;
+    let caret_top = caret_line as f32 * line_height;
+    let caret_bottom = caret_top + line_height;
+
+    let mut scroll_top = if current_scroll_top.is_finite() {
+        current_scroll_top.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+    if caret_top < scroll_top {
+        scroll_top = caret_top;
+    } else if caret_bottom > scroll_top + visible_h {
+        scroll_top = caret_bottom - visible_h;
+    }
+    scroll_top.clamp(0.0, max_scroll)
+}
 /// Smooth bottom corner radius of the notch-docked shell (`expandedNotchCornerRadius = 15`).
 pub const HUD_NOTCH_BOTTOM_RADIUS: f32 = 15.0;
 /// Open-top U border width (`NotchBarLayout.notchExpandedStrokeWidth = 1.5`).
@@ -439,13 +697,13 @@ pub fn resolve_hud_mode(state: &CueAppState) -> HudMode {
 
 /// Target height of the visible ambient surface for `state`:
 /// * `HUD_COLLAPSED_H` (72) for the notch-docked Ready / Working / Paused / confirming bars,
-/// * `HUD_TYPING_H` (80) for the inline typing / steering row (no reply overlay),
+/// * `typing_surface_height(state)` (80..=160) for the inline typing / steering row,
 /// * `HUD_EXPANDED_H` (224) while the finished-task reply overlay is on screen.
 pub fn ambient_surface_height_target(state: &CueAppState) -> f32 {
     if ambient_reply_display(state).is_some() {
         HUD_EXPANDED_H
     } else if ambient_expanded(state) {
-        HUD_TYPING_H
+        typing_surface_height(state)
     } else {
         HUD_COLLAPSED_H
     }
@@ -510,7 +768,7 @@ pub fn ambient_surface_size_animated(state: &CueAppState, notch_p: f32) -> (f32,
     let target_h = if ambient_reply_display(state).is_some() {
         HUD_EXPANDED_H
     } else {
-        HUD_TYPING_H
+        typing_surface_height(state)
     };
     let h = HUD_COLLAPSED_H + (target_h - HUD_COLLAPSED_H) * p;
     (w, h)
@@ -540,11 +798,12 @@ pub fn ambient_hover_surface_size(
     } else {
         vis_bar_w
     };
-    // The notch transition grows only to the 80 pt typing row; the extra 144 pt reply canvas
-    // is added in step with the reply card's own fade so inline typing never holds open a
-    // transparent 456 × 224 hit-target below the bar.
+    // The notch transition grows to the dynamic typing row height (80..=160 pt); any extra reply
+    // canvas up to 224 pt is added in step with the reply card's own fade so inline typing never
+    // holds open a transparent click-blocking strip below the bar.
+    let typing_h = typing_surface_height(state);
     let reply_p = anim.reply.value().clamp(0.0, 1.0);
-    let typing_extra = (HUD_TYPING_H - vis_bar_h).max(0.0) * p;
+    let typing_extra = (typing_h - vis_bar_h).max(0.0) * p;
     let reply_extra = (HUD_EXPANDED_H - (vis_bar_h + typing_extra)).max(0.0) * reply_p;
     let surface_h = vis_bar_h + typing_extra + reply_extra;
     let card_h = anim.card_height.max(0.0);
@@ -583,7 +842,7 @@ pub fn ambient_window_size_animated(
 fn bar_dimensions(state: &CueAppState, mode: &HudMode) -> (f32, f32) {
     let docked = |row_h: f32| HUD_NOTCH_H + row_h;
     match mode {
-        HudMode::Typing { .. } => (HUD_TYPING_W, docked(HUD_TYPING_ROW_H)),
+        HudMode::Typing { .. } => (HUD_TYPING_W, typing_surface_height(state)),
         HudMode::Working => {
             if state.settings.pose == CuePose::Paused {
                 (HUD_PAUSED_W, docked(HUD_ROW_H))
@@ -796,6 +1055,7 @@ pub fn render_ambient_hud(
         reduce_motion,
         live_elapsed,
         bar_mark,
+        &app.prompt_scroll_handle,
     );
     let bar: AnyElement = if app.animation.bar_is_animating() || app.animation.retract.is_active() {
         // A lightweight GPUI animation element only wakes the render loop (our own clock above
@@ -882,6 +1142,7 @@ fn render_hud_bar(
     reduce_motion: bool,
     live_elapsed: Option<f32>,
     mark: BarMark,
+    prompt_scroll_handle: &ScrollHandle,
 ) -> Div {
     let bar_w = retract_xform.width;
     let bar_h = retract_xform.height;
@@ -923,6 +1184,7 @@ fn render_hud_bar(
                 reduce_motion,
                 live_elapsed,
                 mark,
+                prompt_scroll_handle,
             )
             .into_any_element(),
             HudMode::Working => {
@@ -1207,7 +1469,7 @@ fn render_ready_row(
         })
 }
 
-// ---- Mode 2: Typing / Steering row (456 × 48) ------------------------------------------
+// ---- Mode 2: Typing / Steering row (456 × 48..=128 multiline auto-grow + scroll) --------
 
 /// Crisp vertical typing caret (`2 × 16` pt cursor-red bar) that blinks at ~530 ms cadence
 /// without shifting layout when toggling off.
@@ -1226,6 +1488,17 @@ fn render_typing_caret(visible: bool, palette: &ScribblePalette) -> Stateful<Div
         .bg(color)
 }
 
+/// Splits `s` at a character index (`0..=s.chars().count()`) safely on UTF-8 boundaries.
+fn split_at_char_index(s: &str, char_idx: usize) -> (&str, &str) {
+    let byte_idx = s
+        .char_indices()
+        .nth(char_idx)
+        .map(|(idx, _)| idx)
+        .unwrap_or(s.len());
+    s.split_at(byte_idx)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_typing_row(
     state: &CueAppState,
     palette: &ScribblePalette,
@@ -1234,6 +1507,7 @@ fn render_typing_row(
     reduce_motion: bool,
     live_elapsed: Option<f32>,
     mark: BarMark,
+    prompt_scroll_handle: &ScrollHandle,
 ) -> impl IntoElement {
     let focused = state.focused_input == Some(InputField::HudPrompt);
     let empty = state.prompt_input.trim().is_empty();
@@ -1243,13 +1517,17 @@ fn render_typing_row(
         "Ask Cue anything…"
     };
     let caret_visible = focused && caret_blink_visible(live_elapsed.unwrap_or(0.0), reduce_motion);
+    let max_w = typing_input_max_width(state);
+    let layout = layout_prompt_text(&state.prompt_input, state.effective_prompt_cursor(), max_w);
+    let viewport_h = layout.lines.len().clamp(1, HUD_TYPING_MAX_LINES) as f32 * HUD_TYPING_LINE_H;
 
     let field_content: AnyElement = if state.prompt_input.is_empty() {
         div()
             .flex()
             .flex_row()
             .items_center()
-            .min_w_0()
+            .w_full()
+            .h(px(HUD_TYPING_LINE_H))
             .overflow_hidden()
             .gap(px(1.0))
             .when(focused, |this| {
@@ -1266,107 +1544,150 @@ fn render_typing_row(
             )
             .into_any_element()
     } else if focused && state.prompt_selected_all {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .min_w_0()
-            .overflow_hidden()
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .px(px(2.0))
-                    .rounded(px(3.0))
-                    .bg(palette.vermilion.opacity(0.26))
-                    .text_color(palette.ink)
-                    .child(state.prompt_input.clone()),
-            )
-            .child(render_typing_caret(caret_visible, palette))
-            .into_any_element()
-    } else if focused {
-        let (before, after) = state.prompt_text_parts();
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .min_w_0()
-            .overflow_hidden()
-            .when(!before.is_empty(), |this| {
-                this.child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_color(palette.ink)
-                        .child(before.to_string()),
-                )
-            })
-            .child(render_typing_caret(caret_visible, palette))
-            .when(!after.is_empty(), |this| {
-                this.child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_color(palette.ink)
-                        .child(after.to_string()),
-                )
-            })
-            .into_any_element()
+        let last_idx = layout.lines.len().saturating_sub(1);
+        let mut col = div().flex().flex_col().w_full();
+        for (idx, line) in layout.lines.iter().enumerate() {
+            let line_div = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .w_full()
+                .h(px(HUD_TYPING_LINE_H))
+                .when(!line.text.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .whitespace_nowrap()
+                            .px(px(2.0))
+                            .rounded(px(3.0))
+                            .bg(palette.vermilion.opacity(0.26))
+                            .text_color(palette.ink)
+                            .child(line.text.clone()),
+                    )
+                })
+                .when(idx == last_idx, |this| {
+                    this.child(render_typing_caret(caret_visible, palette))
+                });
+            col = col.child(line_div);
+        }
+        col.into_any_element()
     } else {
-        div()
-            .min_w_0()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .text_color(palette.ink)
-            .child(state.prompt_input.clone())
-            .into_any_element()
+        let mut col = div().flex().flex_col().w_full();
+        for (idx, line) in layout.lines.iter().enumerate() {
+            let line_div = if focused && idx == layout.caret_line {
+                let (before, after) = split_at_char_index(&line.text, layout.caret_col);
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .w_full()
+                    .h(px(HUD_TYPING_LINE_H))
+                    .when(!before.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_color(palette.ink)
+                                .child(before.to_string()),
+                        )
+                    })
+                    .child(render_typing_caret(caret_visible, palette))
+                    .when(!after.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_color(palette.ink)
+                                .child(after.to_string()),
+                        )
+                    })
+            } else {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .w_full()
+                    .h(px(HUD_TYPING_LINE_H))
+                    .when(!line.text.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_color(palette.ink)
+                                .child(line.text.clone()),
+                        )
+                    })
+            };
+            col = col.child(line_div);
+        }
+        col.into_any_element()
     };
 
     div()
         .id("hud-typing-row")
         .flex()
         .flex_row()
-        .items_center()
+        .items_end()
         .w_full()
         .h_full()
         .pl(px(9.0))
         .pr(px(10.0))
         .gap(px(10.0))
-        .child(render_bar_mark(
+        // Mascot anchored cleanly at 9 pt from bottom (exact vertical center on 1-line 48 pt row,
+        // neatly aligned with the active bottom baseline on 2–5 line multiline messages).
+        .child(div().flex_shrink_0().pb(px(9.0)).child(render_bar_mark(
             typing_mark_pose(steering),
             palette,
             HUD_MARK_SIZE,
             live_elapsed,
             mark,
-        ))
+        )))
         .child(
             div()
                 .id("hud-prompt-input")
                 .cursor_text()
                 .flex()
-                .flex_row()
-                .items_center()
+                .flex_col()
+                .justify_center()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .overflow_hidden()
+                .py(px(HUD_TYPING_PAD_Y))
                 .text_size(px(13.5))
+                .line_height(px(HUD_TYPING_LINE_H))
                 .font_weight(FontWeight::MEDIUM)
                 .on_click(actions.click(|this, window, cx| {
                     this.focus_prompt_input(window, cx);
                     cx.notify();
                 }))
-                .child(field_content),
+                .child(
+                    div()
+                        .id("hud-prompt-scroll")
+                        .w_full()
+                        .h(px(viewport_h))
+                        .overflow_y_scroll()
+                        .track_scroll(prompt_scroll_handle)
+                        .child(field_content),
+                ),
         )
         .when(state.settings.live_dangerously, |this| {
-            this.child(live_dangerously_dot(palette))
+            this.child(
+                div()
+                    .flex_shrink_0()
+                    .pb(px(18.5))
+                    .child(live_dangerously_dot(palette)),
+            )
         })
-        .child(typing_mic_button(palette, actions))
-        .child(typing_send_button(empty, palette, actions))
+        .child(
+            div()
+                .flex_shrink_0()
+                .pb(px(10.0))
+                .child(typing_mic_button(palette, actions)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .pb(px(10.0))
+                .child(typing_send_button(empty, palette, actions)),
+        )
 }
 
 fn typing_mic_button(palette: &ScribblePalette, actions: &AppActions) -> impl IntoElement {
@@ -2009,6 +2330,7 @@ pub fn render_hud_view(app: &ScribbleApp, actions: &AppActions) -> Div {
                     app.reduce_motion,
                     None,
                     BarMark::settled(bar_mark_pose(state, &mode)),
+                    &app.prompt_scroll_handle,
                 ))
                 .when_some(reply, |this, text| {
                     this.child(
@@ -3163,6 +3485,213 @@ mod tests {
         assert_eq!(
             visible_bar_size(&state, &anim, true),
             (HUD_NOTCH_W, HUD_TUCKED_H)
+        );
+    }
+
+    #[test]
+    fn multiline_typing_grows_smoothly_from_one_line_to_five_lines_and_caps_with_scroll() {
+        use crate::motion::FRAME_60FPS_DT;
+
+        let mut state = CueAppState::default();
+        state.prepare_type_mode();
+
+        // 1. Empty / short single-line message stays at exact HUD_TYPING_ROW_H (48) / HUD_TYPING_H (80).
+        assert_eq!(typing_visible_lines(&state), 1);
+        assert_eq!(typing_row_height(&state), HUD_TYPING_ROW_H);
+        assert_eq!(typing_surface_height(&state), HUD_TYPING_H);
+        assert_eq!(
+            ambient_window_size(&state),
+            (
+                HUD_EXPANDED_W + HUD_SHADOW_PAD_X * 2.0,
+                hud_top_inset() + HUD_TYPING_H + HUD_SHADOW_PAD_BOTTOM
+            )
+        );
+
+        // 2. Real-world long Discord prompt wraps cleanly onto 2+ lines instead of clipping.
+        state.insert_prompt_text(
+            "open discord go to #san-tics chat and type, i used the new notch typing bar",
+        );
+        let lines_2 = typing_visible_lines(&state);
+        assert!(
+            (2..=3).contains(&lines_2),
+            "expected 2-3 wrapped lines, got {lines_2}"
+        );
+        let expected_row_h = lines_2 as f32 * HUD_TYPING_LINE_H + HUD_TYPING_PAD_Y * 2.0;
+        assert_eq!(typing_row_height(&state), expected_row_h);
+        assert_eq!(typing_surface_height(&state), HUD_NOTCH_H + expected_row_h);
+        assert_eq!(
+            ambient_window_size(&state).1,
+            hud_top_inset() + HUD_NOTCH_H + expected_row_h + HUD_SHADOW_PAD_BOTTOM
+        );
+
+        // 3. Explicit Shift+Enter newlines grow line-by-line up to HUD_TYPING_MAX_LINES (5).
+        state.clear_prompt();
+        for expected_lines in 1..=HUD_TYPING_MAX_LINES {
+            if expected_lines > 1 {
+                state.insert_prompt_newline();
+            }
+            state.insert_prompt_text(&format!("line {expected_lines}"));
+            assert_eq!(typing_visible_lines(&state), expected_lines);
+            assert_eq!(
+                typing_surface_height(&state),
+                HUD_NOTCH_H + expected_lines as f32 * HUD_TYPING_LINE_H + HUD_TYPING_PAD_Y * 2.0
+            );
+        }
+        assert_eq!(typing_surface_height(&state), HUD_TYPING_MAX_H);
+
+        // 4. Beyond 5 lines, visible height caps cleanly at HUD_TYPING_MAX_H (160 pt) and scrolls.
+        for extra in 6..=9 {
+            state.insert_prompt_newline();
+            state.insert_prompt_text(&format!("line {extra}"));
+        }
+        assert_eq!(typing_visible_lines(&state), HUD_TYPING_MAX_LINES);
+        assert_eq!(typing_row_height(&state), HUD_TYPING_MAX_ROW_H);
+        assert_eq!(typing_surface_height(&state), HUD_TYPING_MAX_H);
+
+        // 5. Animated window size tracks the multiline typing height smoothly without clipping.
+        let mut anim = HudAnimationState::default();
+        anim.tick(0.0, ambient_expanded(&state), None, None, None, true, false);
+        for _ in 0..16 {
+            anim.tick(
+                FRAME_60FPS_DT,
+                ambient_expanded(&state),
+                None,
+                None,
+                None,
+                true,
+                false,
+            );
+        }
+        assert_eq!(
+            ambient_window_size_animated(&state, &anim),
+            ambient_window_size(&state)
+        );
+        assert_eq!(
+            ambient_window_size_animated(&state, &anim).1,
+            hud_top_inset() + HUD_TYPING_MAX_H + HUD_SHADOW_PAD_BOTTOM
+        );
+
+        // 6. Steering mode while a task is running also grows cleanly with multiline input.
+        state.task_running = true;
+        assert_eq!(resolve_hud_mode(&state), HudMode::Typing { steering: true });
+        assert_eq!(
+            bar_dimensions(&state, &HudMode::Typing { steering: true }),
+            (HUD_TYPING_W, HUD_TYPING_MAX_H)
+        );
+    }
+
+    #[test]
+    fn long_300_char_paste_and_unbroken_url_wrap_and_auto_scroll_caret_into_view() {
+        let mut state = CueAppState::default();
+        state.prepare_type_mode();
+
+        let paragraph = "Please open Discord, navigate to the #san-tics channel, scroll through the latest design feedback thread, summarize the three main action items in a crisp bulleted reply, and then double-check that the release notes mention multiline auto-grow, smooth vertical scrolling, and full keyboard editing support across macOS, Windows, and Linux.";
+        assert!(
+            paragraph.chars().count() > 300,
+            "fixture must exceed 300 chars"
+        );
+        assert!(state.paste_into_focused_input(paragraph));
+        assert_eq!(state.prompt_input, paragraph);
+
+        let max_w = typing_input_max_width(&state);
+        let layout =
+            layout_prompt_text(&state.prompt_input, state.effective_prompt_cursor(), max_w);
+        assert!(
+            layout.lines.len() > HUD_TYPING_MAX_LINES,
+            "300+ char paragraph should wrap past {} lines, got {}",
+            HUD_TYPING_MAX_LINES,
+            layout.lines.len()
+        );
+        // Every wrapped line fits within max_w (no horizontal clipping behind the mic button).
+        for line in &layout.lines {
+            let line_w: f32 = line.text.chars().map(char_advance_pt).sum();
+            assert!(
+                line_w <= max_w + 15.0,
+                "wrapped line exceeded width budget ({line_w} > {max_w}): {:?}",
+                line.text
+            );
+        }
+        // Caret sits at the very end of the last wrapped line.
+        let last_idx = layout.lines.len() - 1;
+        assert_eq!(layout.caret_line, last_idx);
+        assert_eq!(
+            layout.caret_col,
+            layout.lines[last_idx].text.chars().count()
+        );
+
+        // Auto-scroll moves viewport down so the bottom caret line is visible.
+        let scrolled_bottom = compute_typing_scroll_offset(
+            0.0,
+            layout.caret_line,
+            layout.lines.len(),
+            HUD_TYPING_MAX_LINES,
+            HUD_TYPING_LINE_H,
+        );
+        let expected_max_scroll =
+            (layout.lines.len() - HUD_TYPING_MAX_LINES) as f32 * HUD_TYPING_LINE_H;
+        assert_eq!(scrolled_bottom, expected_max_scroll);
+        assert!(scrolled_bottom > 0.0);
+
+        // Moving caret back to Home (line 0) scrolls viewport right back to the top (0.0).
+        assert!(state.move_prompt_cursor_home());
+        let top_layout =
+            layout_prompt_text(&state.prompt_input, state.effective_prompt_cursor(), max_w);
+        assert_eq!(top_layout.caret_line, 0);
+        assert_eq!(top_layout.caret_col, 0);
+        let scrolled_top = compute_typing_scroll_offset(
+            scrolled_bottom,
+            top_layout.caret_line,
+            top_layout.lines.len(),
+            HUD_TYPING_MAX_LINES,
+            HUD_TYPING_LINE_H,
+        );
+        assert_eq!(scrolled_top, 0.0);
+
+        // Unbroken 140-char URL with zero spaces still hard-wraps cleanly across multiple lines.
+        state.clear_prompt();
+        let url = "https://example.com/very/long/unbroken/path/segment/with/no/spaces/at/all/for/testing/horizontal/clipping/prevention/in/notch/bar/1234567890";
+        state.insert_prompt_text(url);
+        let url_lines = wrap_prompt_lines(&state.prompt_input, max_w);
+        assert!(
+            url_lines.len() >= 3,
+            "unbroken URL must hard-wrap across lines, got {}",
+            url_lines.len()
+        );
+        let rejoined: String = url_lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(rejoined, url);
+    }
+
+    #[test]
+    fn caret_positioning_across_wrapped_lines_and_hard_newlines_is_exact() {
+        // Explicit newlines: caret before '\n' stays on line 0; caret after '\n' moves to line 1 col 0.
+        let text = "first\nsecond\n";
+        let before_nl = layout_prompt_text(text, 5, HUD_TYPING_INPUT_MAX_W);
+        assert_eq!(before_nl.lines.len(), 3);
+        assert_eq!((before_nl.caret_line, before_nl.caret_col), (0, 5));
+
+        let after_nl = layout_prompt_text(text, 6, HUD_TYPING_INPUT_MAX_W);
+        assert_eq!((after_nl.caret_line, after_nl.caret_col), (1, 0));
+
+        let trailing_empty = layout_prompt_text(text, text.chars().count(), HUD_TYPING_INPUT_MAX_W);
+        assert_eq!(
+            (trailing_empty.caret_line, trailing_empty.caret_col),
+            (2, 0)
+        );
+
+        // Soft-wrapped boundary: caret at start of wrapped word lands at (1, 0).
+        let soft = "hello world";
+        let layout = layout_prompt_text(soft, 6, 50.0);
+        assert_eq!(layout.lines.len(), 2);
+        assert_eq!(layout.lines[0].text, "hello ");
+        assert_eq!(layout.lines[1].text, "world");
+        assert_eq!((layout.caret_line, layout.caret_col), (1, 0));
+
+        // Mid-second-line caret splits the exact UTF-8 slice cleanly.
+        let mid = layout_prompt_text(soft, 9, 50.0);
+        assert_eq!((mid.caret_line, mid.caret_col), (1, 3));
+        assert_eq!(
+            split_at_char_index(&mid.lines[1].text, mid.caret_col),
+            ("wor", "ld")
         );
     }
 }

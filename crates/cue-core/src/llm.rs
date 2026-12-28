@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -180,6 +181,24 @@ impl LlmRole {
     }
 }
 
+/// Detects the MIME media type of raw image bytes from their magic header.
+///
+/// Recognizes JPEG (`FF D8 FF`), PNG (`89 50 4E 47`), WebP (`RIFF....WEBP`),
+/// and GIF (`GIF87a` / `GIF89a`), falling back to `"image/png"`.
+pub fn detect_image_media_type(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        "image/png"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        "image/png"
+    }
+}
+
 /// Base64-encoded image attachment (e.g. desktop screenshot).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageAttachment {
@@ -188,12 +207,18 @@ pub struct ImageAttachment {
 }
 
 impl ImageAttachment {
-    /// Encodes raw image bytes (e.g. PNG/JPEG) to base64.
+    /// Encodes raw image bytes (e.g. PNG/JPEG) to base64 with an explicit media type.
     pub fn from_bytes(media_type: impl Into<String>, bytes: &[u8]) -> Self {
         Self {
             media_type: media_type.into(),
             base64_data: base64::engine::general_purpose::STANDARD.encode(bytes),
         }
+    }
+
+    /// Encodes raw image bytes to base64 and auto-detects JPEG (`FF D8 FF`) vs
+    /// PNG (`89 50 4E 47`) from the magic header.
+    pub fn from_bytes_auto(bytes: &[u8]) -> Self {
+        Self::from_bytes(detect_image_media_type(bytes), bytes)
     }
 }
 
@@ -1546,8 +1571,9 @@ fn normalize_api_key(raw: &str) -> String {
 
 /// Normalizes an image attachment into `(media_type, base64_data)` suitable for
 /// provider request bodies. Strips accidental `data:image/...;base64,` prefixes,
-/// whitespace in base64 payloads, maps `image/jpg` -> `image/jpeg`, and skips
-/// empty images.
+/// whitespace in base64 payloads, maps `image/jpg` -> `image/jpeg`, auto-detects
+/// JPEG (`/9j/` from `FF D8 FF`) vs PNG (`iVBORw` from `89 50 4E 47`) when the
+/// declared media type disagrees with the actual image header, and skips empty images.
 fn normalize_image(img: &ImageAttachment) -> Option<(String, String)> {
     let mut media = img.media_type.trim().to_ascii_lowercase();
     let mut data = img.base64_data.trim().to_string();
@@ -1580,14 +1606,78 @@ fn normalize_image(img: &ImageAttachment) -> Option<(String, String)> {
     if media == "image/jpg" || media == "jpg" {
         media = "image/jpeg".to_string();
     }
-    if media.is_empty() || !media.starts_with("image/") {
-        media = "image/png".to_string();
-    }
     let data: String = data.chars().filter(|c| !c.is_whitespace()).collect();
     if data.is_empty() {
         return None;
     }
+    // Sniff magic bytes from base64 prefix so JPEG payloads passed through a PNG-typed
+    // frame struct (e.g. 1280px JPEG capture) always get `image/jpeg` and PNGs get `image/png`.
+    if data.starts_with("/9j/") {
+        media = "image/jpeg".to_string();
+    } else if data.starts_with("iVBORw") || media.is_empty() || !media.starts_with("image/") {
+        media = "image/png".to_string();
+    }
     Some((media, data))
+}
+
+/// Returns the index of the latest user message in `messages` that carries at
+/// least one valid image attachment. Used to strip screenshots from older turns
+/// so multi-step conversations only upload the most recent screen state.
+fn last_user_image_message_index(messages: &[LlmMessage]) -> Option<usize> {
+    messages.iter().enumerate().rev().find_map(|(idx, msg)| {
+        if msg.role == LlmRole::User && msg.images.iter().any(|img| normalize_image(img).is_some())
+        {
+            Some(idx)
+        } else {
+            None
+        }
+    })
+}
+
+/// Returns a copy of `messages` with screenshots stripped from all older turns,
+/// keeping images ONLY on the latest user message that carries an image.
+/// Text content, tool calls, and tool results on older turns are preserved intact.
+pub fn prune_old_screenshots(messages: &[LlmMessage]) -> Vec<LlmMessage> {
+    let keep_idx = last_user_image_message_index(messages);
+    messages
+        .iter()
+        .enumerate()
+        .map(|(idx, msg)| {
+            if Some(idx) == keep_idx || msg.images.is_empty() {
+                msg.clone()
+            } else {
+                let mut stripped = msg.clone();
+                stripped.images.clear();
+                stripped
+            }
+        })
+        .collect()
+}
+
+/// Shared process-wide HTTP/2 connection-pooled client for default `LlmClient` options.
+/// Reusing one `reqwest::Client` across turns and across tasks preserves warm TLS
+/// sessions and HTTP/2 multiplexed connections instead of handshaking per request.
+static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn build_pooled_http_client(options: LlmClientOptions) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .connect_timeout(options.connect_timeout)
+        // Give our own tokio idle timeout a small margin so it fires first
+        // with a precise `Timeout` error variant.
+        .read_timeout(options.idle_timeout.saturating_add(Duration::from_secs(5)))
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .build()
+}
+
+fn shared_default_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    if let Some(client) = SHARED_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = build_pooled_http_client(LlmClientOptions::default())?;
+    Ok(SHARED_HTTP_CLIENT.get_or_init(|| client).clone())
 }
 
 /// Async streaming LLM client supporting OpenRouter, Anthropic, OpenAI, and custom endpoints.
@@ -1620,12 +1710,14 @@ impl LlmClient {
             return Err(LlmError::MissingApiKey(provider.label()));
         }
         let endpoint_url = provider.endpoint_url()?;
-        let http = reqwest::Client::builder()
-            .connect_timeout(options.connect_timeout)
-            // Give our own tokio idle timeout a small margin so it fires first
-            // with a precise `Timeout` error variant.
-            .read_timeout(options.idle_timeout.saturating_add(Duration::from_secs(5)))
-            .build()?;
+        let default_opts = LlmClientOptions::default();
+        let http = if options.connect_timeout == default_opts.connect_timeout
+            && options.idle_timeout == default_opts.idle_timeout
+        {
+            shared_default_http_client()?
+        } else {
+            build_pooled_http_client(options)?
+        };
         Ok(Self {
             http,
             provider,
@@ -1651,9 +1743,9 @@ impl LlmClient {
     pub fn build_request_body(&self, req: &LlmRequest, stream: bool) -> Value {
         match self.provider {
             LlmProvider::Anthropic => build_anthropic_body(req, stream),
-            LlmProvider::OpenAi => build_openai_body(req, stream, true, true),
-            LlmProvider::OpenRouter => build_openai_body(req, stream, false, true),
-            LlmProvider::Custom { .. } => build_openai_body(req, stream, false, true),
+            LlmProvider::OpenAi => build_openai_body(req, stream, true, false, true),
+            LlmProvider::OpenRouter => build_openai_body(req, stream, false, true, true),
+            LlmProvider::Custom { .. } => build_openai_body(req, stream, false, false, true),
         }
     }
 
@@ -2161,25 +2253,49 @@ fn tool_arguments_json_for_anthropic(arguments: &str) -> Value {
     }
 }
 
+/// Whether an OpenRouter model route supports explicit Anthropic-style
+/// `cache_control: {"type": "ephemeral"}` prompt-caching blocks on the system prompt.
+fn supports_openrouter_prompt_caching(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("anthropic/")
+        || lower.contains("claude")
+        || lower.contains("deepseek")
+        || lower.contains("gemini")
+}
+
 fn build_openai_body(
     req: &LlmRequest,
     stream: bool,
     is_openai: bool,
+    is_openrouter: bool,
     include_stream_options: bool,
 ) -> Value {
     let model = req.model.trim();
+    let cache_system = is_openrouter && supports_openrouter_prompt_caching(model);
+    let keep_image_idx = last_user_image_message_index(&req.messages);
     let messages: Vec<Value> = req
         .messages
         .iter()
-        .map(|msg| {
-            let images: Vec<(String, String)> = if msg.role == LlmRole::User {
-                msg.images.iter().filter_map(normalize_image).collect()
-            } else {
-                Vec::new()
-            };
+        .enumerate()
+        .map(|(idx, msg)| {
+            let images: Vec<(String, String)> =
+                if msg.role == LlmRole::User && Some(idx) == keep_image_idx {
+                    msg.images.iter().filter_map(normalize_image).collect()
+                } else {
+                    Vec::new()
+                };
             let mut obj = serde_json::Map::new();
             obj.insert("role".into(), json!(msg.role.as_str()));
-            if images.is_empty() {
+            if msg.role == LlmRole::System && cache_system && !msg.content.trim().is_empty() {
+                obj.insert(
+                    "content".into(),
+                    json!([{
+                        "type": "text",
+                        "text": msg.content,
+                        "cache_control": { "type": "ephemeral" }
+                    }]),
+                );
+            } else if images.is_empty() {
                 obj.insert("content".into(), json!(msg.content));
             } else {
                 let mut parts = Vec::new();
@@ -2253,8 +2369,9 @@ fn build_anthropic_body(req: &LlmRequest, stream: bool) -> Value {
     let mut system_parts: Vec<&str> = Vec::new();
     // (role, content blocks) before merging adjacent same-role turns.
     let mut turns: Vec<(&'static str, Vec<Value>)> = Vec::new();
+    let keep_image_idx = last_user_image_message_index(&req.messages);
 
-    for msg in &req.messages {
+    for (idx, msg) in req.messages.iter().enumerate() {
         if msg.role == LlmRole::System {
             if !msg.content.trim().is_empty() {
                 system_parts.push(msg.content.as_str());
@@ -2294,16 +2411,18 @@ fn build_anthropic_body(req: &LlmRequest, stream: bool) -> Value {
                         blocks.push(json!({ "type": "text", "text": msg.content }));
                     }
                 }
-                for img in &msg.images {
-                    if let Some((media_type, data)) = normalize_image(img) {
-                        blocks.push(json!({
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": media_type,
-                                "data": data,
-                            }
-                        }));
+                if Some(idx) == keep_image_idx {
+                    for img in &msg.images {
+                        if let Some((media_type, data)) = normalize_image(img) {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media_type,
+                                    "data": data,
+                                }
+                            }));
+                        }
                     }
                 }
                 if !msg.content.is_empty() && msg.role != LlmRole::Tool {
@@ -2340,7 +2459,11 @@ fn build_anthropic_body(req: &LlmRequest, stream: bool) -> Value {
         "stream": stream,
     });
     if !system_parts.is_empty() {
-        body["system"] = json!(system_parts.join("\n\n"));
+        body["system"] = json!([{
+            "type": "text",
+            "text": system_parts.join("\n\n"),
+            "cache_control": { "type": "ephemeral" }
+        }]);
     }
     if let Some(temp) = req.temperature
         && is_valid_temperature(temp)
@@ -2683,7 +2806,14 @@ mod tests {
 
         let anthropic = LlmClient::new(LlmProvider::Anthropic, "sk-ant-test").unwrap();
         let body = anthropic.build_request_body(&req, true);
-        assert_eq!(body["system"], "You are Cue.");
+        assert_eq!(
+            body["system"],
+            json!([{
+                "type": "text",
+                "text": "You are Cue.",
+                "cache_control": { "type": "ephemeral" }
+            }])
+        );
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
         assert_eq!(body["messages"][0]["content"][0]["type"], "image");
         assert_eq!(
@@ -2977,7 +3107,11 @@ mod tests {
         );
         req.temperature = Some(3.0);
         let body = anthropic.build_request_body(&req, true);
-        assert_eq!(body["system"], "first system\n\nsecond system");
+        let sys_blocks = body["system"].as_array().unwrap();
+        assert_eq!(sys_blocks.len(), 1);
+        assert_eq!(sys_blocks[0]["type"], "text");
+        assert_eq!(sys_blocks[0]["text"], "first system\n\nsecond system");
+        assert_eq!(sys_blocks[0]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["temperature"], 1.0);
         let messages = body["messages"].as_array().unwrap();
         // Two consecutive user messages merge into one user turn with both texts + image.
@@ -3834,5 +3968,194 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn detects_jpeg_and_png_data_urls_from_magic_bytes() {
+        let jpeg_bytes = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+        let png_bytes = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00];
+
+        assert_eq!(detect_image_media_type(&jpeg_bytes), "image/jpeg");
+        assert_eq!(detect_image_media_type(&png_bytes), "image/png");
+        assert_eq!(detect_image_media_type(b"unknown"), "image/png");
+
+        let jpeg_auto = ImageAttachment::from_bytes_auto(&jpeg_bytes);
+        assert_eq!(jpeg_auto.media_type, "image/jpeg");
+        let png_auto = ImageAttachment::from_bytes_auto(&png_bytes);
+        assert_eq!(png_auto.media_type, "image/png");
+
+        // Even when a caller passes JPEG bytes labeled as "image/png" (e.g. via PngFrame),
+        // normalize_image auto-corrects to image/jpeg for both OpenRouter and Anthropic.
+        let mislabeled_jpeg = ImageAttachment::from_bytes("image/png", &jpeg_bytes);
+        let mislabeled_png = ImageAttachment::from_bytes("image/jpeg", &png_bytes);
+
+        let or = LlmClient::new(LlmProvider::OpenRouter, "sk-or").unwrap();
+        let req = LlmRequest::new(
+            "anthropic/claude-sonnet-4",
+            vec![
+                LlmMessage::user("look")
+                    .with_image(mislabeled_jpeg.clone())
+                    .with_image(mislabeled_png.clone()),
+            ],
+        );
+        let body = or.build_request_body(&req, true);
+        let parts = body["messages"][0]["content"].as_array().unwrap();
+        assert!(
+            parts[1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/jpeg;base64,/9j/")
+        );
+        assert!(
+            parts[2]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,iVBORw")
+        );
+
+        let anth = LlmClient::new(LlmProvider::Anthropic, "sk-ant").unwrap();
+        let anth_body = anth.build_request_body(&req, true);
+        let blocks = anth_body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["source"]["media_type"], "image/jpeg");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+    }
+
+    #[test]
+    fn prunes_screenshots_from_older_turns_keeping_only_latest() {
+        let img1 = ImageAttachment::from_bytes_auto(&[0xFF, 0xD8, 0xFF, 0xE0, 0x01]);
+        let img2 = ImageAttachment::from_bytes_auto(&[0xFF, 0xD8, 0xFF, 0xE0, 0x02]);
+        let img3 = ImageAttachment::from_bytes_auto(&[0x89, 0x50, 0x4E, 0x47, 0x03]);
+
+        let messages = vec![
+            LlmMessage::system("You are Cue."),
+            LlmMessage::user("Turn 1").with_image(img1.clone()),
+            LlmMessage::assistant("{\"status\":\"steps\",\"steps\":[]}"),
+            LlmMessage::user("Turn 2").with_image(img2.clone()),
+            LlmMessage::assistant("{\"status\":\"steps\",\"steps\":[]}"),
+            LlmMessage::user("Turn 3").with_image(img3.clone()),
+        ];
+
+        // Direct helper check
+        let pruned = prune_old_screenshots(&messages);
+        assert!(pruned[1].images.is_empty());
+        assert_eq!(pruned[1].content, "Turn 1");
+        assert!(pruned[3].images.is_empty());
+        assert_eq!(pruned[3].content, "Turn 2");
+        assert_eq!(pruned[5].images, vec![img3.clone()]);
+
+        // OpenRouter body: only Turn 3 has an image_url block; Turn 1 & Turn 2 are plain text.
+        let or = LlmClient::new(LlmProvider::OpenRouter, "sk-or").unwrap();
+        let req = LlmRequest::new("anthropic/claude-sonnet-4", messages.clone());
+        let body = or.build_request_body(&req, true);
+        let wire_msgs = body["messages"].as_array().unwrap();
+        assert_eq!(wire_msgs[1]["content"], "Turn 1");
+        assert_eq!(wire_msgs[3]["content"], "Turn 2");
+        let turn3_parts = wire_msgs[5]["content"].as_array().unwrap();
+        assert!(turn3_parts.iter().any(|p| p["type"] == "image_url"));
+
+        // Anthropic body: only the final user turn carries an image block.
+        let anth = LlmClient::new(LlmProvider::Anthropic, "sk-ant").unwrap();
+        let anth_body = anth.build_request_body(&req, true);
+        let anth_msgs = anth_body["messages"].as_array().unwrap();
+        assert!(
+            !anth_msgs[0]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["type"] == "image")
+        );
+        assert!(
+            !anth_msgs[2]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["type"] == "image")
+        );
+        assert!(
+            anth_msgs[4]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["type"] == "image")
+        );
+
+        // Retry correction text-only user turn after an image turn preserves that image.
+        let retry_messages = vec![
+            LlmMessage::system("sys"),
+            LlmMessage::user("Turn 1").with_image(img1),
+            LlmMessage::assistant("bad json"),
+            LlmMessage::user("Please reply with raw JSON"),
+        ];
+        let retry_pruned = prune_old_screenshots(&retry_messages);
+        assert_eq!(retry_pruned[1].images.len(), 1);
+    }
+
+    #[test]
+    fn adds_ephemeral_prompt_caching_for_anthropic_and_openrouter_routes() {
+        let msgs = vec![
+            LlmMessage::system("Static planner system prompt"),
+            LlmMessage::user("Open Discord"),
+        ];
+
+        // Anthropic: system array with ephemeral cache_control.
+        let anth = LlmClient::new(LlmProvider::Anthropic, "sk-ant").unwrap();
+        let anth_body =
+            anth.build_request_body(&LlmRequest::new("claude-sonnet-4", msgs.clone()), true);
+        assert_eq!(
+            anth_body["system"],
+            json!([{
+                "type": "text",
+                "text": "Static planner system prompt",
+                "cache_control": { "type": "ephemeral" }
+            }])
+        );
+
+        // OpenRouter Claude & DeepSeek routes: multipart system content with cache_control.
+        let or = LlmClient::new(LlmProvider::OpenRouter, "sk-or").unwrap();
+        for model in [
+            "anthropic/claude-sonnet-4",
+            "deepseek/deepseek-v4.1-flash-1214",
+            "google/gemini-2.5-flash",
+        ] {
+            let body = or.build_request_body(&LlmRequest::new(model, msgs.clone()), true);
+            assert_eq!(
+                body["messages"][0]["content"],
+                json!([{
+                    "type": "text",
+                    "text": "Static planner system prompt",
+                    "cache_control": { "type": "ephemeral" }
+                }]),
+                "expected ephemeral cache_control for OpenRouter model {model}"
+            );
+        }
+
+        // Direct OpenAI & Custom local endpoints keep plain string system content.
+        let openai = LlmClient::new(LlmProvider::OpenAi, "sk-test").unwrap();
+        let openai_body = openai.build_request_body(&LlmRequest::new("gpt-4o", msgs.clone()), true);
+        assert_eq!(
+            openai_body["messages"][0]["content"],
+            "Static planner system prompt"
+        );
+
+        let local = LlmClient::new(
+            LlmProvider::Custom {
+                base_url: "http://localhost:11434/v1".into(),
+            },
+            "",
+        )
+        .unwrap();
+        let local_body = local.build_request_body(&LlmRequest::new("llama3.2", msgs), true);
+        assert_eq!(
+            local_body["messages"][0]["content"],
+            "Static planner system prompt"
+        );
+    }
+
+    #[test]
+    fn reuses_shared_pooled_http_client_across_llm_clients() {
+        let c1 = LlmClient::new(LlmProvider::OpenRouter, "sk-or-1").unwrap();
+        let c2 = LlmClient::new(LlmProvider::Anthropic, "sk-ant-2").unwrap();
+        assert!(SHARED_HTTP_CLIENT.get().is_some());
+        assert_eq!(c1.options(), c2.options());
     }
 }

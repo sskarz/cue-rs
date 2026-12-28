@@ -42,9 +42,9 @@ use cue_platform::{
 };
 use futures::StreamExt;
 use gpui::{
-    App, Application, Bounds, Context, DisplayId, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window,
+    App, Application, Bounds, ClipboardItem, Context, DisplayId, Entity, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*,
     px, size,
 };
@@ -992,6 +992,8 @@ pub struct ScribbleApp {
     suppress_popover_toggle_until: Option<Instant>,
     /// Prompt of the task currently dispatched to the runtime, shown in the popover header.
     active_task_prompt: Option<String>,
+    /// Tracked vertical scroll handle for the multiline notch typing / steering field.
+    pub(crate) prompt_scroll_handle: ScrollHandle,
 }
 
 /// Display geometry resolved for placing the menu bar popover beneath its status item.
@@ -1327,6 +1329,7 @@ impl ScribbleApp {
             popover_caret_x: menu_popover::POPOVER_OUTER_WIDTH / 2.0,
             suppress_popover_toggle_until: None,
             active_task_prompt: None,
+            prompt_scroll_handle: ScrollHandle::new(),
         }
     }
 
@@ -2361,10 +2364,30 @@ impl ScribbleApp {
         });
     }
 
+    /// Keeps the multiline typing viewport scrolled so the caret line is always visible.
+    fn sync_prompt_scroll_to_caret(&self) {
+        let layout = hud::layout_prompt_text(
+            &self.state.prompt_input,
+            self.state.effective_prompt_cursor(),
+            hud::typing_input_max_width(&self.state),
+        );
+        let current_top = (-self.prompt_scroll_handle.offset().y.as_f32()).max(0.0);
+        let next_top = hud::compute_typing_scroll_offset(
+            current_top,
+            layout.caret_line,
+            layout.lines.len(),
+            hud::HUD_TYPING_MAX_LINES,
+            hud::HUD_TYPING_LINE_H,
+        );
+        self.prompt_scroll_handle
+            .set_offset(point(px(0.0), px(-next_top)));
+    }
+
     /// Focuses the HUD window and places the text caret in the prompt bar.
     pub fn focus_prompt_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hud_hover.expanded_by_hover = false;
         self.state.set_focused_input(Some(InputField::HudPrompt));
+        self.sync_prompt_scroll_to_caret();
         #[cfg(target_os = "macos")]
         if !self.dev_mode {
             mac_hud_window::remember_previous_app();
@@ -2384,7 +2407,9 @@ impl ScribbleApp {
             self.state.status_message = "Type a task in the prompt bar first.".to_string();
             return;
         }
-        self.state.prompt_input.clear();
+        self.state.clear_prompt();
+        self.prompt_scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
         self.state.set_focused_input(None);
         let _ = self.voice_tx.send(VoiceCmd::ResumeWake);
         self.start_task_with_prompt(prompt);
@@ -2483,16 +2508,43 @@ impl ScribbleApp {
         let key = event.keystroke.key.as_str();
         let platform_mod = event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
 
-        // If a text input is focused, route typing, paste, backspace, enter, and escape there first.
+        // If a text input is focused, route typing, clipboard, cursor navigation, editing,
+        // enter / shift+enter, and escape there first.
         if let Some(field) = self.state.focused_input {
             if platform_mod && key.eq_ignore_ascii_case("v") {
                 if let Some(item) = cx.read_from_clipboard()
                     && let Some(text) = item.text()
                     && self.state.paste_into_focused_input(&text)
                 {
+                    if field == InputField::HudPrompt {
+                        self.sync_prompt_scroll_to_caret();
+                    }
                     cx.notify();
                 }
                 return;
+            }
+            if field == InputField::HudPrompt && platform_mod {
+                if key.eq_ignore_ascii_case("a") {
+                    if self.state.select_all_prompt() {
+                        self.sync_prompt_scroll_to_caret();
+                        cx.notify();
+                    }
+                    return;
+                }
+                if key.eq_ignore_ascii_case("c") {
+                    if let Some(text) = self.state.selected_prompt_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                    }
+                    return;
+                }
+                if key.eq_ignore_ascii_case("x") {
+                    if let Some(text) = self.state.cut_selected_prompt() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        self.sync_prompt_scroll_to_caret();
+                        cx.notify();
+                    }
+                    return;
+                }
             }
             match key {
                 "escape" => {
@@ -2506,24 +2558,83 @@ impl ScribbleApp {
                 }
                 "enter" => {
                     match field {
-                        InputField::HudPrompt => self.submit_prompt(),
+                        InputField::HudPrompt => {
+                            if event.keystroke.modifiers.shift {
+                                self.state.insert_prompt_newline();
+                                self.sync_prompt_scroll_to_caret();
+                            } else {
+                                self.submit_prompt();
+                            }
+                        }
                         InputField::SettingsApiKey => self.save_api_key(),
                     }
                     cx.notify();
                     return;
                 }
-                "backspace" => {
-                    let target = match field {
-                        InputField::HudPrompt => &mut self.state.prompt_input,
-                        InputField::SettingsApiKey => &mut self.state.api_key_input,
+                "left" if field == InputField::HudPrompt => {
+                    let moved = if platform_mod {
+                        self.state.move_prompt_cursor_home()
+                    } else {
+                        self.state.move_prompt_cursor_left()
                     };
-                    target.pop();
-                    cx.notify();
+                    if moved {
+                        self.sync_prompt_scroll_to_caret();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "right" if field == InputField::HudPrompt => {
+                    let moved = if platform_mod {
+                        self.state.move_prompt_cursor_end()
+                    } else {
+                        self.state.move_prompt_cursor_right()
+                    };
+                    if moved {
+                        self.sync_prompt_scroll_to_caret();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "home" if field == InputField::HudPrompt => {
+                    if self.state.move_prompt_cursor_home() {
+                        self.sync_prompt_scroll_to_caret();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "end" if field == InputField::HudPrompt => {
+                    if self.state.move_prompt_cursor_end() {
+                        self.sync_prompt_scroll_to_caret();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "backspace" => {
+                    match field {
+                        InputField::HudPrompt => {
+                            if self.state.backspace_prompt() {
+                                self.sync_prompt_scroll_to_caret();
+                                cx.notify();
+                            }
+                        }
+                        InputField::SettingsApiKey => {
+                            self.state.api_key_input.pop();
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                "delete" if field == InputField::HudPrompt => {
+                    if self.state.delete_prompt() {
+                        self.sync_prompt_scroll_to_caret();
+                        cx.notify();
+                    }
                     return;
                 }
                 "space" if !platform_mod => {
                     if field == InputField::HudPrompt {
-                        self.state.prompt_input.push(' ');
+                        self.state.insert_prompt_text(" ");
+                        self.sync_prompt_scroll_to_caret();
                         cx.notify();
                     }
                     return;
@@ -2532,7 +2643,10 @@ impl ScribbleApp {
                     if let Some(ch) = event.keystroke.key_char.as_deref() {
                         if !ch.is_empty() && !ch.chars().all(char::is_control) {
                             match field {
-                                InputField::HudPrompt => self.state.prompt_input.push_str(ch),
+                                InputField::HudPrompt => {
+                                    self.state.insert_prompt_text(ch);
+                                    self.sync_prompt_scroll_to_caret();
+                                }
                                 InputField::SettingsApiKey => {
                                     self.state.api_key_input.push_str(ch.trim())
                                 }
@@ -2545,7 +2659,11 @@ impl ScribbleApp {
                         && !ch.is_control()
                     {
                         match field {
-                            InputField::HudPrompt => self.state.prompt_input.push(ch),
+                            InputField::HudPrompt => {
+                                let mut buf = [0u8; 4];
+                                self.state.insert_prompt_text(ch.encode_utf8(&mut buf));
+                                self.sync_prompt_scroll_to_caret();
+                            }
                             InputField::SettingsApiKey => self.state.api_key_input.push(ch),
                         }
                         cx.notify();
@@ -3870,10 +3988,10 @@ mod tests {
     fn settings_input_paste_and_onboarding_state_transitions() {
         let mut state = CueAppState::default();
 
-        // Focused prompt & API key paste helpers
+        // Focused prompt & API key paste helpers (prompt preserves multiline newlines; API key strips/trims)
         state.set_focused_input(Some(InputField::HudPrompt));
         assert!(state.paste_into_focused_input("Summarize\nmy screen"));
-        assert_eq!(state.prompt_input, "Summarize my screen");
+        assert_eq!(state.prompt_input, "Summarize\nmy screen");
 
         state.set_focused_input(Some(InputField::SettingsApiKey));
         assert!(state.paste_into_focused_input("  sk-ant-demo-123  "));

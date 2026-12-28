@@ -31,7 +31,7 @@ use thiserror::Error;
 
 pub use geometry::{
     DisplayBounds, NotchGeometry, OverlayAnchor, OverlayHints, OverlayPlacement, RectF,
-    compute_overlay_placement, parse_png_dimensions,
+    compute_overlay_placement,
 };
 #[cfg(target_os = "macos")]
 pub use hotkeys::MacOsHotkeyListener;
@@ -79,13 +79,140 @@ pub enum PlatformError {
 
 pub type PlatformResult<T> = Result<T, PlatformError>;
 
-/// Captured primary-display frame encoded as PNG.
+/// Default maximum pixel width for downscaled screen captures (preserves aspect ratio).
+pub const DEFAULT_CAPTURE_MAX_WIDTH: u32 = 1280;
+
+/// Captured primary-display frame encoded as JPEG or PNG.
+///
+/// Use [`PngFrame::mime_type`] to inspect whether [`Self::png_bytes`] contains a JPEG or PNG
+/// payload.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PngFrame {
     pub width: u32,
     pub height: u32,
     pub scale_factor: f32,
     pub png_bytes: Vec<u8>,
+}
+
+impl PngFrame {
+    /// Returns the MIME type of the encoded image payload by inspecting magic bytes
+    /// (`"image/jpeg"` for `FF D8 FF`, otherwise `"image/png"`).
+    pub fn mime_type(&self) -> &'static str {
+        if self.png_bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            "image/jpeg"
+        } else {
+            "image/png"
+        }
+    }
+}
+
+/// Computes aspect-preserving target dimensions capped at `max_width` pixels.
+///
+/// Images already at or below `max_width` are returned unchanged.
+pub fn compute_downscaled_dimensions(
+    src_width: u32,
+    src_height: u32,
+    max_width: u32,
+) -> (u32, u32) {
+    if src_width == 0 || src_height == 0 {
+        return (0, 0);
+    }
+    if max_width == 0 || src_width <= max_width {
+        return (src_width, src_height);
+    }
+    let dst_h = ((src_height as f64 * max_width as f64) / src_width as f64)
+        .round()
+        .max(1.0) as u32;
+    (max_width, dst_h)
+}
+
+/// Computes the exact image-pixels-per-logical-point scale factor (`encoded_width / logical_width`)
+/// for a captured frame so image-pixel coordinates map 1:1 back to logical screen points.
+///
+/// Unlike display backing scale factors, this value may be `< 1.0` when a screenshot is
+/// downscaled below the logical display width (e.g. `1280 / 1512 ≈ 0.8466`).
+pub fn compute_capture_scale_factor(
+    display: &DisplayBounds,
+    encoded_width: u32,
+    encoded_height: u32,
+) -> f32 {
+    if encoded_width > 0 && display.bounds.width.is_finite() && display.bounds.width > 0.0 {
+        let scale = encoded_width as f32 / display.bounds.width;
+        if scale.is_finite() && scale > 0.0 {
+            return scale;
+        }
+    }
+    if encoded_height > 0 && display.bounds.height.is_finite() && display.bounds.height > 0.0 {
+        let scale = encoded_height as f32 / display.bounds.height;
+        if scale.is_finite() && scale > 0.0 {
+            return scale;
+        }
+    }
+    display.scale_factor.max(1.0)
+}
+
+/// Reads `(width, height)` from a JPEG byte stream by scanning for a Start-Of-Frame
+/// (`SOF0`/`SOF2` and other standard `SOF*`) marker without decoding pixel data.
+pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i < bytes.len() {
+        if bytes[i] != 0xFF {
+            return None;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[i];
+        i += 1;
+
+        match marker {
+            // Byte-stuffing, TEM, RST0..RST7, or repeated SOI have no length field.
+            0x00 | 0x01 | 0xD0..=0xD8 => continue,
+            // EOI or Start-Of-Scan reached before any SOF header.
+            0xD9 | 0xDA => return None,
+            _ => {}
+        }
+
+        if i + 2 > bytes.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            return None;
+        }
+
+        // Standard Start-Of-Frame markers (SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15).
+        let is_sof = matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
+        if is_sof {
+            if seg_len < 7 {
+                return None;
+            }
+            let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+
+        i += seg_len;
+    }
+    None
+}
+
+/// Reads `(width, height)` from either a PNG (`IHDR`) or JPEG (`SOF0`/`SOF2`) header
+/// without decoding pixel data.
+pub fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    geometry::parse_png_dimensions(bytes).or_else(|| parse_jpeg_dimensions(bytes))
+}
+
+/// Reads `(width, height)` from a captured frame header (supports both PNG `IHDR` and
+/// JPEG `SOF0`/`SOF2` markers without decoding pixel data).
+pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    parse_image_dimensions(bytes)
 }
 
 /// Metadata for the currently focused application.
@@ -1277,5 +1404,106 @@ mod tests {
             assert!(x.is_finite());
             assert!(y.is_finite());
         }
+    }
+
+    #[test]
+    fn png_frame_mime_type_detects_jpeg_and_png_magic_bytes() {
+        let jpeg_frame = PngFrame {
+            width: 1280,
+            height: 831,
+            scale_factor: 1280.0 / 1512.0,
+            png_bytes: vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10],
+        };
+        assert_eq!(jpeg_frame.mime_type(), "image/jpeg");
+
+        let png_frame = PngFrame {
+            width: 1,
+            height: 1,
+            scale_factor: 2.0,
+            png_bytes: SAMPLE_1X1_PNG.to_vec(),
+        };
+        assert_eq!(png_frame.mime_type(), "image/png");
+
+        let empty_frame = PngFrame {
+            width: 0,
+            height: 0,
+            scale_factor: 1.0,
+            png_bytes: Vec::new(),
+        };
+        assert_eq!(empty_frame.mime_type(), "image/png");
+    }
+
+    #[test]
+    fn jpeg_and_png_dimension_parser_handles_sof0_sof2_and_malformed_inputs() {
+        // Minimal baseline JPEG (SOI + APP0 + SOF0 1280x831 + EOI).
+        let sof0_jpeg: Vec<u8> = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x06, 0x4A, 0x46, 0x49, 0x46, // APP0 (len 6)
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, // SOF0 (len 11, 8-bit)
+            0x03, 0x3F, // height = 831
+            0x05, 0x00, // width = 1280
+            0x03, 0x01, 0x11, 0x00, // component info
+            0xFF, 0xD9, // EOI
+        ];
+        assert_eq!(parse_jpeg_dimensions(&sof0_jpeg), Some((1280, 831)));
+        assert_eq!(parse_image_dimensions(&sof0_jpeg), Some((1280, 831)));
+        assert_eq!(parse_png_dimensions(&sof0_jpeg), Some((1280, 831)));
+
+        // Progressive JPEG (SOI + APP1 + padded 0xFF + SOF2 1280x827 + SOS).
+        let sof2_jpeg: Vec<u8> = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE1, 0x00, 0x04, 0x00, 0x00, // APP1 (len 4)
+            0xFF, 0xFF, 0xC2, 0x00, 0x0B, 0x08, // SOF2 with fill byte
+            0x03, 0x3B, // height = 827
+            0x05, 0x00, // width = 1280
+            0x03, 0x01, 0x11, 0x00, // component info
+            0xFF, 0xDA, // SOS
+        ];
+        assert_eq!(parse_jpeg_dimensions(&sof2_jpeg), Some((1280, 827)));
+        assert_eq!(parse_png_dimensions(&sof2_jpeg), Some((1280, 827)));
+
+        // PNG still parses via parse_image_dimensions & parse_png_dimensions.
+        assert_eq!(parse_image_dimensions(SAMPLE_1X1_PNG), Some((1, 1)));
+        assert_eq!(parse_jpeg_dimensions(SAMPLE_1X1_PNG), None);
+
+        // Truncated / malformed / SOS-before-SOF JPEGs return None cleanly.
+        assert_eq!(parse_jpeg_dimensions(&[]), None);
+        assert_eq!(parse_jpeg_dimensions(&[0xFF, 0xD8]), None);
+        assert_eq!(parse_jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xDA]), None);
+        assert_eq!(
+            parse_jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x04, 0x08, 0x00]),
+            None
+        );
+        assert_eq!(
+            parse_jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xFF]),
+            None
+        );
+    }
+
+    #[test]
+    fn downscaled_dimensions_and_scale_factor_preserve_exact_coordinate_mapping() {
+        // 14" MacBook Pro Retina (3024x1964 -> 1280x831) on 1512x982 logical display.
+        assert_eq!(compute_downscaled_dimensions(3024, 1964, 1280), (1280, 831));
+        // 16" MacBook Pro Retina (3456x2234 -> 1280x827) on 1728x1117 logical display.
+        assert_eq!(compute_downscaled_dimensions(3456, 2234, 1280), (1280, 827));
+        // Already <= 1280px wide stays untouched.
+        assert_eq!(compute_downscaled_dimensions(1280, 720, 1280), (1280, 720));
+        assert_eq!(compute_downscaled_dimensions(800, 600, 1280), (800, 600));
+        // Zero dimensions never divide by zero.
+        assert_eq!(compute_downscaled_dimensions(0, 1080, 1280), (0, 0));
+
+        // Downscaled scale_factor (< 1.0) maps image pixels 1:1 back to logical screen points.
+        let mbp14 = DisplayBounds::new(RectF::new(0.0, 0.0, 1512.0, 982.0), 2.0);
+        let scale = compute_capture_scale_factor(&mbp14, 1280, 831);
+        assert!((scale - (1280.0 / 1512.0)).abs() < 1e-6, "scale = {scale}");
+        // Right edge of image maps back to logical display width (1512.0).
+        assert!(((1280.0 / scale) - 1512.0).abs() < 1e-3);
+        // Center pixel (640, 415.5) maps back to logical center (756, 491).
+        assert!(((640.0 / scale) - 756.0).abs() < 1e-3);
+
+        // 1080p display downscaled to 1280x720 -> scale = 1280 / 1920 = 2/3.
+        let fhd = DisplayBounds::new(RectF::new(0.0, 0.0, 1920.0, 1080.0), 1.0);
+        let fhd_scale = compute_capture_scale_factor(&fhd, 1280, 720);
+        assert!((fhd_scale - (1280.0 / 1920.0)).abs() < 1e-6);
     }
 }

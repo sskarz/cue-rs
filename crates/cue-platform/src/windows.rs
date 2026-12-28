@@ -8,11 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cue_core::CuePose;
 
 use crate::{
-    AccessibilityProvider, AppInfo, AxNode, AxSnapshot, DisplayBounds, InputInjector, MouseButton,
-    OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult, PngFrame,
-    RectF, ScreenCapture, SecretStore, SystemTray, WindowOverlay, compute_overlay_placement,
-    parse_key_chord, parse_png_dimensions,
+    AccessibilityProvider, AppInfo, AxNode, AxSnapshot, DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds,
+    InputInjector, MouseButton, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError,
+    PlatformResult, PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, WindowOverlay,
+    compute_capture_scale_factor, compute_overlay_placement, parse_key_chord, parse_png_dimensions,
 };
+
+const WINDOWS_CAPTURE_JPEG_QUALITY: u8 = 75;
 
 static CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -88,6 +90,43 @@ impl WindowsPlatform {
         format!("'{}'", s.replace('\'', "''"))
     }
 
+    fn build_capture_jpeg_script(path: &str, max_width: u32, quality: u8) -> String {
+        let path_ps = Self::ps_single_quote(path);
+        format!(
+            r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+$g.Dispose()
+$outBmp = $bmp
+if ($b.Width -gt {max_width}) {{
+    $dstW = {max_width}
+    $dstH = [Math]::Max(1, [int][Math]::Round($b.Height * ($dstW / [double]$b.Width)))
+    $resized = New-Object System.Drawing.Bitmap($dstW, $dstH)
+    $rg = [System.Drawing.Graphics]::FromImage($resized)
+    $rg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBilinear
+    $rg.DrawImage($bmp, 0, 0, $dstW, $dstH)
+    $rg.Dispose()
+    $bmp.Dispose()
+    $outBmp = $resized
+}}
+$codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object {{ $_.MimeType -eq 'image/jpeg' }} | Select-Object -First 1
+if ($null -ne $codec) {{
+    $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
+    $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]{quality})
+    $outBmp.Save({path_ps}, $codec, $ep)
+    $ep.Dispose()
+}} else {{
+    $outBmp.Save({path_ps}, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+}}
+$outBmp.Dispose()
+"#
+        )
+    }
+
     fn secret_file_path(&self, key: &str) -> PlatformResult<PathBuf> {
         if key.trim().is_empty() {
             return Err(PlatformError::InvalidInput(
@@ -112,35 +151,31 @@ impl ScreenCapture for WindowsPlatform {
     fn capture_primary_png(&self) -> PlatformResult<PngFrame> {
         let seq = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp_path =
-            std::env::temp_dir().join(format!("aere-cue-capture-{}-{seq}.png", std::process::id()));
-        let path_ps = Self::ps_single_quote(&temp_path.to_string_lossy());
-        let script = format!(
-            r#"
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height)
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-$bmp.Save({path_ps}, [System.Drawing.Imaging.ImageFormat]::Png)
-$g.Dispose()
-$bmp.Dispose()
-"#
+            std::env::temp_dir().join(format!("aere-cue-capture-{}-{seq}.jpg", std::process::id()));
+        let script = Self::build_capture_jpeg_script(
+            &temp_path.to_string_lossy(),
+            DEFAULT_CAPTURE_MAX_WIDTH,
+            WINDOWS_CAPTURE_JPEG_QUALITY,
         );
-        Self::run_powershell(&script)?;
+        let run_res = Self::run_powershell(&script);
+        if let Err(err) = run_res {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
 
-        let png_bytes = std::fs::read(&temp_path)?;
+        let image_bytes = std::fs::read(&temp_path)?;
         let _ = std::fs::remove_file(&temp_path);
 
         let display = self.display_bounds()?;
-        let (width, height) = parse_png_dimensions(&png_bytes)
+        let (width, height) = parse_png_dimensions(&image_bytes)
             .unwrap_or((display.bounds.width as u32, display.bounds.height as u32));
+        let scale_factor = compute_capture_scale_factor(&display, width, height);
 
         Ok(PngFrame {
             width,
             height,
-            scale_factor: display.scale_factor,
-            png_bytes,
+            scale_factor,
+            png_bytes: image_bytes,
         })
     }
 
@@ -726,5 +761,23 @@ mod tests {
         let (style, ex) = hud_window_styles(original, WS_EX_APPWINDOW, &OverlayHints::default());
         assert_eq!(style, WS_POPUP);
         assert_eq!(ex, WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+    }
+
+    #[test]
+    fn capture_script_downscales_to_1280_jpeg_at_quality_75() {
+        let script = WindowsPlatform::build_capture_jpeg_script(
+            r"C:\Temp\aere-cue.jpg",
+            DEFAULT_CAPTURE_MAX_WIDTH,
+            WINDOWS_CAPTURE_JPEG_QUALITY,
+        );
+        assert!(script.contains("$b.Width -gt 1280"));
+        assert!(script.contains("image/jpeg"));
+        assert!(script.contains("[long]75"));
+        assert!(script.contains(r"'C:\Temp\aere-cue.jpg'"));
+
+        // Verify downscaled 1920x1080 -> 1280x720 scale_factor math.
+        let display = DisplayBounds::new(RectF::new(0.0, 0.0, 1920.0, 1080.0), 1.0);
+        let scale = compute_capture_scale_factor(&display, 1280, 720);
+        assert!((scale - (1280.0 / 1920.0)).abs() < 1e-6);
     }
 }

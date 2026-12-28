@@ -10,11 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cue_core::CuePose;
 
 use crate::{
-    AccessibilityProvider, AppInfo, AxSnapshot, DisplayBounds, HUD_WINDOW_TITLE, InputInjector,
-    MouseButton, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult,
-    PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, WindowOverlay,
-    compute_overlay_placement, normalize_browser_url, parse_key_chord, parse_png_dimensions,
+    AccessibilityProvider, AppInfo, AxSnapshot, DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds,
+    HUD_WINDOW_TITLE, InputInjector, MouseButton, OverlayHints, OverlayPlacement, PlatformBackend,
+    PlatformError, PlatformResult, PngFrame, RectF, ScreenCapture, SecretStore, SystemTray,
+    WindowOverlay, compute_capture_scale_factor, compute_overlay_placement, normalize_browser_url,
+    parse_key_chord, parse_png_dimensions,
 };
+
+const LINUX_CAPTURE_JPEG_QUALITY: u8 = 75;
 
 /// Secret Service attribute namespace for Aere Cue on Linux.
 pub const SECRET_SERVICE_NAME: &str = "com.aere.cue";
@@ -108,33 +111,91 @@ impl LinuxPlatform {
         }
         None
     }
+    /// Builds `grim` arguments for fast Wayland JPEG capture, adding `-s` when the display
+    /// exceeds `max_width`.
+    fn build_wayland_grim_args(
+        display: &DisplayBounds,
+        max_width: u32,
+        quality: u8,
+        path: &str,
+    ) -> Vec<String> {
+        let mut args = vec![
+            "-t".to_string(),
+            "jpeg".to_string(),
+            "-q".to_string(),
+            quality.to_string(),
+        ];
+        let backing_width = display.bounds.width * display.scale_factor.max(1.0);
+        if max_width > 0 && backing_width.is_finite() && backing_width > max_width as f32 {
+            let scale = (max_width as f32 / backing_width).clamp(0.1, 1.0);
+            args.push("-s".to_string());
+            args.push(format!("{scale:.4}"));
+        }
+        args.push(path.to_string());
+        args
+    }
+
+    /// Builds `import` (ImageMagick) fallback arguments for X11 downscaled JPEG capture.
+    fn build_x11_import_args(max_width: u32, quality: u8, path: &str) -> Vec<String> {
+        vec![
+            "-window".to_string(),
+            "root".to_string(),
+            "-resize".to_string(),
+            format!("{max_width}x>"),
+            "-quality".to_string(),
+            quality.to_string(),
+            path.to_string(),
+        ]
+    }
 }
 
 impl ScreenCapture for LinuxPlatform {
     fn capture_primary_png(&self) -> PlatformResult<PngFrame> {
+        let display = self.display_bounds()?;
         let seq = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp_path: PathBuf =
-            std::env::temp_dir().join(format!("aere-cue-capture-{}-{seq}.png", std::process::id()));
+            std::env::temp_dir().join(format!("aere-cue-capture-{}-{seq}.jpg", std::process::id()));
         let path_str = temp_path.to_string_lossy().to_string();
+        let quality_str = LINUX_CAPTURE_JPEG_QUALITY.to_string();
 
-        if Self::is_wayland() {
-            Self::run_cmd("grim", &[&path_str])?;
-        } else if Self::run_cmd("scrot", &["-o", &path_str]).is_err() {
-            Self::run_cmd("import", &["-window", "root", &path_str])?;
+        let capture_res = if Self::is_wayland() {
+            let grim_args = Self::build_wayland_grim_args(
+                &display,
+                DEFAULT_CAPTURE_MAX_WIDTH,
+                LINUX_CAPTURE_JPEG_QUALITY,
+                &path_str,
+            );
+            let grim_refs: Vec<&str> = grim_args.iter().map(String::as_str).collect();
+            Self::run_cmd("grim", &grim_refs)
+                .or_else(|_| Self::run_cmd("grim", &["-t", "jpeg", "-q", &quality_str, &path_str]))
+        } else {
+            let import_args = Self::build_x11_import_args(
+                DEFAULT_CAPTURE_MAX_WIDTH,
+                LINUX_CAPTURE_JPEG_QUALITY,
+                &path_str,
+            );
+            let import_refs: Vec<&str> = import_args.iter().map(String::as_str).collect();
+            Self::run_cmd("scrot", &["-o", "-q", &quality_str, &path_str])
+                .or_else(|_| Self::run_cmd("import", &import_refs))
+        };
+
+        if let Err(err) = capture_res {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
         }
 
-        let png_bytes = std::fs::read(&temp_path)?;
+        let image_bytes = std::fs::read(&temp_path)?;
         let _ = std::fs::remove_file(&temp_path);
 
-        let display = self.display_bounds()?;
-        let (width, height) = parse_png_dimensions(&png_bytes)
+        let (width, height) = parse_png_dimensions(&image_bytes)
             .unwrap_or((display.bounds.width as u32, display.bounds.height as u32));
+        let scale_factor = compute_capture_scale_factor(&display, width, height);
 
         Ok(PngFrame {
             width,
             height,
-            scale_factor: display.scale_factor,
-            png_bytes,
+            scale_factor,
+            png_bytes: image_bytes,
         })
     }
 
@@ -565,5 +626,47 @@ mod tests {
             None
         );
         assert_eq!(browser_url_from_title("gedit", "https://example.com"), None);
+    }
+
+    #[test]
+    fn linux_capture_args_use_jpeg_quality_75_and_downscale_wide_displays() {
+        let fhd = DisplayBounds::new(RectF::new(0.0, 0.0, 1920.0, 1080.0), 1.0);
+        let grim_wide = LinuxPlatform::build_wayland_grim_args(
+            &fhd,
+            DEFAULT_CAPTURE_MAX_WIDTH,
+            LINUX_CAPTURE_JPEG_QUALITY,
+            "/tmp/cap.jpg",
+        );
+        assert_eq!(
+            grim_wide,
+            vec!["-t", "jpeg", "-q", "75", "-s", "0.6667", "/tmp/cap.jpg"]
+        );
+
+        let small = DisplayBounds::new(RectF::new(0.0, 0.0, 1280.0, 720.0), 1.0);
+        let grim_small = LinuxPlatform::build_wayland_grim_args(
+            &small,
+            DEFAULT_CAPTURE_MAX_WIDTH,
+            LINUX_CAPTURE_JPEG_QUALITY,
+            "/tmp/cap.jpg",
+        );
+        assert_eq!(grim_small, vec!["-t", "jpeg", "-q", "75", "/tmp/cap.jpg"]);
+
+        let import_args = LinuxPlatform::build_x11_import_args(
+            DEFAULT_CAPTURE_MAX_WIDTH,
+            LINUX_CAPTURE_JPEG_QUALITY,
+            "/tmp/cap.jpg",
+        );
+        assert_eq!(
+            import_args,
+            vec![
+                "-window",
+                "root",
+                "-resize",
+                "1280x>",
+                "-quality",
+                "75",
+                "/tmp/cap.jpg"
+            ]
+        );
     }
 }

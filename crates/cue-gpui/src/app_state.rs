@@ -859,13 +859,13 @@ impl CueAppState {
     }
 
     pub fn paste_into_focused_input(&mut self, text: &str) -> bool {
-        let cleaned = text.replace(['\r', '\n'], " ");
         match self.focused_input {
             Some(InputField::HudPrompt) => {
-                self.insert_prompt_text(&cleaned);
+                self.insert_prompt_text(text);
                 true
             }
             Some(InputField::SettingsApiKey) => {
+                let cleaned = text.replace(['\r', '\n'], " ");
                 self.api_key_input.push_str(cleaned.trim());
                 true
             }
@@ -900,15 +900,24 @@ impl CueAppState {
     }
 
     /// Splits `prompt_input` at the exact caret position into `(before_caret, after_caret)`.
+    #[allow(dead_code)] // Consumed by unit tests and single-line callers.
     pub fn prompt_text_parts(&self) -> (&str, &str) {
         let byte_idx = self.prompt_cursor_byte_index();
         self.prompt_input.split_at(byte_idx)
     }
 
     /// Inserts `text` at the current caret position (replacing all text when `prompt_selected_all`
-    /// is set). Sanitizes CR/LF to spaces so the single-line HUD field never breaks.
+    /// is set). Normalizes CRLF/CR to `\n` and tabs to spaces so multiline messages wrap cleanly.
     pub fn insert_prompt_text(&mut self, text: &str) {
-        let cleaned = text.replace(['\r', '\n'], " ");
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut cleaned = String::with_capacity(normalized.len());
+        for ch in normalized.chars() {
+            if ch == '\t' {
+                cleaned.push(' ');
+            } else if ch == '\n' || !ch.is_control() {
+                cleaned.push(ch);
+            }
+        }
         if cleaned.is_empty() {
             return;
         }
@@ -930,9 +939,13 @@ impl CueAppState {
         self.prompt_last_len = self.prompt_input.chars().count();
     }
 
+    /// Inserts a newline (`Shift+Enter`) at the current caret position.
+    pub fn insert_prompt_newline(&mut self) {
+        self.insert_prompt_text("\n");
+    }
+
     /// Deletes the character immediately before the caret (or clears all text when
     /// `prompt_selected_all` is active). Returns `true` if `prompt_input` changed.
-    #[allow(dead_code)] // Consumed by main.rs keyboard handler (AG-4 integration) + unit tests.
     pub fn backspace_prompt(&mut self) -> bool {
         if self.prompt_selected_all {
             let had_text = !self.prompt_input.is_empty();
@@ -957,9 +970,34 @@ impl CueAppState {
         }
     }
 
+    /// Deletes the character immediately after the caret (`Delete` / `Fn+Backspace`), or clears
+    /// all text when `prompt_selected_all` is active. Returns `true` if `prompt_input` changed.
+    pub fn delete_prompt(&mut self) -> bool {
+        if self.prompt_selected_all {
+            let had_text = !self.prompt_input.is_empty();
+            self.clear_prompt();
+            return had_text;
+        }
+        let cursor = self.effective_prompt_cursor();
+        let len = self.prompt_input.chars().count();
+        if cursor >= len {
+            self.prompt_cursor = len;
+            self.prompt_last_len = len;
+            return false;
+        }
+        if let Some((start_byte, ch)) = self.prompt_input.char_indices().nth(cursor) {
+            self.prompt_input
+                .replace_range(start_byte..start_byte + ch.len_utf8(), "");
+            self.prompt_cursor = cursor;
+            self.prompt_last_len = self.prompt_input.chars().count();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Moves the caret one character left (or collapses a select-all to index `0`).
     /// Returns `true` if cursor or selection changed.
-    #[allow(dead_code)] // Consumed by main.rs keyboard handler (AG-4 integration) + unit tests.
     pub fn move_prompt_cursor_left(&mut self) -> bool {
         let len = self.prompt_input.chars().count();
         if self.prompt_selected_all {
@@ -982,7 +1020,6 @@ impl CueAppState {
 
     /// Moves the caret one character right (or collapses a select-all to the end of the text).
     /// Returns `true` if cursor or selection changed.
-    #[allow(dead_code)] // Consumed by main.rs keyboard handler (AG-4 integration) + unit tests.
     pub fn move_prompt_cursor_right(&mut self) -> bool {
         let len = self.prompt_input.chars().count();
         if self.prompt_selected_all {
@@ -1003,9 +1040,28 @@ impl CueAppState {
         }
     }
 
+    /// Moves the caret to the start of `prompt_input` (`Home` / `Cmd+Left`).
+    pub fn move_prompt_cursor_home(&mut self) -> bool {
+        let len = self.prompt_input.chars().count();
+        let changed = self.prompt_selected_all || self.effective_prompt_cursor() != 0;
+        self.prompt_selected_all = false;
+        self.prompt_cursor = 0;
+        self.prompt_last_len = len;
+        changed
+    }
+
+    /// Moves the caret to the end of `prompt_input` (`End` / `Cmd+Right`).
+    pub fn move_prompt_cursor_end(&mut self) -> bool {
+        let len = self.prompt_input.chars().count();
+        let changed = self.prompt_selected_all || self.effective_prompt_cursor() != len;
+        self.prompt_selected_all = false;
+        self.prompt_cursor = len;
+        self.prompt_last_len = len;
+        changed
+    }
+
     /// Selects the entire prompt text (`Cmd+A`) and places the caret at the end.
     /// Returns `true` when there is non-empty text to select.
-    #[allow(dead_code)] // Consumed by main.rs keyboard handler (AG-4 integration) + unit tests.
     pub fn select_all_prompt(&mut self) -> bool {
         let len = self.prompt_input.chars().count();
         self.prompt_cursor = len;
@@ -1019,8 +1075,31 @@ impl CueAppState {
         }
     }
 
+    /// Returns the currently selected prompt text for `Cmd+C` (only when `prompt_selected_all`
+    /// is active and the prompt is non-empty).
+    pub fn selected_prompt_text(&self) -> Option<&str> {
+        if self.prompt_selected_all && !self.prompt_input.is_empty() {
+            Some(self.prompt_input.as_str())
+        } else {
+            None
+        }
+    }
+
+    /// Cuts the currently selected prompt text (`Cmd+X`), clearing the field and resetting the
+    /// caret to `0`.
+    pub fn cut_selected_prompt(&mut self) -> Option<String> {
+        if self.prompt_selected_all && !self.prompt_input.is_empty() {
+            let cut = std::mem::take(&mut self.prompt_input);
+            self.prompt_cursor = 0;
+            self.prompt_selected_all = false;
+            self.prompt_last_len = 0;
+            Some(cut)
+        } else {
+            None
+        }
+    }
+
     /// Clears `prompt_input`, resets the caret to `0`, and clears any selection.
-    #[allow(dead_code)] // Consumed by main.rs keyboard handler (AG-4 integration) + unit tests.
     pub fn clear_prompt(&mut self) {
         self.prompt_input.clear();
         self.prompt_cursor = 0;
@@ -3372,8 +3451,14 @@ mod hud_state_tests {
         assert_eq!(state.prompt_input, "Open mySafari");
         assert_eq!(state.prompt_text_parts(), ("Open my", "Safari"));
 
-        // Paste (Cmd+V) inserts at cursor and sanitizes newlines.
-        assert!(state.paste_into_focused_input(" new\n"));
+        // Paste (Cmd+V) inserts at cursor and preserves normalized newlines for multiline input.
+        assert!(state.paste_into_focused_input(" new\r\n"));
+        assert_eq!(state.prompt_input, "Open my new\nSafari");
+        assert_eq!(state.prompt_text_parts(), ("Open my new\n", "Safari"));
+
+        // Backspace removes the newline cleanly; insert space to continue on one line.
+        assert!(state.backspace_prompt());
+        state.insert_prompt_text(" ");
         assert_eq!(state.prompt_input, "Open my new Safari");
         assert_eq!(state.prompt_text_parts(), ("Open my new ", "Safari"));
 
@@ -3384,6 +3469,27 @@ mod hud_state_tests {
         assert!(!state.move_prompt_cursor_right());
         assert_eq!(state.effective_prompt_cursor(), 18);
 
+        // Forward Delete (Delete key) removes character after caret.
+        assert!(state.move_prompt_cursor_home());
+        assert_eq!(state.effective_prompt_cursor(), 0);
+        assert!(state.delete_prompt());
+        assert_eq!(state.prompt_input, "pen my new Safari");
+        state.insert_prompt_text("O");
+        assert_eq!(state.prompt_input, "Open my new Safari");
+        assert!(state.move_prompt_cursor_end());
+        assert!(!state.delete_prompt(), "delete at end is a no-op");
+
+        // Cmd+A + Cmd+C / Cmd+X copy and cut the full selection.
+        assert_eq!(state.selected_prompt_text(), None);
+        assert!(state.select_all_prompt());
+        assert_eq!(state.selected_prompt_text(), Some("Open my new Safari"));
+        let cut = state.cut_selected_prompt();
+        assert_eq!(cut.as_deref(), Some("Open my new Safari"));
+        assert!(state.prompt_input.is_empty());
+        assert_eq!(state.effective_prompt_cursor(), 0);
+        assert!(!state.prompt_selected_all);
+        assert!(state.paste_into_focused_input("Open my new Safari"));
+
         // Cmd+A select all + left arrow collapses to 0.
         assert!(state.select_all_prompt());
         assert!(state.prompt_selected_all);
@@ -3391,6 +3497,12 @@ mod hud_state_tests {
         assert!(!state.prompt_selected_all);
         assert_eq!(state.effective_prompt_cursor(), 0);
         assert!(!state.backspace_prompt(), "backspace at start is a no-op");
+
+        // Shift+Enter inserts a newline at caret.
+        assert!(state.move_prompt_cursor_end());
+        state.insert_prompt_newline();
+        state.insert_prompt_text("second line");
+        assert_eq!(state.prompt_input, "Open my new Safari\nsecond line");
 
         // Cmd+A + typing replaces all text; UTF-8 multi-byte characters stay safe.
         assert!(state.select_all_prompt());

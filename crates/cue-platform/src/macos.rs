@@ -7,17 +7,19 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use cue_core::CuePose;
 
 use crate::{
-    AccessibilityProvider, AppInfo, AxAction, AxNode, AxSnapshot, DisplayBounds, InputInjector,
-    KeyChord, KeyCode, MouseButton, NotchGeometry, OverlayHints, OverlayPlacement, PlatformBackend,
-    PlatformError, PlatformResult, PngFrame, RectF, ScreenCapture, SecretStore, SystemTray,
-    TrayCommand, TrayState, WindowOverlay, appkit_point_to_top_left, browser_ax_unlock_attribute,
-    compute_notch_geometry, compute_overlay_placement, format_tray_title, format_tray_tooltip,
-    is_transparent_container_node, normalize_browser_url, parse_key_chord, parse_png_dimensions,
-    tray_pose_label,
+    AccessibilityProvider, AppInfo, AxAction, AxNode, AxSnapshot, DEFAULT_CAPTURE_MAX_WIDTH,
+    DisplayBounds, InputInjector, KeyChord, KeyCode, MouseButton, NotchGeometry, OverlayHints,
+    OverlayPlacement, PlatformBackend, PlatformError, PlatformResult, PngFrame, RectF,
+    ScreenCapture, SecretStore, SystemTray, TrayCommand, TrayState, WindowOverlay,
+    appkit_point_to_top_left, browser_ax_unlock_attribute, compute_capture_scale_factor,
+    compute_downscaled_dimensions, compute_notch_geometry, compute_overlay_placement,
+    format_tray_title, format_tray_tooltip, is_transparent_container_node, normalize_browser_url,
+    parse_key_chord, parse_png_dimensions, tray_pose_label,
 };
 
 /// Default macOS Keychain service name for Aere Cue secrets.
@@ -90,13 +92,25 @@ const DOUBLE_CLICK_GAP: std::time::Duration = std::time::Duration::from_millis(1
 /// Upper bound on remembered unlocked browser PIDs before the cache is reset.
 const MAX_UNLOCKED_BROWSER_PIDS: usize = 2048;
 
-/// Hard caps on AX tree traversal so huge browser/Electron trees never hang snapshots.
+/// Hard caps on AX tree traversal so huge browser/Electron trees (e.g. Discord, Chrome)
+/// never stall `observe()` snapshots.
 const MAX_AX_DEPTH: usize = 16;
 const MAX_RAW_AX_DEPTH: usize = 32;
-const MAX_AX_NODES: usize = 256;
+const MAX_AX_NODES: usize = 250;
+const MAX_AX_RAW_VISITS: usize = 800;
 const MAX_AX_CHILDREN_PER_NODE: usize = 64;
 const MAX_AX_VALUE_CHARS: usize = 512;
-const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.5;
+const AX_SNAPSHOT_TIME_BUDGET: Duration = Duration::from_millis(60);
+const AX_BROWSER_URL_TIME_BUDGET: Duration = Duration::from_millis(20);
+const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.05;
+
+/// Native in-memory screen capture JPEG quality (`0.0..=1.0`).
+const MACOS_CAPTURE_JPEG_QUALITY: f64 = 0.72;
+/// CoreGraphics opaque 32-bit little-endian BGRX pixel format (no alpha channel for JPEG).
+const K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST: u32 = 6;
+const K_CG_BITMAP_BYTE_ORDER_32_LITTLE: u32 = 2 << 12;
+/// `CGInterpolationQuality::kCGInterpolationMedium` — crisp UI text with fast downscaling.
+const K_CG_INTERPOLATION_MEDIUM: i32 = 4;
 
 const K_CG_EVENT_LEFT_MOUSE_DOWN: CGEventType = 1;
 const K_CG_EVENT_LEFT_MOUSE_UP: CGEventType = 2;
@@ -236,6 +250,9 @@ unsafe extern "C" {
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
     fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
+    fn CGDisplayCreateImage(display: CGDirectDisplayID) -> CFTypeRef;
+    fn CGImageGetWidth(image: CFTypeRef) -> usize;
+    fn CGImageGetHeight(image: CFTypeRef) -> usize;
     /// Returns whether this process already holds Screen Recording permission.
     fn CGPreflightScreenCaptureAccess() -> bool;
 
@@ -286,6 +303,8 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn CGBitmapContextCreateImage(context: *mut c_void) -> CFTypeRef;
     fn CGContextRelease(context: *mut c_void);
+    fn CGContextDrawImage(context: *mut c_void, rect: CGRect, image: CFTypeRef);
+    fn CGContextSetInterpolationQuality(context: *mut c_void, quality: i32);
     fn CGContextScaleCTM(context: *mut c_void, sx: f64, sy: f64);
     fn CGContextTranslateCTM(context: *mut c_void, tx: f64, ty: f64);
     fn CGContextSetRGBStrokeColor(
@@ -325,9 +344,24 @@ unsafe extern "C" {
     fn CGImageRelease(image: CFTypeRef);
 }
 
+#[link(name = "ImageIO", kind = "framework")]
+unsafe extern "C" {
+    static kCGImageDestinationLossyCompressionQuality: CFTypeRef;
+    fn CGImageDestinationCreateWithData(
+        data: *mut c_void,
+        uti: CFTypeRef,
+        count: usize,
+        options: CFTypeRef,
+    ) -> CFTypeRef;
+    fn CGImageDestinationAddImage(idst: CFTypeRef, image: CFTypeRef, properties: CFTypeRef);
+    fn CGImageDestinationFinalize(idst: CFTypeRef) -> bool;
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFBooleanTrue: CFTypeRef;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
@@ -350,12 +384,24 @@ unsafe extern "C" {
     fn CFBooleanGetTypeID() -> CFTypeID;
     fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
     fn CFNumberGetTypeID() -> CFTypeID;
+    fn CFNumberCreate(allocator: CFTypeRef, the_type: i32, value_ptr: *const c_void) -> CFTypeRef;
     fn CFNumberGetValue(number: CFTypeRef, the_type: i32, value_ptr: *mut c_void) -> bool;
     fn CFArrayGetTypeID() -> CFTypeID;
     fn CFArrayGetCount(the_array: CFTypeRef) -> CFIndex;
     fn CFArrayGetValueAtIndex(the_array: CFTypeRef, idx: CFIndex) -> *const c_void;
     fn CFURLGetTypeID() -> CFTypeID;
     fn CFURLGetString(an_url: CFTypeRef) -> CFTypeRef;
+    fn CFDataCreateMutable(allocator: CFTypeRef, capacity: CFIndex) -> *mut c_void;
+    fn CFDataGetLength(the_data: CFTypeRef) -> CFIndex;
+    fn CFDataGetBytePtr(the_data: CFTypeRef) -> *const u8;
+    fn CFDictionaryCreate(
+        allocator: CFTypeRef,
+        keys: *const CFTypeRef,
+        values: *const CFTypeRef,
+        num_values: CFIndex,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFTypeRef;
 }
 
 /// RAII wrapper around an owned CoreFoundation / AXUIElement reference.
@@ -733,9 +779,46 @@ fn truncate_chars(s: String, max_chars: usize) -> String {
     }
 }
 
+/// Bounded node, raw-visit, and wall-clock time budget for AX tree traversal so huge
+/// Electron/web trees (Discord, Chrome, Slack) never stall `snapshot_tree`.
+#[derive(Debug, Clone, Copy)]
+struct AxWalkBudget {
+    remaining_nodes: usize,
+    remaining_raw_visits: usize,
+    deadline: Instant,
+}
+
+impl AxWalkBudget {
+    fn new(max_nodes: usize, max_raw_visits: usize, time_budget: Duration) -> Self {
+        Self {
+            remaining_nodes: max_nodes,
+            remaining_raw_visits: max_raw_visits,
+            deadline: Instant::now() + time_budget,
+        }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.remaining_nodes == 0
+            || self.remaining_raw_visits == 0
+            || Instant::now() >= self.deadline
+    }
+
+    fn try_consume_raw(&mut self) -> bool {
+        if self.is_exhausted() {
+            return false;
+        }
+        self.remaining_raw_visits -= 1;
+        true
+    }
+
+    fn consume_node(&mut self) {
+        self.remaining_nodes = self.remaining_nodes.saturating_sub(1);
+    }
+}
+
 struct AxWalkContext<'a> {
     max_depth: usize,
-    remaining_nodes: usize,
+    budget: AxWalkBudget,
     next_id: u32,
     cache: &'a mut HashMap<u32, CachedAxElement>,
 }
@@ -746,7 +829,7 @@ fn walk_ax_element(
     raw_depth: usize,
     ctx: &mut AxWalkContext<'_>,
 ) -> Vec<AxNode> {
-    if ctx.remaining_nodes == 0 || raw_depth > MAX_RAW_AX_DEPTH {
+    if raw_depth > MAX_RAW_AX_DEPTH || !ctx.budget.try_consume_raw() {
         return Vec::new();
     }
 
@@ -805,14 +888,17 @@ fn walk_ax_element(
     };
 
     // Pass-through prune empty layout containers (AXGroup, AXGenericElement, AXScrollArea, etc.)
-    // without consuming the node budget or incrementing semantic depth.
+    // without consuming the semantic node budget or incrementing semantic depth.
     if is_transparent_container_node(&candidate) {
-        if semantic_depth >= ctx.max_depth || raw_depth >= MAX_RAW_AX_DEPTH {
+        if semantic_depth >= ctx.max_depth
+            || raw_depth >= MAX_RAW_AX_DEPTH
+            || ctx.budget.is_exhausted()
+        {
             return Vec::new();
         }
         let mut promoted = Vec::new();
         for child in ax_children(elem, MAX_AX_CHILDREN_PER_NODE) {
-            if ctx.remaining_nodes == 0 {
+            if ctx.budget.is_exhausted() {
                 break;
             }
             promoted.extend(walk_ax_element(
@@ -825,7 +911,7 @@ fn walk_ax_element(
         return promoted;
     }
 
-    ctx.remaining_nodes -= 1;
+    ctx.budget.consume_node();
     let id = ctx.next_id;
     ctx.next_id = ctx.next_id.saturating_add(1);
     if let Some(retained) = unsafe { CfRef::from_borrowed(elem) } {
@@ -839,9 +925,9 @@ fn walk_ax_element(
     }
 
     let mut children = Vec::new();
-    if semantic_depth < ctx.max_depth && ctx.remaining_nodes > 0 {
+    if semantic_depth < ctx.max_depth && !ctx.budget.is_exhausted() {
         for child in ax_children(elem, MAX_AX_CHILDREN_PER_NODE) {
-            if ctx.remaining_nodes == 0 {
+            if ctx.budget.is_exhausted() {
                 break;
             }
             children.extend(walk_ax_element(
@@ -864,8 +950,9 @@ fn find_ax_browser_url_recursive(
     depth: usize,
     max_depth: usize,
     remaining: &mut usize,
+    deadline: Instant,
 ) -> Option<String> {
-    if *remaining == 0 {
+    if *remaining == 0 || Instant::now() >= deadline {
         return None;
     }
     *remaining -= 1;
@@ -890,21 +977,112 @@ fn find_ax_browser_url_recursive(
         return Some(val);
     }
 
-    if depth >= max_depth || *remaining == 0 {
+    if depth >= max_depth || *remaining == 0 || Instant::now() >= deadline {
         return None;
     }
 
     for child in ax_children(elem, MAX_AX_CHILDREN_PER_NODE.min(*remaining)) {
-        if *remaining == 0 {
+        if *remaining == 0 || Instant::now() >= deadline {
             break;
         }
         if let Some(found) =
-            find_ax_browser_url_recursive(child.as_ptr(), depth + 1, max_depth, remaining)
+            find_ax_browser_url_recursive(child.as_ptr(), depth + 1, max_depth, remaining, deadline)
         {
             return Some(found);
         }
     }
     None
+}
+
+/// Returns `true` only when the frontmost application is a known web browser whose active tab
+/// URL can meaningfully be queried (never matches Finder, Terminal, Discord, Slack, VS Code, etc.).
+/// Recursively searches an already-walked AX tree for a page-level `AXWebArea` URL so
+/// `snapshot_tree` avoids a redundant second AX traversal when the main walk already found it.
+fn find_web_area_url_in_nodes(nodes: &[AxNode]) -> Option<String> {
+    for node in nodes {
+        if node.role == "AXWebArea"
+            && let Some(url) = &node.url
+        {
+            return Some(url.clone());
+        }
+        if let Some(found) = find_web_area_url_in_nodes(&node.children) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Remembers browser app keys whose AppleScript URL query failed (e.g. non-scriptable browser)
+/// so subsequent snapshots do not repeatedly spawn a ~70ms failing `osascript` subprocess.
+fn unsupported_browser_applescript_apps() -> &'static Mutex<HashSet<String>> {
+    static CACHE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn browser_applescript_cache_key(app: &AppInfo) -> String {
+    format!(
+        "{}|{}",
+        app.name.trim().to_ascii_lowercase(),
+        app.bundle_id
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+    )
+}
+
+fn is_known_browser(app_name: &str, bundle_id: Option<&str>) -> bool {
+    let lower_name = app_name.trim().to_ascii_lowercase();
+    let lower_bid = bundle_id.map(|b| b.trim().to_ascii_lowercase());
+
+    matches!(
+        lower_name.as_str(),
+        "safari"
+            | "safari technology preview"
+            | "google chrome"
+            | "google chrome canary"
+            | "google chrome beta"
+            | "chromium"
+            | "arc"
+            | "dia"
+            | "brave"
+            | "brave browser"
+            | "microsoft edge"
+            | "vivaldi"
+            | "opera"
+            | "firefox"
+            | "firefox developer edition"
+            | "firefox nightly"
+            | "zen"
+            | "zen browser"
+            | "waterfox"
+            | "librewolf"
+            | "floorp"
+            | "tor browser"
+            | "orion"
+            | "aere"
+            | "aere browser"
+    ) || lower_bid.as_deref().is_some_and(|b| {
+        b.starts_with("com.apple.safari")
+            || b.starts_with("com.google.chrome")
+            || b.starts_with("org.chromium.chromium")
+            || b.starts_with("company.thebrowser.")
+            || b.starts_with("com.brave.browser")
+            || b.starts_with("com.microsoft.edgemac")
+            || b.starts_with("com.vivaldi.vivaldi")
+            || b.starts_with("com.operasoftware.opera")
+            || b.starts_with("org.mozilla.firefox")
+            || b.starts_with("org.mozilla.nightly")
+            || b.contains("zen-browser")
+            || b.contains("waterfox")
+            || b.contains("librewolf")
+            || b.contains("floorp")
+            || b.starts_with("org.torproject.torbrowser")
+            || b.starts_with("com.kagi.kagimacos")
+            || b.starts_with("com.aere.browser")
+            || b.starts_with("dev.aere.browser")
+            || b.starts_with("ai.aere.browser")
+    })
 }
 
 fn escape_applescript_string(s: &str) -> String {
@@ -3172,21 +3350,46 @@ end tell
     }
 
     /// Resolves the frontmost browser page URL from AX first (zero Automation prompts), then
-    /// falls back to AppleScript only for known scriptable browsers.
+    /// falls back to AppleScript only for known scriptable browsers. Returns `None` immediately
+    /// (zero AX walk, zero subprocess) whenever the frontmost app is not a known browser.
     fn browser_url_for_app(&self, app: &AppInfo, window: Option<&CfRef>) -> Option<String> {
+        if !is_known_browser(&app.name, app.bundle_id.as_deref()) {
+            return None;
+        }
         if self.has_accessibility_permission()
             && let Some(win) = window
         {
-            let mut budget = 256usize;
-            if let Some(url) = find_ax_browser_url_recursive(win.as_ptr(), 0, 12, &mut budget) {
+            let mut budget = 128usize;
+            let deadline = Instant::now() + AX_BROWSER_URL_TIME_BUDGET;
+            if let Some(url) =
+                find_ax_browser_url_recursive(win.as_ptr(), 0, 10, &mut budget, deadline)
+            {
                 return Some(url);
             }
         }
-        if let Some(script) = browser_applescript_for_app(&app.name, app.bundle_id.as_deref())
-            && let Ok(raw) = Self::run_osascript(&script)
-            && let Some(url) = normalize_browser_url(&raw)
-        {
-            return Some(url);
+        if let Some(script) = browser_applescript_for_app(&app.name, app.bundle_id.as_deref()) {
+            let cache_key = browser_applescript_cache_key(app);
+            let skip_applescript = unsupported_browser_applescript_apps()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&cache_key);
+            if !skip_applescript {
+                match Self::run_osascript(&script) {
+                    Ok(raw) => {
+                        if let Some(url) = normalize_browser_url(&raw) {
+                            return Some(url);
+                        }
+                    }
+                    Err(_) => {
+                        let mut guard = unsupported_browser_applescript_apps()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if guard.len() < 64 {
+                            guard.insert(cache_key);
+                        }
+                    }
+                }
+            }
         }
         None
     }
@@ -3201,20 +3404,132 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Computes the actual pixels-per-point scale of a captured PNG from its decoded pixel width,
-/// falling back to the display's nominal scale when either dimension is unavailable.
+/// Computes the actual image-pixels-per-logical-point scale of a captured frame, accurately
+/// supporting downscaled frames (`scale_factor < 1.0`) as well as Retina (`2.0`) captures.
 fn resolve_capture_scale(display: &DisplayBounds, width: u32, height: u32) -> f32 {
-    let from_width = (width > 0 && display.bounds.width > 0.0)
-        .then_some(width as f32 / display.bounds.width)
-        .filter(|s| s.is_finite() && *s > 0.0);
-    let from_height = (height > 0 && display.bounds.height > 0.0)
-        .then_some(height as f32 / display.bounds.height)
-        .filter(|s| s.is_finite() && *s > 0.0);
-    match (from_width, from_height) {
-        (Some(w), Some(h)) => ((w + h) * 0.5).max(1.0),
-        (Some(s), None) | (None, Some(s)) => s.max(1.0),
-        (None, None) => display.scale_factor.max(1.0),
+    compute_capture_scale_factor(display, width, height)
+}
+
+/// Downscales `src_image` to `(dst_w, dst_h)` in memory using a CoreGraphics bitmap context.
+/// Returns `None` if CoreGraphics fails to allocate the bitmap context or output image.
+fn downscale_cg_image(src_image: CFTypeRef, dst_w: u32, dst_h: u32) -> Option<CfRef> {
+    if src_image.is_null() || dst_w == 0 || dst_h == 0 {
+        return None;
     }
+    unsafe {
+        let color_space = CfRef::from_owned(CGColorSpaceCreateDeviceRGB())?;
+        let ctx = CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            dst_w as usize,
+            dst_h as usize,
+            8,
+            (dst_w as usize) * 4,
+            color_space.as_ptr(),
+            K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST | K_CG_BITMAP_BYTE_ORDER_32_LITTLE,
+        );
+        if ctx.is_null() {
+            return None;
+        }
+        CGContextSetInterpolationQuality(ctx, K_CG_INTERPOLATION_MEDIUM);
+        let draw_rect = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: dst_w as f64,
+                height: dst_h as f64,
+            },
+        };
+        CGContextDrawImage(ctx, draw_rect, src_image);
+        let scaled = CfRef::from_owned(CGBitmapContextCreateImage(ctx));
+        CGContextRelease(ctx);
+        scaled
+    }
+}
+
+/// Encodes a `CGImageRef` to JPEG bytes entirely in memory via ImageIO (`public.jpeg`).
+fn encode_cg_image_to_jpeg(image: CFTypeRef, quality: f64) -> Option<Vec<u8>> {
+    if image.is_null() {
+        return None;
+    }
+    unsafe {
+        let mutable_data =
+            CfRef::from_owned(CFDataCreateMutable(std::ptr::null(), 0) as CFTypeRef)?;
+        let uti = cf_string_from_str("public.jpeg")?;
+        let dest = CfRef::from_owned(CGImageDestinationCreateWithData(
+            mutable_data.as_ptr() as *mut c_void,
+            uti.as_ptr(),
+            1,
+            std::ptr::null(),
+        ))?;
+
+        let clamped_quality = quality.clamp(0.1, 1.0);
+        let quality_num = CfRef::from_owned(CFNumberCreate(
+            std::ptr::null(),
+            K_CF_NUMBER_DOUBLE_TYPE,
+            (&clamped_quality as *const f64).cast::<c_void>(),
+        ))?;
+        let keys = [kCGImageDestinationLossyCompressionQuality];
+        let values = [quality_num.as_ptr()];
+        let props = CfRef::from_owned(CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        ))?;
+
+        CGImageDestinationAddImage(dest.as_ptr(), image, props.as_ptr());
+        if !CGImageDestinationFinalize(dest.as_ptr()) {
+            return None;
+        }
+
+        let len = CFDataGetLength(mutable_data.as_ptr());
+        if len <= 0 {
+            return None;
+        }
+        let ptr = CFDataGetBytePtr(mutable_data.as_ptr());
+        if ptr.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
+    }
+}
+
+/// Captures the primary macOS display directly in memory via CoreGraphics + ImageIO,
+/// downscaling to `max_width = 1280` and encoding as JPEG at quality `0.72` with zero disk I/O
+/// and zero subprocess spawns.
+fn capture_primary_cg_jpeg(display: &DisplayBounds) -> Option<PngFrame> {
+    let raw_image = unsafe { CfRef::from_owned(CGDisplayCreateImage(CGMainDisplayID())) }?;
+    let src_w = unsafe { CGImageGetWidth(raw_image.as_ptr()) } as u32;
+    let src_h = unsafe { CGImageGetHeight(raw_image.as_ptr()) } as u32;
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+
+    let (dst_w, dst_h) = compute_downscaled_dimensions(src_w, src_h, DEFAULT_CAPTURE_MAX_WIDTH);
+    let scaled_image = if dst_w < src_w || dst_h < src_h {
+        Some(downscale_cg_image(raw_image.as_ptr(), dst_w, dst_h)?)
+    } else {
+        None
+    };
+    let image_to_encode = scaled_image
+        .as_ref()
+        .map_or(raw_image.as_ptr(), CfRef::as_ptr);
+
+    let jpeg_bytes = encode_cg_image_to_jpeg(image_to_encode, MACOS_CAPTURE_JPEG_QUALITY)?;
+    if jpeg_bytes.is_empty() {
+        return None;
+    }
+
+    let (width, height) = parse_png_dimensions(&jpeg_bytes).unwrap_or((dst_w, dst_h));
+    let scale_factor = resolve_capture_scale(display, width, height);
+
+    Some(PngFrame {
+        width,
+        height,
+        scale_factor,
+        png_bytes: jpeg_bytes,
+    })
 }
 
 impl ScreenCapture for MacOsPlatform {
@@ -3227,13 +3542,21 @@ impl ScreenCapture for MacOsPlatform {
             ));
         }
 
+        let display = self.display_bounds()?;
+
+        // Fast path: native in-memory CoreGraphics capture + 1280px downscale + ImageIO JPEG.
+        if let Some(frame) = capture_primary_cg_jpeg(&display) {
+            return Ok(frame);
+        }
+
+        // Fallback path if `CGDisplayCreateImage` fails: `screencapture` subprocess.
         let seq = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp_path: PathBuf =
-            std::env::temp_dir().join(format!("aere-cue-capture-{}-{seq}.png", std::process::id()));
+            std::env::temp_dir().join(format!("aere-cue-capture-{}-{seq}.jpg", std::process::id()));
         let _guard = TempFileGuard(temp_path.clone());
 
         let output = Command::new("/usr/sbin/screencapture")
-            .args(["-x", "-m", "-t", "png"])
+            .args(["-x", "-m", "-t", "jpg"])
             .arg(&temp_path)
             .output()?;
 
@@ -3245,15 +3568,14 @@ impl ScreenCapture for MacOsPlatform {
             });
         }
 
-        let png_bytes = std::fs::read(&temp_path)?;
-        if png_bytes.is_empty() {
+        let image_bytes = std::fs::read(&temp_path)?;
+        if image_bytes.is_empty() {
             return Err(PlatformError::Backend(
-                "screencapture produced an empty PNG file".into(),
+                "screencapture produced an empty image file".into(),
             ));
         }
 
-        let display = self.display_bounds()?;
-        let (width, height) = parse_png_dimensions(&png_bytes).unwrap_or((
+        let (width, height) = parse_png_dimensions(&image_bytes).unwrap_or((
             (display.bounds.width * display.scale_factor)
                 .round()
                 .max(1.0) as u32,
@@ -3267,7 +3589,7 @@ impl ScreenCapture for MacOsPlatform {
             width,
             height,
             scale_factor,
-            png_bytes,
+            png_bytes: image_bytes,
         })
     }
 
@@ -3358,6 +3680,9 @@ end tell
 
     fn focused_browser_url(&self) -> PlatformResult<Option<String>> {
         let app = self.frontmost_app()?;
+        if !is_known_browser(&app.name, app.bundle_id.as_deref()) {
+            return Ok(None);
+        }
         let window = self.focused_window_for_app(&app);
         Ok(self.browser_url_for_app(&app, window.as_ref()))
     }
@@ -3371,9 +3696,9 @@ end tell
         let window_title = self
             .window_title_for_app(window.as_ref())
             .unwrap_or_default();
-        let browser_url = self.browser_url_for_app(&app, window.as_ref());
 
         if max_depth == 0 {
+            let browser_url = self.browser_url_for_app(&app, window.as_ref());
             self.snapshot_elements
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -3390,15 +3715,22 @@ end tell
         let mut new_cache = HashMap::new();
         let mut nodes = Vec::new();
 
-        if let Some(root) = window {
+        if let Some(root) = window.as_ref() {
             let mut ctx = AxWalkContext {
                 max_depth: bounded_depth,
-                remaining_nodes: MAX_AX_NODES,
+                budget: AxWalkBudget::new(MAX_AX_NODES, MAX_AX_RAW_VISITS, AX_SNAPSHOT_TIME_BUDGET),
                 next_id: 1,
                 cache: &mut new_cache,
             };
             nodes = walk_ax_element(root.as_ptr(), 0, 0, &mut ctx);
         }
+
+        let browser_url = if is_known_browser(&app.name, app.bundle_id.as_deref()) {
+            find_web_area_url_in_nodes(&nodes)
+                .or_else(|| self.browser_url_for_app(&app, window.as_ref()))
+        } else {
+            None
+        };
 
         *self
             .snapshot_elements
@@ -4644,6 +4976,110 @@ mod tests {
         assert_eq!(
             escape_applescript_string(r#"Safari "Tech" \ Preview"#),
             r#"Safari \"Tech\" \\ Preview"#
+        );
+    }
+
+    #[test]
+    fn is_known_browser_excludes_non_browsers_and_electron_apps() {
+        assert!(is_known_browser("Safari", Some("com.apple.Safari")));
+        assert!(is_known_browser("Google Chrome", Some("com.google.Chrome")));
+        assert!(is_known_browser("Arc", Some("company.thebrowser.Browser")));
+        assert!(is_known_browser("Firefox", Some("org.mozilla.firefox")));
+        assert!(is_known_browser("Aere Browser", Some("com.aere.browser")));
+        assert!(is_known_browser("Zen", Some("app.zen-browser.zen")));
+
+        // Non-browser native and Electron apps must skip AX URL walk & osascript completely.
+        assert!(!is_known_browser("Finder", Some("com.apple.finder")));
+        assert!(!is_known_browser("Terminal", Some("com.apple.Terminal")));
+        assert!(!is_known_browser("Discord", Some("com.hnc.Discord")));
+        assert!(!is_known_browser(
+            "Slack",
+            Some("com.tinyspeck.slackmacgap")
+        ));
+        assert!(!is_known_browser("Code", Some("com.microsoft.VSCode")));
+        assert!(!is_known_browser("Notes", Some("com.apple.Notes")));
+    }
+
+    #[test]
+    fn resolve_capture_scale_handles_downscaled_1280px_frames() {
+        let mbp14 = DisplayBounds::new(RectF::new(0.0, 0.0, 1512.0, 982.0), 2.0);
+        let s14 = resolve_capture_scale(&mbp14, 1280, 831);
+        assert!((s14 - (1280.0 / 1512.0)).abs() < 1e-6, "s14 = {s14}");
+
+        let mbp16 = DisplayBounds::new(RectF::new(0.0, 0.0, 1728.0, 1117.0), 2.0);
+        let s16 = resolve_capture_scale(&mbp16, 1280, 827);
+        assert!((s16 - (1280.0 / 1728.0)).abs() < 1e-6, "s16 = {s16}");
+    }
+
+    #[test]
+    fn ax_walk_budget_enforces_node_raw_visit_and_time_caps() {
+        // Node cap.
+        let mut node_budget = AxWalkBudget::new(2, 100, Duration::from_secs(5));
+        assert!(node_budget.try_consume_raw());
+        node_budget.consume_node();
+        assert!(!node_budget.is_exhausted());
+        assert!(node_budget.try_consume_raw());
+        node_budget.consume_node();
+        assert!(node_budget.is_exhausted());
+        assert!(!node_budget.try_consume_raw());
+
+        // Raw-visit cap (prevents spinning on thousands of transparent Electron wrappers).
+        let mut raw_budget = AxWalkBudget::new(250, 3, Duration::from_secs(5));
+        assert!(raw_budget.try_consume_raw());
+        assert!(raw_budget.try_consume_raw());
+        assert!(raw_budget.try_consume_raw());
+        assert!(raw_budget.is_exhausted());
+        assert!(!raw_budget.try_consume_raw());
+
+        // Wall-clock time cap.
+        let expired_budget = AxWalkBudget::new(250, 800, Duration::ZERO);
+        assert!(expired_budget.is_exhausted());
+    }
+
+    #[test]
+    #[ignore = "live macOS benchmark requiring Screen Recording and Accessibility permissions"]
+    fn benchmark_macos_capture_and_snapshot() {
+        let backend = MacOsPlatform::new();
+
+        // Warm up once, then average 5 captures.
+        let _ = backend.capture_primary_png();
+        let mut capture_ms = Vec::new();
+        let mut last_frame = None;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let frame = backend.capture_primary_png().expect("capture_primary_png");
+            capture_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            last_frame = Some(frame);
+        }
+        let frame = last_frame.unwrap();
+        let avg_cap = capture_ms.iter().sum::<f64>() / capture_ms.len() as f64;
+        eprintln!(
+            "BENCH capture_primary_png: avg={avg_cap:.1}ms runs={capture_ms:.1?} size={:.1}KB ({} bytes) dims={}x{} mime={} scale={:.4}",
+            frame.png_bytes.len() as f64 / 1024.0,
+            frame.png_bytes.len(),
+            frame.width,
+            frame.height,
+            frame.mime_type(),
+            frame.scale_factor
+        );
+        assert_eq!(frame.mime_type(), "image/jpeg");
+        assert!(frame.width <= DEFAULT_CAPTURE_MAX_WIDTH);
+
+        let mut snap_ms = Vec::new();
+        let mut last_snap = None;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let snap = backend.snapshot_tree(8).expect("snapshot_tree");
+            snap_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            last_snap = Some(snap);
+        }
+        let snap = last_snap.unwrap();
+        let avg_snap = snap_ms.iter().sum::<f64>() / snap_ms.len() as f64;
+        eprintln!(
+            "BENCH snapshot_tree: avg={avg_snap:.1}ms runs={snap_ms:.1?} app={:?} url={:?} root_nodes={}",
+            snap.app.name,
+            snap.browser_url,
+            snap.nodes.len()
         );
     }
 }

@@ -483,8 +483,8 @@ where
 fn settle_delay(step: &ActionStep) -> Duration {
     match step.kind {
         ActionKind::OpenApp | ActionKind::OpenUrl => Duration::from_millis(4000),
-        ActionKind::KeyCombo if is_submit_key_target(&step.target) => Duration::from_millis(1200),
-        _ => Duration::from_millis(350),
+        ActionKind::KeyCombo if is_submit_key_target(&step.target) => Duration::from_millis(800),
+        _ => Duration::from_millis(150),
     }
 }
 
@@ -500,6 +500,31 @@ fn is_submit_key_target(target: &str) -> bool {
 fn waits_for_desktop_change(step: &ActionStep) -> bool {
     matches!(step.kind, ActionKind::OpenApp | ActionKind::OpenUrl)
         || (step.kind == ActionKind::KeyCombo && is_submit_key_target(&step.target))
+}
+
+/// Normalizes an application name for fuzzy matching (trimmed, lowercase, `.app` stripped).
+fn normalize_app_name(name: &str) -> String {
+    let trimmed = name.trim().to_ascii_lowercase();
+    trimmed
+        .strip_suffix(".app")
+        .unwrap_or(&trimmed)
+        .trim()
+        .to_string()
+}
+
+/// Returns `true` when `step` is an [`ActionKind::OpenApp`] and `observed.frontmost_app`
+/// already matches the requested application, allowing immediate early-exit even when the
+/// target app was already frontmost (avoiding a 4 s stall).
+fn open_app_target_reached(step: &ActionStep, observed: &WorldState) -> bool {
+    if step.kind != ActionKind::OpenApp {
+        return false;
+    }
+    let target = normalize_app_name(&step.target);
+    let frontmost = normalize_app_name(&observed.frontmost_app);
+    if target.is_empty() || frontmost.is_empty() {
+        return false;
+    }
+    frontmost == target || frontmost.contains(&target) || target.contains(&frontmost)
 }
 
 /// Cheap observable fingerprint used to decide that a launch/navigation actually took effect.
@@ -522,16 +547,16 @@ fn return_outcome_unverified(before: &WorldState, after: &WorldState) -> bool {
 }
 
 /// Initial pause before the first post-step observation (lets fast UI updates land).
-const SETTLE_FIRST_POLL: Duration = Duration::from_millis(80);
+const SETTLE_FIRST_POLL: Duration = Duration::from_millis(30);
 /// Poll cadence while waiting for a launch/navigation to change observable state.
-const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(40);
 
 /// Waits for `step` to settle, then captures the new [`WorldState`].
 ///
 /// Plain in-app steps wait [`settle_delay`] and observe once. Launch/navigation steps
-/// poll until the frontmost app, window title, or page URL changes (or the settle bound
-/// elapses), which makes warm app launches much faster and tolerates cold launches that
-/// take longer than the old fixed delay.
+/// poll until `OpenApp`'s target app is frontmost or the frontmost app, window title,
+/// or page URL changes (or the settle bound elapses), which makes warm app launches
+/// return immediately while still tolerating cold launches.
 async fn observe_settled<E: StepExecutor>(
     executor: &E,
     step: &ActionStep,
@@ -545,7 +570,7 @@ async fn observe_settled<E: StepExecutor>(
     tokio::time::sleep(SETTLE_FIRST_POLL).await;
     loop {
         let observed = executor.observe().await?;
-        if launch_state_changed(before, &observed) {
+        if open_app_target_reached(step, &observed) || launch_state_changed(before, &observed) {
             return Ok(observed);
         }
         let now = Instant::now();
@@ -1309,5 +1334,82 @@ mod tests {
             other => panic!("expected failed Executed record, got {other:?}"),
         }
         assert!(poses.contains(&CuePose::Acting));
+    }
+
+    #[tokio::test]
+    async fn observe_settled_early_exits_open_app_when_already_frontmost() {
+        struct CountingExecutor {
+            state: WorldState,
+            observes: AtomicUsize,
+        }
+        impl StepExecutor for CountingExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.observes.fetch_add(1, Ordering::SeqCst);
+                let state = self.state.clone();
+                Box::pin(async move { Ok(state) })
+            }
+            fn execute_step(
+                &self,
+                _: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                Box::pin(async { Ok(StepOutput::ok("ok")) })
+            }
+        }
+
+        let discord = WorldState {
+            frontmost_app: "Discord".into(),
+            window_title: "Discord".into(),
+            ..WorldState::default()
+        };
+        let executor = CountingExecutor {
+            state: discord.clone(),
+            observes: AtomicUsize::new(0),
+        };
+        let step = ActionStep::new(ActionKind::OpenApp, "Discord");
+        let started = std::time::Instant::now();
+        let observed = observe_settled(&executor, &step, &discord).await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(observed.frontmost_app, "Discord");
+        assert_eq!(
+            executor.observes.load(Ordering::SeqCst),
+            1,
+            "OpenApp must early-exit on the very first poll when target app is already frontmost"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "OpenApp early-exit took {elapsed:?}, expected <250ms instead of 4000ms cap"
+        );
+    }
+
+    #[test]
+    fn settle_timing_constants_and_app_matching_are_tightened() {
+        assert_eq!(SETTLE_FIRST_POLL, Duration::from_millis(30));
+        assert_eq!(SETTLE_POLL_INTERVAL, Duration::from_millis(40));
+        assert_eq!(
+            settle_delay(&ActionStep::new(ActionKind::Click, "Send")),
+            Duration::from_millis(150)
+        );
+        assert_eq!(
+            settle_delay(&ActionStep::new(ActionKind::TypeText, "hello")),
+            Duration::from_millis(150)
+        );
+
+        let discord_state = WorldState {
+            frontmost_app: "Discord".into(),
+            ..WorldState::default()
+        };
+        assert!(open_app_target_reached(
+            &ActionStep::new(ActionKind::OpenApp, "discord.app"),
+            &discord_state
+        ));
+        assert!(!open_app_target_reached(
+            &ActionStep::new(ActionKind::OpenApp, "Safari"),
+            &discord_state
+        ));
+        assert!(!open_app_target_reached(
+            &ActionStep::new(ActionKind::Click, "Discord"),
+            &discord_state
+        ));
     }
 }

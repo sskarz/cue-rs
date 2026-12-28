@@ -237,6 +237,8 @@ unsafe extern "C" {
         value: CFTypeRef,
     ) -> AXError;
     fn AXUIElementCopyActionNames(element: AXUIElementRef, names: *mut CFTypeRef) -> AXError;
+    fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+    fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
     fn AXUIElementPerformAction(element: AXUIElementRef, action: CFTypeRef) -> AXError;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32) -> AXError;
     fn AXUIElementGetTypeID() -> CFTypeID;
@@ -1146,6 +1148,80 @@ fn is_appkit_main_thread_ready() -> bool {
     unsafe { pthread_main_np() != 0 && !NSApp.is_null() }
 }
 
+/// Live frontmost-app lookup via `AXUIElementCreateSystemWide()` + `AXFocusedApplication`.
+///
+/// Unlike `NSWorkspace.sharedWorkspace.frontmostApplication` (which is cached in-process and
+/// only refreshes when the main `NSRunLoop` pumps activation notifications), querying the
+/// system-wide AX focused application always returns the live frontmost PID from any thread
+/// (including headless CLI / MCP / background Tokio runtime threads) in <1 ms with zero
+/// Automation prompts.
+fn frontmost_app_via_ax() -> Option<AppInfo> {
+    unsafe {
+        if !AXIsProcessTrusted() {
+            return None;
+        }
+        let sys_raw = AXUIElementCreateSystemWide();
+        let sys = CfRef::from_owned(sys_raw)?;
+        AXUIElementSetMessagingTimeout(sys.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
+        let focused = ax_copy_attr(sys.as_ptr(), "AXFocusedApplication")?;
+        let app_el = focused.as_ptr() as AXUIElementRef;
+        let mut pid: i32 = 0;
+        if AXUIElementGetPid(app_el, &mut pid) != K_AX_ERROR_SUCCESS || pid <= 0 {
+            return None;
+        }
+
+        let pool = objc_autoreleasePoolPush();
+        let (mut name, bundle_id) = (|| {
+            let cls = objc_class(c"NSRunningApplication");
+            if cls.is_null() {
+                return (None, None);
+            }
+            let app = msg_send_id_i32(
+                cls,
+                objc_sel(c"runningApplicationWithProcessIdentifier:"),
+                pid,
+            );
+            if app.is_null() {
+                return (None, None);
+            }
+            let name = {
+                let raw = msg_send_id0(app, objc_sel(c"localizedName"));
+                if raw.is_null() {
+                    None
+                } else {
+                    cf_string_to_rust(raw as CFTypeRef)
+                }
+            }
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
+            let bundle_id = {
+                let raw = msg_send_id0(app, objc_sel(c"bundleIdentifier"));
+                if raw.is_null() {
+                    None
+                } else {
+                    cf_string_to_rust(raw as CFTypeRef)
+                }
+            }
+            .filter(|b| !b.trim().is_empty());
+            (name, bundle_id)
+        })();
+        objc_autoreleasePoolPop(pool);
+
+        if name.is_none() {
+            name = ax_attr_string(app_el, "AXTitle")
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty());
+        }
+
+        let name = name?;
+        Some(AppInfo {
+            name,
+            bundle_id,
+            pid: Some(pid as u32),
+        })
+    }
+}
+
 /// Fast, permission-free frontmost-app lookup via `NSWorkspace.sharedWorkspace.frontmostApplication`.
 /// Avoids spawning `osascript` (and triggering the System Events Automation consent prompt) for
 /// every snapshot; callers fall back to System Events only when this returns `None`.
@@ -1208,6 +1284,12 @@ unsafe fn msg_send_id0(receiver: ObjcId, sel: ObjcSel) -> ObjcId {
     let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> ObjcId =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     unsafe { f(receiver, sel) }
+}
+
+unsafe fn msg_send_id_i32(receiver: ObjcId, sel: ObjcSel, arg: i32) -> ObjcId {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, i32) -> ObjcId =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg) }
 }
 
 unsafe fn msg_send_id_f64(receiver: ObjcId, sel: ObjcSel, arg: f64) -> ObjcId {
@@ -3631,6 +3713,11 @@ impl ScreenCapture for MacOsPlatform {
 
 impl AccessibilityProvider for MacOsPlatform {
     fn frontmost_app(&self) -> PlatformResult<AppInfo> {
+        // Query the live system-wide AX focused application first so background threads and
+        // headless / MCP runtimes never read a stale cached NSWorkspace.frontmostApplication.
+        if let Some(app) = frontmost_app_via_ax() {
+            return Ok(app);
+        }
         // NSWorkspace answers in microseconds and needs no Automation permission; osascript is
         // only a fallback for environments where AppKit is unavailable.
         if let Some(app) = frontmost_app_via_workspace() {
@@ -4968,6 +5055,18 @@ mod tests {
             if let Some(pid) = app.pid {
                 assert!(pid > 0);
             }
+        }
+    }
+
+    #[test]
+    fn ax_frontmost_app_lookup_is_safe_off_main_thread() {
+        // Environments without Accessibility permission return None; either way must not crash.
+        let result = std::thread::spawn(frontmost_app_via_ax)
+            .join()
+            .expect("frontmost_app_via_ax must not crash off-main");
+        if let Some(app) = result {
+            assert!(!app.name.trim().is_empty());
+            assert!(app.pid.is_some());
         }
     }
 

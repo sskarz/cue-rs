@@ -108,6 +108,19 @@ pub trait StepExecutor: Send + Sync {
     /// Captures the current [`WorldState`] (frontmost app, window title, URL, visible controls).
     fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>>;
 
+    /// Whether this executor provides a fast [`Self::observe_light`] implementation that skips
+    /// expensive screenshot capture and deep AX tree walks during settle-polling and intermediate
+    /// multi-step batch actions.
+    fn uses_light_observe(&self) -> bool {
+        false
+    }
+
+    /// Lightweight observation (frontmost app, window title, page URL) used while polling for
+    /// desktop transitions and between intermediate steps of a pre-planned batch.
+    fn observe_light(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+        self.observe()
+    }
+
     /// Executes a single already-approved [`ActionStep`].
     fn execute_step(
         &self,
@@ -372,7 +385,8 @@ where
                     if let Some((model, tokens)) = usage {
                         self.spending.record_usage_now(&model, tokens);
                     }
-                    for step in steps {
+                    let total_steps = steps.len();
+                    for (idx, step) in steps.into_iter().enumerate() {
                         if steps_executed >= self.config.max_steps {
                             self.set_pose(CuePose::Error, &mut pose_transitions);
                             return Err(OrchestratorError::MaxStepsExceeded(self.config.max_steps));
@@ -397,11 +411,28 @@ where
                             return Err(OrchestratorError::ExecutorError(output.summary));
                         }
                         steps_executed += 1;
-                        state = match observe_settled(&self.executor, &step, &state).await {
-                            Ok(s) => s,
-                            Err(err) => {
-                                self.set_pose(CuePose::Error, &mut pose_transitions);
-                                return Err(err);
+                        let is_last_in_batch = idx + 1 >= total_steps;
+                        state = if !is_last_in_batch
+                            && !waits_for_desktop_change(&step)
+                            && self.executor.uses_light_observe()
+                        {
+                            // Keep SafetyGate context fresh between intermediate in-app batch
+                            // actions without capturing an unused full screenshot on every click.
+                            tokio::time::sleep(settle_delay(&step)).await;
+                            match self.executor.observe_light().await {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    self.set_pose(CuePose::Error, &mut pose_transitions);
+                                    return Err(err);
+                                }
+                            }
+                        } else {
+                            match observe_settled(&self.executor, &step, &state).await {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    self.set_pose(CuePose::Error, &mut pose_transitions);
+                                    return Err(err);
+                                }
                             }
                         };
                     }
@@ -568,14 +599,27 @@ async fn observe_settled<E: StepExecutor>(
     }
     let deadline = Instant::now() + settle_delay(step);
     tokio::time::sleep(SETTLE_FIRST_POLL).await;
+    let light_poll = executor.uses_light_observe();
     loop {
-        let observed = executor.observe().await?;
+        let observed = if light_poll {
+            executor.observe_light().await?
+        } else {
+            executor.observe().await?
+        };
         if open_app_target_reached(step, &observed) || launch_state_changed(before, &observed) {
-            return Ok(observed);
+            return if light_poll {
+                executor.observe().await
+            } else {
+                Ok(observed)
+            };
         }
         let now = Instant::now();
         if now >= deadline {
-            return Ok(observed);
+            return if light_poll {
+                executor.observe().await
+            } else {
+                Ok(observed)
+            };
         }
         let remaining = deadline.saturating_duration_since(now);
         tokio::time::sleep(remaining.min(SETTLE_POLL_INTERVAL)).await;
@@ -1411,5 +1455,84 @@ mod tests {
             &ActionStep::new(ActionKind::Click, "Discord"),
             &discord_state
         ));
+    }
+
+    #[tokio::test]
+    async fn light_observe_skips_full_observe_during_settle_polls_and_batch_steps() {
+        struct CountingLightExecutor {
+            full_observes: AtomicUsize,
+            light_observes: AtomicUsize,
+            light_states: Mutex<VecDeque<WorldState>>,
+            full_state: WorldState,
+        }
+
+        impl StepExecutor for CountingLightExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.full_observes.fetch_add(1, Ordering::SeqCst);
+                let state = self.full_state.clone();
+                Box::pin(async move { Ok(state) })
+            }
+
+            fn uses_light_observe(&self) -> bool {
+                true
+            }
+
+            fn observe_light(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.light_observes.fetch_add(1, Ordering::SeqCst);
+                let state = self
+                    .light_states
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| self.full_state.clone());
+                Box::pin(async move { Ok(state) })
+            }
+
+            fn execute_step(
+                &self,
+                _step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                Box::pin(async { Ok(StepOutput::ok("ok")) })
+            }
+        }
+
+        let before = WorldState {
+            frontmost_app: "Finder".into(),
+            ..WorldState::default()
+        };
+        let calc = WorldState {
+            frontmost_app: "Calculator".into(),
+            ..WorldState::default()
+        };
+        let executor = CountingLightExecutor {
+            full_observes: AtomicUsize::new(0),
+            light_observes: AtomicUsize::new(0),
+            light_states: Mutex::new(VecDeque::from([
+                before.clone(),
+                before.clone(),
+                calc.clone(),
+            ])),
+            full_state: calc.clone(),
+        };
+
+        let observed = observe_settled(
+            &executor,
+            &ActionStep::new(ActionKind::OpenApp, "Calculator"),
+            &before,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(observed.frontmost_app, "Calculator");
+        assert_eq!(
+            executor.light_observes.load(Ordering::SeqCst),
+            3,
+            "settle loop should poll observe_light until target app is frontmost"
+        );
+        assert_eq!(
+            executor.full_observes.load(Ordering::SeqCst),
+            1,
+            "full observe should run exactly once after settle succeeds"
+        );
     }
 }

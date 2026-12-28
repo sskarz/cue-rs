@@ -2392,6 +2392,54 @@ impl StepExecutor for PlatformStepExecutor {
         })
     }
 
+    fn uses_light_observe(&self) -> bool {
+        true
+    }
+
+    fn observe_light(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+        let this = self.clone();
+        Box::pin(async move {
+            if !this.backend.has_accessibility_permission() {
+                return Err(OrchestratorError::ExecutorError(
+                    "Accessibility permission is required".into(),
+                ));
+            }
+            let backend = Arc::clone(&this.backend);
+            let (app_name, window_title, page_url) = tokio::task::spawn_blocking(move || {
+                let app_name = backend
+                    .frontmost_app()
+                    .ok()
+                    .map(|app| app.name)
+                    .unwrap_or_default();
+                let window_title = backend.focused_window_title().unwrap_or_default();
+                let page_url = backend
+                    .focused_browser_url()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                (app_name, window_title, page_url)
+            })
+            .await
+            .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?;
+
+            let page_host = Url::parse(&page_url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_string))
+                .unwrap_or_default();
+
+            Ok(WorldState {
+                frontmost_app: app_name,
+                window_title,
+                page_host,
+                page_url,
+                dialog_text: None,
+                visible_controls: Vec::new(),
+                focused_role: None,
+                focused_value: None,
+            })
+        })
+    }
+
     fn execute_step(
         &self,
         step: &ActionStep,

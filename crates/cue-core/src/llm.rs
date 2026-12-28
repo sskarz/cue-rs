@@ -3809,6 +3809,11 @@ mod tests {
         };
         let opts = LlmClientOptions {
             max_retries: 0,
+            // Windows retransmits loopback SYNs for ~2s before reporting a refused
+            // connection; leave headroom so the OS error surfaces instead of our
+            // own connect/request timeout firing first.
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(15),
             ..fast_options()
         };
         let client = LlmClient::with_options(provider, "", opts).unwrap();
@@ -3820,7 +3825,12 @@ mod tests {
         match err {
             LlmError::Network { provider, message } => {
                 assert!(provider.contains("custom"));
-                assert!(message.contains("could not connect") || message.contains("failed"));
+                assert!(
+                    message.contains("could not connect")
+                        || message.contains("failed")
+                        || message.contains("timed out"),
+                    "unexpected network error message: {message}"
+                );
             }
             other => panic!("unexpected error: {other:?}"),
         }

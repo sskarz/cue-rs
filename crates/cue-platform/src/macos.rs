@@ -26,21 +26,21 @@ static CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-struct CGPoint {
+pub(crate) struct CGPoint {
     x: f64,
     y: f64,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-struct CGSize {
+pub(crate) struct CGSize {
     width: f64,
     height: f64,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-struct CGRect {
+pub(crate) struct CGRect {
     origin: CGPoint,
     size: CGSize,
 }
@@ -112,14 +112,31 @@ pub const FLOATING_HUD_COLLECTION_BEHAVIOR: usize =
         | NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY;
 
 const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
-const NS_IMAGE_LEFT: usize = 2;
-const NS_CONTROL_STATE_VALUE_OFF: isize = 0;
-const NS_CONTROL_STATE_VALUE_ON: isize = 1;
+/// `NSImagePosition.imageLeading` — matches Swift's `button.imagePosition = .imageLeading`.
+const NS_IMAGE_LEADING: usize = 7;
+/// `NSEventMask` bits passed to `NSControl.sendActionOn:` (leftMouseUp | rightMouseUp),
+/// mirroring Swift's `button.sendAction(on: [.leftMouseUp, .rightMouseUp])`.
+const NS_EVENT_MASK_LEFT_MOUSE_UP: usize = 1 << 1;
+const NS_EVENT_MASK_RIGHT_MOUSE_UP: usize = 1 << 3;
 const NS_WINDOW_TITLE_VISIBLE: isize = 0;
 const NS_WINDOW_TITLE_HIDDEN: isize = 1;
 const NS_WINDOW_CLOSE_BUTTON: usize = 0;
 const NS_WINDOW_MINIATURIZE_BUTTON: usize = 1;
 const NS_WINDOW_ZOOM_BUTTON: usize = 2;
+
+/// `NSWindowStyleMask` bits (`NSWindow.h`) used for seamless borderless HUD chrome.
+const NS_WINDOW_STYLE_MASK_BORDERLESS: usize = 0;
+const NS_WINDOW_STYLE_MASK_TITLED: usize = 1 << 0;
+const NS_WINDOW_STYLE_MASK_CLOSABLE: usize = 1 << 1;
+const NS_WINDOW_STYLE_MASK_MINIATURIZABLE: usize = 1 << 2;
+const NS_WINDOW_STYLE_MASK_RESIZABLE: usize = 1 << 3;
+const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: usize = 1 << 7;
+const NS_WINDOW_STYLE_MASK_FULL_SIZE_CONTENT_VIEW: usize = 1 << 15;
+
+/// CoreGraphics pixel-format / path constants for native Cue glyph drawing.
+const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+const K_CG_LINE_CAP_ROUND: i32 = 1;
+const K_CG_LINE_JOIN_ROUND: i32 = 1;
 
 const MENU_TAG_SHOW_HUD: isize = 1;
 const MENU_TAG_TOGGLE_HUD: isize = 2;
@@ -224,6 +241,60 @@ unsafe extern "C" {
         unicode_string: *const u16,
     );
     fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
+
+    // Bitmap contexts, paths, and colors used to draw the canonical Cue menu bar glyph
+    // and to clear the hosting `contentView.layer.backgroundColor`.
+    fn CGColorCreateGenericRGB(red: f64, green: f64, blue: f64, alpha: f64) -> CFTypeRef;
+    fn CGColorSpaceCreateDeviceRGB() -> CFTypeRef;
+    fn CGColorSpaceRelease(space: CFTypeRef);
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: CFTypeRef,
+        bitmap_info: u32,
+    ) -> *mut c_void;
+    fn CGBitmapContextCreateImage(context: *mut c_void) -> CFTypeRef;
+    fn CGContextRelease(context: *mut c_void);
+    fn CGContextScaleCTM(context: *mut c_void, sx: f64, sy: f64);
+    fn CGContextTranslateCTM(context: *mut c_void, tx: f64, ty: f64);
+    fn CGContextSetRGBStrokeColor(
+        context: *mut c_void,
+        red: f64,
+        green: f64,
+        blue: f64,
+        alpha: f64,
+    );
+    fn CGContextSetRGBFillColor(context: *mut c_void, red: f64, green: f64, blue: f64, alpha: f64);
+    fn CGContextSetLineWidth(context: *mut c_void, width: f64);
+    fn CGContextSetLineCap(context: *mut c_void, cap: i32);
+    fn CGContextSetLineJoin(context: *mut c_void, join: i32);
+    fn CGContextAddPath(context: *mut c_void, path: *mut c_void);
+    fn CGContextStrokePath(context: *mut c_void);
+    fn CGContextFillPath(context: *mut c_void);
+    fn CGPathCreateMutable() -> *mut c_void;
+    fn CGPathRelease(path: *mut c_void);
+    fn CGPathMoveToPoint(path: *mut c_void, transform: *const c_void, x: f64, y: f64);
+    fn CGPathAddLineToPoint(path: *mut c_void, transform: *const c_void, x: f64, y: f64);
+    fn CGPathAddQuadCurveToPoint(
+        path: *mut c_void,
+        transform: *const c_void,
+        cpx: f64,
+        cpy: f64,
+        x: f64,
+        y: f64,
+    );
+    fn CGPathAddRoundedRect(
+        path: *mut c_void,
+        transform: *const c_void,
+        rect: CGRect,
+        corner_width: f64,
+        corner_height: f64,
+    );
+    fn CGPathAddEllipseInRect(path: *mut c_void, transform: *const c_void, rect: CGRect);
+    fn CGImageRelease(image: CFTypeRef);
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -825,34 +896,28 @@ unsafe fn msg_send_id_usize(receiver: ObjcId, sel: ObjcSel, arg: usize) -> ObjcI
     unsafe { f(receiver, sel, arg) }
 }
 
-unsafe fn msg_send_id_id(receiver: ObjcId, sel: ObjcSel, arg: ObjcId) -> ObjcId {
-    let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcId =
-        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-    unsafe { f(receiver, sel, arg) }
-}
-
 unsafe fn msg_send_id_id_id(receiver: ObjcId, sel: ObjcSel, arg1: ObjcId, arg2: ObjcId) -> ObjcId {
     let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcId) -> ObjcId =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     unsafe { f(receiver, sel, arg1, arg2) }
 }
 
-unsafe fn msg_send_id_id_sel_id(
-    receiver: ObjcId,
-    sel: ObjcSel,
-    arg1: ObjcId,
-    arg2: ObjcSel,
-    arg3: ObjcId,
-) -> ObjcId {
-    let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcSel, ObjcId) -> ObjcId =
-        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-    unsafe { f(receiver, sel, arg1, arg2, arg3) }
-}
-
 unsafe fn msg_send_bool_sel(receiver: ObjcId, sel: ObjcSel, arg: ObjcSel) -> bool {
     let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcSel) -> i8 =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     unsafe { f(receiver, sel, arg) != 0 }
+}
+
+unsafe fn msg_send_bool_id(receiver: ObjcId, sel: ObjcSel, arg: ObjcId) -> bool {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId) -> i8 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg) != 0 }
+}
+
+unsafe fn msg_send_id_id_size(receiver: ObjcId, sel: ObjcSel, arg: ObjcId, size: CGSize) -> ObjcId {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, CGSize) -> ObjcId =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg, size) }
 }
 
 unsafe fn msg_send_isize0(receiver: ObjcId, sel: ObjcSel) -> isize {
@@ -927,6 +992,63 @@ unsafe fn objc_window_frame(window: ObjcId) -> CGRect {
     }
 }
 
+/// Calls a zero-argument ObjC method returning an `NSRect` (`bounds`).
+unsafe fn objc_view_bounds(view: ObjcId) -> CGRect {
+    let sel = unsafe { objc_sel(c"bounds") };
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f: unsafe extern "C" fn(*mut CGRect, ObjcId, ObjcSel) =
+            unsafe { std::mem::transmute(objc_msgSend_stret as *const c_void) };
+        let mut out = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 0.0,
+                height: 0.0,
+            },
+        };
+        unsafe { f(&mut out, view, sel) };
+        out
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> CGRect =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(view, sel) }
+    }
+}
+
+/// Calls `convertRect:toView:` (`NSRect` + `id` → `NSRect`), used to map the status button's
+/// bounds into its window's base coordinate system (`nil` view).
+unsafe fn objc_convert_rect_to_view(view: ObjcId, rect: CGRect, target: ObjcId) -> CGRect {
+    let sel = unsafe { objc_sel(c"convertRect:toView:") };
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f: unsafe extern "C" fn(*mut CGRect, ObjcId, ObjcSel, CGRect, ObjcId) =
+            unsafe { std::mem::transmute(objc_msgSend_stret as *const c_void) };
+        let mut out = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 0.0,
+                height: 0.0,
+            },
+        };
+        unsafe { f(&mut out, view, sel, rect, target) };
+        out
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, CGRect, ObjcId) -> CGRect =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(view, sel, rect, target) }
+    }
+}
+
+unsafe fn msg_send_usize_usize(receiver: ObjcId, sel: ObjcSel, arg: usize) -> usize {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, usize) -> usize =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg) }
+}
+
 /// Converts a top-left logical [`RectF`] into an AppKit bottom-left [`CGRect`].
 fn top_left_to_appkit_rect(display_height: f32, frame: RectF) -> CGRect {
     CGRect {
@@ -951,6 +1073,8 @@ fn tray_callbacks() -> &'static Mutex<HashMap<usize, TrayCallbackFn>> {
 }
 
 /// Maps a [`TrayCommand`] to its stable macOS `NSMenuItem` integer tag.
+/// The direct menu bar click ([`TrayCommand::TogglePopover`]) is dispatched by the status
+/// button's action, not by an `NSMenuItem`, so it has no menu tag (`0`).
 pub const fn tray_command_to_menu_tag(command: TrayCommand) -> isize {
     match command {
         TrayCommand::ShowHud => MENU_TAG_SHOW_HUD,
@@ -959,6 +1083,7 @@ pub const fn tray_command_to_menu_tag(command: TrayCommand) -> isize {
         TrayCommand::ToggleLiveDangerously => MENU_TAG_TOGGLE_LIVE_DANGEROUSLY,
         TrayCommand::OpenSettings => MENU_TAG_OPEN_SETTINGS,
         TrayCommand::Quit => MENU_TAG_QUIT,
+        TrayCommand::TogglePopover { .. } => 0,
     }
 }
 
@@ -1009,6 +1134,397 @@ pub const fn tray_pose_sf_symbol(pose: CuePose, live_dangerously: bool) -> &'sta
         CuePose::Done => "checkmark.circle.fill",
         CuePose::Error => "exclamationmark.triangle.fill",
         CuePose::Paused => "pause.circle",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical 1:1 Cue menu bar glyph (CoreGraphics-drawn 18×18 pt template NSImage)
+// ---------------------------------------------------------------------------
+
+/// Canonical menu bar glyph canvas in points — matches the Swift 18×18 pt
+/// `NSImage(size: NSSize(width: 18, height: 18), flipped: true)` drawing canvas.
+const CUE_TRAY_ICON_POINTS: f64 = 18.0;
+/// Raster scale for the menu bar glyph: 36×36 px for crisp @2x Retina rendering.
+const CUE_TRAY_ICON_SCALE: f64 = 2.0;
+
+/// One vector drawing operation of the canonical Cue menu bar glyph, expressed in the exact
+/// 18×18 pt top-left (y-down) coordinates used by Swift's `cueMenuBarImage(_:frame:)`.
+#[derive(Debug, Clone, PartialEq)]
+enum CueIconOp {
+    /// Rounded-rectangle outline stroke (the vertical index card).
+    StrokeRoundedRect {
+        rect: (f64, f64, f64, f64),
+        radius: f64,
+        line_width: f64,
+    },
+    /// Straight round-capped line stroke.
+    StrokeLine {
+        from: (f64, f64),
+        to: (f64, f64),
+        line_width: f64,
+    },
+    /// Open round-joined polyline stroke (sound arcs, `?` zigzag).
+    StrokePolyline {
+        points: Vec<(f64, f64)>,
+        line_width: f64,
+    },
+    /// Quadratic curve stroke (happy `^ ^` eyes).
+    StrokeQuad {
+        from: (f64, f64),
+        control: (f64, f64),
+        to: (f64, f64),
+        line_width: f64,
+    },
+    /// Filled oval (awake vertical oval eyes, thought dots, confirmation dot).
+    FillOval { rect: (f64, f64, f64, f64) },
+    /// Stroked oval ring (acting tap-pulse ring).
+    StrokeOval {
+        rect: (f64, f64, f64, f64),
+        line_width: f64,
+    },
+}
+
+/// Builds the exact vector drawing operations for the 18×18 pt Cue vertical index-card menu bar
+/// glyph in `pose`, mirroring the Swift `cueMenuBarImage` card silhouette, top index-card rule,
+/// and per-pose expressive eyes/accessories:
+///
+/// - Card: rounded rect `(3, 2, 11, 14)` r=2, stroke 1.4; top rule `(3.6, 5) → (13.4, 5)` w=1.3.
+/// - Resting: awake vertical oval eyes `(5.4, 8, 2.2, 3.3)` + `(9.3, 8, 2.2, 3.3)`.
+/// - Listening: awake ovals + two `) )` sound arcs beside the card.
+/// - Thinking: awake ovals + two rising thought dots at top-right.
+/// - Acting: awake ovals + tap-pulse ring at bottom-right + left motion tick.
+/// - Confirming: awake ovals + upright `!` perk mark at top-right.
+/// - Done: joyful `^ ^` eyes (no mouth).
+/// - Error: puzzled asymmetric eyes + `?` zigzag mark.
+/// - Paused: soft closed-eye lines `— —`.
+fn cue_tray_icon_ops(pose: CuePose) -> Vec<CueIconOp> {
+    use CueIconOp::{
+        FillOval, StrokeLine, StrokeOval, StrokePolyline, StrokeQuad, StrokeRoundedRect,
+    };
+
+    let mut ops = vec![
+        // Vertical rounded Cue index card silhouette.
+        StrokeRoundedRect {
+            rect: (3.0, 2.0, 11.0, 14.0),
+            radius: 2.0,
+            line_width: 1.4,
+        },
+        // Top index-card rule.
+        StrokeLine {
+            from: (3.6, 5.0),
+            to: (13.4, 5.0),
+            line_width: 1.3,
+        },
+    ];
+
+    // Eyes (mouthless — all expression comes from the eyes).
+    match pose {
+        CuePose::Resting
+        | CuePose::Listening
+        | CuePose::Thinking
+        | CuePose::Acting
+        | CuePose::Confirming => {
+            ops.push(FillOval {
+                rect: (5.4, 8.0, 2.2, 3.3),
+            });
+            ops.push(FillOval {
+                rect: (9.3, 8.0, 2.2, 3.3),
+            });
+        }
+        CuePose::Done => {
+            // Happy upward arches `^ ^` matching CueMark's happy eyes (eyeW 2.2, eyeH 3.3).
+            for center_x in [6.5, 10.4] {
+                ops.push(StrokeQuad {
+                    from: (center_x - 0.925, 9.915),
+                    control: (center_x, 8.66),
+                    to: (center_x + 0.925, 9.915),
+                    line_width: 1.3,
+                });
+            }
+        }
+        CuePose::Paused => {
+            // Soft closed sleepy eyes `— —` from the Swift sleeping menu bar glyph.
+            ops.push(StrokeLine {
+                from: (5.2, 10.0),
+                to: (7.7, 10.0),
+                line_width: 1.3,
+            });
+            ops.push(StrokeLine {
+                from: (9.1, 10.0),
+                to: (11.6, 10.0),
+                line_width: 1.3,
+            });
+        }
+        CuePose::Error => {
+            // Puzzled asymmetric eyes: left eye wide, right eye slightly smaller.
+            ops.push(FillOval {
+                rect: (5.25, 7.85, 2.35, 3.55),
+            });
+            ops.push(FillOval {
+                rect: (9.4, 8.15, 1.95, 2.95),
+            });
+        }
+    }
+
+    // Pose-specific accessory marks from the Swift menu bar icon.
+    match pose {
+        CuePose::Listening => {
+            ops.push(StrokePolyline {
+                points: vec![(15.0, 7.0), (16.0, 9.0), (15.0, 11.0)],
+                line_width: 1.3,
+            });
+            ops.push(StrokePolyline {
+                points: vec![(16.7, 5.5), (17.7, 9.0), (16.7, 12.5)],
+                line_width: 1.0,
+            });
+        }
+        CuePose::Thinking => {
+            ops.push(FillOval {
+                rect: (14.0, 4.0, 1.5, 1.5),
+            });
+            ops.push(FillOval {
+                rect: (16.0, 2.0, 2.0, 2.0),
+            });
+        }
+        CuePose::Acting => {
+            ops.push(StrokeOval {
+                rect: (14.0, 12.0, 3.0, 3.0),
+                line_width: 1.2,
+            });
+            ops.push(StrokeLine {
+                from: (0.6, 9.0),
+                to: (2.0, 9.0),
+                line_width: 1.3,
+            });
+        }
+        CuePose::Confirming => {
+            // Upright perk mark `!` (alert confirmation cue).
+            ops.push(StrokeLine {
+                from: (16.0, 3.0),
+                to: (16.0, 6.0),
+                line_width: 1.3,
+            });
+            ops.push(FillOval {
+                rect: (15.3, 7.0, 1.4, 1.4),
+            });
+        }
+        CuePose::Error => {
+            // Hand-drawn `?`-style Scribble zigzag + dot.
+            ops.push(StrokePolyline {
+                points: vec![(15.0, 4.0), (16.5, 3.0), (17.0, 5.0), (15.8, 6.0)],
+                line_width: 1.3,
+            });
+            ops.push(FillOval {
+                rect: (15.2, 7.0, 1.3, 1.3),
+            });
+        }
+        CuePose::Resting | CuePose::Done | CuePose::Paused => {}
+    }
+
+    ops
+}
+
+fn cg_rect(rect: (f64, f64, f64, f64)) -> CGRect {
+    CGRect {
+        origin: CGPoint {
+            x: rect.0,
+            y: rect.1,
+        },
+        size: CGSize {
+            width: rect.2,
+            height: rect.3,
+        },
+    }
+}
+
+unsafe fn draw_cue_stroke_polyline(ctx: *mut c_void, points: &[(f64, f64)], line_width: f64) {
+    if points.len() < 2 {
+        return;
+    }
+    unsafe {
+        let path = CGPathCreateMutable();
+        if path.is_null() {
+            return;
+        }
+        CGPathMoveToPoint(path, std::ptr::null(), points[0].0, points[0].1);
+        for &(x, y) in &points[1..] {
+            CGPathAddLineToPoint(path, std::ptr::null(), x, y);
+        }
+        CGContextSetLineWidth(ctx, line_width);
+        CGContextSetLineCap(ctx, K_CG_LINE_CAP_ROUND);
+        CGContextSetLineJoin(ctx, K_CG_LINE_JOIN_ROUND);
+        CGContextAddPath(ctx, path);
+        CGContextStrokePath(ctx);
+        CGPathRelease(path);
+    }
+}
+
+/// Executes `cue_tray_icon_ops(pose)` in an 18×18 pt CoreGraphics context whose origin is the
+/// top-left corner with y increasing downward (matching Swift's flipped `NSImage` drawing).
+unsafe fn draw_cue_tray_icon(ctx: *mut c_void, pose: CuePose) {
+    unsafe {
+        for op in cue_tray_icon_ops(pose) {
+            match op {
+                CueIconOp::StrokeRoundedRect {
+                    rect,
+                    radius,
+                    line_width,
+                } => {
+                    let path = CGPathCreateMutable();
+                    if path.is_null() {
+                        continue;
+                    }
+                    CGPathAddRoundedRect(path, std::ptr::null(), cg_rect(rect), radius, radius);
+                    CGContextSetLineWidth(ctx, line_width);
+                    CGContextSetLineCap(ctx, K_CG_LINE_CAP_ROUND);
+                    CGContextSetLineJoin(ctx, K_CG_LINE_JOIN_ROUND);
+                    CGContextAddPath(ctx, path);
+                    CGContextStrokePath(ctx);
+                    CGPathRelease(path);
+                }
+                CueIconOp::StrokeLine {
+                    from,
+                    to,
+                    line_width,
+                } => {
+                    draw_cue_stroke_polyline(ctx, &[from, to], line_width);
+                }
+                CueIconOp::StrokePolyline { points, line_width } => {
+                    draw_cue_stroke_polyline(ctx, &points, line_width);
+                }
+                CueIconOp::StrokeQuad {
+                    from,
+                    control,
+                    to,
+                    line_width,
+                } => {
+                    let path = CGPathCreateMutable();
+                    if path.is_null() {
+                        continue;
+                    }
+                    CGPathMoveToPoint(path, std::ptr::null(), from.0, from.1);
+                    CGPathAddQuadCurveToPoint(
+                        path,
+                        std::ptr::null(),
+                        control.0,
+                        control.1,
+                        to.0,
+                        to.1,
+                    );
+                    CGContextSetLineWidth(ctx, line_width);
+                    CGContextSetLineCap(ctx, K_CG_LINE_CAP_ROUND);
+                    CGContextSetLineJoin(ctx, K_CG_LINE_JOIN_ROUND);
+                    CGContextAddPath(ctx, path);
+                    CGContextStrokePath(ctx);
+                    CGPathRelease(path);
+                }
+                CueIconOp::FillOval { rect } => {
+                    let path = CGPathCreateMutable();
+                    if path.is_null() {
+                        continue;
+                    }
+                    CGPathAddEllipseInRect(path, std::ptr::null(), cg_rect(rect));
+                    CGContextAddPath(ctx, path);
+                    CGContextFillPath(ctx);
+                    CGPathRelease(path);
+                }
+                CueIconOp::StrokeOval { rect, line_width } => {
+                    let path = CGPathCreateMutable();
+                    if path.is_null() {
+                        continue;
+                    }
+                    CGPathAddEllipseInRect(path, std::ptr::null(), cg_rect(rect));
+                    CGContextSetLineWidth(ctx, line_width);
+                    CGContextAddPath(ctx, path);
+                    CGContextStrokePath(ctx);
+                    CGPathRelease(path);
+                }
+            }
+        }
+    }
+}
+
+/// Rasterizes the canonical Cue menu bar glyph for `pose` into a fresh 36×36 px @2x RGBA
+/// CoreGraphics bitmap and returns its `CGImageRef` (+1 retained), or null on failure.
+unsafe fn render_cue_tray_cgimage(pose: CuePose) -> CFTypeRef {
+    let width_px = (CUE_TRAY_ICON_POINTS * CUE_TRAY_ICON_SCALE) as usize;
+    let height_px = width_px;
+    unsafe {
+        let color_space = CGColorSpaceCreateDeviceRGB();
+        if color_space.is_null() {
+            return std::ptr::null();
+        }
+        let ctx = CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            width_px,
+            height_px,
+            8,
+            width_px * 4,
+            color_space,
+            K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+        );
+        CGColorSpaceRelease(color_space);
+        if ctx.is_null() {
+            return std::ptr::null();
+        }
+
+        // Flip into an 18×18 pt top-left origin (y down) user space at 2× scale, matching the
+        // Swift `NSImage(size: 18×18, flipped: true)` drawing coordinates exactly. The translate
+        // is in device pixels (the context is 36×36 px), so it shifts by the full device height.
+        CGContextTranslateCTM(ctx, 0.0, CUE_TRAY_ICON_POINTS * CUE_TRAY_ICON_SCALE);
+        CGContextScaleCTM(ctx, CUE_TRAY_ICON_SCALE, -CUE_TRAY_ICON_SCALE);
+        // Template glyphs are pure black with alpha; AppKit recolors them for the menu bar.
+        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 1.0);
+        CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 1.0);
+
+        draw_cue_tray_icon(ctx, pose);
+
+        let image = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        image
+    }
+}
+
+/// Creates the 18×18 pt template `NSImage` for the Cue menu bar icon in `pose` from the
+/// CoreGraphics-rasterized 36×36 px @2x bitmap. Returns a +1 retained `ObjcId`, or null on failure.
+unsafe fn create_cue_tray_nsimage(pose: CuePose) -> ObjcId {
+    unsafe {
+        let cg_image = render_cue_tray_cgimage(pose);
+        if cg_image.is_null() {
+            return std::ptr::null_mut();
+        }
+        let image_cls = objc_class(c"NSImage");
+        if image_cls.is_null() {
+            CGImageRelease(cg_image);
+            return std::ptr::null_mut();
+        }
+        let alloc = msg_send_id0(image_cls, objc_sel(c"alloc"));
+        if alloc.is_null() {
+            CGImageRelease(cg_image);
+            return std::ptr::null_mut();
+        }
+        let image = msg_send_id_id_size(
+            alloc,
+            objc_sel(c"initWithCGImage:size:"),
+            cg_image as ObjcId,
+            CGSize {
+                width: CUE_TRAY_ICON_POINTS,
+                height: CUE_TRAY_ICON_POINTS,
+            },
+        );
+        CGImageRelease(cg_image);
+        if image.is_null() {
+            return std::ptr::null_mut();
+        }
+        msg_send_void_bool(image, objc_sel(c"setTemplate:"), true);
+        if let Some(desc_cf) = cf_string_from_str("Cue") {
+            msg_send_void_id(
+                image,
+                objc_sel(c"setAccessibilityDescription:"),
+                desc_cf.as_ptr() as ObjcId,
+            );
+        }
+        image
     }
 }
 
@@ -1064,6 +1580,58 @@ unsafe extern "C" fn on_cue_tray_menu_item(this: ObjcId, _cmd: ObjcSel, sender: 
     }));
 }
 
+/// Pure conversion of the status item button's rect (in its window's base coordinates) and that
+/// window's AppKit screen frame into the global top-left screen-space bottom-center anchor
+/// carried by [`TrayCommand::TogglePopover`].
+pub(crate) fn appkit_button_rect_to_anchor(
+    button_rect_in_window: CGRect,
+    window_frame: CGRect,
+    primary_screen_height: f64,
+) -> (f64, f64) {
+    let anchor_x = window_frame.origin.x
+        + button_rect_in_window.origin.x
+        + button_rect_in_window.size.width * 0.5;
+    let bottom_appkit_y = window_frame.origin.y + button_rect_in_window.origin.y;
+    let anchor_y = primary_screen_height - bottom_appkit_y;
+    (anchor_x, anchor_y)
+}
+
+/// Computes the screen-space bottom-center of `button` via `button.window.frame` (AppKit
+/// screen coordinates) plus the button's rect converted into that window's base coordinates.
+unsafe fn status_button_popover_anchor(button: ObjcId) -> (f64, f64) {
+    if button.is_null() {
+        return (0.0, 0.0);
+    }
+    let window = unsafe { msg_send_id0(button, objc_sel(c"window")) };
+    if window.is_null() {
+        return (0.0, 0.0);
+    }
+    let window_frame = unsafe { objc_window_frame(window) };
+    if window_frame.size.width <= 0.0 || window_frame.size.height <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let bounds = unsafe { objc_view_bounds(button) };
+    let rect_in_window = unsafe { objc_convert_rect_to_view(button, bounds, std::ptr::null_mut()) };
+    let primary_height = unsafe { CGDisplayBounds(CGMainDisplayID()) }.size.height;
+    appkit_button_rect_to_anchor(rect_in_window, window_frame, primary_height)
+}
+
+/// Status item button action: dispatches [`TrayCommand::TogglePopover`] with the button's
+/// screen-space bottom-center anchor. No stock `NSMenu` is ever attached or opened.
+unsafe extern "C" fn on_cue_tray_button_clicked(this: ObjcId, _cmd: ObjcSel, sender: ObjcId) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (anchor_x, anchor_y) = unsafe { status_button_popover_anchor(sender) };
+        let command = TrayCommand::TogglePopover { anchor_x, anchor_y };
+        let callback = {
+            let guard = tray_callbacks().lock().unwrap();
+            guard.get(&(this as usize)).cloned()
+        };
+        if let Some(cb) = callback {
+            cb(command);
+        }
+    }));
+}
+
 fn register_tray_target_class() -> ObjcClass {
     let ptr = *TRAY_TARGET_CLASS.get_or_init(|| unsafe {
         let class_name = c"CueTrayMenuTarget";
@@ -1079,6 +1647,9 @@ fn register_tray_target_class() -> ObjcClass {
         if cls.is_null() {
             return 0;
         }
+        let sel_click = objc_sel(c"onCueTrayButtonClicked:");
+        let imp_click = on_cue_tray_button_clicked as *const c_void;
+        let _ = class_addMethod(cls, sel_click, imp_click, c"v@:@".as_ptr());
         let sel = objc_sel(c"onCueTrayMenuItem:");
         let imp = on_cue_tray_menu_item as *const c_void;
         let _ = class_addMethod(cls, sel, imp, c"v@:@".as_ptr());
@@ -1088,120 +1659,98 @@ fn register_tray_target_class() -> ObjcClass {
     ptr as ObjcClass
 }
 
-unsafe fn create_menu_item(
-    title: &str,
-    action: ObjcSel,
-    target: ObjcId,
-    tag: Option<isize>,
-    enabled: bool,
-) -> ObjcId {
-    let item_cls = unsafe { objc_class(c"NSMenuItem") };
-    if item_cls.is_null() {
-        return std::ptr::null_mut();
-    }
-    let Some(title_cf) = cf_string_from_str(title) else {
-        return std::ptr::null_mut();
-    };
-    let Some(empty_cf) = cf_string_from_str("") else {
-        return std::ptr::null_mut();
-    };
-    let alloc = unsafe { msg_send_id0(item_cls, objc_sel(c"alloc")) };
-    if alloc.is_null() {
-        return std::ptr::null_mut();
-    }
-    let item = unsafe {
-        msg_send_id_id_sel_id(
-            alloc,
-            objc_sel(c"initWithTitle:action:keyEquivalent:"),
-            title_cf.as_ptr() as ObjcId,
-            action,
-            empty_cf.as_ptr() as ObjcId,
-        )
-    };
-    if item.is_null() {
-        return std::ptr::null_mut();
-    }
-    if !target.is_null() {
-        unsafe { msg_send_void_id(item, objc_sel(c"setTarget:"), target) };
-    }
-    if let Some(tag_val) = tag {
-        unsafe { msg_send_void_isize(item, objc_sel(c"setTag:"), tag_val) };
-    }
-    unsafe { msg_send_void_bool(item, objc_sel(c"setEnabled:"), enabled) };
-    item
-}
-
-unsafe fn add_separator_item(menu: ObjcId) {
-    let item_cls = unsafe { objc_class(c"NSMenuItem") };
-    if item_cls.is_null() {
-        return;
-    }
-    let sep = unsafe { msg_send_id0(item_cls, objc_sel(c"separatorItem")) };
-    if !sep.is_null() {
-        unsafe { msg_send_void_id(menu, objc_sel(c"addItem:"), sep) };
-    }
-}
-
 struct MainThreadTrayUpdate {
     status_item: ObjcId,
-    header_item: ObjcId,
-    listen_item: ObjcId,
-    live_dangerously_item: ObjcId,
     title: String,
     tooltip: String,
-    status_header: String,
-    listen_label: &'static str,
-    sf_symbol: &'static str,
+    pose: CuePose,
     live_dangerously: bool,
 }
 
 unsafe fn apply_tray_ui_on_main_thread(update: &MainThreadTrayUpdate) {
     let title_cf = cf_string_from_str(&update.title);
     let tooltip_cf = cf_string_from_str(&update.tooltip);
-    let header_cf = cf_string_from_str(&update.status_header);
-    let listen_cf = cf_string_from_str(update.listen_label);
-    let symbol_cf = cf_string_from_str(update.sf_symbol);
+    let symbol_cf = cf_string_from_str(tray_pose_sf_symbol(update.pose, update.live_dangerously));
 
     let button = unsafe { msg_send_id0(update.status_item, objc_sel(c"button")) };
     if !button.is_null() {
-        let mut applied_symbol = false;
-        let image_cls = unsafe { objc_class(c"NSImage") };
-        let sym_sel = unsafe { objc_sel(c"imageWithSystemSymbolName:accessibilityDescription:") };
-        if !image_cls.is_null()
-            && unsafe { msg_send_bool_sel(image_cls, objc_sel(c"respondsToSelector:"), sym_sel) }
-            && let Some(ref sym_name) = symbol_cf
-        {
-            let desc_ptr = tooltip_cf
-                .as_ref()
-                .map_or(std::ptr::null_mut(), |c| c.as_ptr() as ObjcId);
-            let image = unsafe {
-                msg_send_id_id_id(image_cls, sym_sel, sym_name.as_ptr() as ObjcId, desc_ptr)
+        let mut applied_icon = false;
+
+        // 1:1 canonical Cue menu bar glyph: 18×18 pt template NSImage (36×36 px @2x) drawn with
+        // CoreGraphics in the active pose — replaces generic SF Symbols / bare text icons.
+        let cue_image = unsafe { create_cue_tray_nsimage(update.pose) };
+        if !cue_image.is_null() {
+            unsafe {
+                msg_send_void_id(button, objc_sel(c"setImage:"), cue_image);
+                msg_send_void_usize(button, objc_sel(c"setImagePosition:"), NS_IMAGE_LEADING);
+                // The button retains the image; drop our +1 create reference.
+                msg_send_void0(cue_image, objc_sel(c"release"));
+            }
+            // Swift parity: `button.title = " Cue"` (with a small bolt suffix in Live Dangerously).
+            let compact_title = if update.live_dangerously {
+                " Cue ⚡"
+            } else {
+                " Cue"
             };
-            if !image.is_null() {
+            if let Some(compact_cf) = cf_string_from_str(compact_title) {
                 unsafe {
-                    msg_send_void_bool(image, objc_sel(c"setTemplate:"), true);
-                    msg_send_void_id(button, objc_sel(c"setImage:"), image);
-                    msg_send_void_usize(button, objc_sel(c"setImagePosition:"), NS_IMAGE_LEFT);
+                    msg_send_void_id(
+                        button,
+                        objc_sel(c"setTitle:"),
+                        compact_cf.as_ptr() as ObjcId,
+                    );
                 }
-                let compact_title = if update.live_dangerously {
-                    " Cue ⚡"
-                } else {
-                    " Cue"
+            }
+            applied_icon = true;
+        }
+
+        // Fallback (only if CoreGraphics/NSImage creation failed): previous SF Symbol path.
+        if !applied_icon {
+            let image_cls = unsafe { objc_class(c"NSImage") };
+            let sym_sel =
+                unsafe { objc_sel(c"imageWithSystemSymbolName:accessibilityDescription:") };
+            if !image_cls.is_null()
+                && unsafe {
+                    msg_send_bool_sel(image_cls, objc_sel(c"respondsToSelector:"), sym_sel)
+                }
+                && let Some(ref sym_name) = symbol_cf
+            {
+                let desc_ptr = tooltip_cf
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), |c| c.as_ptr() as ObjcId);
+                let image = unsafe {
+                    msg_send_id_id_id(image_cls, sym_sel, sym_name.as_ptr() as ObjcId, desc_ptr)
                 };
-                if let Some(compact_cf) = cf_string_from_str(compact_title) {
+                if !image.is_null() {
                     unsafe {
-                        msg_send_void_id(
+                        msg_send_void_bool(image, objc_sel(c"setTemplate:"), true);
+                        msg_send_void_id(button, objc_sel(c"setImage:"), image);
+                        msg_send_void_usize(
                             button,
-                            objc_sel(c"setTitle:"),
-                            compact_cf.as_ptr() as ObjcId,
+                            objc_sel(c"setImagePosition:"),
+                            NS_IMAGE_LEADING,
                         );
                     }
+                    let compact_title = if update.live_dangerously {
+                        " Cue ⚡"
+                    } else {
+                        " Cue"
+                    };
+                    if let Some(compact_cf) = cf_string_from_str(compact_title) {
+                        unsafe {
+                            msg_send_void_id(
+                                button,
+                                objc_sel(c"setTitle:"),
+                                compact_cf.as_ptr() as ObjcId,
+                            );
+                        }
+                    }
+                    applied_icon = true;
                 }
-                applied_symbol = true;
             }
         }
 
-        if !applied_symbol {
+        if !applied_icon {
             unsafe {
                 msg_send_void_id(button, objc_sel(c"setImage:"), std::ptr::null_mut());
             }
@@ -1226,45 +1775,6 @@ unsafe fn apply_tray_ui_on_main_thread(update: &MainThreadTrayUpdate) {
             );
         }
     }
-
-    if !update.header_item.is_null()
-        && let Some(ref h) = header_cf
-    {
-        unsafe {
-            msg_send_void_id(
-                update.header_item,
-                objc_sel(c"setTitle:"),
-                h.as_ptr() as ObjcId,
-            );
-        }
-    }
-
-    if !update.listen_item.is_null()
-        && let Some(ref l) = listen_cf
-    {
-        unsafe {
-            msg_send_void_id(
-                update.listen_item,
-                objc_sel(c"setTitle:"),
-                l.as_ptr() as ObjcId,
-            );
-        }
-    }
-
-    if !update.live_dangerously_item.is_null() {
-        let check_state = if update.live_dangerously {
-            NS_CONTROL_STATE_VALUE_ON
-        } else {
-            NS_CONTROL_STATE_VALUE_OFF
-        };
-        unsafe {
-            msg_send_void_isize(
-                update.live_dangerously_item,
-                objc_sel(c"setState:"),
-                check_state,
-            );
-        }
-    }
 }
 
 unsafe extern "C" fn apply_tray_update_trampoline(ctx: *mut c_void) {
@@ -1274,40 +1784,26 @@ unsafe extern "C" fn apply_tray_update_trampoline(ctx: *mut c_void) {
     let update = unsafe { Box::from_raw(ctx.cast::<MainThreadTrayUpdate>()) };
     unsafe {
         apply_tray_ui_on_main_thread(&update);
-        let sel_release = objc_sel(c"release");
-        if !update.live_dangerously_item.is_null() {
-            msg_send_void0(update.live_dangerously_item, sel_release);
-        }
-        if !update.listen_item.is_null() {
-            msg_send_void0(update.listen_item, sel_release);
-        }
-        if !update.header_item.is_null() {
-            msg_send_void0(update.header_item, sel_release);
-        }
         if !update.status_item.is_null() {
-            msg_send_void0(update.status_item, sel_release);
+            msg_send_void0(update.status_item, objc_sel(c"release"));
         }
     }
 }
 
 struct MainThreadTrayCleanup {
     status_item: ObjcId,
-    menu: ObjcId,
-    menu_target: ObjcId,
-    header_item: ObjcId,
-    listen_item: ObjcId,
-    live_dangerously_item: ObjcId,
+    button_target: ObjcId,
 }
 
 unsafe fn cleanup_tray_on_main_thread(cleanup: &MainThreadTrayCleanup) {
     unsafe {
         let sel_release = objc_sel(c"release");
         if !cleanup.status_item.is_null() {
-            msg_send_void_id(
-                cleanup.status_item,
-                objc_sel(c"setMenu:"),
-                std::ptr::null_mut(),
-            );
+            let button = msg_send_id0(cleanup.status_item, objc_sel(c"button"));
+            if !button.is_null() {
+                msg_send_void_id(button, objc_sel(c"setTarget:"), std::ptr::null_mut());
+                msg_send_void_id(button, objc_sel(c"setAction:"), std::ptr::null_mut());
+            }
             let status_bar_cls = objc_class(c"NSStatusBar");
             if !status_bar_cls.is_null() {
                 let bar = msg_send_id0(status_bar_cls, objc_sel(c"systemStatusBar"));
@@ -1317,20 +1813,8 @@ unsafe fn cleanup_tray_on_main_thread(cleanup: &MainThreadTrayCleanup) {
             }
             msg_send_void0(cleanup.status_item, sel_release);
         }
-        if !cleanup.live_dangerously_item.is_null() {
-            msg_send_void0(cleanup.live_dangerously_item, sel_release);
-        }
-        if !cleanup.listen_item.is_null() {
-            msg_send_void0(cleanup.listen_item, sel_release);
-        }
-        if !cleanup.header_item.is_null() {
-            msg_send_void0(cleanup.header_item, sel_release);
-        }
-        if !cleanup.menu.is_null() {
-            msg_send_void0(cleanup.menu, sel_release);
-        }
-        if !cleanup.menu_target.is_null() {
-            msg_send_void0(cleanup.menu_target, sel_release);
+        if !cleanup.button_target.is_null() {
+            msg_send_void0(cleanup.button_target, sel_release);
         }
     }
 }
@@ -1343,18 +1827,17 @@ unsafe extern "C" fn cleanup_tray_trampoline(ctx: *mut c_void) {
     unsafe { cleanup_tray_on_main_thread(&cleanup) };
 }
 
-/// Native macOS menu bar item backed by `NSStatusBar.systemStatusBar` with an interactive `NSMenu`.
+/// Native macOS menu bar item backed by `NSStatusBar.systemStatusBar`.
+///
+/// Clicking the Cue icon dispatches [`TrayCommand::TogglePopover`] with the button's
+/// screen-space bottom-center anchor instead of opening a stock `NSMenu`.
 ///
 /// Safely degrades to a tracked no-op when invoked off the main thread or without an active
 /// `NSApplication` (for example in headless unit tests).
 #[derive(Debug)]
 pub struct MacOsStatusItem {
     status_item: ObjcId,
-    menu: ObjcId,
-    menu_target: ObjcId,
-    header_item: ObjcId,
-    listen_item: ObjcId,
-    live_dangerously_item: ObjcId,
+    button_target: ObjcId,
     last_title: Mutex<String>,
     last_tooltip: Mutex<String>,
     last_status_header: Mutex<String>,
@@ -1372,15 +1855,11 @@ impl MacOsStatusItem {
         Self::with_callback(None)
     }
 
-    /// Creates a new variable-length menu bar status item wired to `callback` via an interactive
-    /// `NSMenu` and `CueTrayMenuTarget`.
+    /// Creates a new variable-length menu bar status item whose button action dispatches
+    /// [`TrayCommand::TogglePopover`] into `callback` through `CueTrayMenuTarget`.
     pub fn with_callback(callback: Option<TrayCallbackFn>) -> PlatformResult<Self> {
         let mut status_item = std::ptr::null_mut();
-        let mut menu = std::ptr::null_mut();
-        let mut menu_target = std::ptr::null_mut();
-        let mut header_item = std::ptr::null_mut();
-        let mut listen_item = std::ptr::null_mut();
-        let mut live_dangerously_item = std::ptr::null_mut();
+        let mut button_target = std::ptr::null_mut();
 
         if is_appkit_main_thread_ready() {
             unsafe {
@@ -1405,128 +1884,25 @@ impl MacOsStatusItem {
                     if !target_cls.is_null() {
                         let alloc = msg_send_id0(target_cls, objc_sel(c"alloc"));
                         if !alloc.is_null() {
-                            menu_target = msg_send_id0(alloc, objc_sel(c"init"));
+                            button_target = msg_send_id0(alloc, objc_sel(c"init"));
                         }
                     }
 
-                    if !menu_target.is_null()
-                        && let Some(cb) = callback
-                    {
-                        tray_callbacks()
-                            .lock()
-                            .unwrap()
-                            .insert(menu_target as usize, cb);
-                    }
-
-                    let menu_cls = objc_class(c"NSMenu");
-                    if !menu_cls.is_null()
-                        && let Some(empty_cf) = cf_string_from_str("")
-                    {
-                        let alloc = msg_send_id0(menu_cls, objc_sel(c"alloc"));
-                        if !alloc.is_null() {
-                            menu = msg_send_id_id(
-                                alloc,
-                                objc_sel(c"initWithTitle:"),
-                                empty_cf.as_ptr() as ObjcId,
-                            );
+                    if !button_target.is_null() {
+                        if let Some(cb) = callback {
+                            tray_callbacks()
+                                .lock()
+                                .unwrap()
+                                .insert(button_target as usize, cb);
                         }
-                    }
-
-                    if !menu.is_null() {
-                        let sel_add_item = objc_sel(c"addItem:");
-                        let sel_release = objc_sel(c"release");
-                        let sel_action = objc_sel(c"onCueTrayMenuItem:");
-
-                        msg_send_void_bool(menu, objc_sel(c"setAutoenablesItems:"), false);
-
-                        // 1. Disabled status header
-                        header_item = create_menu_item(
-                            "Aere Cue · Ready",
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            None,
-                            false,
-                        );
-                        if !header_item.is_null() {
-                            msg_send_void_id(menu, sel_add_item, header_item);
+                        let button = msg_send_id0(status_item, objc_sel(c"button"));
+                        if !button.is_null() {
+                            let sel_action = objc_sel(c"onCueTrayButtonClicked:");
+                            msg_send_void_id(button, objc_sel(c"setTarget:"), button_target);
+                            msg_send_void_id(button, objc_sel(c"setAction:"), sel_action as ObjcId);
+                            let mask = NS_EVENT_MASK_LEFT_MOUSE_UP | NS_EVENT_MASK_RIGHT_MOUSE_UP;
+                            let _ = msg_send_usize_usize(button, objc_sel(c"sendActionOn:"), mask);
                         }
-
-                        // 2. Separator
-                        add_separator_item(menu);
-
-                        // 3. Show / Hide Cue HUD
-                        let toggle_hud_item = create_menu_item(
-                            "Show / Hide Cue HUD",
-                            sel_action,
-                            menu_target,
-                            Some(tray_command_to_menu_tag(TrayCommand::ToggleHud)),
-                            true,
-                        );
-                        if !toggle_hud_item.is_null() {
-                            msg_send_void_id(menu, sel_add_item, toggle_hud_item);
-                            msg_send_void0(toggle_hud_item, sel_release);
-                        }
-
-                        // 4. Start / Stop Listening (⌥Space)
-                        listen_item = create_menu_item(
-                            tray_listen_menu_label(CuePose::Resting),
-                            sel_action,
-                            menu_target,
-                            Some(tray_command_to_menu_tag(TrayCommand::ToggleListen)),
-                            true,
-                        );
-                        if !listen_item.is_null() {
-                            msg_send_void_id(menu, sel_add_item, listen_item);
-                        }
-
-                        // 5. I like to live dangerously (with native macOS checkmark)
-                        live_dangerously_item = create_menu_item(
-                            "I like to live dangerously",
-                            sel_action,
-                            menu_target,
-                            Some(tray_command_to_menu_tag(TrayCommand::ToggleLiveDangerously)),
-                            true,
-                        );
-                        if !live_dangerously_item.is_null() {
-                            msg_send_void_isize(
-                                live_dangerously_item,
-                                objc_sel(c"setState:"),
-                                NS_CONTROL_STATE_VALUE_OFF,
-                            );
-                            msg_send_void_id(menu, sel_add_item, live_dangerously_item);
-                        }
-
-                        // 6. Settings…
-                        let settings_item = create_menu_item(
-                            "Settings…",
-                            sel_action,
-                            menu_target,
-                            Some(tray_command_to_menu_tag(TrayCommand::OpenSettings)),
-                            true,
-                        );
-                        if !settings_item.is_null() {
-                            msg_send_void_id(menu, sel_add_item, settings_item);
-                            msg_send_void0(settings_item, sel_release);
-                        }
-
-                        // 7. Separator
-                        add_separator_item(menu);
-
-                        // 8. Quit Aere Cue
-                        let quit_item = create_menu_item(
-                            "Quit Aere Cue",
-                            sel_action,
-                            menu_target,
-                            Some(tray_command_to_menu_tag(TrayCommand::Quit)),
-                            true,
-                        );
-                        if !quit_item.is_null() {
-                            msg_send_void_id(menu, sel_add_item, quit_item);
-                            msg_send_void0(quit_item, sel_release);
-                        }
-
-                        // Attach menu to NSStatusItem
-                        msg_send_void_id(status_item, objc_sel(c"setMenu:"), menu);
                     }
                 }
             }
@@ -1535,11 +1911,7 @@ impl MacOsStatusItem {
         let default_state = TrayState::default();
         Ok(Self {
             status_item,
-            menu,
-            menu_target,
-            header_item,
-            listen_item,
-            live_dangerously_item,
+            button_target,
             last_title: Mutex::new(String::new()),
             last_tooltip: Mutex::new(String::new()),
             last_status_header: Mutex::new(format_menu_status_header(&default_state)),
@@ -1547,40 +1919,35 @@ impl MacOsStatusItem {
         })
     }
 
-    /// Replaces or clears the command callback invoked when a menu bar item is clicked.
+    /// Replaces or clears the command callback invoked when the menu bar icon is clicked.
     pub fn set_callback(&self, callback: Option<TrayCallbackFn>) {
-        if self.menu_target.is_null() {
+        if self.button_target.is_null() {
             return;
         }
         let mut guard = tray_callbacks().lock().unwrap();
         if let Some(cb) = callback {
-            guard.insert(self.menu_target as usize, cb);
+            guard.insert(self.button_target as usize, cb);
         } else {
-            guard.remove(&(self.menu_target as usize));
+            guard.remove(&(self.button_target as usize));
         }
     }
 
-    /// Updates the menu bar item's button icon/title, tooltip, menu header, and checkmark state.
+    /// Updates the menu bar item's button icon/title, tooltip, and tracked pose state.
     pub fn apply_state(&self, state: &TrayState) -> PlatformResult<()> {
         let title = format_tray_title(state);
         let tooltip = format_tray_tooltip(state);
         let status_header = format_menu_status_header(state);
         *self.last_title.lock().unwrap() = title.clone();
         *self.last_tooltip.lock().unwrap() = tooltip.clone();
-        *self.last_status_header.lock().unwrap() = status_header.clone();
+        *self.last_status_header.lock().unwrap() = status_header;
         *self.last_live_dangerously.lock().unwrap() = state.live_dangerously;
 
         if !self.status_item.is_null() {
             let update = MainThreadTrayUpdate {
                 status_item: self.status_item,
-                header_item: self.header_item,
-                listen_item: self.listen_item,
-                live_dangerously_item: self.live_dangerously_item,
                 title,
                 tooltip,
-                status_header,
-                listen_label: tray_listen_menu_label(state.pose),
-                sf_symbol: tray_pose_sf_symbol(state.pose, state.live_dangerously),
+                pose: state.pose,
                 live_dangerously: state.live_dangerously,
             };
 
@@ -1590,15 +1957,6 @@ impl MacOsStatusItem {
                 unsafe {
                     let sel_retain = objc_sel(c"retain");
                     let _ = msg_send_id0(update.status_item, sel_retain);
-                    if !update.header_item.is_null() {
-                        let _ = msg_send_id0(update.header_item, sel_retain);
-                    }
-                    if !update.listen_item.is_null() {
-                        let _ = msg_send_id0(update.listen_item, sel_retain);
-                    }
-                    if !update.live_dangerously_item.is_null() {
-                        let _ = msg_send_id0(update.live_dangerously_item, sel_retain);
-                    }
                     let ctx = Box::into_raw(Box::new(update)).cast::<c_void>();
                     dispatch_async_f(
                         &raw const _dispatch_main_q,
@@ -1635,28 +1993,19 @@ impl MacOsStatusItem {
 
 impl Drop for MacOsStatusItem {
     fn drop(&mut self) {
-        if !self.menu_target.is_null() {
+        if !self.button_target.is_null() {
             tray_callbacks()
                 .lock()
                 .unwrap()
-                .remove(&(self.menu_target as usize));
+                .remove(&(self.button_target as usize));
         }
 
-        let has_native_handles = !self.status_item.is_null()
-            || !self.menu.is_null()
-            || !self.menu_target.is_null()
-            || !self.header_item.is_null()
-            || !self.listen_item.is_null()
-            || !self.live_dangerously_item.is_null();
+        let has_native_handles = !self.status_item.is_null() || !self.button_target.is_null();
 
         if has_native_handles {
             let cleanup = MainThreadTrayCleanup {
                 status_item: self.status_item,
-                menu: self.menu,
-                menu_target: self.menu_target,
-                header_item: self.header_item,
-                listen_item: self.listen_item,
-                live_dangerously_item: self.live_dangerously_item,
+                button_target: self.button_target,
             };
 
             if is_appkit_main_thread_ready() {
@@ -1670,11 +2019,7 @@ impl Drop for MacOsStatusItem {
         }
 
         self.status_item = std::ptr::null_mut();
-        self.menu = std::ptr::null_mut();
-        self.menu_target = std::ptr::null_mut();
-        self.header_item = std::ptr::null_mut();
-        self.listen_item = std::ptr::null_mut();
-        self.live_dangerously_item = std::ptr::null_mut();
+        self.button_target = std::ptr::null_mut();
     }
 }
 
@@ -1690,6 +2035,41 @@ pub fn apply_to_front_app_windows(enabled: bool) -> PlatformResult<()> {
     };
     let _ = apply_to_front_app_windows_with_hints(enabled, &hints, &platform)?;
     Ok(())
+}
+
+/// Style mask for a seamless borderless floating HUD window, mirroring Swift's
+/// `StatusPillPanel(styleMask: [.borderless, .nonactivatingPanel])`:
+/// `NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel` for panels and plain
+/// borderless (`0`) for regular windows. Zero titled/closable/miniaturizable/resizable bits remain.
+fn hud_borderless_style_mask(is_panel: bool) -> usize {
+    if is_panel {
+        NS_WINDOW_STYLE_MASK_BORDERLESS | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+    } else {
+        NS_WINDOW_STYLE_MASK_BORDERLESS
+    }
+}
+
+/// Fallback titled style mask restored when disabling floating HUD mode for a window that was
+/// never promoted by us: a titled panel regains `Titled | FullSizeContentView | NonactivatingPanel`
+/// and a standard window regains `Titled | Closable | Miniaturizable | Resizable`.
+fn restored_titled_style_mask(is_panel: bool) -> usize {
+    if is_panel {
+        NS_WINDOW_STYLE_MASK_TITLED
+            | NS_WINDOW_STYLE_MASK_FULL_SIZE_CONTENT_VIEW
+            | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+    } else {
+        NS_WINDOW_STYLE_MASK_TITLED
+            | NS_WINDOW_STYLE_MASK_CLOSABLE
+            | NS_WINDOW_STYLE_MASK_MINIATURIZABLE
+            | NS_WINDOW_STYLE_MASK_RESIZABLE
+    }
+}
+
+/// Original `styleMask` of each window promoted to seamless borderless HUD chrome, keyed by
+/// window pointer, so disabling HUD mode restores the window's exact pre-HUD style.
+fn saved_hud_style_masks() -> &'static Mutex<HashMap<usize, usize>> {
+    static SAVED: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    SAVED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn apply_to_front_app_windows_with_hints(
@@ -1720,46 +2100,51 @@ fn apply_to_front_app_windows_with_hints(
 
         let count = msg_send_usize0(windows, objc_sel(c"count"));
         let sel_object_at = objc_sel(c"objectAtIndex:");
+        let sel_is_kind = objc_sel(c"isKindOfClass:");
+        let sel_style_mask = objc_sel(c"styleMask");
+        let sel_set_style_mask = objc_sel(c"setStyleMask:");
         let sel_set_level = objc_sel(c"setLevel:");
         let sel_set_behavior = objc_sel(c"setCollectionBehavior:");
+        let sel_set_opaque = objc_sel(c"setOpaque:");
+        let sel_set_background_color = objc_sel(c"setBackgroundColor:");
+        let sel_set_has_shadow = objc_sel(c"setHasShadow:");
+        let sel_set_hides_on_deactivate = objc_sel(c"setHidesOnDeactivate:");
         let sel_set_title_vis = objc_sel(c"setTitleVisibility:");
         let sel_set_titlebar_transparent = objc_sel(c"setTitlebarAppearsTransparent:");
         let sel_set_movable_bg = objc_sel(c"setMovableByWindowBackground:");
         let sel_set_ignores_mouse = objc_sel(c"setIgnoresMouseEvents:");
+        let sel_content_view = objc_sel(c"contentView");
+        let sel_set_wants_layer = objc_sel(c"setWantsLayer:");
+        let sel_layer = objc_sel(c"layer");
         let sel_std_btn = objc_sel(c"standardWindowButton:");
         let sel_set_hidden = objc_sel(c"setHidden:");
         let sel_set_frame = objc_sel(c"setFrame:display:");
+
+        let panel_cls = objc_class(c"NSPanel");
+        let status_bar_window_cls = objc_class(c"NSStatusBarWindow");
+        let color_cls = objc_class(c"NSColor");
+        let clear_ns_color = if color_cls.is_null() {
+            std::ptr::null_mut()
+        } else {
+            msg_send_id0(color_cls, objc_sel(c"clearColor"))
+        };
 
         for idx in 0..count {
             let win = msg_send_id_usize(windows, sel_object_at, idx);
             if win.is_null() {
                 continue;
             }
+            // Never touch the menu bar host window (`NSStatusBarWindow`) backing our NSStatusItem:
+            // it is not app content, and restyling or moving it would erase the Cue menu bar glyph.
+            if !status_bar_window_cls.is_null()
+                && msg_send_bool_id(win, sel_is_kind, status_bar_window_cls)
+            {
+                continue;
+            }
+
+            let is_panel = !panel_cls.is_null() && msg_send_bool_id(win, sel_is_kind, panel_cls);
 
             if enabled {
-                let target_level = if hints.notch_attached {
-                    NS_STATUS_WINDOW_LEVEL
-                } else {
-                    NS_FLOATING_WINDOW_LEVEL
-                };
-                msg_send_void_isize(win, sel_set_level, target_level);
-                msg_send_void_usize(win, sel_set_behavior, FLOATING_HUD_COLLECTION_BEHAVIOR);
-                msg_send_void_isize(win, sel_set_title_vis, NS_WINDOW_TITLE_HIDDEN);
-                msg_send_void_bool(win, sel_set_titlebar_transparent, true);
-                msg_send_void_bool(win, sel_set_movable_bg, true);
-                msg_send_void_bool(win, sel_set_ignores_mouse, hints.click_through);
-
-                for btn_kind in [
-                    NS_WINDOW_CLOSE_BUTTON,
-                    NS_WINDOW_MINIATURIZE_BUTTON,
-                    NS_WINDOW_ZOOM_BUTTON,
-                ] {
-                    let btn = msg_send_id_usize(win, sel_std_btn, btn_kind);
-                    if !btn.is_null() {
-                        msg_send_void_bool(btn, sel_set_hidden, true);
-                    }
-                }
-
                 let current_frame = objc_window_frame(win);
                 let panel_w = if current_frame.size.width > 1.0 {
                     current_frame.size.width as f32
@@ -1772,12 +2157,88 @@ fn apply_to_front_app_windows_with_hints(
                     88.0
                 };
 
+                // 1. Strip titled / closable / miniaturizable / resizable / full-size-content bits
+                //    down to Swift's exact `StatusPillPanel` mask: [.borderless, .nonactivatingPanel].
+                //    Only rewrite when the mask actually differs, so repeated HUD placements never
+                //    resign key focus / first responder from GPUI's inline prompt editor.
+                let target_mask = hud_borderless_style_mask(is_panel);
+                let current_mask = msg_send_usize0(win, sel_style_mask);
+                if current_mask != target_mask {
+                    saved_hud_style_masks()
+                        .lock()
+                        .unwrap()
+                        .entry(win as usize)
+                        .or_insert(current_mask);
+                    msg_send_void_usize(win, sel_set_style_mask, target_mask);
+                }
+
+                // 2. Zero host window chrome: transparent, shadowless, clear background so NO
+                //    AppKit rounded-rect window border/shadow bleeds around the Scribble pill.
+                msg_send_void_bool(win, sel_set_opaque, false);
+                if !clear_ns_color.is_null() {
+                    msg_send_void_id(win, sel_set_background_color, clear_ns_color);
+                }
+                msg_send_void_bool(win, sel_set_has_shadow, false);
+                msg_send_void_bool(win, sel_set_hides_on_deactivate, false);
+                msg_send_void_bool(win, sel_set_movable_bg, true);
+                msg_send_void_bool(win, sel_set_ignores_mouse, hints.click_through);
+                msg_send_void_isize(win, sel_set_title_vis, NS_WINDOW_TITLE_HIDDEN);
+                msg_send_void_bool(win, sel_set_titlebar_transparent, true);
+
+                // 3. Clear the hosting contentView's layer backdrop (Swift: `host.layer?.backgroundColor = .clear`)
+                //    so nothing paints behind GPUI's transparent Scribble pill surface.
+                let content_view = msg_send_id0(win, sel_content_view);
+                if !content_view.is_null() {
+                    msg_send_void_bool(content_view, sel_set_wants_layer, true);
+                    let layer = msg_send_id0(content_view, sel_layer);
+                    if !layer.is_null() {
+                        let clear_cg = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 0.0);
+                        if !clear_cg.is_null() {
+                            msg_send_void_id(layer, sel_set_background_color, clear_cg as ObjcId);
+                            CFRelease(clear_cg);
+                        }
+                        msg_send_void_bool(layer, sel_set_opaque, false);
+                    }
+                }
+
+                // 4. Status-bar-level floating panel on every Space, including full screen.
+                let target_level = if hints.notch_attached {
+                    NS_STATUS_WINDOW_LEVEL
+                } else {
+                    NS_FLOATING_WINDOW_LEVEL
+                };
+                msg_send_void_isize(win, sel_set_level, target_level);
+                msg_send_void_usize(win, sel_set_behavior, FLOATING_HUD_COLLECTION_BEHAVIOR);
+
+                for btn_kind in [
+                    NS_WINDOW_CLOSE_BUTTON,
+                    NS_WINDOW_MINIATURIZE_BUTTON,
+                    NS_WINDOW_ZOOM_BUTTON,
+                ] {
+                    let btn = msg_send_id_usize(win, sel_std_btn, btn_kind);
+                    if !btn.is_null() {
+                        msg_send_void_bool(btn, sel_set_hidden, true);
+                    }
+                }
+
+                // 5. Hug the top notch / menu bar flush and centered.
                 if let Ok(placement) = platform.place_overlay(panel_w, panel_h, hints) {
                     let appkit_rect =
                         top_left_to_appkit_rect(display.bounds.height, placement.frame);
                     msg_send_void_rect_bool(win, sel_set_frame, appkit_rect, true);
                 }
             } else {
+                // Restore normal titled window presentation + native shadow cleanly.
+                let saved_mask = saved_hud_style_masks()
+                    .lock()
+                    .unwrap()
+                    .remove(&(win as usize));
+                let restore_mask =
+                    saved_mask.unwrap_or_else(|| restored_titled_style_mask(is_panel));
+                if msg_send_usize0(win, sel_style_mask) != restore_mask {
+                    msg_send_void_usize(win, sel_set_style_mask, restore_mask);
+                }
+                msg_send_void_bool(win, sel_set_has_shadow, true);
                 msg_send_void_isize(win, sel_set_level, NS_NORMAL_WINDOW_LEVEL);
                 msg_send_void_usize(win, sel_set_behavior, NS_WINDOW_COLLECTION_BEHAVIOR_DEFAULT);
                 msg_send_void_isize(win, sel_set_title_vis, NS_WINDOW_TITLE_VISIBLE);
@@ -2706,5 +3167,365 @@ mod tests {
 
         apply_to_front_app_windows(true).unwrap();
         apply_to_front_app_windows(false).unwrap();
+    }
+
+    #[test]
+    fn hud_seamless_chrome_masks_match_swift_status_pill_panel() {
+        // Swift: StatusPillPanel(styleMask: [.borderless, .nonactivatingPanel]) == 0x80.
+        assert_eq!(hud_borderless_style_mask(true), 0x80);
+        assert_eq!(hud_borderless_style_mask(false), 0);
+
+        // The seamless mask strips every titled/closable/miniaturizable/resizable/full-size bit.
+        let panel_hud = hud_borderless_style_mask(true);
+        for stripped in [
+            NS_WINDOW_STYLE_MASK_TITLED,
+            NS_WINDOW_STYLE_MASK_CLOSABLE,
+            NS_WINDOW_STYLE_MASK_MINIATURIZABLE,
+            NS_WINDOW_STYLE_MASK_RESIZABLE,
+            NS_WINDOW_STYLE_MASK_FULL_SIZE_CONTENT_VIEW,
+        ] {
+            assert_eq!(panel_hud & stripped, 0);
+        }
+
+        // Restoring brings back the titled mask (GPUI panel: Titled | FullSizeContentView |
+        // NonactivatingPanel; regular window: Titled | Closable | Miniaturizable | Resizable).
+        assert_eq!(restored_titled_style_mask(true), 0x8081);
+        assert_eq!(restored_titled_style_mask(false), 0x0f);
+        assert_eq!(NS_WINDOW_TITLE_HIDDEN, 1);
+        assert_eq!(NS_IMAGE_LEADING, 7);
+
+        // Promoted windows remember their original mask so restore is exact & idempotent.
+        let mut saved = HashMap::new();
+        let original = restored_titled_style_mask(true);
+        saved.entry(0x1000usize).or_insert(original);
+        saved.entry(0x1000usize).or_insert(0);
+        assert_eq!(saved.remove(&0x1000), Some(original));
+        assert_eq!(saved.remove(&0x1000), None);
+    }
+
+    #[test]
+    fn tray_icon_ops_cover_every_cue_pose_with_expressive_eyes() {
+        let mut rendered = HashSet::new();
+        for pose in CuePose::ALL {
+            let ops = cue_tray_icon_ops(pose);
+            // Every glyph carries the identical canonical vertical index card + top rule.
+            assert_eq!(
+                ops[0],
+                CueIconOp::StrokeRoundedRect {
+                    rect: (3.0, 2.0, 11.0, 14.0),
+                    radius: 2.0,
+                    line_width: 1.4,
+                },
+                "{pose:?}"
+            );
+            assert_eq!(
+                ops[1],
+                CueIconOp::StrokeLine {
+                    from: (3.6, 5.0),
+                    to: (13.4, 5.0),
+                    line_width: 1.3,
+                },
+                "{pose:?}"
+            );
+
+            // All geometry stays on the 18×18 pt canvas (allowing half stroke-width overhang).
+            let check = |x: f64, y: f64| {
+                assert!(
+                    (-0.5..=18.5).contains(&x) && (-0.5..=18.5).contains(&y),
+                    "{pose:?} draws outside the 18×18 pt canvas at ({x}, {y})"
+                );
+            };
+            for op in &ops {
+                match op {
+                    CueIconOp::StrokeRoundedRect { rect, .. }
+                    | CueIconOp::FillOval { rect }
+                    | CueIconOp::StrokeOval { rect, .. } => {
+                        check(rect.0, rect.1);
+                        check(rect.0 + rect.2, rect.1 + rect.3);
+                    }
+                    CueIconOp::StrokeLine { from, to, .. } => {
+                        check(from.0, from.1);
+                        check(to.0, to.1);
+                    }
+                    CueIconOp::StrokePolyline { points, .. } => {
+                        for &(x, y) in points {
+                            check(x, y);
+                        }
+                    }
+                    CueIconOp::StrokeQuad {
+                        from, control, to, ..
+                    } => {
+                        check(from.0, from.1);
+                        check(control.0, control.1);
+                        check(to.0, to.1);
+                    }
+                }
+            }
+
+            assert!(
+                rendered.insert(format!("{ops:?}")),
+                "duplicate glyph for {pose:?}"
+            );
+        }
+        assert_eq!(
+            rendered.len(),
+            8,
+            "every CuePose must render a distinct glyph"
+        );
+
+        let count = |pose: CuePose, f: fn(&CueIconOp) -> bool| {
+            cue_tray_icon_ops(pose).iter().filter(|op| f(op)).count()
+        };
+
+        // Resting: awake vertical oval eyes only.
+        assert_eq!(cue_tray_icon_ops(CuePose::Resting).len(), 4);
+        assert_eq!(
+            count(CuePose::Resting, |op| matches!(
+                op,
+                CueIconOp::FillOval { .. }
+            )),
+            2
+        );
+        // Paused: closed eyes (two round-capped lines), zero oval eyes.
+        assert_eq!(
+            count(CuePose::Paused, |op| matches!(
+                op,
+                CueIconOp::FillOval { .. }
+            )),
+            0
+        );
+        assert_eq!(
+            count(CuePose::Paused, |op| matches!(
+                op,
+                CueIconOp::StrokeLine { line_width, .. } if (*line_width - 1.3).abs() < 1e-9
+            )),
+            3 // top rule + two closed-eye lids
+        );
+        // Done: happy `^ ^` quadratic arcs, zero oval eyes.
+        assert_eq!(
+            count(CuePose::Done, |op| matches!(
+                op,
+                CueIconOp::StrokeQuad { .. }
+            )),
+            2
+        );
+        assert_eq!(
+            count(CuePose::Done, |op| matches!(op, CueIconOp::FillOval { .. })),
+            0
+        );
+        // Listening: two `) )` sound arcs + awake eyes.
+        assert_eq!(
+            count(CuePose::Listening, |op| matches!(
+                op,
+                CueIconOp::StrokePolyline { .. }
+            )),
+            2
+        );
+        assert_eq!(
+            count(CuePose::Listening, |op| matches!(
+                op,
+                CueIconOp::FillOval { .. }
+            )),
+            2
+        );
+        // Thinking: two thought dots + awake eyes.
+        assert_eq!(
+            count(CuePose::Thinking, |op| matches!(
+                op,
+                CueIconOp::FillOval { .. }
+            )),
+            4
+        );
+        // Acting: tap ring + motion tick + awake eyes.
+        assert_eq!(
+            count(CuePose::Acting, |op| matches!(
+                op,
+                CueIconOp::StrokeOval { .. }
+            )),
+            1
+        );
+        assert_eq!(
+            count(CuePose::Acting, |op| matches!(
+                op,
+                CueIconOp::FillOval { .. }
+            )),
+            2
+        );
+        // Confirming: upright `!` perk mark + awake eyes.
+        assert_eq!(
+            count(CuePose::Confirming, |op| matches!(
+                op,
+                CueIconOp::FillOval { .. }
+            )),
+            3
+        );
+        assert_eq!(
+            count(CuePose::Confirming, |op| matches!(
+                op,
+                CueIconOp::StrokeLine { .. }
+            )),
+            2
+        );
+        // Error: puzzled `?` zigzag + dot + asymmetric eyes.
+        assert_eq!(
+            count(CuePose::Error, |op| matches!(
+                op,
+                CueIconOp::StrokePolyline { .. }
+            )),
+            1
+        );
+        assert_eq!(
+            count(CuePose::Error, |op| matches!(
+                op,
+                CueIconOp::FillOval { .. }
+            )),
+            3
+        );
+    }
+
+    fn rasterize_cue_tray_pixels(pose: CuePose) -> (usize, usize, Vec<u8>) {
+        let width_px = (CUE_TRAY_ICON_POINTS * CUE_TRAY_ICON_SCALE) as usize;
+        let height_px = width_px;
+        let mut pixels = vec![0u8; width_px * height_px * 4];
+        unsafe {
+            let color_space = CGColorSpaceCreateDeviceRGB();
+            assert!(!color_space.is_null());
+            let ctx = CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast::<c_void>(),
+                width_px,
+                height_px,
+                8,
+                width_px * 4,
+                color_space,
+                K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+            );
+            CGColorSpaceRelease(color_space);
+            assert!(!ctx.is_null());
+            CGContextTranslateCTM(ctx, 0.0, CUE_TRAY_ICON_POINTS * CUE_TRAY_ICON_SCALE);
+            CGContextScaleCTM(ctx, CUE_TRAY_ICON_SCALE, -CUE_TRAY_ICON_SCALE);
+            CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 1.0);
+            CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 1.0);
+            draw_cue_tray_icon(ctx, pose);
+            CGContextRelease(ctx);
+        }
+        (width_px, height_px, pixels)
+    }
+
+    #[test]
+    fn tray_icon_rasterizes_crisp_36px_template_glyphs_for_every_pose() {
+        let mut bitmaps = Vec::new();
+        for pose in CuePose::ALL {
+            let (w, h, pixels) = rasterize_cue_tray_pixels(pose);
+            assert_eq!((w, h), (36, 36), "{pose:?}");
+            let alpha_at = |x: usize, y: usize| pixels[(y * w + x) * 4 + 3];
+
+            // Transparent margins on all four corners — no full-bleed background rectangle.
+            for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+                assert_eq!(
+                    alpha_at(x, y),
+                    0,
+                    "{pose:?} corner ({x},{y}) must stay transparent"
+                );
+            }
+
+            let inked = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 0)
+                .count();
+            assert!(
+                (200..900).contains(&inked),
+                "{pose:?} rendered {inked} inked px out of 1296"
+            );
+
+            // Card stroke + top rule + card body between them.
+            assert!(alpha_at(6, 24) > 0, "{pose:?} left card stroke missing");
+            assert_eq!(alpha_at(17, 10), 255, "{pose:?} top rule missing");
+            assert_eq!(
+                alpha_at(17, 13),
+                0,
+                "{pose:?} card body should stay clear paper"
+            );
+
+            if pose == CuePose::Resting {
+                // Awake vertical oval eye ink at the left-eye center (6.5pt, 9.65pt).
+                assert_eq!(alpha_at(13, 19), 255, "resting oval eye ink missing");
+            }
+            if pose == CuePose::Paused {
+                // Closed eyes: lid line inked at y=10pt, eye area above it clear.
+                assert_eq!(
+                    alpha_at(13, 17),
+                    0,
+                    "paused eye area should be closed/clear"
+                );
+                assert!(alpha_at(13, 20) > 0, "paused closed-eyelid line missing");
+            }
+
+            bitmaps.push((pose, pixels));
+        }
+
+        // Every pose renders a visually distinct template glyph.
+        for (i, (pose_a, a)) in bitmaps.iter().enumerate() {
+            for (pose_b, b) in &bitmaps[i + 1..] {
+                assert_ne!(
+                    a, b,
+                    "{pose_a:?} and {pose_b:?} must render distinct glyphs"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod popover_anchor_tests {
+    use super::*;
+
+    #[test]
+    fn button_window_frame_maps_to_screen_space_bottom_center_anchor() {
+        // Menu bar status window on a 982 pt tall display: AppKit window frame sits at the top
+        // (y = 982 - 37 = 945), full screen width. The Cue button sits at x = 1180..1236.
+        let window_frame = CGRect {
+            origin: CGPoint { x: 0.0, y: 945.0 },
+            size: CGSize {
+                width: 1512.0,
+                height: 37.0,
+            },
+        };
+        let button_rect = CGRect {
+            origin: CGPoint { x: 1180.0, y: 6.0 },
+            size: CGSize {
+                width: 56.0,
+                height: 24.0,
+            },
+        };
+        let (anchor_x, anchor_y) = appkit_button_rect_to_anchor(button_rect, window_frame, 982.0);
+        // Bottom-center of the button: x = 1180 + 28 = 1208; bottom edge in top-left coords:
+        // 982 - (945 + 6) = 31.
+        assert!((anchor_x - 1208.0).abs() < 1e-6);
+        assert!((anchor_y - 31.0).abs() < 1e-6);
+
+        // Zero frame (no status window) stays at the neutral (0, 0) anchor.
+        let zero = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 0.0,
+                height: 0.0,
+            },
+        };
+        assert_eq!(
+            appkit_button_rect_to_anchor(zero, zero, 982.0),
+            (0.0, 982.0)
+        );
+    }
+
+    #[test]
+    fn toggle_popover_is_not_a_menu_item_tag() {
+        let cmd = TrayCommand::TogglePopover {
+            anchor_x: 1208.0,
+            anchor_y: 31.0,
+        };
+        assert_eq!(tray_command_to_menu_tag(cmd), 0);
+        assert_eq!(tray_command_from_menu_tag(0), None);
     }
 }

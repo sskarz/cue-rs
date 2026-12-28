@@ -1,4 +1,4 @@
-//! Faithful Rust port of `Sources/Jarvis/Security/SafetyGate.swift`.
+//! Safety gate for Aere Cue actions.
 //!
 //! Enforces three tiers of protection:
 //! 1. **Hard-blocked** actions (Keychain/SSH credential theft, self-tampering, unsafe URL schemes)

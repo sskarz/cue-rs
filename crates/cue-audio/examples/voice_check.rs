@@ -51,7 +51,7 @@ async fn main() {
                 "-s",
                 "com.aere.cue",
                 "-a",
-                "openai_api_key",
+                "api_key_openai",
                 "-w",
             ])
             .output()

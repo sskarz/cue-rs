@@ -16,7 +16,7 @@ use thiserror::Error;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::safety::{ActionStep, SafetyDecision, SafetyGate, SafetyRisk};
+use crate::safety::{ActionKind, ActionStep, SafetyDecision, SafetyGate, SafetyRisk};
 use crate::spending::{SpendingError, SpendingGuard, TokenUsage};
 use crate::state::{AppSettings, CuePose};
 use crate::swm::{ComposerOutcome, SkillComposer, WorldModel, WorldState};
@@ -366,7 +366,7 @@ where
                             return Err(OrchestratorError::ExecutorError(output.summary));
                         }
                         steps_executed += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        tokio::time::sleep(settle_delay(&step)).await;
                         state = match self.executor.observe().await {
                             Ok(s) => s,
                             Err(err) => {
@@ -428,6 +428,16 @@ where
             outcome: StepOutcome::Executed(output.clone()),
         });
         Ok(output)
+    }
+}
+
+/// How long to let the desktop settle after a step before observing again.
+/// Launching or navigating to an app/window takes noticeably longer than an
+/// in-app click, and observing too early reports the previous app as frontmost.
+fn settle_delay(step: &ActionStep) -> std::time::Duration {
+    match step.kind {
+        ActionKind::OpenApp | ActionKind::OpenUrl => std::time::Duration::from_millis(1500),
+        _ => std::time::Duration::from_millis(350),
     }
 }
 
@@ -568,6 +578,15 @@ mod tests {
             dialog_text: None,
             visible_controls: vec!["Search".into()],
         }
+    }
+
+    #[test]
+    fn app_launch_steps_wait_longer_than_in_app_clicks_before_observing() {
+        let click = ActionStep::new(ActionKind::Click, "1");
+        let open_app = ActionStep::new(ActionKind::OpenApp, "Calculator");
+        let open_url = ActionStep::new(ActionKind::OpenUrl, "https://wikipedia.org");
+        assert!(settle_delay(&open_app) > settle_delay(&click));
+        assert_eq!(settle_delay(&open_url), settle_delay(&open_app));
     }
 
     #[tokio::test]

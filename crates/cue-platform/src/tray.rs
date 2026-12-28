@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::{PlatformResult, SystemTray};
 
 /// Semantic actions emitted when the user interacts with the OS menu bar / system tray.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum TrayCommand {
     /// Bring the floating Cue HUD into view.
     ShowHud,
@@ -29,10 +29,34 @@ pub enum TrayCommand {
     OpenSettings,
     /// Gracefully quit Aere Cue.
     Quit,
+    /// Direct click on the menu bar icon: open (or close, on a second click) the anchored
+    /// GPUI Scribble popover. `anchor_x` / `anchor_y` are the status item button's bottom-center
+    /// in global top-left screen points (primary display origin `(0, 0)`), so the popover can
+    /// sit directly beneath the icon. `(0.0, 0.0)` means "no anchor available".
+    TogglePopover {
+        /// Screen-space x of the status item button's bottom-center.
+        anchor_x: f64,
+        /// Screen-space y of the status item button's bottom edge (top-left origin).
+        anchor_y: f64,
+    },
+}
+
+// `TogglePopover` carries `f64` screen anchors, so `Eq` / `Hash` are implemented by hand
+// (bitwise for the anchors) to keep the trait surface of the original unit-only enum.
+impl Eq for TrayCommand {}
+
+impl std::hash::Hash for TrayCommand {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&std::mem::discriminant(self), state);
+        if let TrayCommand::TogglePopover { anchor_x, anchor_y } = self {
+            std::hash::Hash::hash(&anchor_x.to_bits(), state);
+            std::hash::Hash::hash(&anchor_y.to_bits(), state);
+        }
+    }
 }
 
 impl TrayCommand {
-    /// Ordered list of all canonical tray commands for menu construction and tests.
+    /// Ordered list of all canonical tray menu commands for menu construction and tests.
     pub const ALL: [TrayCommand; 6] = [
         TrayCommand::ShowHud,
         TrayCommand::ToggleHud,
@@ -51,7 +75,13 @@ impl TrayCommand {
             TrayCommand::ToggleLiveDangerously => "Live Dangerously Mode",
             TrayCommand::OpenSettings => "Settings…",
             TrayCommand::Quit => "Quit Aere Cue",
+            TrayCommand::TogglePopover { .. } => "Open Cue Menu",
         }
+    }
+
+    /// Returns `true` for the menu bar icon's direct popover-toggle click.
+    pub const fn is_popover_toggle(self) -> bool {
+        matches!(self, TrayCommand::TogglePopover { .. })
     }
 }
 
@@ -731,5 +761,48 @@ mod tests {
         }
         tray.stop().unwrap();
         assert!(!tray.is_running());
+    }
+}
+
+#[cfg(test)]
+mod popover_command_tests {
+    use super::*;
+
+    #[test]
+    fn toggle_popover_keeps_existing_variants_and_carries_anchor() {
+        let cmd = TrayCommand::TogglePopover {
+            anchor_x: 912.5,
+            anchor_y: 37.0,
+        };
+        assert_eq!(
+            cmd,
+            TrayCommand::TogglePopover {
+                anchor_x: 912.5,
+                anchor_y: 37.0
+            }
+        );
+        assert_ne!(cmd, TrayCommand::ShowHud);
+        assert!(cmd.is_popover_toggle());
+        assert!(!TrayCommand::OpenSettings.is_popover_toggle());
+        assert_eq!(cmd.menu_label(), "Open Cue Menu");
+
+        // Backward-compatible unit variants stay untouched in ALL.
+        assert_eq!(TrayCommand::ALL.len(), 6);
+        assert!(
+            TrayCommand::ALL
+                .iter()
+                .all(|command| !command.is_popover_toggle())
+        );
+
+        // Mock tray forwards the popover toggle to the registered callback.
+        let tray = MockSystemTray::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        tray.start(Box::new(move |command| {
+            seen_clone.lock().unwrap().push(command);
+        }))
+        .unwrap();
+        tray.emit_command(cmd);
+        assert_eq!(*seen.lock().unwrap(), vec![cmd]);
     }
 }

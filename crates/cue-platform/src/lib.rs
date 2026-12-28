@@ -10,6 +10,7 @@
 //! - [`HotkeyListener`]
 //! - [`PlatformBackend`] (aggregate trait + [`default_backend()`] + [`MockPlatform`])
 
+pub mod cursor_overlay;
 pub mod geometry;
 pub mod hotkeys;
 pub mod keys;

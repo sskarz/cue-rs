@@ -3,6 +3,7 @@ mod app_state {
     use serde::{Deserialize, Serialize};
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub enum ModelProvider {
+        OpenRouter,
         Anthropic,
         OpenAi,
         Google,
@@ -11,6 +12,7 @@ mod app_state {
     impl ModelProvider {
         pub const fn label(self) -> &'static str {
             match self {
+                Self::OpenRouter => "OpenRouter",
                 Self::Anthropic => "Anthropic",
                 Self::OpenAi => "OpenAI",
                 Self::Google => "Google Gemini",
@@ -19,6 +21,7 @@ mod app_state {
         }
         pub const fn models(self) -> &'static [&'static str] {
             match self {
+                Self::OpenRouter => &["deepseek/deepseek-v4.1-flash-1214"],
                 Self::Anthropic => &["claude-sonnet-4-5"],
                 Self::OpenAi => &["gpt-4.1"],
                 Self::Google => &["gemini-2.5-flash"],

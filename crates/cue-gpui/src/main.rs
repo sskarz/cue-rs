@@ -1,23 +1,21 @@
 //! `cue-gpui`: Cross-platform GPU-accelerated Aere Cue Scribble application powered by GPUI 0.3.0.
 //!
-//! CLI modes:
+//! Launch modes:
+//! - `cue-gpui` (default): **Aere Cue ambient mode** — a menu-bar-only (`LSUIElement`) app that opens
+//!   a compact, borderless, always-on-top, non-activating floating Scribble pill centered under the
+//!   macOS notch / menu bar. It resizes tightly as it expands, attaches Confirm Cards directly
+//!   underneath, and hosts Settings / first-run Onboarding in their own standard windows.
+//! - `cue-gpui --dev`: developer harness (tabbed HUD / Confirm Card / Settings / Onboarding views,
+//!   `1–8` pose preview, Interactive SafetyGate Demo, live runtime log).
 //! - `cue-gpui --mcp`: Runs `cue_core::mcp::McpServer` over stdin/stdout with persisted `ConfigStore` settings
 //! - `cue-gpui --version`: Prints `Aere Cue <version> (cue-rs)` and exits 0
-//! - `cue-gpui` (default): Launches the GPUI Scribble window wired to the live Tokio runtime
-//!
-//! Wires together:
-//! - [`runtime`]: Live Tokio runtime bridge (`ConfigStore`, OS Keychain, `CueAudioPlayer`, `Orchestrator`)
-//! - [`theme`]: Warm Paper (`#FAF8F5`) & Chalk on Slate (`#1C1B19`) Scribble token system
-//! - [`mascot`]: Expressive, mouthless Cue vertical index-card mascot across all 8 [`cue_core::CuePose`] states
-//! - [`hud`]: Dynamic Island / Notch-inspired floating Scribble HUD Bar with live task prompt & log
-//! - [`confirm_card`]: SafetyGate Confirm Card with unmistakable red Absolute Checkout Safeguard banner
-//! - [`settings`]: Tabbed Scribble Settings (Privacy & Safety, General + Keychain API Key, Voice & Audio, MCP)
-//! - [`onboarding`]: 3-step Scribble onboarding wizard
 
 mod app_state;
 mod confirm_card;
 mod hud;
 mod mascot;
+mod menu_popover;
+mod motion;
 mod onboarding;
 mod runtime;
 mod settings;
@@ -25,31 +23,50 @@ mod theme;
 
 use std::io;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cue_audio::cues::TactileCue;
+use cue_audio::{
+    ControllerEvent, CpalAudioCapture, HybridSttProvider, ListeningMode, LocalWhisperStt,
+    VoiceActivityDetector, VoiceController, WhisperApiStt,
+};
 use cue_core::{ConfigStore, CuePose, McpServer, SafetyDecision, ThemeMode};
+use cue_platform::hotkeys::{HotkeyEvent, HotkeyListener, default_hotkey_listener};
 use cue_platform::{
-    SystemTrayController, TrayCommand, TrayState, apply_to_front_app_windows, default_system_tray,
-    tray_pose_label,
+    SystemTrayController, TrayCommand, TrayState, apply_to_front_app_windows, default_backend,
+    default_system_tray, tray_pose_label,
 };
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    App, Application, Bounds, Context, DisplayId, Entity, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*,
+    px, size,
 };
+use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::app_state::{
-    AppView, CueAppState, DemoAction, InputField, ModelProvider, UpdateCheckState,
+    ANIMATION_TICK_INTERVAL_MS, AppView, CueAppState, DemoAction, EffortLevel, HotkeyStatus,
+    HudAnimationState, IDLE_POLL_INTERVAL_MS, InputField, ModelProvider, SettingsDestination,
+    UpdateCheckState, onboarding_completed_on_disk, parse_estimated_model_cost,
+    persist_onboarding_completed,
 };
-use crate::confirm_card::render_confirm_card_view;
-use crate::hud::render_hud_view;
+use crate::confirm_card::{attached_confirm_card_height, render_confirm_card_view};
+use crate::hud::{
+    HUD_SHADOW_PAD_BOTTOM, ambient_expanded, ambient_reply_display, ambient_window_size,
+    ambient_window_size_animated, hud_top_inset, render_ambient_hud, render_hud_view,
+};
+use crate::menu_popover::{popover_placement, popover_window_size, render_menu_popover};
 use crate::onboarding::render_onboarding_view;
 use crate::runtime::{RuntimeBridge, RuntimeCommand, RuntimeEvent, UpdateCheckResult};
 use crate::settings::render_settings_view;
 use crate::theme::{ScribblePalette, ScribbleType};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Native window title of the floating ambient pill (also used to locate its `NSWindow`).
+pub const HUD_WINDOW_TITLE: &str = "Aere Cue HUD";
+/// Native window title of the borderless Scribble menu bar popover window.
+pub const POPOVER_WINDOW_TITLE: &str = "Aere Cue Menu";
 
 /// Builds the canonical [`TrayState`] for the OS menu bar / system tray from [`CueAppState`].
 pub fn tray_state_from_app(state: &CueAppState) -> TrayState {
@@ -61,6 +78,654 @@ pub fn tray_state_from_app(state: &CueAppState) -> TrayState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Voice worker (cue-audio VoiceController) + global hotkeys (cue-platform)
+// ---------------------------------------------------------------------------
+
+/// Commands sent from the UI / global-hotkey callback to the serialized voice worker thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceCmd {
+    /// Wake-word monitoring should follow the `Wake word` preference.
+    SetWakeEnabled(bool),
+    /// Single `Option+Space` (or tray Listen / mic tap): start or finish push-to-talk.
+    ToggleListen,
+    /// Double `Option+Space`: cancel capture and open typed input mode.
+    TypeMode,
+    /// Double `Esc`: cancel capture and abort the active task.
+    EmergencyStop,
+    /// Typing/steering finished: resume background wake-word monitoring when enabled.
+    ResumeWake,
+    /// Speech-to-text configuration changed (API key saved/removed).
+    SttChanged,
+}
+
+/// Where a voice error happened (so background wake-word failures never hijack the HUD).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceErrorContext {
+    WakeMonitor,
+    Listen,
+}
+
+/// Events sent from the voice worker back to the GPUI UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VoiceUiEvent {
+    Listening {
+        wake: bool,
+    },
+    PartialTranscript(String),
+    FinalTranscript {
+        text: String,
+        via_wake_word: bool,
+    },
+    Stopped {
+        wake: bool,
+    },
+    Error {
+        message: String,
+        context: VoiceErrorContext,
+    },
+    TypeModeRequested,
+    EmergencyStop,
+}
+
+type LiveVoiceController = VoiceController<CpalAudioCapture, HybridSttProvider<WhisperApiStt>>;
+
+fn resolve_cloud_stt_key() -> Option<String> {
+    let secret_key = runtime::provider_secret_key(ModelProvider::OpenAi);
+    if let Ok(Some(secret)) = default_backend().get_secret(secret_key)
+        && !secret.trim().is_empty()
+    {
+        return Some(secret);
+    }
+    std::env::var("OPENAI_API_KEY")
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+}
+
+fn build_voice_controller() -> Result<LiveVoiceController, String> {
+    let local = LocalWhisperStt::auto_discover();
+    let cloud_key = resolve_cloud_stt_key();
+    if !local.is_available() && cloud_key.is_none() {
+        return Err(
+            "Voice needs on-device Whisper or an OpenAI API key (Settings → General) for speech-to-text."
+                .to_string(),
+        );
+    }
+    let cloud = WhisperApiStt::new(cloud_key.unwrap_or_default());
+    let stt = HybridSttProvider::new(local, cloud);
+    Ok(VoiceController::new(
+        CpalAudioCapture::new(),
+        VoiceActivityDetector::with_default_config(),
+        stt,
+    ))
+}
+
+/// Serialized owner of the [`VoiceController`]. Lives on a dedicated worker thread so capture
+/// polling and transcription never block the GPUI thread or the global event tap.
+struct VoiceWorker {
+    events: mpsc::Sender<VoiceUiEvent>,
+    wake_enabled: bool,
+    mode: Option<ListeningMode>,
+    controller: Option<LiveVoiceController>,
+}
+
+impl VoiceWorker {
+    fn send(&self, event: VoiceUiEvent) {
+        let _ = self.events.send(event);
+    }
+
+    /// Starts wake-word monitoring when enabled and idle.
+    fn ensure_wake(&mut self) {
+        if !self.wake_enabled || self.mode.is_some() {
+            return;
+        }
+        if self.controller.is_none() {
+            match build_voice_controller() {
+                Ok(controller) => self.controller = Some(controller),
+                Err(message) => {
+                    self.send(VoiceUiEvent::Error {
+                        message,
+                        context: VoiceErrorContext::WakeMonitor,
+                    });
+                    return;
+                }
+            }
+        }
+        let Some(controller) = self.controller.as_mut() else {
+            return;
+        };
+        match controller.start(ListeningMode::WakeWord) {
+            ControllerEvent::Listening => {
+                self.mode = Some(ListeningMode::WakeWord);
+                self.send(VoiceUiEvent::Listening { wake: true });
+            }
+            ControllerEvent::Error(message) => {
+                self.send(VoiceUiEvent::Error {
+                    message: format!("Wake word monitor unavailable: {message}"),
+                    context: VoiceErrorContext::WakeMonitor,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Cancels any active capture without dispatching a transcript, returning the previous mode.
+    fn cancel_capture(&mut self) -> Option<ListeningMode> {
+        let mode = self.mode.take()?;
+        if let Some(controller) = self.controller.as_mut() {
+            let _ = controller.cancel();
+        }
+        Some(mode)
+    }
+
+    fn start_push_to_talk(&mut self) {
+        if self.mode == Some(ListeningMode::WakeWord) {
+            let _ = self.cancel_capture();
+            self.send(VoiceUiEvent::Stopped { wake: true });
+        }
+        if self.mode == Some(ListeningMode::PushToTalk) {
+            return;
+        }
+        if self.controller.is_none() {
+            match build_voice_controller() {
+                Ok(controller) => self.controller = Some(controller),
+                Err(message) => {
+                    self.send(VoiceUiEvent::Error {
+                        message,
+                        context: VoiceErrorContext::Listen,
+                    });
+                    return;
+                }
+            }
+        }
+        let Some(controller) = self.controller.as_mut() else {
+            return;
+        };
+        match controller.start(ListeningMode::PushToTalk) {
+            ControllerEvent::Listening => {
+                self.mode = Some(ListeningMode::PushToTalk);
+                self.send(VoiceUiEvent::Listening { wake: false });
+            }
+            ControllerEvent::Error(message) => {
+                self.send(VoiceUiEvent::Error {
+                    message: format!("Microphone unavailable: {message}"),
+                    context: VoiceErrorContext::Listen,
+                });
+                self.ensure_wake();
+            }
+            _ => {}
+        }
+    }
+
+    /// Ends push-to-talk capture, awaits transcription, and forwards its events to the UI.
+    async fn finalize_push_to_talk(&mut self) {
+        let Some(controller) = self.controller.as_mut() else {
+            self.mode = None;
+            return;
+        };
+        self.mode = None;
+        let events = controller.stop().await;
+        for event in events {
+            match event {
+                ControllerEvent::FinalTranscript {
+                    text,
+                    via_wake_word,
+                } => self.send(VoiceUiEvent::FinalTranscript {
+                    text,
+                    via_wake_word,
+                }),
+                ControllerEvent::PartialTranscript(text) => {
+                    self.send(VoiceUiEvent::PartialTranscript(text));
+                }
+                ControllerEvent::Error(message) => self.send(VoiceUiEvent::Error {
+                    message: format!("Transcription failed: {message}"),
+                    context: VoiceErrorContext::Listen,
+                }),
+                ControllerEvent::Stopped => self.send(VoiceUiEvent::Stopped { wake: false }),
+                ControllerEvent::Listening => {}
+            }
+        }
+        self.ensure_wake();
+    }
+
+    async fn handle_cmd(&mut self, cmd: VoiceCmd) {
+        match cmd {
+            VoiceCmd::SetWakeEnabled(enabled) => {
+                self.wake_enabled = enabled;
+                if enabled {
+                    self.ensure_wake();
+                } else if self.mode == Some(ListeningMode::WakeWord) {
+                    let _ = self.cancel_capture();
+                    self.send(VoiceUiEvent::Stopped { wake: true });
+                }
+            }
+            VoiceCmd::ToggleListen => {
+                // First explicit listen turns Cue "on": afterwards wake-word monitoring
+                // resumes when push-to-talk ends, matching Swift's on/off toggle.
+                self.wake_enabled = true;
+                match self.mode {
+                    Some(ListeningMode::PushToTalk) => self.finalize_push_to_talk().await,
+                    _ => self.start_push_to_talk(),
+                }
+            }
+            VoiceCmd::TypeMode => {
+                if let Some(previous) = self.cancel_capture() {
+                    self.send(VoiceUiEvent::Stopped {
+                        wake: previous == ListeningMode::WakeWord,
+                    });
+                }
+                self.send(VoiceUiEvent::TypeModeRequested);
+            }
+            VoiceCmd::EmergencyStop => {
+                if let Some(previous) = self.cancel_capture() {
+                    self.send(VoiceUiEvent::Stopped {
+                        wake: previous == ListeningMode::WakeWord,
+                    });
+                }
+                self.send(VoiceUiEvent::EmergencyStop);
+                self.ensure_wake();
+            }
+            VoiceCmd::ResumeWake => self.ensure_wake(),
+            VoiceCmd::SttChanged => {
+                if let Some(previous) = self.cancel_capture() {
+                    self.send(VoiceUiEvent::Stopped {
+                        wake: previous == ListeningMode::WakeWord,
+                    });
+                }
+                self.controller = None;
+                self.ensure_wake();
+            }
+        }
+    }
+
+    /// Handles a single `VoiceController::step()` result.
+    fn handle_step_event(&mut self, event: Option<ControllerEvent>) {
+        match event {
+            Some(ControllerEvent::FinalTranscript {
+                text,
+                via_wake_word,
+            }) => self.send(VoiceUiEvent::FinalTranscript {
+                text,
+                via_wake_word,
+            }),
+            Some(ControllerEvent::PartialTranscript(text)) => {
+                self.send(VoiceUiEvent::PartialTranscript(text));
+            }
+            Some(ControllerEvent::Error(message)) => {
+                if self.mode == Some(ListeningMode::PushToTalk) {
+                    let _ = self.cancel_capture();
+                    self.send(VoiceUiEvent::Error {
+                        message: format!("Microphone error: {message}"),
+                        context: VoiceErrorContext::Listen,
+                    });
+                    self.send(VoiceUiEvent::Stopped { wake: false });
+                    self.ensure_wake();
+                } else {
+                    self.send(VoiceUiEvent::Error {
+                        message: format!("Wake word monitor error: {message}"),
+                        context: VoiceErrorContext::WakeMonitor,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Poll-driven worker loop: serializes every [`VoiceController`] operation on one thread.
+async fn run_voice_worker(
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<VoiceCmd>,
+    event_tx: mpsc::Sender<VoiceUiEvent>,
+    wake_enabled: bool,
+) {
+    let mut worker = VoiceWorker {
+        events: event_tx,
+        wake_enabled,
+        mode: None,
+        controller: None,
+    };
+    worker.ensure_wake();
+
+    loop {
+        // 1. Drain queued commands without blocking the capture poll.
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(cmd) => worker.handle_cmd(cmd).await,
+                Err(tokio_mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio_mpsc::error::TryRecvError::Disconnected) => return,
+            }
+        }
+        if worker.mode.is_some() {
+            // 2. Poll one frame while capture is active, then idle briefly.
+            let step_event = match worker.controller.as_mut() {
+                Some(controller) => controller.step().await,
+                None => None,
+            };
+            worker.handle_step_event(step_event);
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        } else {
+            // 3. Dormant: wait for the next hotkey/tray/UI command.
+            match cmd_rx.recv().await {
+                Some(cmd) => worker.handle_cmd(cmd).await,
+                None => return,
+            }
+        }
+    }
+}
+
+fn spawn_voice_worker(
+    wake_enabled: bool,
+) -> (
+    tokio_mpsc::UnboundedSender<VoiceCmd>,
+    mpsc::Receiver<VoiceUiEvent>,
+) {
+    let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("cue-voice-worker".to_string())
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                let _ = event_tx.send(VoiceUiEvent::Error {
+                    message: "Could not start the voice worker runtime.".to_string(),
+                    context: VoiceErrorContext::WakeMonitor,
+                });
+                return;
+            };
+            runtime.block_on(run_voice_worker(cmd_rx, event_tx, wake_enabled));
+        });
+    (cmd_tx, event_rx)
+}
+
+fn hotkey_command(event: HotkeyEvent) -> VoiceCmd {
+    match event {
+        HotkeyEvent::ToggleListen => VoiceCmd::ToggleListen,
+        HotkeyEvent::TypeMode => VoiceCmd::TypeMode,
+        HotkeyEvent::EmergencyStop => VoiceCmd::EmergencyStop,
+    }
+}
+
+/// Starts the global event-tap listener; the callback only forwards a tiny command (never
+/// transcribes on the event-tap thread). Permission failures bubble up as `Err` for display.
+fn start_hotkey_listener(
+    listener: &dyn HotkeyListener,
+    voice_tx: tokio_mpsc::UnboundedSender<VoiceCmd>,
+) -> Result<(), String> {
+    let tx = voice_tx.clone();
+    listener
+        .start(Box::new(move |event| {
+            let _ = tx.send(hotkey_command(event));
+        }))
+        .map_err(|err| err.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Host-agnostic UI action bridge
+// ---------------------------------------------------------------------------
+
+/// Click bridge that lets the shared views render in the HUD window or in their own standard
+/// window (Settings / Onboarding) while always dispatching into the single [`ScribbleApp`] entity.
+#[derive(Clone)]
+pub struct AppActions {
+    app: Entity<ScribbleApp>,
+}
+
+impl AppActions {
+    pub fn new(app: Entity<ScribbleApp>) -> Self {
+        Self { app }
+    }
+
+    /// Every click handler is deferred to the end of the current effect cycle (`Window::defer`)
+    /// so handlers never run re-entrantly inside AppKit's event dispatch. Opening/removing
+    /// windows, resizing, or focusing from inside a raw `on_click` callback would otherwise
+    /// update a window that is still on GPUI's update stack and panic across the C FFI boundary.
+    pub fn click<F>(
+        &self,
+        handler: F,
+    ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static
+    where
+        F: Fn(&mut ScribbleApp, &mut Window, &mut Context<ScribbleApp>) + 'static,
+    {
+        let app = self.app.clone();
+        let handler = std::rc::Rc::new(handler);
+        move |_event, window, cx| {
+            let app = app.clone();
+            let handler = handler.clone();
+            window.defer(cx, move |window, cx| {
+                app.update(cx, |this, cx| {
+                    handler(this, window, cx);
+                    cx.notify();
+                });
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standard auxiliary windows: Settings + first-run Onboarding
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuxRole {
+    Settings,
+    Onboarding,
+}
+
+impl AuxRole {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Settings => "Cue Settings",
+            Self::Onboarding => "Welcome to Cue",
+        }
+    }
+
+    fn size(self) -> gpui::Size<gpui::Pixels> {
+        match self {
+            // GPUI adds its 32 pt native title bar to the requested content height; these
+            // give the same outer frames as Swift: 820×620 Settings and 492×588 onboarding.
+            Self::Settings => size(px(820.0), px(588.0)),
+            Self::Onboarding => size(px(492.0), px(556.0)),
+        }
+    }
+}
+
+/// Shared content backing the separate standard Settings and Onboarding windows. The two
+/// window roles are distinct root view types ([`SettingsWindow`] / [`OnboardingWindow`]) so the
+/// app can tell which auxiliary windows are open without reading a window that is mid-update.
+pub struct AuxWindow {
+    app: Entity<ScribbleApp>,
+    role: AuxRole,
+    focus_handle: FocusHandle,
+    _observe_app: Subscription,
+}
+
+/// Implemented by the distinct auxiliary window root views so they can share one layout.
+pub trait AuxRoot: 'static {
+    fn aux(&self) -> &AuxWindow;
+    fn aux_mut(&mut self) -> &mut AuxWindow;
+}
+
+impl AuxWindow {
+    fn new<T: 'static>(
+        role: AuxRole,
+        app: Entity<ScribbleApp>,
+        window: &mut Window,
+        cx: &mut Context<T>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        let _observe_app = cx.observe(&app, |_, _, cx| cx.notify());
+        Self {
+            app,
+            role,
+            focus_handle,
+            _observe_app,
+        }
+    }
+
+    fn render_aux<T: AuxRoot>(&mut self, cx: &mut Context<T>) -> gpui::AnyElement {
+        let role = self.role;
+        let actions = AppActions::new(self.app.clone());
+        let app_entity = self.app.clone();
+        let app = app_entity.read(cx);
+        let palette = ScribblePalette::for_mode(app.state.settings.theme);
+
+        div()
+            .id("aux-window-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(
+                cx.listener(|this: &mut T, event: &KeyDownEvent, window, cx| {
+                    let app = this.aux().app.clone();
+                    app.update(cx, |app, cx| {
+                        app.on_key_down(event, window, cx);
+                    });
+                }),
+            )
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(palette.paper)
+            .text_color(palette.ink)
+            // Swift uses a native macOS title bar with no custom in-window chrome; the
+            // Scribble surface fills the content view edge to edge below it.
+            .child(
+                div()
+                    .id("aux-scroll-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(match role {
+                        AuxRole::Settings => render_settings_view(app, &actions),
+                        AuxRole::Onboarding => render_onboarding_view(app, &actions),
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+/// Root view of the separate standard **Settings** window.
+pub struct SettingsWindow(AuxWindow);
+
+impl AuxRoot for SettingsWindow {
+    fn aux(&self) -> &AuxWindow {
+        &self.0
+    }
+
+    fn aux_mut(&mut self) -> &mut AuxWindow {
+        &mut self.0
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.aux_mut().render_aux(cx)
+    }
+}
+
+/// Root view of the separate standard **Onboarding** window (first run only).
+pub struct OnboardingWindow(AuxWindow);
+
+impl AuxRoot for OnboardingWindow {
+    fn aux(&self) -> &AuxWindow {
+        &self.0
+    }
+
+    fn aux_mut(&mut self) -> &mut AuxWindow {
+        &mut self.0
+    }
+}
+
+impl Render for OnboardingWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.aux_mut().render_aux(cx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Borderless Scribble menu bar popover window
+// ---------------------------------------------------------------------------
+
+/// Deferred action requested by a click inside the menu bar popover. Commands run in the
+/// 33 ms poll loop so the popover window is removed cleanly outside its own effect cycle
+/// before any Settings / HUD window is opened or focused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopoverCommand {
+    /// Open / expand the HUD in command-bar mode.
+    CommandBar,
+    /// Open Settings → Activity.
+    Activity,
+    /// Open Settings.
+    Settings,
+    /// Open Settings → Model & Keys.
+    ModelKeys,
+    /// Quit Cue cleanly.
+    Quit,
+    /// Close the popover without running anything else (Esc).
+    Close,
+}
+
+/// Root view of the borderless, transparent, `NSStatusWindowLevel` GPUI popover window.
+pub struct MenuPopoverWindow {
+    app: Entity<ScribbleApp>,
+    focus_handle: FocusHandle,
+    _observe_app: Subscription,
+}
+
+impl MenuPopoverWindow {
+    fn new(app: Entity<ScribbleApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        let _observe_app = cx.observe(&app, |_, _, cx| cx.notify());
+        Self {
+            app,
+            focus_handle,
+            _observe_app,
+        }
+    }
+}
+
+impl Render for MenuPopoverWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let app_entity = self.app.clone();
+        let app = app_entity.read(cx);
+        let actions = AppActions::new(self.app.clone());
+        let caret_x = app.popover_caret_x;
+
+        div()
+            .id("cue-menu-popover-window")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(
+                |this: &mut MenuPopoverWindow, event: &KeyDownEvent, _window, cx| {
+                    let key = event.keystroke.key.as_str();
+                    let command = if key == "escape" {
+                        Some(PopoverCommand::Close)
+                    } else if event.keystroke.modifiers.platform && key == "," {
+                        Some(PopoverCommand::Settings)
+                    } else if event.keystroke.modifiers.platform && key.eq_ignore_ascii_case("q") {
+                        Some(PopoverCommand::Quit)
+                    } else {
+                        None
+                    };
+                    if let Some(command) = command {
+                        let app = this.app.clone();
+                        app.update(cx, |app, cx| app.menu_popover_command(command, cx));
+                    }
+                },
+            ))
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(render_menu_popover(app, &actions, caret_x))
+            .into_any_element()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ScribbleApp
+// ---------------------------------------------------------------------------
+
 /// Root GPUI view entity hosting the Aere Cue Scribble application.
 pub struct ScribbleApp {
     pub state: CueAppState,
@@ -68,14 +733,116 @@ pub struct ScribbleApp {
     system_tray: Box<dyn SystemTrayController>,
     tray_rx: mpsc::Receiver<TrayCommand>,
     focus_handle: FocusHandle,
+    /// `true` when launched with `--dev` (tabbed developer harness window).
+    dev_mode: bool,
+    hud_placed: bool,
+    pending_hud_placement: bool,
+    requested_hud_size: Option<(i32, i32)>,
+    hud_size_retries: u8,
+    aux_was_open: bool,
+    pending_close_onboarding: bool,
+    onboarding_checked: bool,
+    hotkey_listener: Box<dyn HotkeyListener>,
+    voice_tx: tokio_mpsc::UnboundedSender<VoiceCmd>,
+    voice_rx: mpsc::Receiver<VoiceUiEvent>,
+    last_wake_enabled_sent: Option<bool>,
+    expanded_for_voice: bool,
+    pending_prompt_focus: bool,
+    /// Live 60 fps animation clock + CueMotion transitions for the Seamless Ink Notch and
+    /// attached Confirm Card (driven only while a transition or live pose is active).
+    pub(crate) animation: HudAnimationState,
+    /// Wall-clock instant of the previous animation tick (frame delta `dt`).
+    animation_last_tick: Option<Instant>,
+    /// Whether the dedicated 16 ms animation ticker task is currently running.
+    animation_ticker_running: bool,
+    /// OS Reduce Motion preference (queried from GPUI each render).
+    pub(crate) reduce_motion: bool,
+    /// `true` between `Window::resize` and the frame where AppKit applied + re-centered it.
+    hud_resize_in_flight: bool,
+    /// Deferred popover action to run in the poll loop (outside the popover's effect cycle).
+    pending_popover: Option<PopoverCommand>,
+    /// `true` when the open popover must be resized for a two-line effort caption.
+    pending_popover_resize: bool,
+    /// Top-left global position of the open popover window (kept when resizing).
+    popover_global_origin: (f32, f32),
+    /// Horizontal center of the popover's upward pointer caret inside its window.
+    popover_caret_x: f32,
+}
+
+/// Display geometry resolved for placing the menu bar popover beneath its status item.
+#[derive(Debug, Clone, Copy)]
+struct PopoverDisplayContext {
+    display_id: Option<DisplayId>,
+    /// Display-local rect `(x, y, width, height)` used for clamping.
+    local_rect: (f64, f64, f64, f64),
+    /// Display-local anchor `(x, y)` of the status item button's bottom-center.
+    local_anchor: (f64, f64),
+    /// Global top-left origin of the display in CoreGraphics points.
+    display_origin: (f64, f64),
+}
+
+/// Resolves the display that contains the global top-left anchor point.
+#[cfg(target_os = "macos")]
+fn popover_display_context(anchor_x: f64, anchor_y: f64, cx: &App) -> PopoverDisplayContext {
+    if let Some(display) = mac_hud_window::display_containing(anchor_x, anchor_y) {
+        return PopoverDisplayContext {
+            display_id: Some(DisplayId::new(display.id)),
+            local_rect: (0.0, 0.0, display.width, display.height),
+            local_anchor: (anchor_x - display.x, anchor_y - display.y),
+            display_origin: (display.x, display.y),
+        };
+    }
+    popover_primary_display_context(anchor_x, anchor_y, cx)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn popover_display_context(anchor_x: f64, anchor_y: f64, cx: &App) -> PopoverDisplayContext {
+    popover_primary_display_context(anchor_x, anchor_y, cx)
+}
+
+fn popover_primary_display_context(
+    anchor_x: f64,
+    anchor_y: f64,
+    cx: &App,
+) -> PopoverDisplayContext {
+    match cx.primary_display().map(|display| display.bounds()) {
+        Some(display) => PopoverDisplayContext {
+            display_id: None,
+            local_rect: (
+                0.0,
+                0.0,
+                f64::from(display.size.width.as_f32()),
+                f64::from(display.size.height.as_f32()),
+            ),
+            local_anchor: (anchor_x, anchor_y),
+            display_origin: (0.0, 0.0),
+        },
+        None => PopoverDisplayContext {
+            display_id: None,
+            local_rect: (0.0, 0.0, 1440.0, 900.0),
+            local_anchor: (anchor_x, anchor_y),
+            display_origin: (0.0, 0.0),
+        },
+    }
 }
 
 impl ScribbleApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, dev_mode: bool) -> Self {
         let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle, cx);
+        if dev_mode {
+            window.focus(&focus_handle, cx);
+        }
+        window.set_window_title(if dev_mode {
+            "Aere Cue — Developer Harness"
+        } else {
+            HUD_WINDOW_TITLE
+        });
+
         let runtime = RuntimeBridge::spawn_default();
-        let state = CueAppState::default();
+        let mut state = CueAppState {
+            onboarding_completed: onboarding_completed_on_disk(),
+            ..CueAppState::default()
+        };
 
         // Install native OS menu bar / system tray controller on the main UI thread.
         let system_tray = default_system_tray();
@@ -85,11 +852,24 @@ impl ScribbleApp {
         }));
         let _ = system_tray.update_state(tray_state_from_app(&state));
 
-        // Poll RuntimeEvents & TrayCommands on a light 33ms cadence.
+        // Voice worker (cue-audio VoiceController) + global hotkeys (Option+Space / double-Esc).
+        // Like Swift, Cue starts with listening switched off: the wake-word monitor is only
+        // armed once the user turns Cue on (listen hotkey / tray) or completes onboarding.
+        let (voice_tx, voice_rx) = spawn_voice_worker(false);
+        let hotkey_listener = default_hotkey_listener();
+        state.hotkey_status =
+            match start_hotkey_listener(hotkey_listener.as_ref(), voice_tx.clone()) {
+                Ok(()) => HotkeyStatus::Active,
+                Err(reason) => HotkeyStatus::Unavailable(reason),
+            };
+
+        // Poll RuntimeEvents, TrayCommands, and VoiceUiEvents on a light 33 ms idle cadence;
+        // the dedicated 60 fps animation ticker (`ensure_animation_ticker`) wakes only while a
+        // pose / notch / Confirm Card transition is live, so idle CPU stays near zero.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(33))
+                    .timer(Duration::from_millis(IDLE_POLL_INTERVAL_MS))
                     .await;
                 let keep_going = this
                     .update(cx, |app, cx| {
@@ -111,6 +891,49 @@ impl ScribbleApp {
                             }
                             changed = true;
                         }
+                        // Voice pipeline events (listening, transcripts, errors, emergency stop)
+                        let mut voice_events = Vec::new();
+                        while let Ok(ev) = app.voice_rx.try_recv() {
+                            voice_events.push(ev);
+                        }
+                        if !voice_events.is_empty() {
+                            for ev in voice_events {
+                                app.apply_voice_event(ev, cx);
+                            }
+                            changed = true;
+                        }
+                        // Menu bar popover actions: close the popover window cleanly before
+                        // opening any Settings / HUD window or quitting.
+                        if let Some(command) = app.pending_popover.take() {
+                            app.close_menu_popover(cx);
+                            app.perform_popover_command(command, cx);
+                            changed = true;
+                        }
+                        if app.pending_popover_resize {
+                            app.pending_popover_resize = false;
+                            app.resize_menu_popover(cx);
+                            changed = true;
+                        }
+                        // First-run onboarding: open its own standard window once the pill is placed.
+                        if !app.dev_mode && app.hud_placed && !app.onboarding_checked {
+                            app.onboarding_checked = true;
+                            if !app.state.onboarding_completed {
+                                app.open_aux_window(AuxRole::Onboarding, cx);
+                                changed = true;
+                            }
+                        }
+                        // Deferred removal of the Onboarding window once setup is complete.
+                        if app.pending_close_onboarding {
+                            app.pending_close_onboarding = false;
+                            app.close_aux_window(AuxRole::Onboarding, cx);
+                            changed = true;
+                        }
+                        // Re-center the pill as soon as the last Settings/Onboarding window closes.
+                        let aux_open = app.aux_window_open(cx);
+                        if app.aux_was_open && !aux_open {
+                            changed = true;
+                        }
+                        app.aux_was_open = aux_open;
                         if changed {
                             cx.notify();
                         }
@@ -123,12 +946,39 @@ impl ScribbleApp {
         })
         .detach();
 
+        let wake_pref = state.wake_word_enabled;
         Self {
             state,
             runtime,
             system_tray,
             tray_rx,
             focus_handle,
+            dev_mode,
+            hud_placed: false,
+            pending_hud_placement: false,
+            requested_hud_size: None,
+            hud_size_retries: 0,
+            aux_was_open: false,
+            pending_close_onboarding: false,
+            onboarding_checked: false,
+            hotkey_listener,
+            voice_tx,
+            voice_rx,
+            // The worker starts with wake monitoring disarmed (Cue "off"); only an explicit
+            // listen / onboarding completion arms it, so the initial load event must not
+            // re-enable it here.
+            last_wake_enabled_sent: Some(wake_pref),
+            expanded_for_voice: false,
+            pending_prompt_focus: false,
+            animation: HudAnimationState::new(),
+            animation_last_tick: None,
+            animation_ticker_running: false,
+            reduce_motion: false,
+            hud_resize_in_flight: false,
+            pending_popover: None,
+            pending_popover_resize: false,
+            popover_global_origin: (0.0, 0.0),
+            popover_caret_x: menu_popover::POPOVER_OUTER_WIDTH / 2.0,
         }
     }
 
@@ -139,36 +989,411 @@ impl ScribbleApp {
         }
     }
 
+    fn sync_voice_settings(&mut self) {
+        if self.last_wake_enabled_sent != Some(self.state.wake_word_enabled) {
+            self.last_wake_enabled_sent = Some(self.state.wake_word_enabled);
+            let _ = self
+                .voice_tx
+                .send(VoiceCmd::SetWakeEnabled(self.state.wake_word_enabled));
+        }
+    }
+
+    fn aux_window_open(&self, cx: &App) -> bool {
+        cx.windows().iter().any(|handle| {
+            handle.downcast::<SettingsWindow>().is_some()
+                || handle.downcast::<OnboardingWindow>().is_some()
+        })
+    }
+
+    fn open_aux_window(&mut self, role: AuxRole, cx: &mut Context<Self>) {
+        let app = cx.entity();
+        let bounds = Bounds::centered(None, role.size(), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(role.title().into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            focus: true,
+            kind: WindowKind::Normal,
+            is_movable: true,
+            is_resizable: true,
+            is_minimizable: true,
+            ..Default::default()
+        };
+        match role {
+            AuxRole::Settings => {
+                // Focus the already-open Settings window instead of opening a duplicate.
+                for any in cx.windows() {
+                    if let Some(handle) = any.downcast::<SettingsWindow>() {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.activate_window();
+                        });
+                        return;
+                    }
+                }
+                cx.activate(true);
+                cx.open_window(options, move |window, cx| {
+                    cx.new(|cx| SettingsWindow(AuxWindow::new(AuxRole::Settings, app, window, cx)))
+                })
+                .detach();
+            }
+            AuxRole::Onboarding => {
+                if cx
+                    .windows()
+                    .iter()
+                    .any(|handle| handle.downcast::<OnboardingWindow>().is_some())
+                {
+                    return;
+                }
+                cx.open_window(options, move |window, cx| {
+                    cx.new(|cx| {
+                        OnboardingWindow(AuxWindow::new(AuxRole::Onboarding, app, window, cx))
+                    })
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Removes the auxiliary window for `role` (must run outside that window's own update stack).
+    fn close_aux_window(&mut self, role: AuxRole, cx: &mut Context<Self>) {
+        for any in cx.windows() {
+            match role {
+                AuxRole::Settings => {
+                    if let Some(handle) = any.downcast::<SettingsWindow>() {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                }
+                AuxRole::Onboarding => {
+                    if let Some(handle) = any.downcast::<OnboardingWindow>() {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Scribble menu bar popover window
+    // -----------------------------------------------------------------------
+
+    fn menu_popover_open(&self, cx: &App) -> bool {
+        cx.windows()
+            .iter()
+            .any(|handle| handle.downcast::<MenuPopoverWindow>().is_some())
+    }
+
+    /// Opens the borderless Scribble popover anchored directly beneath the menu bar Cue
+    /// icon, or closes it cleanly when the icon is clicked a second time.
+    fn toggle_menu_popover(&mut self, anchor_x: f64, anchor_y: f64, cx: &mut Context<Self>) {
+        if self.menu_popover_open(cx) {
+            self.close_menu_popover(cx);
+            return;
+        }
+        self.open_menu_popover(anchor_x, anchor_y, cx);
+    }
+
+    fn open_menu_popover(&mut self, anchor_x: f64, anchor_y: f64, cx: &mut Context<Self>) {
+        let (width, height) = popover_window_size(self.state.effort);
+
+        // `(0.0, 0.0)` = no anchor available (programmatic toggle): fall back beneath the menu
+        // bar near the trailing edge of the primary display.
+        let (global_anchor_x, global_anchor_y) = if anchor_x == 0.0 && anchor_y == 0.0 {
+            match cx.primary_display().map(|display| display.bounds()) {
+                Some(display) => (
+                    f64::from(display.origin.x.as_f32() + display.size.width.as_f32())
+                        - f64::from(width)
+                        - 18.0,
+                    24.0,
+                ),
+                None => (1200.0, 24.0),
+            }
+        } else {
+            (anchor_x, anchor_y)
+        };
+
+        let context = popover_display_context(global_anchor_x, global_anchor_y, cx);
+        let placement = popover_placement(
+            context.local_anchor.0,
+            context.local_anchor.1,
+            (width, height),
+            context.local_rect,
+        );
+        self.popover_caret_x = placement.caret_x;
+        self.popover_global_origin = (
+            (context.display_origin.0 + f64::from(placement.origin_x)) as f32,
+            (context.display_origin.1 + f64::from(placement.origin_y)) as f32,
+        );
+
+        let bounds = Bounds {
+            origin: point(px(placement.origin_x), px(placement.origin_y)),
+            size: size(px(width), px(height)),
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            focus: true,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            display_id: context.display_id,
+            ..Default::default()
+        };
+
+        cx.activate(true);
+        let app = cx.entity();
+        let opened = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| MenuPopoverWindow::new(app, window, cx))
+        });
+        cx.spawn(async move |_this, cx| {
+            if let Ok(handle) = opened.await {
+                let _ = handle.update(cx, |view, window, cx| {
+                    window.focus(&view.focus_handle, cx);
+                    window.activate_window();
+                });
+                #[cfg(target_os = "macos")]
+                {
+                    mac_hud_window::configure_popover_window(POPOVER_WINDOW_TITLE);
+                    cx.spawn(async move |_cx| {
+                        // Second pass so the NSStatusWindowLevel / borderless / shadowless
+                        // chrome sticks after GPUI has finished showing the panel.
+                        mac_hud_window::configure_popover_window(POPOVER_WINDOW_TITLE);
+                    })
+                    .detach();
+                }
+            }
+        })
+        .detach();
+        self.state.push_log("Cue menu opened.");
+        cx.notify();
+    }
+
+    /// Removes the popover window if open (always safe to call; runs outside its update stack).
+    fn close_menu_popover(&mut self, cx: &mut Context<Self>) {
+        for any in cx.windows() {
+            if let Some(handle) = any.downcast::<MenuPopoverWindow>() {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+        }
+    }
+
+    /// Resizes the open popover when switching between one-line (`Balanced`) and two-line
+    /// (`Fast` / `Thorough`) effort captions, keeping its top-left anchored beneath the icon.
+    fn resize_menu_popover(&mut self, cx: &mut Context<Self>) {
+        let (width, height) = popover_window_size(self.state.effort);
+        let mut resized = false;
+        for any in cx.windows() {
+            if let Some(handle) = any.downcast::<MenuPopoverWindow>() {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.resize(size(px(width), px(height)));
+                });
+                resized = true;
+            }
+        }
+        if resized {
+            #[cfg(target_os = "macos")]
+            {
+                let (origin_x, origin_y) = self.popover_global_origin;
+                cx.spawn(async move |_this, _cx| {
+                    mac_hud_window::reposition_popover_window(
+                        POPOVER_WINDOW_TITLE,
+                        f64::from(origin_x),
+                        f64::from(origin_y),
+                        width,
+                        height,
+                    );
+                })
+                .detach();
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (width, height);
+        }
+    }
+
+    /// Popover `New Session`: clears the conversation session.
+    pub fn menu_popover_start_new_session(&mut self, cx: &mut Context<Self>) {
+        self.state.start_new_session();
+        cx.notify();
+    }
+
+    /// Popover effort pill click (`Fast` | `Balanced` | `Thorough`).
+    pub fn menu_popover_set_effort(&mut self, effort: EffortLevel, cx: &mut Context<Self>) {
+        if self.state.effort == effort {
+            return;
+        }
+        let before = popover_window_size(self.state.effort);
+        self.state.set_effort(effort);
+        let after = popover_window_size(self.state.effort);
+        if (before.1 - after.1).abs() > 0.5 {
+            self.pending_popover_resize = true;
+        }
+        cx.notify();
+    }
+
+    /// Popover power checkbox: turns the microphone + wake word on or off.
+    pub fn menu_popover_toggle_power(&mut self, cx: &mut Context<Self>) {
+        self.toggle_wake_word();
+        cx.notify();
+    }
+
+    /// Defers a popover action to the poll loop so the window closes cleanly first.
+    pub fn menu_popover_command(&mut self, command: PopoverCommand, cx: &mut Context<Self>) {
+        self.pending_popover = Some(command);
+        cx.notify();
+    }
+
+    fn perform_popover_command(&mut self, command: PopoverCommand, cx: &mut Context<Self>) {
+        match command {
+            PopoverCommand::Close => {}
+            PopoverCommand::CommandBar => {
+                if self.dev_mode {
+                    self.state.set_view(AppView::Hud);
+                    self.state.prepare_type_mode();
+                    self.pending_prompt_focus = true;
+                    cx.activate(true);
+                } else {
+                    self.set_hud_visible(true, cx);
+                    self.state.prepare_type_mode();
+                    self.pending_prompt_focus = true;
+                }
+                cx.notify();
+            }
+            PopoverCommand::Activity => {
+                self.open_settings_destination(SettingsDestination::Activity, cx);
+            }
+            PopoverCommand::Settings => {
+                self.open_settings_destination(SettingsDestination::General, cx);
+            }
+            PopoverCommand::ModelKeys => {
+                self.open_settings_destination(SettingsDestination::ModelKeys, cx);
+            }
+            PopoverCommand::Quit => {
+                let _ = self.system_tray.stop();
+                let _ = self.hotkey_listener.stop();
+                cx.quit();
+            }
+        }
+    }
+
+    fn open_settings_destination(
+        &mut self,
+        destination: SettingsDestination,
+        cx: &mut Context<Self>,
+    ) {
+        crate::settings::open_settings_destination(&mut self.state, destination);
+        self.open_settings_window(cx);
+    }
+
+    /// Opens (or focuses) the standard Settings window.
+    pub fn open_settings_window(&mut self, cx: &mut Context<Self>) {
+        if self.dev_mode {
+            self.state.set_view(AppView::Settings);
+            cx.activate(true);
+            return;
+        }
+        self.open_aux_window(AuxRole::Settings, cx);
+    }
+
+    /// Opens Settings → General and focuses the API key field (from Onboarding).
+    pub fn open_settings_for_api_key(&mut self, cx: &mut Context<Self>) {
+        self.state.set_settings_tab(app_state::SettingsTab::General);
+        self.state
+            .set_focused_input(Some(InputField::SettingsApiKey));
+        if self.dev_mode {
+            self.state.set_view(AppView::Settings);
+            cx.activate(true);
+            return;
+        }
+        self.open_aux_window(AuxRole::Settings, cx);
+    }
+
     fn handle_tray_command(&mut self, command: TrayCommand, cx: &mut Context<Self>) {
         match command {
             TrayCommand::ShowHud => {
-                self.state.set_view(AppView::Hud);
-                cx.activate(true);
+                if self.dev_mode {
+                    self.state.set_view(AppView::Hud);
+                    self.state.expand_hud();
+                    cx.activate(true);
+                } else {
+                    self.set_hud_visible(true, cx);
+                    self.state.expand_hud();
+                }
             }
             TrayCommand::ToggleHud => {
-                self.state.toggle_hud_expanded();
-                cx.activate(true);
+                if self.dev_mode {
+                    self.state.toggle_hud_expanded();
+                    cx.activate(true);
+                } else {
+                    let next = !self.state.hud_visible;
+                    self.set_hud_visible(next, cx);
+                }
             }
             TrayCommand::ToggleListen => {
-                let next_pose = if self.state.settings.pose == CuePose::Listening {
-                    CuePose::Resting
-                } else {
-                    CuePose::Listening
-                };
-                self.set_pose_live(next_pose);
+                self.toggle_voice_listening();
             }
             TrayCommand::ToggleLiveDangerously => {
                 self.toggle_live_dangerously();
             }
             TrayCommand::OpenSettings => {
-                self.state.set_view(AppView::Settings);
-                cx.activate(true);
+                self.open_settings_window(cx);
             }
             TrayCommand::Quit => {
                 let _ = self.system_tray.stop();
+                let _ = self.hotkey_listener.stop();
                 cx.quit();
             }
+            TrayCommand::TogglePopover { anchor_x, anchor_y } => {
+                self.toggle_menu_popover(anchor_x, anchor_y, cx);
+            }
         }
+    }
+
+    /// Shows or hides the ambient pill window (menu bar `Show / Hide Cue HUD`).
+    fn set_hud_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.state.hud_visible = visible;
+        if self.dev_mode {
+            cx.notify();
+            return;
+        }
+        if visible {
+            self.pending_hud_placement = true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = cx;
+            mac_hud_window::set_hud_window_visible(HUD_WINDOW_TITLE, visible);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            for any in cx.windows() {
+                if let Some(handle) = any.downcast::<ScribbleApp>() {
+                    let _ = handle.update(cx, |_, window, _| {
+                        if visible {
+                            window.activate_window();
+                        } else {
+                            window.minimize_window();
+                        }
+                    });
+                }
+            }
+        }
+        self.state.push_log(if visible {
+            "Cue HUD shown."
+        } else {
+            "Cue HUD hidden — use the menu bar icon to show it again."
+        });
+        cx.notify();
     }
 
     fn apply_runtime_event(&mut self, event: RuntimeEvent) {
@@ -188,9 +1413,7 @@ impl ScribbleApp {
                     stt_status,
                 );
                 self.sync_system_tray();
-                if self.state.always_on_top_hud {
-                    let _ = apply_to_front_app_windows(true);
-                }
+                self.sync_voice_settings();
                 self.state.push_log(format!(
                     "Loaded settings · {} ({})",
                     self.state.provider.label(),
@@ -223,6 +1446,10 @@ impl ScribbleApp {
                 if provider == self.state.provider {
                     self.state.api_key_configured = configured;
                 }
+                if message.starts_with("Saved") || message.starts_with("Removed") {
+                    // Rebuild the voice controller so HybridSttProvider picks up the new key.
+                    let _ = self.voice_tx.send(VoiceCmd::SttChanged);
+                }
                 self.state.api_key_status = Some(message.clone());
                 self.state.push_log(message);
             }
@@ -235,6 +1462,12 @@ impl ScribbleApp {
             }
             RuntimeEvent::Log { message } => {
                 self.state.status_message = message.clone();
+                // Feed the popover's 30-day spend ledger from runtime usage reports.
+                if let Some(cost_usd) = parse_estimated_model_cost(&message) {
+                    self.state.record_usage_now(cost_usd);
+                } else if message.trim_start().starts_with("Tokens: ") {
+                    self.state.record_usage_now(0.0);
+                }
                 self.state.push_log(message);
             }
             RuntimeEvent::ConfirmationRequired {
@@ -247,6 +1480,7 @@ impl ScribbleApp {
             }
             RuntimeEvent::TaskStarted { prompt } => {
                 self.state.task_running = true;
+                self.state.hud_expanded = true;
                 self.state.status_message = format!("Working on: {prompt}");
                 self.state.push_log(format!("Prompt: {prompt}"));
             }
@@ -256,8 +1490,145 @@ impl ScribbleApp {
                 self.state.last_decision_summary = Some(summary);
                 if ok {
                     self.state.settings.pose = CuePose::Done;
+                    self.state.record_session_turn();
+                }
+                // Collapse back to the compact pill when idle (unless a Confirm Card is attached).
+                if self.state.pending_guard.is_none() && !self.state.voice_ptt_active {
+                    self.state.hud_expanded = false;
                 }
                 self.sync_system_tray();
+            }
+        }
+    }
+
+    /// Applies an event from the serialized voice worker to the UI state.
+    fn apply_voice_event(&mut self, event: VoiceUiEvent, cx: &mut Context<Self>) {
+        match event {
+            VoiceUiEvent::Listening { wake } => {
+                if wake {
+                    self.state.voice_wake_active = true;
+                    self.state.voice_error = None;
+                } else {
+                    self.state.voice_wake_active = false;
+                    self.expanded_for_voice = !self.state.hud_expanded;
+                    self.state.begin_voice_listen();
+                    self.runtime
+                        .send(RuntimeCommand::PlayPoseCue(CuePose::Listening));
+                    self.sync_system_tray();
+                }
+            }
+            VoiceUiEvent::Stopped { wake } => {
+                if wake {
+                    self.state.voice_wake_active = false;
+                } else {
+                    let collapse = self.expanded_for_voice;
+                    self.expanded_for_voice = false;
+                    self.state.end_voice_listen(collapse);
+                    self.sync_system_tray();
+                }
+            }
+            VoiceUiEvent::PartialTranscript(text) => {
+                self.state.set_voice_partial(text);
+            }
+            VoiceUiEvent::FinalTranscript {
+                text,
+                via_wake_word,
+            } => {
+                let prompt = text.trim().to_string();
+                self.state.voice_partial.clear();
+                self.state.voice_error = None;
+                if !via_wake_word {
+                    self.state.voice_ptt_active = false;
+                    self.expanded_for_voice = false;
+                    if self.state.settings.pose == CuePose::Listening {
+                        self.state.settings.pose = CuePose::Resting;
+                    }
+                }
+                if prompt.is_empty() {
+                    self.state.status_message = "Cue didn't catch that — try again.".to_string();
+                    self.sync_system_tray();
+                } else {
+                    self.state.push_log(format!("Voice command: {prompt}"));
+                    self.start_task_with_prompt(prompt);
+                }
+            }
+            VoiceUiEvent::Error { message, context } => {
+                let during_listen = context == VoiceErrorContext::Listen;
+                if during_listen {
+                    self.expanded_for_voice = false;
+                }
+                let interrupted = self
+                    .state
+                    .record_voice_error(message.clone(), during_listen);
+                if !interrupted
+                    && self.state.voice_error.as_deref() == Some(message.as_str())
+                    && during_listen
+                {
+                    self.runtime
+                        .send(RuntimeCommand::PlayCue(TactileCue::Error));
+                }
+                self.state.push_log(format!("Voice: {message}"));
+                self.sync_system_tray();
+            }
+            VoiceUiEvent::TypeModeRequested => {
+                self.state.voice_ptt_active = false;
+                self.state.voice_wake_active = false;
+                self.expanded_for_voice = false;
+                self.state.voice_partial.clear();
+                self.state.prepare_type_mode();
+                if !self.dev_mode {
+                    if !self.state.hud_visible {
+                        self.set_hud_visible(true, cx);
+                    }
+                    self.pending_prompt_focus = true;
+                } else {
+                    self.state.set_view(AppView::Hud);
+                    self.pending_prompt_focus = true;
+                }
+                self.sync_system_tray();
+            }
+            VoiceUiEvent::EmergencyStop => {
+                self.state.voice_ptt_active = false;
+                self.state.voice_partial.clear();
+                self.expanded_for_voice = false;
+                self.stop_task();
+            }
+        }
+    }
+
+    /// Expands the ambient HUD (click on the compact pill).
+    pub fn expand_hud(&mut self) {
+        self.state.expand_hud();
+    }
+
+    /// Collapses the expanded panel back to the compact pill when nothing is running.
+    pub fn collapse_hud(&mut self) {
+        self.state.set_focused_input(None);
+        self.state.collapse_hud_if_idle();
+        if !self.state.hud_expanded {
+            let _ = self.voice_tx.send(VoiceCmd::ResumeWake);
+        }
+    }
+
+    /// Global hotkey / tray / mic button entry point: toggles push-to-talk listening.
+    pub fn toggle_voice_listening(&mut self) {
+        let _ = self.voice_tx.send(VoiceCmd::ToggleListen);
+    }
+
+    /// Retries creating the global event tap (e.g. after granting Accessibility / Input Monitoring).
+    pub fn retry_hotkeys(&mut self) {
+        match start_hotkey_listener(self.hotkey_listener.as_ref(), self.voice_tx.clone()) {
+            Ok(()) => {
+                let recovered = !self.state.hotkey_status.is_active();
+                self.state.hotkey_status = HotkeyStatus::Active;
+                if recovered {
+                    self.state
+                        .push_log("Global hotkeys active · ⌥Space talk · Esc Esc stop.");
+                }
+            }
+            Err(reason) => {
+                self.state.hotkey_status = HotkeyStatus::Unavailable(reason.clone());
+                self.state.push_log(format!("Global hotkeys: {reason}"));
             }
         }
     }
@@ -311,9 +1682,31 @@ impl ScribbleApp {
         }
     }
 
-    pub fn next_onboarding_step(&mut self) {
+    pub fn next_onboarding_step(&mut self, cx: &mut Context<Self>) {
         self.state.next_onboarding_step();
+        if self.state.onboarding_completed {
+            self.complete_onboarding(cx);
+        }
         self.sync_system_tray();
+    }
+
+    /// User skipped first-run onboarding from the Welcome step.
+    pub fn skip_onboarding(&mut self, cx: &mut Context<Self>) {
+        self.state.skip_onboarding();
+        self.complete_onboarding(cx);
+        self.sync_system_tray();
+    }
+
+    fn complete_onboarding(&mut self, _cx: &mut Context<Self>) {
+        let _ = persist_onboarding_completed();
+        // Closing is deferred to the poll loop: removing a window from inside its own
+        // click listener would update a window that is still on GPUI's update stack.
+        self.pending_close_onboarding = true;
+        self.runtime.send(RuntimeCommand::PlayCue(TactileCue::Done));
+        // Finishing setup switches Cue on, just like Swift arming the wake phrase at the end.
+        if self.state.wake_word_enabled {
+            let _ = self.voice_tx.send(VoiceCmd::SetWakeEnabled(true));
+        }
     }
 
     pub fn select_provider(&mut self, provider: ModelProvider) {
@@ -334,6 +1727,7 @@ impl ScribbleApp {
 
     pub fn toggle_wake_word(&mut self) {
         self.state.wake_word_enabled = !self.state.wake_word_enabled;
+        self.sync_voice_settings();
         self.persist_config();
     }
 
@@ -353,7 +1747,6 @@ impl ScribbleApp {
 
     pub fn toggle_always_on_top(&mut self) {
         let enabled = self.state.toggle_always_on_top_hud();
-        // Promote or restore the live macOS GPUI NSWindow on the main UI thread.
         if let Err(err) = apply_to_front_app_windows(enabled) {
             self.state.push_log(format!("Floating HUD warning: {err}"));
         }
@@ -363,6 +1756,7 @@ impl ScribbleApp {
 
     pub fn refresh_stt_status(&self) {
         self.runtime.send(RuntimeCommand::RefreshSttStatus);
+        let _ = self.voice_tx.send(VoiceCmd::SttChanged);
     }
 
     pub fn check_for_updates(&mut self) {
@@ -389,6 +1783,14 @@ impl ScribbleApp {
         });
     }
 
+    /// Focuses the HUD window and places the text caret in the prompt bar.
+    pub fn focus_prompt_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.set_focused_input(Some(InputField::HudPrompt));
+        window.activate_window();
+        window.focus(&self.focus_handle, cx);
+        cx.activate(true);
+    }
+
     pub fn submit_prompt(&mut self) {
         let prompt = self.state.prompt_input.trim().to_string();
         if prompt.is_empty() {
@@ -397,7 +1799,16 @@ impl ScribbleApp {
         }
         self.state.prompt_input.clear();
         self.state.set_focused_input(None);
+        let _ = self.voice_tx.send(VoiceCmd::ResumeWake);
+        self.start_task_with_prompt(prompt);
+    }
+
+    /// Dispatches a task prompt (typed or transcribed by voice) straight to the live runtime.
+    pub fn start_task_with_prompt(&mut self, prompt: String) {
         self.state.task_running = true;
+        self.state.hud_expanded = true;
+        self.state.status_message = format!("Working on: {prompt}");
+        self.state.push_log(format!("Prompt: {prompt}"));
         self.runtime.send(RuntimeCommand::RunTask {
             prompt,
             settings: self.state.settings.clone(),
@@ -408,6 +1819,8 @@ impl ScribbleApp {
     pub fn stop_task(&mut self) {
         self.state.task_running = false;
         self.state.stop_action();
+        self.state.hud_expanded = false;
+        self.state.set_focused_input(None);
         self.sync_system_tray();
         self.runtime.send(RuntimeCommand::StopTask);
     }
@@ -457,10 +1870,12 @@ impl ScribbleApp {
                 approved: false,
                 reason: Some("Denied by user on Confirm Card".to_string()),
             });
+        } else if !self.state.task_running {
+            self.state.hud_expanded = false;
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let platform_mod = event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
 
@@ -478,6 +1893,10 @@ impl ScribbleApp {
             match key {
                 "escape" => {
                     self.state.set_focused_input(None);
+                    let _ = self.voice_tx.send(VoiceCmd::ResumeWake);
+                    if !self.dev_mode {
+                        self.state.collapse_hud_if_idle();
+                    }
                     cx.notify();
                     return;
                 }
@@ -517,16 +1936,16 @@ impl ScribbleApp {
                             cx.notify();
                             return;
                         }
-                    } else if key.chars().count() == 1 {
-                        let ch = key.chars().next().unwrap();
-                        if !ch.is_control() {
-                            match field {
-                                InputField::HudPrompt => self.state.prompt_input.push(ch),
-                                InputField::SettingsApiKey => self.state.api_key_input.push(ch),
-                            }
-                            cx.notify();
-                            return;
+                    } else if key.chars().count() == 1
+                        && let Some(ch) = key.chars().next()
+                        && !ch.is_control()
+                    {
+                        match field {
+                            InputField::HudPrompt => self.state.prompt_input.push(ch),
+                            InputField::SettingsApiKey => self.state.api_key_input.push(ch),
                         }
+                        cx.notify();
+                        return;
                     }
                 }
                 _ => {}
@@ -540,6 +1959,12 @@ impl ScribbleApp {
                 self.stop_task();
             }
             cx.notify();
+            return;
+        }
+
+        // Ambient mode ignores bare-key developer shortcuts (pose preview 1–8, Space, T, D).
+        if !self.dev_mode {
+            let _ = (window, key, platform_mod);
             return;
         }
 
@@ -564,11 +1989,214 @@ impl ScribbleApp {
             cx.notify();
         }
     }
-}
 
-impl Render for ScribbleApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    // -----------------------------------------------------------------------
+    // 60 fps animation clock + CueMotion transitions
+    // -----------------------------------------------------------------------
+
+    /// Whether a live (non-idle) mascot pose or active interaction surface is on screen right
+    /// now. OS Reduce Motion freezes the mascot at its canonical static frame.
+    fn live_pose_active(&self) -> bool {
+        !self.reduce_motion && self.state.live_animation_active()
+    }
+
+    /// Whether the 60 fps animation ticker should keep running: a CueMotion transition is in
+    /// flight or a live pose is showing. `Resting` & settled → `false` (back to 33 ms idle polling).
+    fn should_animate(&self) -> bool {
+        self.animation
+            .wants_animation_clock(self.live_pose_active())
+    }
+
+    /// Aligns the CueMotion transitions with the current state (notch expand/retract target,
+    /// Confirm Card attach/dismiss target, reply overlay copy). Called from `render` so a state
+    /// change starts its transition on the very first frame.
+    fn sync_animation_targets(&mut self) {
+        let expanded = ambient_expanded(&self.state);
+        let card_risk = self.state.pending_guard.as_ref().map(|guard| &guard.risk);
+        let card_height = card_risk.map(attached_confirm_card_height);
+        let reply = ambient_reply_display(&self.state);
+        let _ = self.animation.sync_targets(
+            expanded,
+            card_risk,
+            card_height,
+            reply,
+            self.reduce_motion,
+        );
+    }
+
+    /// Advances the live 60 fps clock + CueMotion transitions by the real elapsed frame delta.
+    /// Returns `true` when the HUD must be redrawn.
+    fn tick_animation(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = self
+            .animation_last_tick
+            .map(|last| now.saturating_duration_since(last).as_secs_f32())
+            .unwrap_or(0.0);
+        self.animation_last_tick = Some(now);
+        // Hold the CueMotion step while a window resize is still being applied + re-centered, so
+        // every animated frame lands flush under the notch before the next size step starts.
+        if self.hud_resize_in_flight && !self.dev_mode {
+            return false;
+        }
+        let expanded = ambient_expanded(&self.state);
+        let card_risk = self.state.pending_guard.as_ref().map(|guard| &guard.risk);
+        let card_height = card_risk.map(attached_confirm_card_height);
+        let reply = ambient_reply_display(&self.state);
+        let live_pose = self.live_pose_active();
+        self.animation.tick(
+            dt,
+            expanded,
+            card_risk,
+            card_height,
+            reply,
+            live_pose,
+            self.reduce_motion,
+        )
+    }
+
+    /// Spawns the 16 ms (~60 fps) animation ticker if the HUD currently needs it. The ticker stops
+    /// itself the moment the notch is settled and the mascot is back at `Resting` / `Paused`, so
+    /// idle CPU is just the 33 ms event poll (no animation frames requested from GPUI).
+    fn ensure_animation_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.animation_ticker_running || !self.should_animate() {
+            return;
+        }
+        self.animation_ticker_running = true;
+        self.animation_last_tick = None;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(ANIMATION_TICK_INTERVAL_MS))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        let drew = app.tick_animation();
+                        if drew {
+                            cx.notify();
+                        }
+                        if app.should_animate() {
+                            true
+                        } else {
+                            app.animation_ticker_running = false;
+                            app.animation_last_tick = None;
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Keeps the ambient floating window tightly sized to the animated Seamless Ink Notch surface
+    /// (compact pill ↔ expanded typing/working drawer) and any attached / sliding-out Confirm
+    /// Card, and re-centers it flush under the top notch via `apply_to_front_app_windows(true)`
+    /// after every resize. The GPUI window itself is fully transparent with zero chrome.
+    fn sync_ambient_window_geometry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dev_mode {
+            return;
+        }
+        let (width, height) = ambient_window_size_animated(&self.state, &self.animation);
+        let key = (width.round() as i32, height.round() as i32);
+        let viewport = window.viewport_size();
+        let size_matches = |(req_w, req_h): (i32, i32)| {
+            (viewport.width.as_f32() - req_w as f32).abs() <= 1.5
+                && (viewport.height.as_f32() - req_h as f32).abs() <= 1.5
+        };
+
+        if self.requested_hud_size != Some(key) {
+            self.requested_hud_size = Some(key);
+            if !size_matches(key) {
+                window.resize(size(px(width), px(height)));
+                self.hud_resize_in_flight = true;
+                self.pending_hud_placement = true;
+                self.hud_size_retries = 0;
+                // GPUI applies `setContentSize:` on the foreground executor. Queue a follow-up
+                // foreground task right behind it that re-centers the resized window in a single
+                // `setFrame:display:` (via `apply_to_front_app_windows(true)`), so an animated
+                // resize step can never show an off-center frame. Skip while a Settings /
+                // Onboarding window is open (the platform helper promotes every app window).
+                if !self.aux_window_open(cx) && !self.menu_popover_open(cx) {
+                    cx.spawn(async move |_this, _cx| {
+                        let _ = apply_to_front_app_windows(true);
+                    })
+                    .detach();
+                }
+            }
+        }
+
+        let Some(requested) = self.requested_hud_size else {
+            return;
+        };
+        if size_matches(requested) {
+            self.hud_resize_in_flight = false;
+        } else {
+            if self.hud_size_retries < 24 {
+                self.hud_size_retries += 1;
+                // AppKit applies `setContentSize:` asynchronously; nudge another frame shortly.
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(ANIMATION_TICK_INTERVAL_MS))
+                        .await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+                return;
+            }
+            self.hud_resize_in_flight = false;
+        }
+
+        if !(self.pending_hud_placement || !self.hud_placed) {
+            return;
+        }
+        // Never re-place while a Settings / Onboarding / popover window is open: the platform
+        // helper promotes every app window, so wait until only the ambient HUD remains.
+        if self.aux_window_open(cx) || self.menu_popover_open(cx) {
+            return;
+        }
+        if self.state.hud_visible {
+            let _ = apply_to_front_app_windows(true);
+        }
+        self.hud_placed = true;
+        self.pending_hud_placement = false;
+        self.hud_size_retries = 0;
+    }
+
+    fn render_ambient(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let palette = ScribblePalette::for_mode(self.state.settings.theme);
+        let actions = AppActions::new(cx.entity());
+        if self.pending_prompt_focus {
+            self.pending_prompt_focus = false;
+            self.focus_prompt_input(window, cx);
+        }
+        div()
+            .id("ambient-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(hud_top_inset()))
+            .pb(px(HUD_SHADOW_PAD_BOTTOM))
+            .child(render_ambient_hud(self, palette, &actions))
+            .into_any_element()
+    }
+
+    fn render_dev_harness(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let palette = ScribblePalette::for_mode(self.state.settings.theme);
+        let actions = AppActions::new(cx.entity());
+        if self.pending_prompt_focus {
+            self.pending_prompt_focus = false;
+            self.focus_prompt_input(window, cx);
+        }
         let active_view = self.state.active_view;
         let has_pending_guard = self.state.pending_guard.is_some();
 
@@ -581,7 +2209,7 @@ impl Render for ScribbleApp {
             .flex_col()
             .bg(palette.paper)
             .text_color(palette.ink)
-            // Top chrome bar: Brand + view switcher tabs + theme toggle
+            // Top chrome bar: Brand + view switcher tabs + theme toggle (--dev harness only)
             .child(
                 div()
                     .flex()
@@ -605,7 +2233,7 @@ impl Render for ScribbleApp {
                                     .text_size(ScribbleType::TITLE)
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(palette.ink)
-                                    .child("Aere Cue · Scribble"),
+                                    .child("Aere Cue · Developer Harness"),
                             )
                             .child(
                                 div()
@@ -656,9 +2284,8 @@ impl Render for ScribbleApp {
                                     })
                                     .text_size(ScribbleType::CAPTION)
                                     .font_weight(FontWeight::BOLD)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(actions.click(move |this, _window, _cx| {
                                         this.state.set_view(view);
-                                        cx.notify();
                                     }))
                                     .child(view.label())
                                     .child(
@@ -697,9 +2324,8 @@ impl Render for ScribbleApp {
                             .text_size(ScribbleType::CAPTION)
                             .font_weight(FontWeight::BOLD)
                             .text_color(palette.ink)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(actions.click(|this, _window, _cx| {
                                 this.toggle_theme();
-                                cx.notify();
                             }))
                             .child(self.state.settings.theme.label()),
                     ),
@@ -718,20 +2344,383 @@ impl Render for ScribbleApp {
                             .w_full()
                             .max_w(px(820.0))
                             .child(match active_view {
-                                AppView::Hud => render_hud_view(self, cx),
-                                AppView::ConfirmCard => render_confirm_card_view(self, cx),
-                                AppView::Settings => render_settings_view(self, cx),
-                                AppView::Onboarding => render_onboarding_view(self, cx),
+                                AppView::Hud => render_hud_view(self, &actions),
+                                AppView::ConfirmCard => render_confirm_card_view(self, &actions),
+                                AppView::Settings => render_settings_view(self, &actions),
+                                AppView::Onboarding => render_onboarding_view(self, &actions),
                             }),
                     ),
             )
+            .into_any_element()
     }
 }
+
+impl Render for ScribbleApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.reduce_motion = cx.reduce_motion();
+        self.sync_animation_targets();
+        self.ensure_animation_ticker(cx);
+        self.sync_ambient_window_geometry(window, cx);
+        if self.dev_mode {
+            self.render_dev_harness(window, cx)
+        } else {
+            self.render_ambient(window, cx)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native macOS show/hide for the floating HUD panel (menu bar Show / Hide Cue HUD)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+mod mac_hud_window {
+    use std::ffi::{CStr, c_char, c_void};
+
+    type Id = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_getClass(name: *const c_char) -> Id;
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {
+        static NSApp: Id;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut u32,
+            display_count: *mut u32,
+        ) -> i32;
+        fn CGColorCreateGenericRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *const c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    /// AppKit constants (duplicated locally so this module stays self-contained).
+    const NS_STATUS_WINDOW_LEVEL: isize = 25;
+    const NS_WINDOW_STYLE_MASK_BORDERLESS: usize = 0;
+    const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: usize = 1 << 7;
+    /// `CanJoinAllSpaces | FullScreenAuxiliary | Stationary` — the popover follows every Space.
+    const POPOVER_COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 8);
+
+    /// One active display in global top-left CoreGraphics points.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct GlobalDisplayRect {
+        pub id: u64,
+        pub x: f64,
+        pub y: f64,
+        pub width: f64,
+        pub height: f64,
+    }
+
+    /// Returns the active display whose global bounds contain `(x, y)`, falling back to the
+    /// first active display or the primary display.
+    pub fn display_containing(x: f64, y: f64) -> Option<GlobalDisplayRect> {
+        let mut ids = [0_u32; 16];
+        let mut count = 0_u32;
+        let result = unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut count) };
+        let mut first: Option<GlobalDisplayRect> = None;
+        if result == 0 {
+            for id in ids.iter().take(count as usize) {
+                let bounds = unsafe { CGDisplayBounds(*id) };
+                let rect = GlobalDisplayRect {
+                    id: u64::from(*id),
+                    x: bounds.origin.x,
+                    y: bounds.origin.y,
+                    width: bounds.size.width,
+                    height: bounds.size.height,
+                };
+                if first.is_none() {
+                    first = Some(rect);
+                }
+                if x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+                {
+                    return Some(rect);
+                }
+            }
+        }
+        if first.is_some() {
+            return first;
+        }
+        let primary_bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        Some(GlobalDisplayRect {
+            id: u64::from(unsafe { CGMainDisplayID() }),
+            x: primary_bounds.origin.x,
+            y: primary_bounds.origin.y,
+            width: primary_bounds.size.width,
+            height: primary_bounds.size.height,
+        })
+    }
+
+    /// Configures the GPUI popover window matched by `title` as a borderless, transparent,
+    /// shadowless, `NSStatusWindowLevel` floating panel that can become key for `Esc`.
+    pub fn configure_popover_window(title: &str) {
+        if title.is_empty() || unsafe { NSApp.is_null() } {
+            return;
+        }
+        let expected = title.as_bytes();
+        unsafe {
+            let windows = msg_send_id0(NSApp, c"windows");
+            if windows.is_null() {
+                return;
+            }
+            let count = msg_send_usize0(windows, c"count");
+            for index in 0..count {
+                let window = msg_send_id_usize(windows, c"objectAtIndex:", index);
+                if window.is_null() || !window_matches_title(window, expected) {
+                    continue;
+                }
+                msg_send_void_usize(
+                    window,
+                    c"setStyleMask:",
+                    NS_WINDOW_STYLE_MASK_BORDERLESS | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL,
+                );
+                msg_send_void_isize(window, c"setLevel:", NS_STATUS_WINDOW_LEVEL);
+                msg_send_void_bool(window, c"setOpaque:", false);
+                msg_send_void_bool(window, c"setHasShadow:", false);
+                msg_send_void_bool(window, c"setHidesOnDeactivate:", false);
+                msg_send_void_bool(window, c"setMovableByWindowBackground:", false);
+                msg_send_void_bool(window, c"setIgnoresMouseEvents:", false);
+                msg_send_void_bool(window, c"setTitlebarAppearsTransparent:", true);
+                msg_send_void_isize(window, c"setTitleVisibility:", 1);
+                msg_send_void_usize(
+                    window,
+                    c"setCollectionBehavior:",
+                    POPOVER_COLLECTION_BEHAVIOR,
+                );
+                msg_send_void_isize(window, c"setAnimationBehavior:", 0);
+
+                let color_cls = objc_getClass(c"NSColor".as_ptr());
+                if !color_cls.is_null() {
+                    let clear = msg_send_id0(color_cls, c"clearColor");
+                    if !clear.is_null() {
+                        msg_send_void_id(window, c"setBackgroundColor:", clear);
+                    }
+                }
+                let content_view = msg_send_id0(window, c"contentView");
+                if !content_view.is_null() {
+                    msg_send_void_bool(content_view, c"setWantsLayer:", true);
+                    let layer = msg_send_id0(content_view, c"layer");
+                    if !layer.is_null() {
+                        let clear_cg = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 0.0);
+                        if !clear_cg.is_null() {
+                            msg_send_void_id(layer, c"setBackgroundColor:", clear_cg as Id);
+                            CFRelease(clear_cg);
+                        }
+                        msg_send_void_bool(layer, c"setOpaque:", false);
+                    }
+                }
+                // Changing the style mask resigns key status / first responder; restore both so
+                // `Esc` reaches the GPUI popover root immediately.
+                msg_send_void_id(window, c"makeKeyAndOrderFront:", std::ptr::null_mut());
+                if !content_view.is_null() {
+                    msg_send_void_id(window, c"makeFirstResponder:", content_view);
+                }
+                msg_send_void0(window, c"orderFrontRegardless");
+            }
+        }
+    }
+
+    /// Moves/resizes the popover window matched by `title` to a global top-left frame
+    /// `(global_x, global_y, width, height)` — used when the effort caption wraps to two lines.
+    pub fn reposition_popover_window(
+        title: &str,
+        global_x: f64,
+        global_y: f64,
+        width: f32,
+        height: f32,
+    ) {
+        if title.is_empty() || unsafe { NSApp.is_null() } {
+            return;
+        }
+        let expected = title.as_bytes();
+        unsafe {
+            let windows = msg_send_id0(NSApp, c"windows");
+            if windows.is_null() {
+                return;
+            }
+            let primary_height = CGDisplayBounds(CGMainDisplayID()).size.height;
+            let rect = CGRect {
+                origin: CGPoint {
+                    x: global_x,
+                    y: primary_height - global_y - f64::from(height),
+                },
+                size: CGSize {
+                    width: f64::from(width),
+                    height: f64::from(height),
+                },
+            };
+            let count = msg_send_usize0(windows, c"count");
+            for index in 0..count {
+                let window = msg_send_id_usize(windows, c"objectAtIndex:", index);
+                if window.is_null() || !window_matches_title(window, expected) {
+                    continue;
+                }
+                msg_send_void_rect_bool(window, c"setFrame:display:", rect, true);
+            }
+        }
+    }
+
+    fn window_matches_title(window: Id, expected: &[u8]) -> bool {
+        unsafe {
+            let ns_title = msg_send_id0(window, c"title");
+            if ns_title.is_null() {
+                return false;
+            }
+            let utf8 = msg_send_id0(ns_title, c"UTF8String");
+            if utf8.is_null() {
+                return false;
+            }
+            CStr::from_ptr(utf8.cast::<c_char>()).to_bytes() == expected
+        }
+    }
+
+    unsafe fn msg_send_void_isize(obj: Id, selector: &CStr, arg: isize) {
+        let send: unsafe extern "C" fn(Id, *mut c_void, isize) =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { send(obj, sel_registerName(selector.as_ptr()), arg) }
+    }
+
+    unsafe fn msg_send_void_usize(obj: Id, selector: &CStr, arg: usize) {
+        let send: unsafe extern "C" fn(Id, *mut c_void, usize) =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { send(obj, sel_registerName(selector.as_ptr()), arg) }
+    }
+
+    unsafe fn msg_send_void_bool(obj: Id, selector: &CStr, arg: bool) {
+        let send: unsafe extern "C" fn(Id, *mut c_void, i8) =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { send(obj, sel_registerName(selector.as_ptr()), i8::from(arg)) }
+    }
+
+    unsafe fn msg_send_void_rect_bool(obj: Id, selector: &CStr, rect: CGRect, flag: bool) {
+        let send: unsafe extern "C" fn(Id, *mut c_void, CGRect, i8) =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe {
+            send(
+                obj,
+                sel_registerName(selector.as_ptr()),
+                rect,
+                i8::from(flag),
+            )
+        }
+    }
+
+    /// Orders the floating HUD `NSWindow` (matched by its title) in front without activating the
+    /// app, or removes it from screen entirely — the same effect as clicking the menu bar item.
+    pub fn set_hud_window_visible(title: &str, visible: bool) {
+        if title.is_empty() {
+            return;
+        }
+        let expected = title.as_bytes();
+        unsafe {
+            if NSApp.is_null() {
+                return;
+            }
+            let windows = msg_send_id0(NSApp, c"windows");
+            if windows.is_null() {
+                return;
+            }
+            let count = msg_send_usize0(windows, c"count");
+            for index in 0..count {
+                let window = msg_send_id_usize(windows, c"objectAtIndex:", index);
+                if window.is_null() {
+                    continue;
+                }
+                let ns_title = msg_send_id0(window, c"title");
+                if ns_title.is_null() {
+                    continue;
+                }
+                let utf8 = msg_send_id0(ns_title, c"UTF8String");
+                if utf8.is_null() {
+                    continue;
+                }
+                if CStr::from_ptr(utf8.cast::<c_char>()).to_bytes() == expected {
+                    if visible {
+                        msg_send_void0(window, c"orderFrontRegardless");
+                    } else {
+                        msg_send_void_id(window, c"orderOut:", std::ptr::null_mut());
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn msg_send_id0(obj: Id, selector: &CStr) -> Id {
+        let send: unsafe extern "C" fn(Id, *mut c_void) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { send(obj, sel_registerName(selector.as_ptr())) }
+    }
+
+    unsafe fn msg_send_usize0(obj: Id, selector: &CStr) -> usize {
+        let send: unsafe extern "C" fn(Id, *mut c_void) -> usize =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { send(obj, sel_registerName(selector.as_ptr())) }
+    }
+
+    unsafe fn msg_send_id_usize(obj: Id, selector: &CStr, arg: usize) -> Id {
+        let send: unsafe extern "C" fn(Id, *mut c_void, usize) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { send(obj, sel_registerName(selector.as_ptr()), arg) }
+    }
+
+    unsafe fn msg_send_void0(obj: Id, selector: &CStr) {
+        let send: unsafe extern "C" fn(Id, *mut c_void) =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { send(obj, sel_registerName(selector.as_ptr())) }
+    }
+
+    unsafe fn msg_send_void_id(obj: Id, selector: &CStr, arg: Id) {
+        let send: unsafe extern "C" fn(Id, *mut c_void, Id) =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { send(obj, sel_registerName(selector.as_ptr()), arg) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI entry point
+// ---------------------------------------------------------------------------
 
 /// CLI launch mode parsed from process arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CliMode {
+    /// Production ambient launch: floating menu-bar pill.
     Gui,
+    /// Developer harness launch (`--dev`): tabbed test window.
+    GuiDev,
     Mcp,
     Version,
 }
@@ -741,14 +2730,16 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    let mut dev = false;
     for arg in args.into_iter().skip(1) {
         match arg.as_ref() {
             "--mcp" => return CliMode::Mcp,
             "--version" | "-V" => return CliMode::Version,
+            "--dev" => dev = true,
             _ => {}
         }
     }
-    CliMode::Gui
+    if dev { CliMode::GuiDev } else { CliMode::Gui }
 }
 
 fn run_mcp_stdio() -> io::Result<()> {
@@ -759,6 +2750,10 @@ fn run_mcp_stdio() -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     server.run_stdio(stdin.lock(), stdout.lock())
+}
+
+fn primary_display_bounds(cx: &mut App) -> Option<Bounds<gpui::Pixels>> {
+    cx.primary_display().map(|display| display.bounds())
 }
 
 fn main() {
@@ -775,19 +2770,56 @@ fn main() {
         CliMode::Gui => {
             Application::with_platform(gpui_platform::current_platform(false)).run(
                 |cx: &mut App| {
+                    // Ambient production launch: compact, borderless, always-on-top,
+                    // non-activating floating pill centered under the top notch / menu bar.
+                    let (width, height) = ambient_window_size(&CueAppState::default());
+                    let origin = match primary_display_bounds(cx) {
+                        Some(display) => point(
+                            display.origin.x + px((display.size.width.as_f32() - width) / 2.0),
+                            display.origin.y,
+                        ),
+                        None => point(px(0.0), px(0.0)),
+                    };
+                    let bounds = Bounds {
+                        origin,
+                        size: size(px(width), px(height)),
+                    };
+                    cx.open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            titlebar: None,
+                            focus: false,
+                            show: true,
+                            kind: WindowKind::PopUp,
+                            is_movable: false,
+                            is_resizable: false,
+                            is_minimizable: false,
+                            window_background: WindowBackgroundAppearance::Transparent,
+                            ..Default::default()
+                        },
+                        |window, cx| cx.new(|cx| ScribbleApp::new(window, cx, false)),
+                    )
+                    .detach();
+                },
+            );
+        }
+        CliMode::GuiDev => {
+            Application::with_platform(gpui_platform::current_platform(false)).run(
+                |cx: &mut App| {
                     cx.activate(true);
-                    let bounds = Bounds::centered(None, size(px(900.0), px(740.0)), cx);
+                    let bounds = Bounds::centered(None, size(px(980.0), px(800.0)), cx);
                     cx.open_window(
                         WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
                             titlebar: Some(TitlebarOptions {
-                                title: Some("Aere Cue".into()),
+                                title: Some("Aere Cue — Developer Harness".into()),
                                 ..Default::default()
                             }),
                             focus: true,
+                            is_resizable: true,
                             ..Default::default()
                         },
-                        |window, cx| cx.new(|cx| ScribbleApp::new(window, cx)),
+                        |window, cx| cx.new(|cx| ScribbleApp::new(window, cx, true)),
                     )
                     .detach();
                 },
@@ -802,12 +2834,19 @@ mod tests {
 
     use super::{CliMode, parse_cli_mode};
     use crate::app_state::{
-        AppView, CueAppState, DemoAction, InputField, ModelProvider, OnboardingStep, SettingsTab,
+        AppView, CueAppState, DemoAction, HotkeyStatus, InputField, ModelProvider, OnboardingStep,
+        SettingsTab, onboarding_marker_path,
+    };
+    use crate::confirm_card::attached_confirm_card_height;
+    use crate::hud::{
+        HUD_COLLAPSED_W, HUD_EXPANDED_W, HUD_SHADOW_PAD_BOTTOM, HUD_SHADOW_PAD_X,
+        ambient_surface_size, ambient_window_size, hud_top_inset,
     };
 
     #[test]
     fn cli_mode_parses_mcp_version_and_gui() {
         assert_eq!(parse_cli_mode(["cue-gpui"]), CliMode::Gui);
+        assert_eq!(parse_cli_mode(["cue-gpui", "--dev"]), CliMode::GuiDev);
         assert_eq!(parse_cli_mode(["cue-gpui", "--mcp"]), CliMode::Mcp);
         assert_eq!(parse_cli_mode(["cue-gpui", "--version"]), CliMode::Version);
         assert_eq!(parse_cli_mode(["cue-gpui", "-V"]), CliMode::Version);
@@ -831,15 +2870,16 @@ mod tests {
     }
 
     #[test]
-    fn hud_compact_toggle_pause_and_stop_transitions() {
+    fn hud_starts_collapsed_and_toggles_expand_pause_stop() {
         let mut state = CueAppState::default();
-        assert!(state.hud_expanded);
+        // Ambient pill launches collapsed.
+        assert!(!state.hud_expanded);
 
         // Space toggles compact pill <-> expanded panel on HUD view
         assert!(state.handle_key_shortcut("space", false));
-        assert!(!state.hud_expanded);
-        assert!(state.handle_key_shortcut("space", false));
         assert!(state.hud_expanded);
+        assert!(state.handle_key_shortcut("space", false));
+        assert!(!state.hud_expanded);
 
         // Pause and Resume
         state.toggle_pause();
@@ -852,6 +2892,137 @@ mod tests {
         state.stop_action();
         assert_eq!(state.settings.pose, CuePose::Resting);
         assert!(state.pending_guard.is_none());
+    }
+
+    #[test]
+    fn ambient_window_size_tracks_pill_expanded_and_attached_confirm_card() {
+        let mut state = CueAppState::default();
+
+        // Collapsed pill: tightly sized around the pill plus shadow margins.
+        let (collapsed_w, collapsed_h) = ambient_window_size(&state);
+        assert_eq!(
+            ambient_surface_size(&state),
+            (HUD_COLLAPSED_W, crate::hud::HUD_COLLAPSED_H)
+        );
+        assert_eq!(collapsed_w, HUD_COLLAPSED_W + HUD_SHADOW_PAD_X * 2.0);
+        assert_eq!(
+            collapsed_h,
+            hud_top_inset() + crate::hud::HUD_COLLAPSED_H + HUD_SHADOW_PAD_BOTTOM
+        );
+
+        // Expanded: wider + taller panel.
+        state.expand_hud();
+        let (expanded_w, expanded_h) = ambient_window_size(&state);
+        assert_eq!(expanded_w, HUD_EXPANDED_W + HUD_SHADOW_PAD_X * 2.0);
+        assert!(expanded_h > collapsed_h + 150.0);
+
+        // Collapsed pill + attached Stripe checkout Confirm Card: window widens and grows.
+        state.hud_expanded = false;
+        let decision = state.trigger_demo_action(DemoAction::StripePlaceOrder, true);
+        assert!(matches!(
+            decision,
+            SafetyDecision::RequireConfirmation(ref risk) if risk.is_absolute_checkout_safeguard
+        ));
+        let pending = state.pending_guard.as_ref().expect("pending guard");
+        let card_h = attached_confirm_card_height(&pending.risk);
+        let (card_w, card_h_window) = ambient_window_size(&state);
+        assert_eq!(card_w, HUD_EXPANDED_W + HUD_SHADOW_PAD_X * 2.0);
+        assert_eq!(
+            card_h_window,
+            hud_top_inset()
+                + crate::hud::HUD_COLLAPSED_H
+                + crate::hud::HUD_CARD_GAP
+                + card_h
+                + HUD_SHADOW_PAD_BOTTOM
+        );
+
+        // Denying removes the attached card and shrinks the window back to the collapsed pill.
+        assert!(state.deny_pending());
+        let (after_w, after_h) = ambient_window_size(&state);
+        assert_eq!((after_w, after_h), (collapsed_w, collapsed_h));
+    }
+
+    #[test]
+    fn voice_listen_state_expands_and_collapses_microphone_error_surfaces() {
+        let mut state = CueAppState::default();
+        assert_eq!(state.hotkey_status, HotkeyStatus::Unknown);
+
+        // Single Option+Space begins push-to-talk: HUD expands, mascot listens.
+        state.begin_voice_listen();
+        assert!(state.voice_ptt_active);
+        assert!(state.hud_expanded);
+        assert_eq!(state.settings.pose, CuePose::Listening);
+        assert_eq!(state.pill_status_line(), "Listening… speak now");
+
+        state.set_voice_partial("open my calendar".to_string());
+        assert_eq!(state.pill_status_line(), "“open my calendar”");
+
+        // Empty push-to-talk stop falls back to the compact pill.
+        state.end_voice_listen(true);
+        assert!(!state.voice_ptt_active);
+        assert!(!state.hud_expanded);
+        assert_eq!(state.settings.pose, CuePose::Resting);
+        assert_eq!(state.pill_status_line(), "Ready when you are");
+
+        // Microphone / permission error during listening surfaces a hint instead of crashing.
+        state.begin_voice_listen();
+        assert!(state.record_voice_error("Microphone unavailable".to_string(), true));
+        assert_eq!(state.voice_error.as_deref(), Some("Microphone unavailable"));
+        assert!(!state.voice_ptt_active);
+        assert!(!state.hud_expanded);
+        assert_eq!(state.settings.pose, CuePose::Resting);
+        assert!(state.pill_status_line().contains("Voice unavailable"));
+
+        // Background wake-monitor errors never interrupt the HUD pose.
+        state.expand_hud();
+        assert!(!state.record_voice_error("Wake word monitor unavailable".to_string(), false));
+        assert!(state.hud_expanded);
+
+        // Hotkey status badges for missing permissions.
+        assert_eq!(HotkeyStatus::Unknown.badge_label(), "Starting…");
+        assert_eq!(HotkeyStatus::Active.badge_label(), "Active");
+        let denied = HotkeyStatus::Unavailable("event tap failed".to_string());
+        assert!(!denied.is_active());
+        assert_eq!(denied.badge_label(), "Permission needed");
+        assert_eq!(denied.unavailable_reason(), Some("event tap failed"));
+    }
+
+    #[test]
+    fn type_mode_expands_hud_and_focuses_prompt() {
+        let mut state = CueAppState::default();
+        assert!(!state.hud_expanded);
+        state.prepare_type_mode();
+        assert!(state.hud_expanded);
+        assert_eq!(state.focused_input, Some(InputField::HudPrompt));
+        state.expand_hud();
+        state.collapse_hud_if_idle();
+        // Collapse is deferred while the prompt still owns keyboard focus.
+        assert!(state.hud_expanded);
+        state.set_focused_input(None);
+        state.collapse_hud_if_idle();
+        assert!(!state.hud_expanded);
+    }
+
+    #[test]
+    fn onboarding_marker_is_persisted_next_to_settings_json() {
+        let path = onboarding_marker_path().expect("default config dir");
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("onboarding_completed")
+        );
+        assert_eq!(
+            path.parent(),
+            cue_core::ConfigStore::default_settings_path()
+                .ok()
+                .as_deref()
+                .and_then(|settings| settings.parent())
+        );
+
+        let mut state = CueAppState::default();
+        assert!(!state.onboarding_completed);
+        state.skip_onboarding();
+        assert!(state.onboarding_completed);
+        assert_eq!(state.active_view, AppView::Hud);
     }
 
     #[test]

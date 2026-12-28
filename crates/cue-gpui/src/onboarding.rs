@@ -21,18 +21,20 @@ use std::time::Duration;
 
 use cue_core::CuePose;
 use gpui::{
-    Animation, AnimationExt, Context, Div, ElementId, FocusHandle, FontWeight, InteractiveElement,
-    KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, TextAlign,
-    Window, div, prelude::FluentBuilder, px,
+    Animation, AnimationExt, ClipboardItem, Context, Div, ElementId, FocusHandle, FontWeight,
+    InteractiveElement, KeyDownEvent, ParentElement, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, TextAlign, Window, div, point, prelude::FluentBuilder, px,
 };
 
 use crate::app_state::{InputField, ModelProvider, OnboardingStep, onboarding_marker_path};
 use crate::mascot::render_cue_mascot_at;
 use crate::settings::{
-    Icon, PermissionSnapshot, TextFieldSpec, TextTarget, blur_text_targets, dot_grid, icon,
-    launch_at_login_enabled, permission_snapshot, scribble_button, scribble_card, serif_title,
-    set_launch_at_login, status_badge, text_field, text_is_active, text_value, title_underline,
-    toggle_box,
+    ApiKeySource, Icon, PermissionSnapshot, TextCursorState, TextFieldSpec, TextTarget,
+    api_key_source_for, api_key_source_label, apply_text_key_event, blur_text_targets, dot_grid,
+    ensure_caret_blink_timer, icon, launch_at_login_enabled, normalize_api_key_status_message,
+    permission_snapshot, render_editable_text, reset_caret_blink, scribble_button, scribble_card,
+    serif_title, set_launch_at_login, status_badge, text_field, text_is_active, text_value,
+    title_underline, toggle_box,
 };
 #[cfg(target_os = "macos")]
 use crate::settings::{
@@ -191,6 +193,10 @@ struct OnboardingUi {
     /// Dedicated focus handle for the onboarding root, used by the API-key field and keyboard
     /// navigation so typing keeps working after a shared text field (Local / Call me) was used.
     focus: Option<FocusHandle>,
+    /// Cursor and selection state for the cloud API-key field.
+    api_key_cursor: TextCursorState,
+    /// Tracked scroll handle shared by each step's body; reset to top on every step change.
+    scroll_handle: ScrollHandle,
 }
 
 impl Default for OnboardingUi {
@@ -218,6 +224,8 @@ impl Default for OnboardingUi {
             last_perms: None,
             perm_poll_running: false,
             focus: None,
+            api_key_cursor: TextCursorState::default(),
+            scroll_handle: ScrollHandle::new(),
         }
     }
 }
@@ -284,6 +292,7 @@ pub fn set_onboarding_step_index(step: usize) {
         ui.key_error = None;
         ui.saving_key = false;
         ui.key_save_generation = ui.key_save_generation.wrapping_add(1);
+        ui.scroll_handle.set_offset(point(px(0.0), px(0.0)));
     });
 }
 
@@ -305,6 +314,7 @@ fn sync_step_from_state(ui: &mut OnboardingUi, state_step: OnboardingStep) {
         ui.step = local_step_for(state_step);
         ui.started_at_welcome = state_step == OnboardingStep::Welcome;
         ui.preview = PreviewStage::Idle;
+        ui.scroll_handle.set_offset(point(px(0.0), px(0.0)));
     }
     ui.explicit_step = false;
     ui.last_observed_state_step = Some(state_step);
@@ -322,6 +332,8 @@ fn go_to_step(step: usize, this: &mut ScribbleApp, cx: &mut Context<ScribbleApp>
         ui.key_error = None;
         ui.saving_key = false;
         ui.key_save_generation = ui.key_save_generation.wrapping_add(1);
+        ui.api_key_cursor = TextCursorState::default();
+        ui.scroll_handle.set_offset(point(px(0.0), px(0.0)));
     });
     this.state.onboarding_step = state_step;
     this.state.set_focused_input(None);
@@ -513,6 +525,7 @@ fn sanitize_api_key(raw: &str) -> String {
 
 /// Appends sanitized text while keeping the key within the same 260-character cap as the shared
 /// text fields. Existing content is never rewritten.
+#[cfg(test)]
 fn append_api_key(existing: &str, addition: &str) -> String {
     let cleaned = sanitize_api_key(addition);
     if cleaned.is_empty() {
@@ -552,6 +565,7 @@ fn api_key_problem(key: &str) -> Option<&'static str> {
 
 /// Text shown inside the cloud API key field. Masked input never reveals the key length past 48
 /// bullets; focused fields get a trailing caret like the shared Scribble text fields.
+#[cfg(test)]
 fn api_key_display(input: &str, placeholder: &str, show: bool, focused: bool) -> String {
     if input.is_empty() {
         return if focused {
@@ -841,16 +855,11 @@ fn onboarding_key_field(
     let state = &app.state;
     let is_focused = state.focused_input == Some(InputField::SettingsApiKey);
     let has_input = !state.api_key_input.is_empty();
-    let shown = api_key_display(
-        &state.api_key_input,
-        placeholder,
-        state.show_api_key,
-        is_focused,
-    );
-    let text_color = if state.api_key_input.is_empty() && !is_focused {
-        palette.muted_ink
+    let cursor_state = ONBOARDING_UI.with(|u| u.borrow().api_key_cursor);
+    let display_text = if state.show_api_key {
+        state.api_key_input.clone()
     } else {
-        palette.ink
+        "•".repeat(state.api_key_input.chars().count().min(48))
     };
     let visibility_label = if state.show_api_key { "Hide" } else { "Show" };
     div()
@@ -887,15 +896,29 @@ fn onboarding_key_field(
                 .font_family("Menlo")
                 .text_size(px(12.5))
                 .line_height(px(36.0))
-                .text_color(text_color)
                 .on_click(actions.click(|this, window, cx| {
                     blur_text_targets();
                     focus_onboarding(this, window, cx);
                     this.state
                         .set_focused_input(Some(InputField::SettingsApiKey));
+                    let len = this.state.api_key_input.chars().count();
+                    ONBOARDING_UI.with(|u| {
+                        u.borrow_mut().api_key_cursor = TextCursorState {
+                            cursor: len,
+                            selection_anchor: None,
+                        };
+                    });
+                    ensure_caret_blink_timer(cx);
                     cx.notify();
                 }))
-                .child(shown),
+                .child(render_editable_text(
+                    &display_text,
+                    placeholder,
+                    is_focused,
+                    cursor_state,
+                    12.5,
+                    palette,
+                )),
         )
         .when(has_input, |row| {
             row.child(
@@ -916,6 +939,7 @@ fn onboarding_key_field(
                         if this.state.focused_input.is_none() {
                             this.state
                                 .set_focused_input(Some(InputField::SettingsApiKey));
+                            ensure_caret_blink_timer(cx);
                         }
                         cx.notify();
                     }))
@@ -1032,7 +1056,7 @@ pub fn render_onboarding_view(app: &ScribbleApp, actions: &AppActions) -> Div {
                         .min_h_0()
                         .overflow_hidden()
                         .child(
-                            content.with_animation(
+                            content.h_full().min_h(px(0.0)).with_animation(
                                 fade_id,
                                 Animation::new(Duration::from_millis(180))
                                     .with_easing(gpui::ease_out_quint()),
@@ -1203,63 +1227,89 @@ fn welcome_step(preview: PreviewStage, palette: ScribblePalette, actions: &AppAc
     } else {
         Icon::Refresh
     };
+    let scroll_handle = ONBOARDING_UI.with(|u| u.borrow().scroll_handle.clone());
+
+    let body = div()
+        .id("onboarding-welcome-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .overflow_y_scroll()
+        .track_scroll(&scroll_handle)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .flex_shrink_0()
+                .min_h_full()
+                .w_full()
+                .child(div().flex_1())
+                .child(render_cue_mascot_at(welcome_pose(preview), palette, 98.0))
+                .child(div().pb(px(18.0)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(serif_title("Meet Cue", 30.0, palette.ink))
+                        .child(title_underline(
+                            palette,
+                            140.0,
+                            7.0,
+                            "onboarding.welcome.underline",
+                        )),
+                )
+                .child(
+                    div()
+                        .pt(px(10.0))
+                        .px(px(12.0))
+                        .text_align(TextAlign::Center)
+                        .text_size(px(14.0))
+                        .line_height(px(21.0))
+                        .text_color(palette.muted_ink)
+                        .child(
+                            "Hands-free voice control for your Mac.\nLocal speech, your own API key.",
+                        ),
+                )
+                // Preview stage: 20 pt tall idle, 96 pt while a preview is showing (+ 18 pt top padding)
+                .child(
+                    div()
+                        .pt(px(18.0))
+                        .h(px(if preview == PreviewStage::Idle {
+                            38.0
+                        } else {
+                            114.0
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(preview != PreviewStage::Idle, |d| {
+                            d.child(mini_preview_card(preview, palette))
+                        }),
+                )
+                .child(div().flex_1()),
+        );
 
     div()
         .flex()
         .flex_col()
         .items_center()
         .flex_1()
+        .min_h(px(0.0))
         .w_full()
-        .child(div().flex_1())
-        .child(render_cue_mascot_at(welcome_pose(preview), palette, 98.0))
-        .child(div().pb(px(18.0)))
+        .child(body)
         .child(
             div()
                 .flex()
                 .flex_col()
-                .items_center()
-                .gap(px(4.0))
-                .child(serif_title("Meet Cue", 30.0, palette.ink))
-                .child(title_underline(
-                    palette,
-                    140.0,
-                    7.0,
-                    "onboarding.welcome.underline",
-                )),
-        )
-        .child(
-            div()
-                .pt(px(10.0))
-                .px(px(12.0))
-                .text_align(TextAlign::Center)
-                .text_size(px(14.0))
-                .line_height(px(21.0))
-                .text_color(palette.muted_ink)
-                .child("Hands-free voice control for your Mac.\nLocal speech, your own API key."),
-        )
-        // Preview stage: 20 pt tall idle, 96 pt while a preview is showing (+ 18 pt top padding)
-        .child(
-            div()
-                .pt(px(18.0))
-                .h(px(if preview == PreviewStage::Idle {
-                    38.0
-                } else {
-                    114.0
-                }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(preview != PreviewStage::Idle, |d| {
-                    d.child(mini_preview_card(preview, palette))
-                }),
-        )
-        .child(div().flex_1())
-        .child(
-            div()
-                .flex()
-                .flex_col()
+                .flex_shrink_0()
                 .gap(px(10.0))
                 .w_full()
+                .pt(px(8.0))
                 .child(scribble_button(
                     "onboarding-get-started",
                     "Get Started",
@@ -1371,12 +1421,17 @@ fn model_picker_row(
 
 fn connect_step(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions) -> Div {
     let state = &app.state;
-    let (key_error, saving_key) = ONBOARDING_UI.with(|u| {
+    let (key_error, saving_key, scroll_handle) = ONBOARDING_UI.with(|u| {
         let ui = u.borrow();
-        (ui.key_error.clone(), ui.saving_key)
+        (
+            ui.key_error.clone(),
+            ui.saving_key,
+            ui.scroll_handle.clone(),
+        )
     });
     let provider = state.provider;
-    let selected_key_saved = state.provider == provider && state.api_key_configured;
+    let key_source = api_key_source_for(provider, state.api_key_configured);
+    let selected_key_saved = key_source != ApiKeySource::None;
     let showing_saved = selected_key_saved && state.api_key_input.is_empty();
     let local_url = text_value(TextTarget::OnboardingLocalUrl);
     let local_model = text_value(TextTarget::OnboardingLocalModel);
@@ -1507,7 +1562,7 @@ fn connect_step(app: &ScribbleApp, palette: ScribblePalette, actions: &AppAction
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.ink)
-                        .child("Saved in macOS Keychain"),
+                        .child(api_key_source_label(key_source, true)),
                 )
         } else {
             div()
@@ -1559,9 +1614,10 @@ fn connect_step(app: &ScribbleApp, palette: ScribblePalette, actions: &AppAction
         .flex()
         .flex_col()
         .flex_1()
-        .min_h_0()
+        .min_h(px(0.0))
         .w_full()
         .overflow_y_scroll()
+        .track_scroll(&scroll_handle)
         .child(div().pt(px(14.0)).w_full().child(step_header(
             "Connect a model",
             "Tuned best for Claude Haiku 5.5. Local models are experimental.",
@@ -1596,13 +1652,14 @@ fn connect_step(app: &ScribbleApp, palette: ScribblePalette, actions: &AppAction
         .as_deref()
         .filter(|status| !status.is_empty() && !status.starts_with("No "))
     {
+        let normalized = normalize_api_key_status_message(provider, status, key_source);
         body = body.child(
             div()
                 .pt(px(8.0))
                 .text_size(px(12.0))
                 .line_height(px(16.0))
                 .text_color(palette.muted_ink)
-                .child(status.to_string()),
+                .child(normalized),
         );
     }
     body = body.child(div().min_h(px(8.0)).flex_1());
@@ -2014,7 +2071,11 @@ fn permissions_primary(this: &mut ScribbleApp, cx: &mut Context<ScribbleApp>) {
 fn permissions_step(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions) -> Div {
     let perms = permission_snapshot(&app.state);
     let all_granted = all_permissions_granted(&perms);
-    ONBOARDING_UI.with(|u| u.borrow_mut().last_perms = Some(perms));
+    let scroll_handle = ONBOARDING_UI.with(|u| {
+        let mut ui = u.borrow_mut();
+        ui.last_perms = Some(perms);
+        ui.scroll_handle.clone()
+    });
     let mic_label = permission_allow_label(perms.microphone, perms.microphone_denied);
 
     // The header and cards scroll inside the 500 pt body; the privacy note and footer stay pinned.
@@ -2023,9 +2084,10 @@ fn permissions_step(app: &ScribbleApp, palette: ScribblePalette, actions: &AppAc
         .flex()
         .flex_col()
         .flex_1()
-        .min_h_0()
+        .min_h(px(0.0))
         .w_full()
         .overflow_y_scroll()
+        .track_scroll(&scroll_handle)
         .child(
             div().pt(px(14.0)).w_full().child(step_header(
                 "Allow permissions",
@@ -2127,60 +2189,72 @@ fn permissions_step(app: &ScribbleApp, palette: ScribblePalette, actions: &AppAc
 // ---------------------------------------------------------------------------
 
 fn updates_primary(this: &mut ScribbleApp, cx: &mut Context<ScribbleApp>) {
-    ONBOARDING_UI.with(|u| {
+    let desired = ONBOARDING_UI.with(|u| {
         let mut ui = u.borrow_mut();
         ui.update_question_asked = true;
         ui.updates_preference_on = ui.updates_automatically;
+        ui.updates_automatically
     });
+    if this.state.update.auto_check_updates != desired {
+        this.toggle_auto_check_updates();
+    }
     go_to_step(next_step(STEP_UPDATES, false), this, cx);
 }
 
 fn updates_step(palette: ScribblePalette, actions: &AppActions) -> Div {
-    let updates_auto = ONBOARDING_UI.with(|u| u.borrow().updates_automatically);
-    div()
+    let (updates_auto, scroll_handle) = ONBOARDING_UI.with(|u| {
+        let ui = u.borrow();
+        (ui.updates_automatically, ui.scroll_handle.clone())
+    });
+    let body = div()
+        .id("onboarding-updates-scroll")
         .flex()
         .flex_col()
-        .items_center()
         .flex_1()
+        .min_h(px(0.0))
         .w_full()
-        .child(div().flex_1())
-        .child(render_cue_mascot_at(CuePose::Resting, palette, 88.0))
-        .child(div().pb(px(17.6)))
+        .overflow_y_scroll()
+        .track_scroll(&scroll_handle)
         .child(
             div()
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(4.0))
+                .flex_shrink_0()
+                .min_h_full()
                 .w_full()
-                .child(div().w_full().flex().justify_center().child(serif_title(
-                    "Keep Cue up to date",
-                    22.0,
-                    palette.ink,
-                )))
-                .child(title_underline(
-                    palette,
-                    210.0,
-                    6.0,
-                    "update.title.underline",
-                ))
+                .child(div().flex_1())
+                .child(render_cue_mascot_at(CuePose::Resting, palette, 88.0))
+                .child(div().pb(px(17.6)))
                 .child(
                     div()
-                        .pt(px(10.0))
-                        .text_align(TextAlign::Center)
-                        .text_size(px(13.5))
-                        .line_height(px(18.5))
-                        .text_color(palette.muted_ink)
-                        .child("Updates are signed and install when you're not using it."),
-                ),
-        )
-        .child(div().min_h(px(20.0)))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(4.0))
+                        .w_full()
+                        .child(div().w_full().flex().justify_center().child(serif_title(
+                            "Keep Cue up to date",
+                            22.0,
+                            palette.ink,
+                        )))
+                        .child(title_underline(
+                            palette,
+                            210.0,
+                            6.0,
+                            "update.title.underline",
+                        ))
+                        .child(
+                            div()
+                                .pt(px(10.0))
+                                .text_align(TextAlign::Center)
+                                .text_size(px(13.5))
+                                .line_height(px(18.5))
+                                .text_color(palette.muted_ink)
+                                .child("Updates are signed and install when you're not using it."),
+                        ),
+                )
+                .child(div().min_h(px(20.0)))
                 .child(scribble_card(
                     palette,
                     12.0,
@@ -2216,6 +2290,21 @@ fn updates_step(palette: ScribblePalette, actions: &AppActions) -> Div {
                             }),
                         )),
                 ))
+                .child(div().min_h(px(12.0))),
+        );
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .child(body)
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .pt(px(8.0))
                 .child(scribble_button(
                     "update-continue",
                     "Continue",
@@ -2561,11 +2650,12 @@ fn voice_step(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions)
             )),
     );
 
+    let voice_scroll = ONBOARDING_UI.with(|u| u.borrow().scroll_handle.clone());
     let mut column = div()
         .flex()
         .flex_col()
         .flex_1()
-        .min_h_0()
+        .min_h(px(0.0))
         .w_full()
         .child(
             div().w_full().pt(px(12.0)).child(step_header(
@@ -2582,8 +2672,9 @@ fn voice_step(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions)
                 .flex()
                 .flex_col()
                 .flex_1()
-                .min_h_0()
+                .min_h(px(0.0))
                 .overflow_y_scroll()
+                .track_scroll(&voice_scroll)
                 .gap(px(10.0))
                 .w_full()
                 .pt(px(12.0))
@@ -2893,25 +2984,11 @@ fn onboarding_key_down(
 
     if this.state.focused_input == Some(InputField::SettingsApiKey) {
         let saving = ONBOARDING_UI.with(|u| u.borrow().saving_key);
-        let mut changed = false;
-        if platform_mod && key.eq_ignore_ascii_case("v") {
-            if !saving && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let next = append_api_key(&this.state.api_key_input, &text);
-                if next != this.state.api_key_input {
-                    this.state.api_key_input = next;
-                    changed = true;
-                }
-            }
-            if changed {
-                clear_key_error();
-            }
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
+        reset_caret_blink();
         match key {
             "escape" => {
                 this.state.set_focused_input(None);
+                ONBOARDING_UI.with(|u| u.borrow_mut().api_key_cursor.selection_anchor = None);
                 clear_key_error();
                 cx.notify();
                 cx.stop_propagation();
@@ -2922,40 +2999,34 @@ fn onboarding_key_down(
                 cx.stop_propagation();
                 return;
             }
-            "backspace" | "delete" => {
-                if !saving && this.state.api_key_input.pop().is_some() {
-                    changed = true;
-                }
-            }
-            "space" => {
-                // API keys never contain spaces; swallow the key instead of inserting one.
-            }
-            _ if !platform_mod && !event.keystroke.modifiers.alt => {
-                let typed: Option<String> = if let Some(ch) = event.keystroke.key_char.as_deref() {
-                    if !ch.is_empty() && !ch.chars().all(char::is_control) {
-                        Some(ch.to_string())
-                    } else {
-                        None
-                    }
-                } else {
-                    let mut chars = key.chars();
-                    match (chars.next(), chars.next()) {
-                        (Some(ch), None) if !ch.is_control() => Some(ch.to_string()),
-                        _ => None,
-                    }
-                };
-                if let Some(text) = typed {
-                    let next = append_api_key(&this.state.api_key_input, &text);
-                    if !saving && next != this.state.api_key_input {
-                        this.state.api_key_input = next;
-                        changed = true;
-                    }
-                }
-            }
             _ => {}
         }
-        if changed {
+        if saving {
+            cx.stop_propagation();
+            return;
+        }
+        let clipboard = if platform_mod && key.eq_ignore_ascii_case("v") {
+            cx.read_from_clipboard().and_then(|item| item.text())
+        } else {
+            None
+        };
+        let mut cursor = ONBOARDING_UI.with(|u| u.borrow().api_key_cursor);
+        let (handled, text_changed, copy_out) = apply_text_key_event(
+            &mut this.state.api_key_input,
+            &mut cursor,
+            event,
+            clipboard.as_deref(),
+            true,
+            API_KEY_MAX_CHARS,
+        );
+        ONBOARDING_UI.with(|u| u.borrow_mut().api_key_cursor = cursor);
+        if let Some(copied) = copy_out {
+            cx.write_to_clipboard(ClipboardItem::new_string(copied));
+        }
+        if text_changed {
             clear_key_error();
+        }
+        if handled {
             cx.notify();
         }
         cx.stop_propagation();
@@ -3068,14 +3139,16 @@ fn done_step(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions) 
                 .text_color(palette.muted_ink)
                 .child("Cue lives in your menu bar. Things to try:"),
         );
+    let done_scroll = ONBOARDING_UI.with(|u| u.borrow().scroll_handle.clone());
     let tips_scroll = div()
         .id("onboarding-done-scroll")
         .flex()
         .flex_col()
         .flex_1()
-        .min_h_0()
+        .min_h(px(0.0))
         .w_full()
         .overflow_y_scroll()
+        .track_scroll(&done_scroll)
         .gap(px(7.0))
         .pt(px(10.0))
         .children(tips.iter().map(|tip| tip_row(tip, palette)))
@@ -3933,5 +4006,17 @@ mod tests {
         assert_eq!(snapshot.microphone_denied, status == 1 || status == 2);
         assert_eq!(snapshot.accessibility, accessibility);
         assert_eq!(snapshot.screen_recording, screen_recording);
+    }
+
+    #[test]
+    fn onboarding_step_switch_resets_scroll_handle_to_top() {
+        ONBOARDING_UI.with(|u| {
+            u.borrow()
+                .scroll_handle
+                .set_offset(point(px(0.0), px(-140.0)));
+        });
+        set_onboarding_step_index(STEP_VOICE);
+        let offset = ONBOARDING_UI.with(|u| u.borrow().scroll_handle.offset());
+        assert_eq!(offset, point(px(0.0), px(0.0)));
     }
 }

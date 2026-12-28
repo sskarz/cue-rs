@@ -835,6 +835,40 @@ pub struct SlideTransform {
     pub opacity: f32,
 }
 
+/// Standard text caret blink half-period (~530 ms on, ~530 ms off, 1.06 s full cycle).
+pub const CARET_BLINK_HALF_PERIOD_SECS: f32 = 0.53;
+
+/// Returns `true` when the blinking text caret should be visible at `elapsed_secs`.
+/// Always returns `true` (solid caret) when `reduce_motion` is enabled or `elapsed_secs` is
+/// non-finite / negative.
+pub fn caret_blink_visible(elapsed_secs: f32, reduce_motion: bool) -> bool {
+    if reduce_motion || !elapsed_secs.is_finite() || elapsed_secs < 0.0 {
+        return true;
+    }
+    let phase = (elapsed_secs / CARET_BLINK_HALF_PERIOD_SECS).floor() as u64;
+    phase.is_multiple_of(2)
+}
+
+/// Interpolated geometry and visual opacity for the Dynamic Island notch retract / hover-peek
+/// transition (`0.0` = tucked flush into the notch, `1.0` = expanded out of the notch).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NotchRetractTransform {
+    /// Interpolated shell width (pt).
+    pub width: f32,
+    /// Interpolated shell height (pt).
+    pub height: f32,
+    /// Vertical content slide offset (pt); `0.0` when `reduce_motion` is enabled or settled.
+    pub offset_y: f32,
+    /// Interpolated bottom corner radius (`13.0` tucked → `15.0` expanded).
+    pub bottom_radius: f32,
+    /// Open-top U border opacity (`0.0` tucked → `1.0` expanded).
+    pub border_opacity: f32,
+    /// Full-bar content row opacity (`0.0` tucked → `1.0` expanded).
+    pub content_opacity: f32,
+    /// Tucked notch whisper / compact glyph opacity (`1.0` tucked → `0.0` expanded).
+    pub whisper_opacity: f32,
+}
+
 /// A single 0 ↔ 1 (or arbitrary scalar) transition driven frame-by-frame with `dt: f32`.
 ///
 /// Replaces SwiftUI's implicit `withAnimation(...) { value = target }` with an explicit stepper that
@@ -1080,6 +1114,42 @@ impl TransitionProgress {
         SlideTransform {
             offset_y: remaining * height * if opens_above { 1.0 } else { -1.0 },
             opacity: p,
+        }
+    }
+
+    /// Interpolates pill width, height, bottom corner radius, vertical slide offset, and
+    /// border/content/whisper opacities for the Dynamic Island notch retract/expand glide.
+    ///
+    /// * `self.value() == 0.0`: tucked flush into the notch (`tucked_size`, `tucked_radius`,
+    ///   zero border, whisper visible).
+    /// * `self.value() == 1.0`: expanded out of the notch (`expanded_size`, `expanded_radius`,
+    ///   full border & content row, whisper hidden).
+    /// * `reduce_motion == true`: suppresses the vertical slide (`offset_y = 0.0`) while keeping
+    ///   clean linear interpolation.
+    pub fn notch_retract_transform(
+        &self,
+        tucked_size: (f32, f32),
+        expanded_size: (f32, f32),
+        tucked_radius: f32,
+        expanded_radius: f32,
+        reduce_motion: bool,
+    ) -> NotchRetractTransform {
+        let p = self.value.clamp(0.0, 1.0);
+        let width = tucked_size.0 + (expanded_size.0 - tucked_size.0) * p;
+        let height = tucked_size.1 + (expanded_size.1 - tucked_size.1) * p;
+        let bottom_radius = tucked_radius + (expanded_radius - tucked_radius) * p;
+        let offset_y = if reduce_motion { 0.0 } else { (1.0 - p) * -4.0 };
+        // Whisper fades out over the first half of expansion; full row fades in over the second.
+        let whisper_opacity = (1.0 - p * 2.0).clamp(0.0, 1.0);
+        let content_opacity = ((p - 0.35) / 0.65).clamp(0.0, 1.0);
+        NotchRetractTransform {
+            width,
+            height,
+            offset_y,
+            bottom_radius,
+            border_opacity: p,
+            content_opacity,
+            whisper_opacity,
         }
     }
 }
@@ -2451,5 +2521,61 @@ mod tests {
         assert_eq!(mascot::SLEEPING_Z_DRIFT_X, 1.6);
         assert_eq!(mascot::SLEEPING_Z_MIN_OPACITY, 0.42);
         assert_eq!(mascot::SLEEPING_Z_MAX_OPACITY, 0.95);
+    }
+
+    #[test]
+    fn caret_blink_toggles_at_530ms_and_stays_solid_under_reduce_motion() {
+        assert_eq!(CARET_BLINK_HALF_PERIOD_SECS, 0.53);
+        // On during [0.0, 0.53), off during [0.53, 1.06), back on at 1.06+.
+        assert!(caret_blink_visible(0.0, false));
+        assert!(caret_blink_visible(0.25, false));
+        assert!(caret_blink_visible(0.529, false));
+        assert!(!caret_blink_visible(0.53, false));
+        assert!(!caret_blink_visible(0.80, false));
+        assert!(!caret_blink_visible(1.059, false));
+        assert!(caret_blink_visible(1.06, false));
+        assert!(caret_blink_visible(1.50, false));
+        assert!(!caret_blink_visible(1.60, false));
+
+        // Reduce Motion keeps the caret solid at every timestamp.
+        for t in [0.0, 0.25, 0.53, 0.80, 1.06, 1.60] {
+            assert!(caret_blink_visible(t, true), "reduce motion at {t}");
+        }
+        // Non-finite / negative timestamps default safely to visible.
+        assert!(caret_blink_visible(-1.0, false));
+        assert!(caret_blink_visible(f32::NAN, false));
+    }
+
+    #[test]
+    fn notch_retract_transform_interpolates_geometry_and_respects_reduce_motion() {
+        let tucked = (185.0, 36.0);
+        let expanded = (185.0, 72.0);
+
+        let at_tucked = TransitionProgress::settled(0.0)
+            .notch_retract_transform(tucked, expanded, 13.0, 15.0, false);
+        assert_eq!(at_tucked.width, 185.0);
+        assert_eq!(at_tucked.height, 36.0);
+        assert_eq!(at_tucked.bottom_radius, 13.0);
+        assert_eq!(at_tucked.border_opacity, 0.0);
+        assert_eq!(at_tucked.content_opacity, 0.0);
+        assert_eq!(at_tucked.whisper_opacity, 1.0);
+        assert_eq!(at_tucked.offset_y, -4.0);
+
+        let at_expanded = TransitionProgress::settled(1.0)
+            .notch_retract_transform(tucked, expanded, 13.0, 15.0, false);
+        assert_eq!(at_expanded.width, 185.0);
+        assert_eq!(at_expanded.height, 72.0);
+        assert_eq!(at_expanded.bottom_radius, 15.0);
+        assert_eq!(at_expanded.border_opacity, 1.0);
+        assert_eq!(at_expanded.content_opacity, 1.0);
+        assert_eq!(at_expanded.whisper_opacity, 0.0);
+        assert_eq!(at_expanded.offset_y, 0.0);
+
+        // Reduce Motion suppresses vertical slide offset while keeping geometry interpolation.
+        let reduced_mid = TransitionProgress::settled(0.5)
+            .notch_retract_transform(tucked, expanded, 13.0, 15.0, true);
+        assert_eq!(reduced_mid.height, 54.0);
+        assert_eq!(reduced_mid.bottom_radius, 14.0);
+        assert_eq!(reduced_mid.offset_y, 0.0);
     }
 }

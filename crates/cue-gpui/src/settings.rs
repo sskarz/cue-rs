@@ -29,10 +29,10 @@ use cue_core::{
 use futures::StreamExt;
 use gpui::{
     Animation, AnimationExt, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Div,
-    ElementId, Entity, FillOptions, FontWeight, Hsla, InteractiveElement, KeyDownEvent, LineCap,
-    LineJoin, ParentElement, PathBuilder, PathStyle, Pixels, Point, SharedString, Stateful,
-    StatefulInteractiveElement, StrokeOptions, Styled, TextAlign, Window, canvas, div, point,
-    prelude::FluentBuilder, px,
+    ElementId, Entity, FillOptions, FocusHandle, FontWeight, Hsla, InteractiveElement,
+    KeyDownEvent, LineCap, LineJoin, ParentElement, PathBuilder, PathStyle, Pixels, Point,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, StrokeOptions, Styled,
+    TextAlign, Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 use serde::{Deserialize, Serialize};
 
@@ -239,10 +239,247 @@ pub(crate) enum TextTarget {
     OnboardingLocalKey,
 }
 
+impl TextTarget {
+    const COUNT: usize = 7;
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Search => 0,
+            Self::HiddenApp => 1,
+            Self::ApiKey => 2,
+            Self::OnboardingCallMe => 3,
+            Self::OnboardingLocalModel => 4,
+            Self::OnboardingLocalUrl => 5,
+            Self::OnboardingLocalKey => 6,
+        }
+    }
+}
+
+/// Cursor and selection state (in Unicode scalar / `char` indices) for any custom text field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TextCursorState {
+    pub(crate) cursor: usize,
+    pub(crate) selection_anchor: Option<usize>,
+}
+
+/// Half-period of the blinking text caret (~530 ms ON, ~530 ms OFF — standard macOS cadence).
+const CARET_BLINK_HALF_PERIOD_MS: u128 = 530;
+
+pub(crate) fn caret_visible_at(elapsed_ms: u128) -> bool {
+    (elapsed_ms / CARET_BLINK_HALF_PERIOD_MS).is_multiple_of(2)
+}
+
+pub(crate) fn char_to_byte(text: &str, char_idx: usize) -> usize {
+    if char_idx == 0 {
+        return 0;
+    }
+    text.char_indices()
+        .nth(char_idx)
+        .map(|(byte_idx, _)| byte_idx)
+        .unwrap_or(text.len())
+}
+
+pub(crate) fn clamp_cursor_state(text: &str, state: &mut TextCursorState) {
+    let len = text.chars().count();
+    state.cursor = state.cursor.min(len);
+    if let Some(anchor) = state.selection_anchor {
+        let clamped = anchor.min(len);
+        state.selection_anchor = (clamped != state.cursor).then_some(clamped);
+    }
+}
+
+pub(crate) fn selected_char_range(text: &str, state: &TextCursorState) -> Option<(usize, usize)> {
+    let len = text.chars().count();
+    let cursor = state.cursor.min(len);
+    let anchor = state.selection_anchor?.min(len);
+    if anchor == cursor {
+        None
+    } else if anchor < cursor {
+        Some((anchor, cursor))
+    } else {
+        Some((cursor, anchor))
+    }
+}
+
+fn delete_selected_range(text: &mut String, state: &mut TextCursorState) -> bool {
+    let Some((start, end)) = selected_char_range(text, state) else {
+        state.selection_anchor = None;
+        return false;
+    };
+    let start_byte = char_to_byte(text, start);
+    let end_byte = char_to_byte(text, end);
+    text.replace_range(start_byte..end_byte, "");
+    state.cursor = start;
+    state.selection_anchor = None;
+    true
+}
+
+pub(crate) fn edit_insert(
+    text: &mut String,
+    state: &mut TextCursorState,
+    addition: &str,
+    strip_whitespace: bool,
+    max_chars: usize,
+) -> bool {
+    clamp_cursor_state(text, state);
+    let mut changed = delete_selected_range(text, state);
+    let current_len = text.chars().count();
+    let room = max_chars.saturating_sub(current_len);
+    let filtered: String = addition
+        .chars()
+        .filter(|ch| !ch.is_control() && (!strip_whitespace || !ch.is_whitespace()))
+        .take(room)
+        .collect();
+    if !filtered.is_empty() {
+        let insert_at = char_to_byte(text, state.cursor);
+        let added = filtered.chars().count();
+        text.insert_str(insert_at, &filtered);
+        state.cursor += added;
+        changed = true;
+    }
+    changed
+}
+
+pub(crate) fn edit_backspace(text: &mut String, state: &mut TextCursorState) -> bool {
+    clamp_cursor_state(text, state);
+    if delete_selected_range(text, state) {
+        return true;
+    }
+    if state.cursor == 0 {
+        return false;
+    }
+    let remove_start = char_to_byte(text, state.cursor - 1);
+    let remove_end = char_to_byte(text, state.cursor);
+    text.replace_range(remove_start..remove_end, "");
+    state.cursor -= 1;
+    true
+}
+
+pub(crate) fn edit_delete_forward(text: &mut String, state: &mut TextCursorState) -> bool {
+    clamp_cursor_state(text, state);
+    if delete_selected_range(text, state) {
+        return true;
+    }
+    let len = text.chars().count();
+    if state.cursor >= len {
+        return false;
+    }
+    let remove_start = char_to_byte(text, state.cursor);
+    let remove_end = char_to_byte(text, state.cursor + 1);
+    text.replace_range(remove_start..remove_end, "");
+    true
+}
+
+pub(crate) fn edit_delete_to_line_start(text: &mut String, state: &mut TextCursorState) -> bool {
+    clamp_cursor_state(text, state);
+    if delete_selected_range(text, state) {
+        return true;
+    }
+    if state.cursor == 0 {
+        return false;
+    }
+    let end_byte = char_to_byte(text, state.cursor);
+    text.replace_range(0..end_byte, "");
+    state.cursor = 0;
+    true
+}
+
+pub(crate) fn edit_move_left(text: &str, state: &mut TextCursorState, extend: bool) {
+    clamp_cursor_state(text, state);
+    if extend {
+        if state.selection_anchor.is_none() {
+            state.selection_anchor = Some(state.cursor);
+        }
+        state.cursor = state.cursor.saturating_sub(1);
+        if state.selection_anchor == Some(state.cursor) {
+            state.selection_anchor = None;
+        }
+    } else if let Some((start, _)) = selected_char_range(text, state) {
+        state.cursor = start;
+        state.selection_anchor = None;
+    } else {
+        state.cursor = state.cursor.saturating_sub(1);
+    }
+}
+
+pub(crate) fn edit_move_right(text: &str, state: &mut TextCursorState, extend: bool) {
+    clamp_cursor_state(text, state);
+    let len = text.chars().count();
+    if extend {
+        if state.selection_anchor.is_none() {
+            state.selection_anchor = Some(state.cursor);
+        }
+        state.cursor = (state.cursor + 1).min(len);
+        if state.selection_anchor == Some(state.cursor) {
+            state.selection_anchor = None;
+        }
+    } else if let Some((_, end)) = selected_char_range(text, state) {
+        state.cursor = end;
+        state.selection_anchor = None;
+    } else {
+        state.cursor = (state.cursor + 1).min(len);
+    }
+}
+
+pub(crate) fn edit_move_home(text: &str, state: &mut TextCursorState, extend: bool) {
+    clamp_cursor_state(text, state);
+    if extend {
+        if state.selection_anchor.is_none() {
+            state.selection_anchor = Some(state.cursor);
+        }
+        state.cursor = 0;
+        if state.selection_anchor == Some(state.cursor) {
+            state.selection_anchor = None;
+        }
+    } else {
+        state.cursor = 0;
+        state.selection_anchor = None;
+    }
+}
+
+pub(crate) fn edit_move_end(text: &str, state: &mut TextCursorState, extend: bool) {
+    clamp_cursor_state(text, state);
+    let len = text.chars().count();
+    if extend {
+        if state.selection_anchor.is_none() {
+            state.selection_anchor = Some(state.cursor);
+        }
+        state.cursor = len;
+        if state.selection_anchor == Some(state.cursor) {
+            state.selection_anchor = None;
+        }
+    } else {
+        state.cursor = len;
+        state.selection_anchor = None;
+    }
+}
+
+pub(crate) fn edit_select_all(text: &str, state: &mut TextCursorState) {
+    let len = text.chars().count();
+    state.cursor = len;
+    state.selection_anchor = (len > 0).then_some(0);
+}
+
+pub(crate) fn edit_selected_text(text: &str, state: &TextCursorState) -> Option<String> {
+    let (start, end) = selected_char_range(text, state)?;
+    let start_byte = char_to_byte(text, start);
+    let end_byte = char_to_byte(text, end);
+    Some(text[start_byte..end_byte].to_string())
+}
+
+pub(crate) fn edit_cut_selected(text: &mut String, state: &mut TextCursorState) -> Option<String> {
+    let copied = edit_selected_text(text, state)?;
+    delete_selected_range(text, state);
+    Some(copied)
+}
+
 pub(crate) struct TextUi {
-    focus: Option<gpui::FocusHandle>,
+    focus_handles: [Option<FocusHandle>; TextTarget::COUNT],
+    cursors: [TextCursorState; TextTarget::COUNT],
     active: Option<TextTarget>,
     app: Option<Entity<ScribbleApp>>,
+    caret_epoch: Instant,
+    blink_timer_running: bool,
     search: String,
     hidden_app: String,
     api_key: String,
@@ -255,9 +492,12 @@ pub(crate) struct TextUi {
 impl Default for TextUi {
     fn default() -> Self {
         Self {
-            focus: None,
+            focus_handles: [const { None }; TextTarget::COUNT],
+            cursors: [TextCursorState::default(); TextTarget::COUNT],
             active: None,
             app: None,
+            caret_epoch: Instant::now(),
+            blink_timer_running: false,
             search: String::new(),
             hidden_app: String::new(),
             // API key input lives canonically in `CueAppState::api_key_input`; this slot is only
@@ -296,18 +536,17 @@ impl TextUi {
         }
     }
 
-    pub(crate) fn push_str(&mut self, target: TextTarget, text: &str) {
-        let value = self.value_mut(target);
-        if value.chars().count() >= TEXT_FIELD_CHAR_LIMIT {
-            return;
-        }
-        for ch in text.chars().filter(|c| !c.is_control()) {
-            value.push(ch);
-        }
+    fn cursor_state(&self, target: TextTarget) -> TextCursorState {
+        self.cursors[target.index()]
+    }
+
+    fn cursor_state_mut(&mut self, target: TextTarget) -> &mut TextCursorState {
+        &mut self.cursors[target.index()]
     }
 
     pub(crate) fn clear(&mut self, target: TextTarget) {
         self.value_mut(target).clear();
+        self.cursors[target.index()] = TextCursorState::default();
     }
 }
 
@@ -323,173 +562,447 @@ pub(crate) fn text_is_active(target: TextTarget) -> bool {
     TEXT_UI.with(|t| t.borrow().active == Some(target))
 }
 
-/// Drops keyboard focus from any custom text field (no re-render needed).
-pub(crate) fn blur_text_targets() {
+pub(crate) fn reset_caret_blink() {
     TEXT_UI.with(|t| {
-        t.borrow_mut().active = None;
+        t.borrow_mut().caret_epoch = Instant::now();
     });
 }
 
-/// Creates the shared focus handle on first use and moves window focus to it.
+pub(crate) fn caret_visible_now() -> bool {
+    TEXT_UI.with(|t| caret_visible_at(t.borrow().caret_epoch.elapsed().as_millis()))
+}
+
+/// Starts a lightweight caret-blink repaint loop while any Settings or Onboarding text input is
+/// focused. Exits immediately (zero idle CPU) as soon as focus leaves all text inputs.
+pub(crate) fn ensure_caret_blink_timer(cx: &mut Context<ScribbleApp>) {
+    let already_running = TEXT_UI.with(|t| {
+        let mut ui = t.borrow_mut();
+        ui.caret_epoch = Instant::now();
+        if ui.blink_timer_running {
+            true
+        } else {
+            ui.blink_timer_running = true;
+            false
+        }
+    });
+    if already_running {
+        return;
+    }
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(CARET_BLINK_HALF_PERIOD_MS as u64))
+                .await;
+            let Ok(keep_going) = this.update(cx, |app, cx| {
+                let any_focused = TEXT_UI.with(|t| t.borrow().active.is_some())
+                    || app.state.focused_input == Some(InputField::SettingsApiKey);
+                if !any_focused {
+                    return false;
+                }
+                cx.notify();
+                true
+            }) else {
+                break;
+            };
+            if !keep_going {
+                break;
+            }
+        }
+        TEXT_UI.with(|t| {
+            t.borrow_mut().blink_timer_running = false;
+        });
+    })
+    .detach();
+}
+
+/// Drops keyboard focus from any custom text field (no re-render needed).
+pub(crate) fn blur_text_targets() {
+    TEXT_UI.with(|t| {
+        let mut ui = t.borrow_mut();
+        ui.active = None;
+        for cursor in &mut ui.cursors {
+            cursor.selection_anchor = None;
+        }
+    });
+}
+
+/// Creates a dedicated focus handle for `target` on first use, places the caret at the end of its
+/// text, starts the blinking caret timer, and moves window focus to it.
 pub(crate) fn focus_text_target(
     target: TextTarget,
     window: &mut Window,
     cx: &mut Context<ScribbleApp>,
 ) {
     apply_saved_reduce_motion(cx);
+    let api_key_len = cx.entity().read(cx).state.api_key_input.chars().count();
     TEXT_UI.with(|t| {
         let mut ui = t.borrow_mut();
-        if ui.focus.is_none() {
-            ui.focus = Some(cx.focus_handle());
+        let idx = target.index();
+        if ui.focus_handles[idx].is_none() {
+            ui.focus_handles[idx] = Some(cx.focus_handle());
         }
         ui.app = Some(cx.entity());
         ui.active = Some(target);
-        if let Some(handle) = ui.focus.as_ref() {
+        ui.caret_epoch = Instant::now();
+        let len = if target == TextTarget::ApiKey {
+            api_key_len
+        } else {
+            ui.value(target).chars().count()
+        };
+        ui.cursors[idx] = TextCursorState {
+            cursor: len,
+            selection_anchor: None,
+        };
+        if let Some(handle) = ui.focus_handles[idx].as_ref() {
             window.focus(handle, cx);
         }
     });
+    ensure_caret_blink_timer(cx);
     cx.notify();
 }
 
-/// Appends API-key characters to the canonical `CueAppState::api_key_input`, mirroring the
-/// whitespace stripping done by the root HUD/Settings key handler.
-fn push_api_key_text(state: &mut CueAppState, text: &str) -> bool {
-    let mut changed = false;
-    for ch in text.chars() {
-        if ch.is_whitespace() || ch.is_control() {
-            continue;
-        }
-        if state.api_key_input.chars().count() >= TEXT_FIELD_CHAR_LIMIT {
-            break;
-        }
-        state.api_key_input.push(ch);
-        changed = true;
-    }
-    changed
+/// Renders a crisp 1.5 pt blinking cursor-red caret bar that stays in layout (toggling opacity
+/// 1.0 ↔ 0.0) so surrounding text never jitters horizontally as it blinks.
+fn blinking_caret_bar(font_size: f32, palette: ScribblePalette) -> Div {
+    let visible = caret_visible_now();
+    div()
+        .flex_shrink_0()
+        .w(px(1.5))
+        .h(px((font_size + 2.5).max(12.0)))
+        .rounded(px(0.75))
+        .bg(palette.vermilion)
+        .opacity(if visible { 1.0 } else { 0.0 })
 }
 
-fn handle_text_key_down(event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+/// Renders an editable single-line text value with selection highlight and a crisp blinking caret
+/// positioned at `cursor`. Shared by every Settings and Onboarding text input.
+pub(crate) fn render_editable_text(
+    display_text: &str,
+    placeholder: &str,
+    focused: bool,
+    cursor_state: TextCursorState,
+    font_size: f32,
+    palette: ScribblePalette,
+) -> Div {
+    let mut state = cursor_state;
+    clamp_cursor_state(display_text, &mut state);
+
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden();
+
+    if display_text.is_empty() {
+        if focused {
+            row = row.child(blinking_caret_bar(font_size, palette)).child(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(palette.muted_ink.opacity(0.55))
+                    .child(placeholder.to_string()),
+            );
+        } else {
+            row = row.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(palette.muted_ink)
+                    .child(placeholder.to_string()),
+            );
+        }
+        return row;
+    }
+
+    if !focused {
+        return row.child(
+            div()
+                .whitespace_nowrap()
+                .text_color(palette.ink)
+                .child(display_text.to_string()),
+        );
+    }
+
+    if let Some((sel_start, sel_end)) = selected_char_range(display_text, &state) {
+        let b_start = char_to_byte(display_text, sel_start);
+        let b_end = char_to_byte(display_text, sel_end);
+        let pre = &display_text[..b_start];
+        let sel = &display_text[b_start..b_end];
+        let post = &display_text[b_end..];
+        if !pre.is_empty() {
+            row = row.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(palette.ink)
+                    .child(pre.to_string()),
+            );
+        }
+        if state.cursor == sel_start {
+            row = row.child(blinking_caret_bar(font_size, palette));
+        }
+        row = row.child(
+            div()
+                .whitespace_nowrap()
+                .rounded(px(2.0))
+                .bg(palette.vermilion.opacity(0.22))
+                .text_color(palette.ink)
+                .child(sel.to_string()),
+        );
+        if state.cursor == sel_end {
+            row = row.child(blinking_caret_bar(font_size, palette));
+        }
+        if !post.is_empty() {
+            row = row.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(palette.ink)
+                    .child(post.to_string()),
+            );
+        }
+        return row;
+    }
+
+    let split = char_to_byte(display_text, state.cursor);
+    let before = &display_text[..split];
+    let after = &display_text[split..];
+    if !before.is_empty() {
+        row = row.child(
+            div()
+                .whitespace_nowrap()
+                .text_color(palette.ink)
+                .child(before.to_string()),
+        );
+    }
+    row = row.child(blinking_caret_bar(font_size, palette));
+    if !after.is_empty() {
+        row = row.child(
+            div()
+                .whitespace_nowrap()
+                .text_color(palette.ink)
+                .child(after.to_string()),
+        );
+    }
+    row
+}
+
+fn typed_text_from_event(event: &KeyDownEvent) -> Option<String> {
+    let key = event.keystroke.key.as_str();
+    if let Some(ch) = event.keystroke.key_char.as_deref() {
+        if !ch.is_empty() && !ch.chars().all(char::is_control) {
+            return Some(ch.to_string());
+        }
+        return None;
+    }
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) if !ch.is_control() => Some(ch.to_string()),
+        _ => None,
+    }
+}
+
+/// Applies a keyboard event to `(text, cursor)` for standard single-line editing (typing,
+/// Backspace, Delete, Left/Right, Home/End, Shift selection, Cmd+A/C/X/V). Returns
+/// `(handled, text_changed, clipboard_write)`.
+pub(crate) fn apply_text_key_event(
+    text: &mut String,
+    cursor: &mut TextCursorState,
+    event: &KeyDownEvent,
+    clipboard_text: Option<&str>,
+    strip_whitespace: bool,
+    max_chars: usize,
+) -> (bool, bool, Option<String>) {
     let key = event.keystroke.key.as_str();
     let platform = event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
-    let active = TEXT_UI.with(|t| t.borrow().active);
-    let Some(target) = active else {
-        return;
-    };
-    let mut changed = false;
+    let shift = event.keystroke.modifiers.shift;
+    let alt = event.keystroke.modifiers.alt;
 
-    // The Settings API-key field uses the shared text-focus handle so it works even after the
-    // sidebar search field or another custom field had window focus. Edits are applied to the
-    // canonical `CueAppState::api_key_input` through the stored app entity.
-    if target == TextTarget::ApiKey {
+    if platform && key.eq_ignore_ascii_case("a") {
+        edit_select_all(text, cursor);
+        return (true, false, None);
+    }
+    if platform && key.eq_ignore_ascii_case("c") {
+        let copied = edit_selected_text(text, cursor);
+        return (true, false, copied);
+    }
+    if platform && key.eq_ignore_ascii_case("x") {
+        let cut = edit_cut_selected(text, cursor);
+        let changed = cut.is_some();
+        return (true, changed, cut);
+    }
+    if platform && key.eq_ignore_ascii_case("v") {
+        let changed = clipboard_text
+            .map(|clip| edit_insert(text, cursor, clip, strip_whitespace, max_chars))
+            .unwrap_or(false);
+        return (true, changed, None);
+    }
+    if platform && key == "left" {
+        edit_move_home(text, cursor, shift);
+        return (true, false, None);
+    }
+    if platform && key == "right" {
+        edit_move_end(text, cursor, shift);
+        return (true, false, None);
+    }
+    if platform && key == "backspace" {
+        let changed = edit_delete_to_line_start(text, cursor);
+        return (true, changed, None);
+    }
+
+    match key {
+        "left" if !platform => {
+            edit_move_left(text, cursor, shift);
+            (true, false, None)
+        }
+        "right" if !platform => {
+            edit_move_right(text, cursor, shift);
+            (true, false, None)
+        }
+        "home" => {
+            edit_move_home(text, cursor, shift);
+            (true, false, None)
+        }
+        "end" => {
+            edit_move_end(text, cursor, shift);
+            (true, false, None)
+        }
+        "backspace" => {
+            let changed = edit_backspace(text, cursor);
+            (true, changed, None)
+        }
+        "delete" => {
+            let changed = edit_delete_forward(text, cursor);
+            (true, changed, None)
+        }
+        "space" if !platform && !alt => {
+            if strip_whitespace {
+                (true, false, None)
+            } else {
+                let changed = edit_insert(text, cursor, " ", false, max_chars);
+                (true, changed, None)
+            }
+        }
+        _ if !platform && !alt => {
+            if let Some(typed) = typed_text_from_event(event) {
+                let changed = edit_insert(text, cursor, &typed, strip_whitespace, max_chars);
+                (true, changed, None)
+            } else {
+                (false, false, None)
+            }
+        }
+        _ => (false, false, None),
+    }
+}
+
+fn handle_text_key_down(
+    expected_target: TextTarget,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let active = TEXT_UI.with(|t| t.borrow().active);
+    if active != Some(expected_target) {
+        return;
+    }
+    // Always consume key events while a custom text field is focused so the parent AuxWindow's
+    // `ScribbleApp::on_key_down` never double-inserts characters or triggers global shortcuts.
+    cx.stop_propagation();
+    reset_caret_blink();
+
+    let key = event.keystroke.key.as_str();
+    let platform = event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
+    let clipboard = if platform && key.eq_ignore_ascii_case("v") {
+        cx.read_from_clipboard().and_then(|item| item.text())
+    } else {
+        None
+    };
+
+    if expected_target == TextTarget::ApiKey {
         let entity = TEXT_UI.with(|t| t.borrow().app.clone());
         let Some(entity) = entity else {
             return;
         };
-        if platform && key.eq_ignore_ascii_case("v") {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                changed = cx.update_entity(&entity, |app, cx| {
-                    let updated = push_api_key_text(&mut app.state, &text);
-                    if updated {
-                        cx.notify();
-                    }
-                    updated
-                });
-            }
-        } else if key == "backspace" {
-            changed = cx.update_entity(&entity, |app, cx| {
-                let updated = app.state.api_key_input.pop().is_some();
-                if updated {
-                    cx.notify();
-                }
-                updated
-            });
-        } else if key == "escape" {
-            TEXT_UI.with(|t| t.borrow_mut().active = None);
+        if key == "escape" {
+            blur_text_targets();
             cx.update_entity(&entity, |app, cx| {
                 app.state.set_focused_input(None);
                 cx.notify();
             });
-            changed = true;
-        } else if key == "enter" {
-            TEXT_UI.with(|t| t.borrow_mut().active = None);
+            window.refresh();
+            return;
+        }
+        if key == "enter" {
+            blur_text_targets();
             cx.update_entity(&entity, |app, cx| {
+                app.state.api_key_input = app.state.api_key_input.trim().to_string();
+                app.state.show_api_key = false;
+                app.state.set_focused_input(None);
                 app.save_api_key();
+                invalidate_keychain_cache();
                 cx.notify();
             });
-            changed = true;
-        } else if !platform && !event.keystroke.modifiers.alt && key != "space" {
-            let typed: Option<String> = if let Some(ch) = event.keystroke.key_char.as_deref() {
-                if !ch.is_empty() && !ch.chars().all(char::is_control) {
-                    Some(ch.to_string())
-                } else {
-                    None
-                }
-            } else {
-                let mut chars = key.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(ch), None) if !ch.is_control() => Some(ch.to_string()),
-                    _ => None,
-                }
-            };
-            if let Some(text) = typed {
-                changed = cx.update_entity(&entity, |app, cx| {
-                    let updated = push_api_key_text(&mut app.state, &text);
-                    if updated {
-                        cx.notify();
-                    }
-                    updated
-                });
-            }
+            window.refresh();
+            return;
         }
-        if changed {
+        let mut cursor = TEXT_UI.with(|t| t.borrow().cursor_state(TextTarget::ApiKey));
+        let (handled, _changed, copy_out) = cx.update_entity(&entity, |app, cx| {
+            let result = apply_text_key_event(
+                &mut app.state.api_key_input,
+                &mut cursor,
+                event,
+                clipboard.as_deref(),
+                true,
+                TEXT_FIELD_CHAR_LIMIT,
+            );
+            if result.0 {
+                cx.notify();
+            }
+            result
+        });
+        TEXT_UI.with(|t| {
+            *t.borrow_mut().cursor_state_mut(TextTarget::ApiKey) = cursor;
+        });
+        if let Some(copied) = copy_out {
+            cx.write_to_clipboard(ClipboardItem::new_string(copied));
+        }
+        if handled {
             window.refresh();
         }
         return;
     }
 
-    if platform && key.eq_ignore_ascii_case("v") {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            TEXT_UI.with(|t| t.borrow_mut().push_str(target, &text));
-            changed = true;
-        }
-    } else if key == "backspace" {
-        changed = TEXT_UI.with(|t| {
-            let mut ui = t.borrow_mut();
-            ui.value_mut(target).pop().is_some()
-        });
-    } else if key == "escape" {
-        TEXT_UI.with(|t| t.borrow_mut().active = None);
-        changed = true;
-    } else if key == "enter" {
-        if target == TextTarget::HiddenApp {
+    if key == "escape" {
+        blur_text_targets();
+        window.refresh();
+        return;
+    }
+    if key == "enter" {
+        if expected_target == TextTarget::HiddenApp {
             let _ = add_hidden_app_from_input();
         }
-        TEXT_UI.with(|t| t.borrow_mut().active = None);
-        changed = true;
-    } else if key == "space" && !platform {
-        TEXT_UI.with(|t| t.borrow_mut().push_str(target, " "));
-        changed = true;
-    } else if !platform && !event.keystroke.modifiers.alt {
-        let typed: Option<String> = if let Some(ch) = event.keystroke.key_char.as_deref() {
-            if !ch.is_empty() && !ch.chars().all(char::is_control) {
-                Some(ch.to_string())
-            } else {
-                None
-            }
-        } else {
-            let mut chars = key.chars();
-            match (chars.next(), chars.next()) {
-                (Some(ch), None) if !ch.is_control() => Some(ch.to_string()),
-                _ => None,
-            }
-        };
-        if let Some(text) = typed {
-            TEXT_UI.with(|t| t.borrow_mut().push_str(target, &text));
-            changed = true;
-        }
+        blur_text_targets();
+        window.refresh();
+        return;
     }
 
-    if changed {
+    let (handled, copy_out) = TEXT_UI.with(|t| {
+        let mut ui = t.borrow_mut();
+        let mut cursor = ui.cursor_state(expected_target);
+        let value = ui.value_mut(expected_target);
+        let (handled, _changed, copy_out) = apply_text_key_event(
+            value,
+            &mut cursor,
+            event,
+            clipboard.as_deref(),
+            false,
+            TEXT_FIELD_CHAR_LIMIT,
+        );
+        *ui.cursor_state_mut(expected_target) = cursor;
+        (handled, copy_out)
+    });
+    if let Some(copied) = copy_out {
+        cx.write_to_clipboard(ClipboardItem::new_string(copied));
+    }
+    if handled {
         window.refresh();
     }
 }
@@ -588,11 +1101,15 @@ struct SettingsUi {
     diagnostics_copied_until: Option<Instant>,
     last_redaction_count: usize,
     local_key_status_seen: Option<String>,
-    local_key_present: Option<bool>,
+    keychain_present: [Option<bool>; 5],
+    override_env_key: bool,
     testing_api_provider: Option<ModelProvider>,
     permissions_refresh_running: bool,
     skills_message: Option<String>,
     api_key_deeplink_page: bool,
+    sidebar_scroll: ScrollHandle,
+    detail_scroll: ScrollHandle,
+    last_rendered_page: Option<SettingsSidebarPage>,
 }
 
 impl Default for SettingsUi {
@@ -619,11 +1136,15 @@ impl Default for SettingsUi {
             diagnostics_copied_until: None,
             last_redaction_count: 0,
             local_key_status_seen: None,
-            local_key_present: None,
+            keychain_present: [None; 5],
+            override_env_key: false,
             testing_api_provider: None,
             permissions_refresh_running: false,
             skills_message: None,
             api_key_deeplink_page: false,
+            sidebar_scroll: ScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
+            last_rendered_page: None,
         }
     }
 }
@@ -771,7 +1292,7 @@ fn ensure_settings_loaded() {
         };
         let prefs = load_settings_ui_prefs(&settings_ui_prefs_path(&settings_path));
         ui.apply_prefs(prefs);
-        let env_override = std::env::var("CUE_SWM_LITE").ok();
+        let env_override = cue_core::config::resolve_env_var("CUE_SWM_LITE");
         ui.swm_lite_enabled = load_swm_lite_enabled_at(&settings_path, env_override.as_deref());
     });
 }
@@ -983,7 +1504,7 @@ fn toggle_swm_lite_enabled() {
     };
     match set_swm_lite_enabled_at(&settings_path, next) {
         Ok(()) => {
-            let env_override = std::env::var("CUE_SWM_LITE").ok();
+            let env_override = cue_core::config::resolve_env_var("CUE_SWM_LITE");
             let effective = load_swm_lite_enabled_at(&settings_path, env_override.as_deref());
             SETTINGS_UI.with(|s| {
                 let mut ui = s.borrow_mut();
@@ -2278,7 +2799,8 @@ pub(crate) struct TextFieldSpec {
     pub radius: f32,
 }
 
-/// Wobbly `paper` text field backed by the shared custom-focus key handler.
+/// Wobbly `paper` text field backed by the per-target custom-focus key handler, with a crisp
+/// blinking caret and full cursor/selection editing.
 pub(crate) fn text_field(
     id: &'static str,
     target: TextTarget,
@@ -2287,26 +2809,24 @@ pub(crate) fn text_field(
     palette: ScribblePalette,
     spec: TextFieldSpec,
 ) -> Stateful<Div> {
-    let (value, focused) = TEXT_UI.with(|t| {
+    let (value, focused, cursor_state, focus_handle) = TEXT_UI.with(|t| {
         let ui = t.borrow();
-        (ui.value(target).to_string(), ui.active == Some(target))
+        (
+            ui.value(target).to_string(),
+            ui.active == Some(target),
+            ui.cursor_state(target),
+            ui.focus_handles[target.index()].clone(),
+        )
     });
-    let shown = if value.is_empty() {
-        if focused {
-            "│".to_string()
-        } else {
-            placeholder.to_string()
-        }
-    } else if focused {
-        format!("{value}│")
-    } else {
-        value.clone()
-    };
-    let text_color = if value.is_empty() && !focused {
-        palette.muted_ink
-    } else {
-        palette.ink
-    };
+    let content = render_editable_text(
+        &value,
+        placeholder,
+        focused,
+        cursor_state,
+        spec.font_size,
+        palette,
+    )
+    .when(spec.mono, |d| d.font_family("Menlo"));
     let mut field = div()
         .id(SharedString::from(format!("text-field-{id}")))
         .cursor_text()
@@ -2318,7 +2838,11 @@ pub(crate) fn text_field(
         .h(px(spec.height))
         .rounded(px(spec.radius))
         .bg(palette.paper)
-        .border(px(ScribbleMetrics::HAIRLINE))
+        .border(px(if focused {
+            1.5
+        } else {
+            ScribbleMetrics::HAIRLINE
+        }))
         .border_color(if focused {
             palette.vermilion
         } else {
@@ -2327,31 +2851,22 @@ pub(crate) fn text_field(
         .overflow_hidden()
         .text_size(px(spec.font_size))
         .line_height(px(spec.height - 2.0))
-        .text_color(text_color)
         .on_click(actions.click(move |this, window, cx| {
             this.state.set_focused_input(None);
             focus_text_target(target, window, cx);
         }))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .when(spec.mono, |d| d.font_family("Menlo"))
-                .child(shown),
-        );
+        .child(content);
     field = match spec.width {
         Some(w) => field.w(px(w)),
         None => field.flex_1(),
     };
-    TEXT_UI.with(|t| {
-        let ui = t.borrow();
-        if let Some(handle) = ui.focus.as_ref() {
-            field.track_focus(handle).on_key_down(handle_text_key_down)
-        } else {
-            field
-        }
-    })
+    if let Some(handle) = focus_handle {
+        field
+            .track_focus(&handle)
+            .on_key_down(move |event, window, cx| handle_text_key_down(target, event, window, cx))
+    } else {
+        field
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2648,14 +3163,22 @@ fn resolve_active_page(tab: SettingsTab) -> SettingsSidebarPage {
     }
 }
 
+fn invalidate_keychain_cache() {
+    SETTINGS_UI.with(|s| {
+        let mut ui = s.borrow_mut();
+        ui.keychain_present = [None; 5];
+        ui.override_env_key = false;
+    });
+}
+
 fn sync_api_key_status_cache(status: Option<&str>) {
     SETTINGS_UI.with(|s| {
         let mut ui = s.borrow_mut();
         if ui.local_key_status_seen.as_deref() != status {
             ui.local_key_status_seen = status.map(str::to_string);
-            // The runtime just reported a key save/remove/check result; re-read the optional
-            // local provider key from the OS Keychain on the next render.
-            ui.local_key_present = None;
+            // The runtime just reported a key save/remove/check result; re-read Keychain
+            // presence on the next render so Keychain vs shell environment stays accurate.
+            ui.keychain_present = [None; 5];
         }
     });
 }
@@ -2759,11 +3282,13 @@ fn select_page(page: SettingsSidebarPage, this: &mut ScribbleApp, cx: &mut Conte
         let mut ui = s.borrow_mut();
         ui.bottom_page = page;
         ui.api_key_deeplink_page = false;
+        ui.override_env_key = false;
+        ui.detail_scroll.set_offset(point(px(0.0), px(0.0)));
     });
     TEXT_UI.with(|t| {
         let mut ui = t.borrow_mut();
         ui.active = None;
-        ui.search.clear();
+        ui.clear(TextTarget::Search);
     });
     apply_saved_reduce_motion(cx);
     if page == SettingsSidebarPage::Permissions {
@@ -2798,11 +3323,13 @@ pub fn open_settings_destination(state: &mut CueAppState, destination: SettingsD
         let mut ui = s.borrow_mut();
         ui.bottom_page = page;
         ui.api_key_deeplink_page = false;
+        ui.override_env_key = false;
+        ui.detail_scroll.set_offset(point(px(0.0), px(0.0)));
     });
     TEXT_UI.with(|t| {
         let mut ui = t.borrow_mut();
         ui.active = None;
-        ui.search.clear();
+        ui.clear(TextTarget::Search);
     });
 }
 
@@ -2828,6 +3355,15 @@ pub fn render_settings_view(app: &ScribbleApp, actions: &AppActions) -> Div {
         resolve_active_page(app.state.settings_tab)
     };
 
+    let detail_scroll = SETTINGS_UI.with(|s| {
+        let mut ui = s.borrow_mut();
+        if ui.last_rendered_page != Some(active) {
+            ui.last_rendered_page = Some(active);
+            ui.detail_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
+        ui.detail_scroll.clone()
+    });
+
     let page = match active {
         SettingsSidebarPage::General => render_general_page(app, palette, actions),
         SettingsSidebarPage::Voice => render_voice_page(app, palette, actions),
@@ -2852,29 +3388,43 @@ pub fn render_settings_view(app: &ScribbleApp, actions: &AppActions) -> Div {
         .flex_row()
         .w_full()
         .h_full()
-        .min_h(px(560.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
         .bg(palette.paper)
         .child(dot_grid(palette))
-        // Sidebar (224 pt)
+        // Sidebar (224 pt, independently scrollable page list)
         .child(render_sidebar(active, palette, actions))
         // 1.1 pt inkFaint vertical divider
         .child(
             div()
                 .flex_shrink_0()
                 .w(px(ScribbleMetrics::HAIRLINE))
+                .h_full()
                 .bg(palette.ink_faint),
         )
-        // Detail page (min width 480)
+        // Detail page (min width 480, independently scrollable with ScrollHandle)
         .child(
             div()
+                .id("settings-detail-scroll")
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_w(px(480.0))
-                .px(px(26.0))
-                .pt(px(20.0))
-                .pb(px(26.0))
-                .child(page),
+                .h_full()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .track_scroll(&detail_scroll)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .w_full()
+                        .px(px(26.0))
+                        .pt(px(20.0))
+                        .pb(px(26.0))
+                        .child(page),
+                ),
         )
 }
 
@@ -2944,9 +3494,12 @@ fn render_sidebar(
         }
     }
 
+    let sidebar_scroll = SETTINGS_UI.with(|s| s.borrow().sidebar_scroll.clone());
     div()
         .flex_shrink_0()
         .w(px(224.0))
+        .h_full()
+        .min_h(px(0.0))
         .flex()
         .flex_col()
         .gap(px(10.0))
@@ -2954,6 +3507,7 @@ fn render_sidebar(
         // Brand row: CueMark 32 resting, “Cue” serif 18, “Settings” mono 10
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -2978,14 +3532,24 @@ fn render_sidebar(
                 ),
         )
         // Search field: 30 pt tall, card fill, wobbly radius 8, 1.1 ink stroke
-        .child(render_sidebar_search(
+        .child(div().flex_shrink_0().child(render_sidebar_search(
             &query,
             search_focused,
             palette,
             actions,
-        ))
-        // Page list
-        .child(div().flex().flex_col().child(list))
+        )))
+        // Independently scrollable page list
+        .child(
+            div()
+                .id("settings-sidebar-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .track_scroll(&sidebar_scroll)
+                .child(div().flex().flex_col().flex_shrink_0().child(list)),
+        )
 }
 
 fn render_sidebar_search(
@@ -2994,6 +3558,13 @@ fn render_sidebar_search(
     palette: ScribblePalette,
     actions: &AppActions,
 ) -> Div {
+    let (cursor_state, focus_handle) = TEXT_UI.with(|t| {
+        let ui = t.borrow();
+        (
+            ui.cursor_state(TextTarget::Search),
+            ui.focus_handles[TextTarget::Search.index()].clone(),
+        )
+    });
     let mut field = div()
         .id("settings-search-field")
         .cursor_text()
@@ -3021,28 +3592,9 @@ fn render_sidebar_search(
         }))
         .child(icon(Icon::Search, 12.0, palette.muted_ink))
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
+            render_editable_text(query, "Search", search_focused, cursor_state, 12.5, palette)
                 .text_size(px(12.5))
-                .line_height(px(16.0))
-                .text_color(if query.is_empty() && !search_focused {
-                    palette.muted_ink
-                } else {
-                    palette.ink
-                })
-                .child(if query.is_empty() {
-                    if search_focused {
-                        "│".to_string()
-                    } else {
-                        "Search".to_string()
-                    }
-                } else if search_focused {
-                    format!("{query}│")
-                } else {
-                    query.to_string()
-                }),
+                .line_height(px(16.0)),
         );
     if !query.is_empty() {
         field = field.child(
@@ -3064,14 +3616,13 @@ fn render_sidebar_search(
                 .child(icon(Icon::X, 10.0, palette.muted_ink)),
         );
     }
-    let field = TEXT_UI.with(|t| {
-        let ui = t.borrow();
-        if let Some(handle) = ui.focus.as_ref() {
-            field.track_focus(handle).on_key_down(handle_text_key_down)
-        } else {
-            field
-        }
-    });
+    let field = if let Some(handle) = focus_handle {
+        field.track_focus(&handle).on_key_down(|event, window, cx| {
+            handle_text_key_down(TextTarget::Search, event, window, cx)
+        })
+    } else {
+        field
+    };
     div().mx(px(12.0)).child(field)
 }
 
@@ -3273,6 +3824,7 @@ fn provider_model_rows(
                             this.state.api_key_input.clear();
                             this.state.show_api_key = false;
                             this.state.api_key_status = None;
+                            invalidate_keychain_cache();
                             this.select_provider(item);
                         }
                     }),
@@ -3358,6 +3910,7 @@ fn api_key_status_kind(status: &str) -> ApiKeyStatusKind {
         || lower.starts_with("saved")
         || lower.starts_with("removed")
         || lower.contains("configured")
+        || lower.contains("loaded from shell environment")
     {
         ApiKeyStatusKind::Success
     } else {
@@ -3395,6 +3948,23 @@ fn resolve_api_key_for_test(
     (provider == ModelProvider::LocalOllama).then(String::new)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApiKeySource {
+    Keychain,
+    Environment,
+    None,
+}
+
+const fn provider_index(provider: ModelProvider) -> usize {
+    match provider {
+        ModelProvider::OpenRouter => 0,
+        ModelProvider::Anthropic => 1,
+        ModelProvider::OpenAi => 2,
+        ModelProvider::Google => 3,
+        ModelProvider::LocalOllama => 4,
+    }
+}
+
 fn keychain_secret_for(provider: ModelProvider) -> Option<String> {
     if cfg!(test) {
         return None;
@@ -3408,14 +3978,73 @@ fn keychain_secret_for(provider: ModelProvider) -> Option<String> {
         .filter(|secret| !secret.is_empty())
 }
 
-fn local_api_key_present() -> bool {
-    let cached = SETTINGS_UI.with(|s| s.borrow().local_key_present);
-    if let Some(present) = cached {
+fn keychain_present_cached(provider: ModelProvider) -> bool {
+    let idx = provider_index(provider);
+    if let Some(present) = SETTINGS_UI.with(|s| s.borrow().keychain_present[idx]) {
         return present;
     }
-    let present = keychain_secret_for(ModelProvider::LocalOllama).is_some();
-    SETTINGS_UI.with(|s| s.borrow_mut().local_key_present = Some(present));
+    let present = keychain_secret_for(provider).is_some();
+    SETTINGS_UI.with(|s| s.borrow_mut().keychain_present[idx] = Some(present));
     present
+}
+
+fn env_api_key_present(provider: ModelProvider) -> bool {
+    provider_env_var_name(provider)
+        .and_then(cue_core::config::resolve_env_var)
+        .is_some_and(|val| !val.trim().is_empty())
+}
+
+pub(crate) fn resolve_api_key_source(
+    provider: ModelProvider,
+    state_configured: bool,
+    in_keychain: bool,
+    in_env: bool,
+) -> ApiKeySource {
+    if in_keychain {
+        ApiKeySource::Keychain
+    } else if provider != ModelProvider::LocalOllama && (in_env || state_configured) {
+        ApiKeySource::Environment
+    } else {
+        ApiKeySource::None
+    }
+}
+
+pub(crate) fn api_key_source_for(provider: ModelProvider, state_configured: bool) -> ApiKeySource {
+    resolve_api_key_source(
+        provider,
+        state_configured,
+        keychain_present_cached(provider),
+        env_api_key_present(provider),
+    )
+}
+
+pub(crate) fn api_key_source_label(source: ApiKeySource, macos_style: bool) -> &'static str {
+    match source {
+        ApiKeySource::Keychain => {
+            if macos_style {
+                "Saved in macOS Keychain"
+            } else {
+                "Saved in Keychain"
+            }
+        }
+        ApiKeySource::Environment => "Loaded from shell environment",
+        ApiKeySource::None => "",
+    }
+}
+
+pub(crate) fn normalize_api_key_status_message(
+    provider: ModelProvider,
+    status: &str,
+    source: ApiKeySource,
+) -> String {
+    if source == ApiKeySource::Environment && status.contains("configured in OS Keychain") {
+        format!(
+            "{} API key is loaded from shell environment.",
+            provider.label()
+        )
+    } else {
+        status.to_string()
+    }
 }
 
 fn short_error(message: &str) -> String {
@@ -3464,7 +4093,7 @@ fn start_api_key_test(
     cx: &mut Context<ScribbleApp>,
 ) {
     let stored = keychain_secret_for(provider);
-    let env_value = provider_env_var_name(provider).and_then(|name| std::env::var(name).ok());
+    let env_value = provider_env_var_name(provider).and_then(cue_core::config::resolve_env_var);
     let Some(api_key) = resolve_api_key_for_test(provider, &typed_key, stored, env_value) else {
         this.state.api_key_status = Some(format!(
             "Enter or save a {} API key before testing.",
@@ -3547,20 +4176,25 @@ fn start_api_key_test(
 fn api_key_rows(state: &CueAppState, palette: ScribblePalette, actions: &AppActions) -> Vec<Div> {
     let provider = state.provider;
     let typed_key = state.api_key_input.clone();
-    let is_testing = SETTINGS_UI.with(|s| s.borrow().testing_api_provider == Some(provider));
-    let configured = if provider == ModelProvider::LocalOllama {
-        local_api_key_present()
-    } else {
-        state.api_key_configured
-    };
-    let showing_saved = configured && typed_key.is_empty();
+    let (is_testing, override_env_key) = SETTINGS_UI.with(|s| {
+        let ui = s.borrow();
+        (
+            ui.testing_api_provider == Some(provider),
+            ui.override_env_key,
+        )
+    });
+    let key_source = api_key_source_for(provider, state.api_key_configured);
+    let showing_saved = key_source != ApiKeySource::None
+        && typed_key.is_empty()
+        && !(key_source == ApiKeySource::Environment && override_env_key);
     let can_test = !is_testing
         && (provider == ModelProvider::LocalOllama
             || !typed_key.trim().is_empty()
-            || state.api_key_configured);
+            || key_source != ApiKeySource::None);
 
     let mut controls = div().flex().flex_row().items_center().gap(px(8.0));
     if showing_saved {
+        let source_label = api_key_source_label(key_source, false);
         controls = controls
             .child(
                 div()
@@ -3573,7 +4207,7 @@ fn api_key_rows(state: &CueAppState, palette: ScribblePalette, actions: &AppActi
                         div()
                             .text_size(px(12.0))
                             .text_color(palette.muted_ink)
-                            .child("Saved in Keychain"),
+                            .child(source_label),
                     ),
             )
             .child(form_button(
@@ -3588,8 +4222,9 @@ fn api_key_rows(state: &CueAppState, palette: ScribblePalette, actions: &AppActi
                     let model = this.state.selected_model.clone();
                     start_api_key_test(this, provider, key, model, cx);
                 }),
-            ))
-            .child(form_button(
+            ));
+        if key_source == ApiKeySource::Keychain {
+            controls = controls.child(form_button(
                 "settings-api-key-remove",
                 "Remove",
                 palette,
@@ -3602,10 +4237,27 @@ fn api_key_rows(state: &CueAppState, palette: ScribblePalette, actions: &AppActi
                     blur_text_targets();
                     this.state.set_focused_input(None);
                     this.delete_api_key();
-                    SETTINGS_UI.with(|s| s.borrow_mut().local_key_present = None);
+                    invalidate_keychain_cache();
                     cx.notify();
                 }),
             ));
+        } else {
+            controls = controls.child(form_button(
+                "settings-api-key-override",
+                "Save in Keychain…",
+                palette,
+                false,
+                false,
+                false,
+                actions.click(|this, window, cx| {
+                    SETTINGS_UI.with(|s| s.borrow_mut().override_env_key = true);
+                    this.state
+                        .set_focused_input(Some(InputField::SettingsApiKey));
+                    focus_text_target(TextTarget::ApiKey, window, cx);
+                    cx.notify();
+                }),
+            ));
+        }
     } else {
         controls = controls
             .child(div().child(api_key_field(state, palette, actions, 210.0, 30.0)))
@@ -3646,7 +4298,7 @@ fn api_key_rows(state: &CueAppState, palette: ScribblePalette, actions: &AppActi
                     blur_text_targets();
                     this.state.set_focused_input(None);
                     this.save_api_key();
-                    SETTINGS_UI.with(|s| s.borrow_mut().local_key_present = None);
+                    invalidate_keychain_cache();
                     cx.notify();
                 }),
             ));
@@ -3667,8 +4319,9 @@ fn api_key_rows(state: &CueAppState, palette: ScribblePalette, actions: &AppActi
             ))
             .child(controls),
     ];
-    if let Some(status) = state.api_key_status.as_deref().filter(|s| !s.is_empty()) {
-        let (kind_icon, tint) = match api_key_status_kind(status) {
+    if let Some(raw_status) = state.api_key_status.as_deref().filter(|s| !s.is_empty()) {
+        let status = normalize_api_key_status_message(provider, raw_status, key_source);
+        let (kind_icon, tint) = match api_key_status_kind(&status) {
             ApiKeyStatusKind::Success => (Icon::Check, Some(palette.emerald)),
             ApiKeyStatusKind::Warning => (Icon::Info, Some(palette.amber)),
             ApiKeyStatusKind::Info => (Icon::Info, None),
@@ -4001,7 +4654,8 @@ fn render_general_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
     page
 }
 
-/// `SettingsKeyRow` input: paper wobbly field, mono 12, masked unless `show_api_key`.
+/// `SettingsKeyRow` input: paper wobbly field, mono 12, masked unless `show_api_key`,
+/// with a crisp blinking caret and full cursor/selection editing.
 fn api_key_field(
     state: &CueAppState,
     palette: ScribblePalette,
@@ -4012,31 +4666,17 @@ fn api_key_field(
     let is_focused = state.focused_input == Some(InputField::SettingsApiKey)
         || text_is_active(TextTarget::ApiKey);
     let placeholder = provider_placeholder(state.provider);
-    let shown = if state.api_key_input.is_empty() {
-        if is_focused {
-            "│".to_string()
-        } else {
-            placeholder.to_string()
-        }
-    } else if state.show_api_key {
-        if is_focused {
-            format!("{}│", state.api_key_input)
-        } else {
-            state.api_key_input.clone()
-        }
+    let (cursor_state, focus_handle) = TEXT_UI.with(|t| {
+        let ui = t.borrow();
+        (
+            ui.cursor_state(TextTarget::ApiKey),
+            ui.focus_handles[TextTarget::ApiKey.index()].clone(),
+        )
+    });
+    let display_text = if state.show_api_key {
+        state.api_key_input.clone()
     } else {
-        let len = state.api_key_input.chars().count();
-        let masked = "•".repeat(len.min(48));
-        if is_focused {
-            format!("{masked}│")
-        } else {
-            masked
-        }
-    };
-    let text_color = if state.api_key_input.is_empty() && !is_focused {
-        palette.muted_ink
-    } else {
-        palette.ink
+        "•".repeat(state.api_key_input.chars().count().min(48))
     };
     let field = div()
         .id("settings-api-key-input")
@@ -4050,7 +4690,11 @@ fn api_key_field(
         .px(px(9.0))
         .rounded(px(8.0))
         .bg(palette.paper)
-        .border(px(ScribbleMetrics::HAIRLINE))
+        .border(px(if is_focused {
+            1.5
+        } else {
+            ScribbleMetrics::HAIRLINE
+        }))
         .border_color(if is_focused {
             palette.vermilion
         } else {
@@ -4060,21 +4704,26 @@ fn api_key_field(
         .font_family("Menlo")
         .text_size(px(12.0))
         .line_height(px(height - 2.0))
-        .text_color(text_color)
         .on_click(actions.click(|this, window, cx| {
             this.state
                 .set_focused_input(Some(InputField::SettingsApiKey));
             focus_text_target(TextTarget::ApiKey, window, cx);
         }))
-        .child(shown);
-    TEXT_UI.with(|t| {
-        let ui = t.borrow();
-        if let Some(handle) = ui.focus.as_ref() {
-            field.track_focus(handle).on_key_down(handle_text_key_down)
-        } else {
-            field
-        }
-    })
+        .child(render_editable_text(
+            &display_text,
+            placeholder,
+            is_focused,
+            cursor_state,
+            12.0,
+            palette,
+        ));
+    if let Some(handle) = focus_handle {
+        field.track_focus(&handle).on_key_down(|event, window, cx| {
+            handle_text_key_down(TextTarget::ApiKey, event, window, cx)
+        })
+    } else {
+        field
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6384,7 +7033,7 @@ mod tests {
     #[test]
     fn swm_lite_toggle_persists_via_config_store_without_clobbering_settings() {
         with_temp_settings(|settings_path| {
-            let env_override = std::env::var("CUE_SWM_LITE").ok();
+            let env_override = cue_core::config::resolve_env_var("CUE_SWM_LITE");
             ensure_settings_loaded();
             assert_eq!(
                 swm_lite_enabled(),
@@ -6675,5 +7324,176 @@ mod tests {
         let empty = TempDir::new("licence-none");
         let missing_exe = empty.path().join("bin").join("cue-gpui");
         assert_eq!(find_licence_path_for(&missing_exe, empty.path()), None);
+    }
+
+    fn push_api_key_text(state: &mut CueAppState, text: &str) -> bool {
+        let mut cursor = TextCursorState {
+            cursor: state.api_key_input.chars().count(),
+            selection_anchor: None,
+        };
+        edit_insert(
+            &mut state.api_key_input,
+            &mut cursor,
+            text,
+            true,
+            TEXT_FIELD_CHAR_LIMIT,
+        )
+    }
+
+    #[test]
+    fn text_editing_supports_cursor_movement_selection_copy_cut_paste_and_delete() {
+        let mut text = String::new();
+        let mut cursor = TextCursorState::default();
+
+        // Typing inserts at cursor and advances it.
+        assert!(edit_insert(
+            &mut text,
+            &mut cursor,
+            "hello world",
+            false,
+            64
+        ));
+        assert_eq!(text, "hello world");
+        assert_eq!(cursor.cursor, 11);
+
+        // Left / Right arrows move inside the text and insert in the middle.
+        for _ in 0..5 {
+            edit_move_left(&text, &mut cursor, false);
+        }
+        assert_eq!(cursor.cursor, 6);
+        assert!(edit_insert(&mut text, &mut cursor, "Cue ", false, 64));
+        assert_eq!(text, "hello Cue world");
+        assert_eq!(cursor.cursor, 10);
+
+        // Forward Delete removes the character after the caret.
+        assert!(edit_delete_forward(&mut text, &mut cursor));
+        assert_eq!(text, "hello Cue orld");
+        assert_eq!(cursor.cursor, 10);
+
+        // Backspace removes the character before the caret.
+        assert!(edit_backspace(&mut text, &mut cursor));
+        assert_eq!(text, "hello Cueorld");
+        assert_eq!(cursor.cursor, 9);
+
+        // Shift+Left selects, Cmd+C copies selection, Cmd+X cuts selection.
+        edit_move_left(&text, &mut cursor, true);
+        edit_move_left(&text, &mut cursor, true);
+        edit_move_left(&text, &mut cursor, true);
+        assert_eq!(edit_selected_text(&text, &cursor).as_deref(), Some("Cue"));
+        assert_eq!(
+            edit_cut_selected(&mut text, &mut cursor).as_deref(),
+            Some("Cue")
+        );
+        assert_eq!(text, "hello orld");
+        assert_eq!(cursor.cursor, 6);
+
+        // Home / End + Cmd+A + Paste replaces entire selection.
+        edit_move_home(&text, &mut cursor, false);
+        assert_eq!(cursor.cursor, 0);
+        edit_move_end(&text, &mut cursor, false);
+        assert_eq!(cursor.cursor, text.chars().count());
+        edit_select_all(&text, &mut cursor);
+        assert_eq!(
+            edit_selected_text(&text, &cursor).as_deref(),
+            Some("hello orld")
+        );
+        assert!(edit_insert(&mut text, &mut cursor, "sk-test-key", true, 64));
+        assert_eq!(text, "sk-test-key");
+        assert_eq!(cursor.cursor, 11);
+        assert_eq!(cursor.selection_anchor, None);
+
+        // Cmd+Backspace deletes to line start.
+        assert!(edit_delete_to_line_start(&mut text, &mut cursor));
+        assert_eq!(text, "");
+        assert_eq!(cursor.cursor, 0);
+
+        // Multi-byte UTF-8 characters never panic on cursor movement or deletion.
+        assert!(edit_insert(&mut text, &mut cursor, "café☕", false, 64));
+        edit_move_left(&text, &mut cursor, false);
+        assert!(edit_backspace(&mut text, &mut cursor));
+        assert_eq!(text, "caf☕");
+    }
+
+    #[test]
+    fn blinking_caret_cadence_toggles_cleanly_at_half_period() {
+        assert!(caret_visible_at(0));
+        assert!(caret_visible_at(CARET_BLINK_HALF_PERIOD_MS - 1));
+        assert!(!caret_visible_at(CARET_BLINK_HALF_PERIOD_MS));
+        assert!(!caret_visible_at(CARET_BLINK_HALF_PERIOD_MS * 2 - 1));
+        assert!(caret_visible_at(CARET_BLINK_HALF_PERIOD_MS * 2));
+    }
+
+    #[test]
+    fn api_key_source_distinguishes_keychain_and_shell_environment() {
+        assert_eq!(
+            resolve_api_key_source(ModelProvider::OpenRouter, true, true, true),
+            ApiKeySource::Keychain
+        );
+        assert_eq!(
+            resolve_api_key_source(ModelProvider::OpenRouter, true, false, true),
+            ApiKeySource::Environment
+        );
+        assert_eq!(
+            resolve_api_key_source(ModelProvider::Anthropic, true, false, false),
+            ApiKeySource::Environment
+        );
+        assert_eq!(
+            resolve_api_key_source(ModelProvider::OpenAi, false, false, false),
+            ApiKeySource::None
+        );
+        assert_eq!(
+            resolve_api_key_source(ModelProvider::LocalOllama, true, false, false),
+            ApiKeySource::None
+        );
+        assert_eq!(
+            api_key_source_label(ApiKeySource::Keychain, false),
+            "Saved in Keychain"
+        );
+        assert_eq!(
+            api_key_source_label(ApiKeySource::Keychain, true),
+            "Saved in macOS Keychain"
+        );
+        assert_eq!(
+            api_key_source_label(ApiKeySource::Environment, false),
+            "Loaded from shell environment"
+        );
+        assert_eq!(
+            api_key_source_label(ApiKeySource::Environment, true),
+            "Loaded from shell environment"
+        );
+        assert_eq!(
+            normalize_api_key_status_message(
+                ModelProvider::OpenRouter,
+                "OpenRouter API key is configured in OS Keychain.",
+                ApiKeySource::Environment,
+            ),
+            "OpenRouter API key is loaded from shell environment."
+        );
+        assert_eq!(
+            normalize_api_key_status_message(
+                ModelProvider::OpenRouter,
+                "OpenRouter API key is configured in OS Keychain.",
+                ApiKeySource::Keychain,
+            ),
+            "OpenRouter API key is configured in OS Keychain."
+        );
+        assert_eq!(
+            api_key_status_kind("OpenRouter API key is loaded from shell environment."),
+            ApiKeyStatusKind::Success
+        );
+    }
+
+    #[test]
+    fn settings_tab_switch_resets_detail_scroll_to_top() {
+        reset_thread_state();
+        SETTINGS_UI.with(|s| {
+            s.borrow()
+                .detail_scroll
+                .set_offset(point(px(0.0), px(-180.0)));
+        });
+        let mut state = CueAppState::default();
+        open_settings_destination(&mut state, SettingsDestination::Activity);
+        let offset = SETTINGS_UI.with(|s| s.borrow().detail_scroll.offset());
+        assert_eq!(offset, point(px(0.0), px(0.0)));
     }
 }

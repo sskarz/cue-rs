@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use cue_core::{
     ActionKind, ActionStep, AppSettings, ConfigStore, CuePose, ReleaseInfo, SafetyDecision,
@@ -644,6 +645,13 @@ pub struct CueAppState {
     /// Full updater snapshot (phase, progress, auto-check preference, last check, celebration).
     pub update: UpdateSnapshot,
     pub prompt_input: String,
+    /// Character index (0..=`prompt_input.chars().count()`) of the typing caret in the HUD prompt.
+    pub prompt_cursor: usize,
+    /// `true` after `Cmd+A` selects the entire HUD prompt text.
+    pub prompt_selected_all: bool,
+    /// Last character length observed by cursor-aware prompt edits so direct external mutations
+    /// (e.g. `prompt_input.push(...)`) automatically keep the caret at the end of the text.
+    pub(crate) prompt_last_len: usize,
     pub api_key_input: String,
     pub show_api_key: bool,
     pub api_key_status: Option<String>,
@@ -658,6 +666,16 @@ pub struct CueAppState {
     pub onboarding_completed: bool,
     /// Whether the ambient floating pill window is currently shown.
     pub hud_visible: bool,
+    /// Whether the OS cursor is currently inside the notch / HUD hover zone.
+    pub notch_hovered: bool,
+    /// `true` when the idle Dynamic Island pill is tucked/retracted flush into the top notch.
+    pub hud_retracted: bool,
+    /// Timestamp when the pointer entered the tucked notch (80 ms hover dwell before expanding).
+    pub(crate) notch_hover_entered_at: Option<Instant>,
+    /// Timestamp when the pointer left or active work ended (350 ms hold before retracting).
+    pub(crate) notch_collapse_scheduled_at: Option<Instant>,
+    /// Whether active work held the HUD expanded on the previous retract tick.
+    pub(crate) was_hud_active_expanded: bool,
     /// Push-to-talk / voice-command capture is active (`Option+Space`).
     pub voice_ptt_active: bool,
     /// Set when voice capture took over from an inline typing session, so the drawer
@@ -707,6 +725,9 @@ impl Default for CueAppState {
             stt_status: LocalSttStatus::default(),
             update: UpdateSnapshot::default(),
             prompt_input: String::new(),
+            prompt_cursor: 0,
+            prompt_selected_all: false,
+            prompt_last_len: 0,
             api_key_input: String::new(),
             show_api_key: false,
             api_key_status: None,
@@ -720,6 +741,11 @@ impl Default for CueAppState {
             api_key_configured: false,
             onboarding_completed: false,
             hud_visible: true,
+            notch_hovered: false,
+            hud_retracted: true,
+            notch_hover_entered_at: None,
+            notch_collapse_scheduled_at: None,
+            was_hud_active_expanded: false,
             voice_ptt_active: false,
             voice_collapse_after_listen: false,
             voice_wake_active: false,
@@ -821,6 +847,13 @@ impl CueAppState {
             // Focusing the inline prompt always opens the typing drawer, even from a Done reply
             // whose expanded surface is only implicit — otherwise keystrokes go into a hidden field.
             self.hud_expanded = true;
+            self.hud_retracted = false;
+            self.notch_collapse_scheduled_at = None;
+            let len = self.prompt_input.chars().count();
+            self.prompt_cursor = self.effective_prompt_cursor().min(len);
+            self.prompt_last_len = len;
+        } else {
+            self.prompt_selected_all = false;
         }
         self.focused_input = field;
     }
@@ -829,7 +862,7 @@ impl CueAppState {
         let cleaned = text.replace(['\r', '\n'], " ");
         match self.focused_input {
             Some(InputField::HudPrompt) => {
-                self.prompt_input.push_str(&cleaned);
+                self.insert_prompt_text(&cleaned);
                 true
             }
             Some(InputField::SettingsApiKey) => {
@@ -838,6 +871,333 @@ impl CueAppState {
             }
             None => false,
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // HUD prompt cursor & editing helpers (typing + steering fields)
+    // -----------------------------------------------------------------------
+
+    /// Current caret character index in `prompt_input`, safely clamped to `0..=char_len`.
+    /// If external code mutated `prompt_input` directly (without calling cursor-aware helpers),
+    /// the caret tracks the end of the text automatically.
+    pub fn effective_prompt_cursor(&self) -> usize {
+        let len = self.prompt_input.chars().count();
+        if len != self.prompt_last_len {
+            len
+        } else {
+            self.prompt_cursor.min(len)
+        }
+    }
+
+    /// Byte index in `prompt_input` corresponding to `effective_prompt_cursor()`.
+    fn prompt_cursor_byte_index(&self) -> usize {
+        let char_idx = self.effective_prompt_cursor();
+        self.prompt_input
+            .char_indices()
+            .nth(char_idx)
+            .map(|(byte_idx, _)| byte_idx)
+            .unwrap_or(self.prompt_input.len())
+    }
+
+    /// Splits `prompt_input` at the exact caret position into `(before_caret, after_caret)`.
+    pub fn prompt_text_parts(&self) -> (&str, &str) {
+        let byte_idx = self.prompt_cursor_byte_index();
+        self.prompt_input.split_at(byte_idx)
+    }
+
+    /// Inserts `text` at the current caret position (replacing all text when `prompt_selected_all`
+    /// is set). Sanitizes CR/LF to spaces so the single-line HUD field never breaks.
+    pub fn insert_prompt_text(&mut self, text: &str) {
+        let cleaned = text.replace(['\r', '\n'], " ");
+        if cleaned.is_empty() {
+            return;
+        }
+        if self.prompt_selected_all {
+            self.prompt_input.clear();
+            self.prompt_cursor = 0;
+            self.prompt_last_len = 0;
+            self.prompt_selected_all = false;
+        }
+        let cursor = self.effective_prompt_cursor();
+        let byte_idx = self
+            .prompt_input
+            .char_indices()
+            .nth(cursor)
+            .map(|(idx, _)| idx)
+            .unwrap_or(self.prompt_input.len());
+        self.prompt_input.insert_str(byte_idx, &cleaned);
+        self.prompt_cursor = cursor + cleaned.chars().count();
+        self.prompt_last_len = self.prompt_input.chars().count();
+    }
+
+    /// Deletes the character immediately before the caret (or clears all text when
+    /// `prompt_selected_all` is active). Returns `true` if `prompt_input` changed.
+    #[allow(dead_code)] // Consumed by main.rs keyboard handler (AG-4 integration) + unit tests.
+    pub fn backspace_prompt(&mut self) -> bool {
+        if self.prompt_selected_all {
+            let had_text = !self.prompt_input.is_empty();
+            self.clear_prompt();
+            return had_text;
+        }
+        let cursor = self.effective_prompt_cursor();
+        if cursor == 0 {
+            self.prompt_cursor = 0;
+            self.prompt_last_len = self.prompt_input.chars().count();
+            return false;
+        }
+        let prev_char_idx = cursor - 1;
+        if let Some((start_byte, ch)) = self.prompt_input.char_indices().nth(prev_char_idx) {
+            self.prompt_input
+                .replace_range(start_byte..start_byte + ch.len_utf8(), "");
+            self.prompt_cursor = prev_char_idx;
+            self.prompt_last_len = self.prompt_input.chars().count();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Moves the caret one character left (or collapses a select-all to index `0`).
+    /// Returns `true` if cursor or selection changed.
+    #[allow(dead_code)] // Consumed by main.rs keyboard handler (AG-4 integration) + unit tests.
+    pub fn move_prompt_cursor_left(&mut self) -> bool {
+        let len = self.prompt_input.chars().count();
+        if self.prompt_selected_all {
+            self.prompt_selected_all = false;
+            self.prompt_cursor = 0;
+            self.prompt_last_len = len;
+            return true;
+        }
+        let cursor = self.effective_prompt_cursor();
+        if cursor > 0 {
+            self.prompt_cursor = cursor - 1;
+            self.prompt_last_len = len;
+            true
+        } else {
+            self.prompt_cursor = 0;
+            self.prompt_last_len = len;
+            false
+        }
+    }
+
+    /// Moves the caret one character right (or collapses a select-all to the end of the text).
+    /// Returns `true` if cursor or selection changed.
+    #[allow(dead_code)] // Consumed by main.rs keyboard handler (AG-4 integration) + unit tests.
+    pub fn move_prompt_cursor_right(&mut self) -> bool {
+        let len = self.prompt_input.chars().count();
+        if self.prompt_selected_all {
+            self.prompt_selected_all = false;
+            self.prompt_cursor = len;
+            self.prompt_last_len = len;
+            return true;
+        }
+        let cursor = self.effective_prompt_cursor();
+        if cursor < len {
+            self.prompt_cursor = cursor + 1;
+            self.prompt_last_len = len;
+            true
+        } else {
+            self.prompt_cursor = len;
+            self.prompt_last_len = len;
+            false
+        }
+    }
+
+    /// Selects the entire prompt text (`Cmd+A`) and places the caret at the end.
+    /// Returns `true` when there is non-empty text to select.
+    #[allow(dead_code)] // Consumed by main.rs keyboard handler (AG-4 integration) + unit tests.
+    pub fn select_all_prompt(&mut self) -> bool {
+        let len = self.prompt_input.chars().count();
+        self.prompt_cursor = len;
+        self.prompt_last_len = len;
+        if len > 0 {
+            self.prompt_selected_all = true;
+            true
+        } else {
+            self.prompt_selected_all = false;
+            false
+        }
+    }
+
+    /// Clears `prompt_input`, resets the caret to `0`, and clears any selection.
+    #[allow(dead_code)] // Consumed by main.rs keyboard handler (AG-4 integration) + unit tests.
+    pub fn clear_prompt(&mut self) {
+        self.prompt_input.clear();
+        self.prompt_cursor = 0;
+        self.prompt_selected_all = false;
+        self.prompt_last_len = 0;
+    }
+
+    /// Cancels inline typing/steering (`Escape`): releases focus and collapses the HUD if idle.
+    #[allow(dead_code)] // Consumed by main.rs keyboard handler (AG-4 integration) + unit tests.
+    pub fn cancel_prompt_input(&mut self) {
+        self.set_focused_input(None);
+        self.collapse_hud_if_idle();
+    }
+
+    /// Submits the current prompt (`Enter`): trims `prompt_input`, clears the field and focus,
+    /// and returns `Some(trimmed)` if non-empty.
+    #[allow(dead_code)] // Consumed by main.rs keyboard handler (AG-4 integration) + unit tests.
+    pub fn submit_prompt_input(&mut self) -> Option<String> {
+        let trimmed = self.prompt_input.trim().to_string();
+        self.clear_prompt();
+        self.set_focused_input(None);
+        if trimmed.is_empty() {
+            self.collapse_hud_if_idle();
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Dynamic Island notch retract / hover-peek state machine (Swift 1:1)
+    // -----------------------------------------------------------------------
+
+    /// True when `status_message` carries a finished-task reply while in `CuePose::Done`.
+    fn has_done_reply(&self) -> bool {
+        if self.settings.pose != CuePose::Done {
+            return false;
+        }
+        let msg = self.status_message.trim();
+        if msg.is_empty() {
+            return false;
+        }
+        !(msg == "Ready when you are"
+            || msg == "All set!"
+            || msg.starts_with("Ready —")
+            || msg.starts_with("Stopped.")
+            || msg.starts_with("Type a task")
+            || msg.starts_with("Listening")
+            || msg.starts_with("Resumed"))
+    }
+
+    /// True when an actionable Undo chip owns the resting bar.
+    fn has_undo_chip(&self) -> bool {
+        if self.pending_guard.is_some()
+            || self.task_running
+            || self.voice_ptt_active
+            || self.voice_error.is_some()
+            || self.settings.pose != CuePose::Resting
+        {
+            return false;
+        }
+        self.history.last().is_some_and(|entry| {
+            let d = entry.description.as_str();
+            !d.starts_with("Pose changed to ") && !d.starts_with("Denied ")
+        })
+    }
+
+    /// True when any active state requires the HUD to stay expanded out of the notch
+    /// (`Listening`, `Thinking`, `Acting`, `Confirming`, `Typing`, `Done` with reply, `Error`,
+    /// `Paused`, open-mic follow-up listening, or an active Undo chip).
+    pub fn hud_needs_expanded(&self) -> bool {
+        !matches!(self.settings.pose, CuePose::Resting | CuePose::Done)
+            || self.has_done_reply()
+            || self.has_undo_chip()
+            || self.hud_expanded
+            || self.focused_input == Some(InputField::HudPrompt)
+            || self.voice_ptt_active
+            || (self.voice_wake_active && self.wake_word_enabled)
+            || self.task_running
+            || self.pending_guard.is_some()
+            || self.voice_error.is_some()
+    }
+
+    /// Updates cursor hover state over the notch / HUD hover zone (`80 ms` dwell to expand from
+    /// tucked, `350 ms` hold before retracting when idle).
+    ///
+    /// Returns `true` when hover state, retract state, or a pending dwell/collapse timer changed.
+    #[allow(dead_code)] // Consumed by main.rs cursor-hover poller (AG-4 integration) + unit tests.
+    pub fn set_notch_hovered(&mut self, hovered: bool, now: Instant) -> bool {
+        let prev_hovered = self.notch_hovered;
+        let prev_retracted = self.hud_retracted;
+        let prev_enter = self.notch_hover_entered_at;
+        let prev_collapse = self.notch_collapse_scheduled_at;
+
+        self.notch_hovered = hovered;
+        if hovered {
+            self.notch_collapse_scheduled_at = None;
+            if self.hud_retracted && !self.hud_needs_expanded() {
+                self.notch_hover_entered_at.get_or_insert(now);
+            } else {
+                self.notch_hover_entered_at = None;
+            }
+        } else {
+            self.notch_hover_entered_at = None;
+            if !self.hud_retracted && !self.hud_needs_expanded() {
+                self.notch_collapse_scheduled_at.get_or_insert(now);
+            }
+        }
+
+        self.notch_hovered != prev_hovered
+            || self.hud_retracted != prev_retracted
+            || self.notch_hover_entered_at != prev_enter
+            || self.notch_collapse_scheduled_at != prev_collapse
+    }
+
+    /// Advances the 80 ms hover-dwell and 350 ms collapse-hold timers at `now`.
+    /// Returns `true` when `hud_retracted` toggled.
+    pub fn tick_notch_retract(&mut self, now: Instant) -> bool {
+        let prev_retracted = self.hud_retracted;
+        let active = self.hud_needs_expanded();
+
+        if active {
+            self.was_hud_active_expanded = true;
+            self.notch_hover_entered_at = None;
+            self.notch_collapse_scheduled_at = None;
+            self.hud_retracted = false;
+            return self.hud_retracted != prev_retracted;
+        }
+
+        // Transitioning from active work back to idle starts the 350 ms collapse hold
+        // (exact Swift `wasActiveExpanded` behavior in `StatusPillController`).
+        if self.was_hud_active_expanded {
+            self.was_hud_active_expanded = false;
+            if !self.notch_hovered && !self.hud_retracted {
+                self.notch_collapse_scheduled_at.get_or_insert(now);
+            }
+        }
+
+        if self.hud_retracted {
+            if self.notch_hovered {
+                let entered = *self.notch_hover_entered_at.get_or_insert(now);
+                if now.saturating_duration_since(entered)
+                    >= Duration::from_millis(HUD_HOVER_DWELL_MS)
+                {
+                    self.hud_retracted = false;
+                    self.notch_hover_entered_at = None;
+                }
+            } else {
+                self.notch_hover_entered_at = None;
+            }
+        } else if self.notch_hovered {
+            self.notch_collapse_scheduled_at = None;
+        } else {
+            let scheduled = *self.notch_collapse_scheduled_at.get_or_insert(now);
+            if now.saturating_duration_since(scheduled)
+                >= Duration::from_millis(HUD_COLLAPSE_DELAY_MS)
+            {
+                self.hud_retracted = true;
+                self.notch_collapse_scheduled_at = None;
+            }
+        }
+
+        self.hud_retracted != prev_retracted
+    }
+
+    /// True while an 80 ms hover-dwell or 350 ms collapse-hold timer is pending (keeps the
+    /// animation ticker awake until the timer fires and the retract curve settles).
+    pub fn has_pending_notch_timer(&self) -> bool {
+        self.notch_hover_entered_at.is_some() || self.notch_collapse_scheduled_at.is_some()
+    }
+
+    /// Immediately snaps `hud_retracted` without waiting for dwell/collapse timers.
+    #[allow(dead_code)] // Consumed by tests and AG-4 integration.
+    pub fn set_hud_retracted_immediately(&mut self, retracted: bool) {
+        self.hud_retracted = retracted;
+        self.notch_hover_entered_at = None;
+        self.notch_collapse_scheduled_at = None;
     }
 
     pub fn toggle_always_on_top_hud(&mut self) -> bool {
@@ -851,6 +1211,8 @@ impl CueAppState {
             source: GuardSource::LiveTask { request_id, label },
             risk: risk.clone(),
         });
+        self.hud_retracted = false;
+        self.notch_collapse_scheduled_at = None;
         self.settings.pose = CuePose::Confirming;
         let tag = if risk.is_absolute_checkout_safeguard {
             "ABSOLUTE CHECKOUT SAFEGUARD"
@@ -1037,6 +1399,8 @@ impl CueAppState {
     /// Expands the ambient HUD to its full prompt + live step panel.
     pub fn expand_hud(&mut self) {
         self.hud_expanded = true;
+        self.hud_retracted = false;
+        self.notch_collapse_scheduled_at = None;
     }
 
     /// Collapses the ambient HUD back to the compact pill (unless a task, guard, or live
@@ -1077,6 +1441,8 @@ impl CueAppState {
         self.voice_error = None;
         self.voice_partial.clear();
         self.hud_expanded = true;
+        self.hud_retracted = false;
+        self.notch_collapse_scheduled_at = None;
         self.settings.pose = CuePose::Listening;
         self.status_message = "Listening… speak now".to_string();
     }
@@ -1517,6 +1883,10 @@ pub const IDLE_POLL_INTERVAL_MS: u64 = 33;
 pub const IDLE_WAIT_INTERVAL_MS: u64 = 250;
 /// 60 fps animation tick cadence (ms) while a pose, notch, or Confirm Card transition is live.
 pub const ANIMATION_TICK_INTERVAL_MS: u64 = 16;
+/// Hover dwell before a tucked notch expands on pointer entry (Swift `hoverDwellNanos = 80ms`).
+pub const HUD_HOVER_DWELL_MS: u64 = 80;
+/// Collapse hold after pointer exit or finishing active work (Swift `collapseDelayNanos = 350ms`).
+pub const HUD_COLLAPSE_DELAY_MS: u64 = 350;
 /// Largest frame delta (s) fed into the animation clock; longer stalls (sleep/wake) are clamped.
 pub const MAX_ANIMATION_DT: f32 = 0.05;
 
@@ -1589,6 +1959,9 @@ pub struct HudAnimationState {
     /// `fastStart` 0.20 s expanding (`CueAnimation::notch_expand`), `exit` 0.15 s retracting
     /// (`CueAnimation::notch_retract`).
     pub notch: TransitionProgress,
+    /// Dynamic Island tuck/retract progress `0.0` (tucked flush into the notch) → `1.0`
+    /// (expanded out of the notch): `fastStart` 0.20 s expanding, `exit` 0.15 s retracting.
+    pub retract: TransitionProgress,
     /// Attached Confirm Card progress `0.0` (hidden) → `1.0` (in place): `fastStart` 180 ms in
     /// (`CueAnimation::confirm_card_in`), `exit` 140 ms out (`CueAnimation::confirm_card_out`).
     pub card: TransitionProgress,
@@ -1610,8 +1983,9 @@ pub struct HudAnimationState {
     pub pose_blend: TransitionProgress,
     /// Whether the 60 fps clock is running right now.
     running: bool,
-    /// Last requested notch (expanded surface), Confirm Card (visible) and reply (shown) targets.
+    /// Last requested notch (expanded surface), retract (tucked), Confirm Card (visible) and reply (shown) targets.
     notch_target: bool,
+    retract_target: bool,
     card_target: bool,
     reply_target: bool,
     /// OS Reduce Motion preference captured on the last sync/tick (used by bar resizing).
@@ -1638,6 +2012,7 @@ impl HudAnimationState {
         Self {
             elapsed_secs: 0.0,
             notch: TransitionProgress::settled(0.0),
+            retract: TransitionProgress::settled(0.0),
             card: TransitionProgress::settled(0.0),
             card_risk: None,
             card_height: 0.0,
@@ -1648,6 +2023,7 @@ impl HudAnimationState {
             pose_blend: TransitionProgress::settled(1.0),
             running: false,
             notch_target: false,
+            retract_target: true,
             card_target: false,
             reply_target: false,
             reduce_motion: false,
@@ -1663,6 +2039,7 @@ impl HudAnimationState {
         self.running
             || live_pose
             || self.notch.is_active()
+            || self.retract.is_active()
             || self.card.is_active()
             || self.reply.is_active()
             || self.pose_blend.is_active()
@@ -1698,6 +2075,41 @@ impl HudAnimationState {
     /// Seamless Ink Notch progress `0.0..=1.0` (`0.0` compact pill, `1.0` expanded drawer).
     pub fn notch_progress(&self) -> f32 {
         self.notch.value().clamp(0.0, 1.0)
+    }
+
+    /// Dynamic Island tuck/retract progress `0.0..=1.0` (`0.0` tucked flush in notch, `1.0`
+    /// expanded out of the notch).
+    #[allow(dead_code)] // Consumed by AG-4 integration + unit tests.
+    pub fn retract_progress(&self) -> f32 {
+        self.retract.value().clamp(0.0, 1.0)
+    }
+
+    /// Retargets the Dynamic Island tuck/retract transition (`retracted = true` → `0.0` via
+    /// `CueAnimation::notch_retract`, `retracted = false` → `1.0` via `CueAnimation::notch_expand`).
+    /// Returns `true` when the target changed.
+    pub fn sync_retract(&mut self, retracted: bool, reduce_motion: bool) -> bool {
+        self.reduce_motion = reduce_motion;
+        let mut changed = false;
+        if retracted != self.retract_target {
+            self.retract_target = retracted;
+            self.retract.retarget_notch(!retracted, reduce_motion);
+            changed = true;
+        }
+        if reduce_motion {
+            let fade = CueAnimation::reduce_motion_fade();
+            if self.retract.is_active() && self.retract.animation() != fade {
+                self.retract.retime_animation(fade);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Convenience wrapper synchronizing [`sync_retract`](Self::sync_retract) directly from
+    /// [`CueAppState`]. Active states always keep the pill expanded (`retracted = false`).
+    pub fn sync_retract_from_state(&mut self, state: &CueAppState, reduce_motion: bool) -> bool {
+        let retracted = state.hud_retracted && !state.hud_needs_expanded();
+        self.sync_retract(retracted, reduce_motion)
     }
 
     /// Aligns the CueMotion transitions with the HUD's desired notch / card / reply targets.
@@ -1759,6 +2171,10 @@ impl HudAnimationState {
                 self.notch.retime_animation(fade);
                 changed = true;
             }
+            if self.retract.is_active() && self.retract.animation() != fade {
+                self.retract.retime_animation(fade);
+                changed = true;
+            }
             if self.card.is_active() && self.card.animation() != fade {
                 self.card.retime_animation(fade);
                 changed = true;
@@ -1797,6 +2213,7 @@ impl HudAnimationState {
         let target_changed =
             self.sync_targets(expanded, card_risk, card_height, reply_text, reduce_motion);
         let transition_active = self.notch.is_active()
+            || self.retract.is_active()
             || self.card.is_active()
             || self.reply.is_active()
             || self.pose_blend.is_active()
@@ -1822,6 +2239,9 @@ impl HudAnimationState {
         if self.notch.is_active() {
             self.notch.advance(dt);
         }
+        if self.retract.is_active() {
+            self.retract.advance(dt);
+        }
         if self.card.is_active() {
             self.card.advance(dt);
         }
@@ -1840,6 +2260,7 @@ impl HudAnimationState {
             self.reply_hold = None;
         }
         let still_transitioning = self.notch.is_active()
+            || self.retract.is_active()
             || self.card.is_active()
             || self.reply.is_active()
             || self.pose_blend.is_active()
@@ -1930,6 +2351,7 @@ impl HudAnimationState {
         let animation = CueAnimation::state_switch(is_typing, self.reduce_motion);
         let clock_awake = self.running
             || self.notch.is_active()
+            || self.retract.is_active()
             || self.card.is_active()
             || self.reply.is_active()
             || self.pose_blend.is_active();
@@ -1989,6 +2411,7 @@ impl CueAppState {
             || self.voice_ptt_active
             || self.task_running
             || self.pending_guard.is_some()
+            || self.has_pending_notch_timer()
     }
 }
 
@@ -2768,5 +3191,239 @@ mod hud_state_tests {
         state.status_message = "Cue didn't catch that — try again.".to_string();
         state.end_voice_listen(true);
         assert_eq!(state.status_message, "Cue didn't catch that — try again.");
+    }
+
+    #[test]
+    fn notch_hover_dwell_80ms_and_collapse_hold_350ms() {
+        let t0 = Instant::now();
+        let mut state = CueAppState::default();
+        assert!(state.hud_retracted, "idle HUD starts retracted in notch");
+        assert!(!state.notch_hovered);
+        assert!(!state.has_pending_notch_timer());
+
+        // Sweeping across the notch for < 80 ms never opens it.
+        assert!(state.set_notch_hovered(true, t0));
+        assert!(state.has_pending_notch_timer());
+        assert!(!state.tick_notch_retract(t0 + Duration::from_millis(50)));
+        assert!(state.hud_retracted);
+        assert!(state.set_notch_hovered(false, t0 + Duration::from_millis(60)));
+        assert!(!state.has_pending_notch_timer());
+        assert!(!state.tick_notch_retract(t0 + Duration::from_millis(200)));
+        assert!(state.hud_retracted);
+
+        // Dwelling on the notch for >= 80 ms expands it.
+        let t1 = t0 + Duration::from_millis(300);
+        assert!(state.set_notch_hovered(true, t1));
+        assert!(!state.tick_notch_retract(t1 + Duration::from_millis(79)));
+        assert!(state.hud_retracted);
+        assert!(state.tick_notch_retract(t1 + Duration::from_millis(80)));
+        assert!(!state.hud_retracted);
+        assert!(!state.has_pending_notch_timer());
+
+        // Pointer leaves: holds open for 350 ms; re-entering before 350 ms cancels collapse.
+        let t2 = t1 + Duration::from_millis(200);
+        assert!(state.set_notch_hovered(false, t2));
+        assert!(state.has_pending_notch_timer());
+        assert!(!state.tick_notch_retract(t2 + Duration::from_millis(200)));
+        assert!(!state.hud_retracted);
+        assert!(state.set_notch_hovered(true, t2 + Duration::from_millis(250)));
+        assert!(!state.has_pending_notch_timer());
+        assert!(!state.tick_notch_retract(t2 + Duration::from_millis(800)));
+        assert!(!state.hud_retracted);
+
+        // Leaving again and waiting >= 350 ms retracts cleanly back into the notch.
+        let t3 = t2 + Duration::from_millis(900);
+        assert!(state.set_notch_hovered(false, t3));
+        assert!(!state.tick_notch_retract(t3 + Duration::from_millis(349)));
+        assert!(!state.hud_retracted);
+        assert!(state.tick_notch_retract(t3 + Duration::from_millis(350)));
+        assert!(state.hud_retracted);
+        assert!(!state.has_pending_notch_timer());
+    }
+
+    #[test]
+    fn active_states_hold_hud_expanded_then_retract_after_350ms_when_idle() {
+        let t0 = Instant::now();
+        let mut state = CueAppState::default();
+        assert!(state.hud_retracted);
+
+        // Active poses immediately expand out of the notch without waiting for hover.
+        for pose in [
+            CuePose::Listening,
+            CuePose::Thinking,
+            CuePose::Acting,
+            CuePose::Confirming,
+            CuePose::Error,
+            CuePose::Paused,
+        ] {
+            state.set_hud_retracted_immediately(true);
+            state.settings.pose = pose;
+            assert!(state.hud_needs_expanded(), "{pose:?} must hold expanded");
+            assert!(state.tick_notch_retract(t0));
+            assert!(!state.hud_retracted, "{pose:?} must expand immediately");
+        }
+
+        // Done with a reply holds expanded.
+        state.set_hud_retracted_immediately(true);
+        state.settings.pose = CuePose::Done;
+        state.status_message = "Opened Calculator.".to_string();
+        assert!(state.hud_needs_expanded());
+        assert!(state.tick_notch_retract(t0));
+        assert!(!state.hud_retracted);
+
+        // Returning to idle Resting starts the 350 ms hold, then retracts.
+        state.settings.pose = CuePose::Resting;
+        state.status_message = CuePose::Resting.status_line().to_string();
+        assert!(!state.hud_needs_expanded());
+        assert!(!state.tick_notch_retract(t0 + Duration::from_millis(10)));
+        assert!(
+            !state.hud_retracted,
+            "must hold open for 350 ms after active work"
+        );
+        assert!(state.has_pending_notch_timer());
+        assert!(!state.tick_notch_retract(t0 + Duration::from_millis(359)));
+        assert!(!state.hud_retracted);
+        assert!(state.tick_notch_retract(t0 + Duration::from_millis(360)));
+        assert!(state.hud_retracted);
+        assert!(!state.has_pending_notch_timer());
+
+        // Typing mode holds expanded even when not hovered.
+        state.prepare_type_mode();
+        assert!(!state.hud_retracted);
+        assert!(state.hud_needs_expanded());
+        assert!(
+            state.live_animation_active(),
+            "focused typing keeps caret blink clock alive"
+        );
+        state.cancel_prompt_input();
+        assert!(!state.hud_needs_expanded());
+        assert!(
+            !state.live_animation_active(),
+            "idle clock stops once unfocused"
+        );
+    }
+
+    #[test]
+    fn hud_animation_retract_uses_notch_expand_and_retract_curves_and_respects_reduce_motion() {
+        use crate::motion::{CubicBezier, FRAME_60FPS_DT, Timing};
+
+        let mut anim = HudAnimationState::default();
+        assert_eq!(anim.retract_progress(), 0.0);
+        assert!(!anim.wants_animation_clock(false));
+
+        // Expand out of notch: fastStart 0.20 s.
+        assert!(anim.sync_retract(false, false));
+        assert!(anim.retract.is_active());
+        assert_eq!(anim.retract.animation().curve, CubicBezier::FAST_START);
+        assert_eq!(anim.retract.animation().duration, Timing::NOTCH_EXPAND);
+        assert!(anim.wants_animation_clock(false));
+        for _ in 0..14 {
+            anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
+        }
+        assert_eq!(anim.retract_progress(), 1.0);
+        assert!(!anim.retract.is_active());
+
+        // Retract back into notch: exit 0.15 s.
+        assert!(anim.sync_retract(true, false));
+        assert!(anim.retract.is_active());
+        assert_eq!(anim.retract.animation().curve, CubicBezier::EXIT);
+        assert_eq!(anim.retract.animation().duration, Timing::NOTCH_RETRACT);
+        for _ in 0..10 {
+            anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
+        }
+        assert_eq!(anim.retract_progress(), 0.0);
+        assert!(!anim.retract.is_active());
+        assert!(!anim.wants_animation_clock(false));
+
+        // Reduce Motion uses linear 0.10 s fade.
+        assert!(anim.sync_retract(false, true));
+        assert_eq!(anim.retract.animation().curve, CubicBezier::LINEAR);
+        assert_eq!(
+            anim.retract.animation().duration,
+            Timing::REDUCE_MOTION_FADE
+        );
+    }
+
+    #[test]
+    fn prompt_cursor_editing_supports_arrows_backspace_paste_select_all_submit_and_cancel() {
+        let mut state = CueAppState::default();
+        state.prepare_type_mode();
+        assert_eq!(state.focused_input, Some(InputField::HudPrompt));
+        assert_eq!(state.effective_prompt_cursor(), 0);
+        assert_eq!(state.prompt_text_parts(), ("", ""));
+
+        // Type text and move cursor left/right.
+        state.insert_prompt_text("Open Safari");
+        assert_eq!(state.prompt_input, "Open Safari");
+        assert_eq!(state.effective_prompt_cursor(), 11);
+        assert_eq!(state.prompt_text_parts(), ("Open Safari", ""));
+
+        for _ in 0..6 {
+            assert!(state.move_prompt_cursor_left());
+        }
+        assert_eq!(state.effective_prompt_cursor(), 5);
+        assert_eq!(state.prompt_text_parts(), ("Open ", "Safari"));
+
+        // Insert mid-string and backspace mid-string.
+        state.insert_prompt_text("my ");
+        assert_eq!(state.prompt_input, "Open my Safari");
+        assert_eq!(state.prompt_text_parts(), ("Open my ", "Safari"));
+        assert!(state.backspace_prompt());
+        assert_eq!(state.prompt_input, "Open mySafari");
+        assert_eq!(state.prompt_text_parts(), ("Open my", "Safari"));
+
+        // Paste (Cmd+V) inserts at cursor and sanitizes newlines.
+        assert!(state.paste_into_focused_input(" new\n"));
+        assert_eq!(state.prompt_input, "Open my new Safari");
+        assert_eq!(state.prompt_text_parts(), ("Open my new ", "Safari"));
+
+        // Move right to end; moving past end returns false.
+        for _ in 0..6 {
+            assert!(state.move_prompt_cursor_right());
+        }
+        assert!(!state.move_prompt_cursor_right());
+        assert_eq!(state.effective_prompt_cursor(), 18);
+
+        // Cmd+A select all + left arrow collapses to 0.
+        assert!(state.select_all_prompt());
+        assert!(state.prompt_selected_all);
+        assert!(state.move_prompt_cursor_left());
+        assert!(!state.prompt_selected_all);
+        assert_eq!(state.effective_prompt_cursor(), 0);
+        assert!(!state.backspace_prompt(), "backspace at start is a no-op");
+
+        // Cmd+A + typing replaces all text; UTF-8 multi-byte characters stay safe.
+        assert!(state.select_all_prompt());
+        state.insert_prompt_text("Café ☕");
+        assert_eq!(state.prompt_input, "Café ☕");
+        assert!(!state.prompt_selected_all);
+        assert!(state.move_prompt_cursor_left());
+        assert_eq!(state.prompt_text_parts(), ("Café ", "☕"));
+        assert!(state.backspace_prompt());
+        assert_eq!(state.prompt_input, "Café☕");
+
+        // Cmd+A + Backspace clears everything.
+        assert!(state.select_all_prompt());
+        assert!(state.backspace_prompt());
+        assert!(state.prompt_input.is_empty());
+        assert_eq!(state.effective_prompt_cursor(), 0);
+
+        // External direct push (compatibility with callers mutating `prompt_input`) tracks end.
+        state.prompt_input.push_str("Quick note");
+        assert_eq!(state.effective_prompt_cursor(), 10);
+        assert_eq!(state.prompt_text_parts(), ("Quick note", ""));
+
+        // Enter submits trimmed text and clears prompt + focus.
+        let submitted = state.submit_prompt_input();
+        assert_eq!(submitted.as_deref(), Some("Quick note"));
+        assert!(state.prompt_input.is_empty());
+        assert_eq!(state.focused_input, None);
+
+        // Escape cancels and collapses idle HUD.
+        state.prepare_type_mode();
+        state.insert_prompt_text("draft");
+        state.cancel_prompt_input();
+        assert_eq!(state.focused_input, None);
+        assert!(!state.hud_expanded);
     }
 }

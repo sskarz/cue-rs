@@ -45,8 +45,8 @@ pub use keys::{KeyChord, KeyCode, Modifier, parse_key_chord};
 pub use macos::{
     FLOATING_HUD_COLLECTION_BEHAVIOR, MacOsStatusItem, NS_FLOATING_WINDOW_LEVEL,
     NS_NORMAL_WINDOW_LEVEL, NS_STATUS_WINDOW_LEVEL, format_menu_status_header,
-    tray_command_from_menu_tag, tray_command_to_menu_tag, tray_listen_menu_label,
-    tray_pose_sf_symbol,
+    position_hud_window_by_title as macos_position_hud_window_by_title, tray_command_from_menu_tag,
+    tray_command_to_menu_tag, tray_listen_menu_label, tray_pose_sf_symbol,
 };
 pub use mock::{MockPlatform, RecordedInput, SAMPLE_1X1_PNG};
 #[cfg(target_os = "macos")]
@@ -512,6 +512,125 @@ pub fn apply_to_front_app_windows(enabled: bool) -> PlatformResult<()> {
     {
         let _ = enabled;
         Ok(())
+    }
+}
+
+/// Computes the exact hardware notch geometry from `NSScreen` safe-area and auxiliary top-area
+/// measurements (1:1 with Swift's `RestingTypeBarLayout.notchWidth`).
+///
+/// Returns `None` on non-notched displays (`safe_area_top <= 0.0`) or when either auxiliary
+/// top area is absent / empty (which AppKit reports as `NSZeroRect` on non-notched screens).
+pub fn compute_notch_geometry(
+    screen_width: f64,
+    safe_area_top: f64,
+    left_area_width: Option<f64>,
+    right_area_width: Option<f64>,
+    menu_bar_height: f64,
+) -> Option<NotchGeometry> {
+    if !screen_width.is_finite()
+        || !safe_area_top.is_finite()
+        || screen_width <= 0.0
+        || safe_area_top <= 0.0
+    {
+        return None;
+    }
+    let (left, right) = match (left_area_width, right_area_width) {
+        (Some(l), Some(r)) if l.is_finite() && r.is_finite() && l > 0.0 && r > 0.0 => (l, r),
+        _ => return None,
+    };
+    let notch_width = (screen_width - left - right).max(0.0);
+    if notch_width <= 0.0 {
+        return None;
+    }
+    let resolved_menu_bar = if menu_bar_height.is_finite() && menu_bar_height > 0.0 {
+        menu_bar_height.max(safe_area_top)
+    } else {
+        safe_area_top
+    };
+    Some(NotchGeometry::new(
+        notch_width as f32,
+        safe_area_top as f32,
+        resolved_menu_bar as f32,
+    ))
+}
+
+/// Converts a macOS AppKit bottom-left screen coordinate (such as `NSEvent.mouseLocation`)
+/// into top-left global screen coordinates on a primary display of height `primary_screen_height`.
+pub fn appkit_point_to_top_left(
+    appkit_x: f64,
+    appkit_y: f64,
+    primary_screen_height: f64,
+) -> (f64, f64) {
+    (appkit_x, primary_screen_height - appkit_y)
+}
+
+/// Returns the hardware notch geometry of the active/primary display, or `None` on non-notched
+/// displays and non-macOS platforms.
+pub fn notch_geometry() -> Option<NotchGeometry> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::notch_geometry()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Returns the current global mouse pointer coordinates `(x, y)` in top-left logical display
+/// space, safe to call from any thread.
+///
+/// - **macOS**: queries `NSEvent.mouseLocation` on the main thread (converted to top-left
+///   coordinates) with a thread-safe `CGEventGetLocation` fallback off the main thread.
+/// - **Windows**: queries Win32 `GetCursorPos`.
+/// - **Linux / other**: returns `None`.
+pub fn mouse_location() -> Option<(f64, f64)> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::mouse_location()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct WinPoint {
+            x: i32,
+            y: i32,
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetCursorPos(lp_point: *mut WinPoint) -> i32;
+        }
+        let mut pt = WinPoint { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            Some((f64::from(pt.x), f64::from(pt.y)))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Positions and styles ONLY the floating HUD window matching `title` (never touching Settings,
+/// Onboarding, or the menu bar popover) without activating the application or stealing key focus.
+///
+/// Returns `Ok(true)` if the matching window was found and updated on macOS, `Ok(false)` otherwise.
+pub fn position_hud_window_by_title(
+    title: &str,
+    width: f32,
+    height: f32,
+    notch_attached: bool,
+) -> PlatformResult<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::position_hud_window_by_title(title, width, height, notch_attached)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, width, height, notch_attached);
+        Ok(false)
     }
 }
 
@@ -1085,5 +1204,78 @@ mod tests {
                 .bounds
                 .contains(placement.frame.x, placement.frame.y)
         );
+    }
+
+    #[test]
+    fn compute_notch_geometry_handles_macbook_notches_and_non_notched_displays() {
+        // 14" MacBook Pro (1512×982): 200×32 notch, 37 pt menu bar.
+        let mbp14 = compute_notch_geometry(1512.0, 32.0, Some(656.0), Some(656.0), 37.0)
+            .expect("14-inch MacBook Pro notch");
+        assert_eq!(mbp14.width, 200.0);
+        assert_eq!(mbp14.height, 32.0);
+        assert_eq!(mbp14.menu_bar_height, 37.0);
+
+        // 16" MacBook Pro (1728×1117): 185×32 notch, 37 pt menu bar.
+        let mbp16 = compute_notch_geometry(1728.0, 32.0, Some(771.5), Some(771.5), 37.0)
+            .expect("16-inch MacBook Pro notch");
+        assert_eq!(mbp16.width, 185.0);
+        assert_eq!(mbp16.height, 32.0);
+        assert_eq!(mbp16.menu_bar_height, 37.0);
+
+        // Non-notched display (safeAreaInsets.top == 0) returns None.
+        assert_eq!(
+            compute_notch_geometry(2560.0, 0.0, Some(1280.0), Some(1280.0), 25.0),
+            None
+        );
+
+        // Missing or zero-width auxiliary areas (NSZeroRect) return None.
+        assert_eq!(
+            compute_notch_geometry(1512.0, 32.0, None, Some(656.0), 37.0),
+            None
+        );
+        assert_eq!(
+            compute_notch_geometry(1512.0, 32.0, Some(656.0), Some(0.0), 37.0),
+            None
+        );
+
+        // Invalid / overflowing auxiliary widths or non-finite inputs return None.
+        assert_eq!(
+            compute_notch_geometry(1512.0, 32.0, Some(800.0), Some(800.0), 37.0),
+            None
+        );
+        assert_eq!(
+            compute_notch_geometry(f64::NAN, 32.0, Some(656.0), Some(656.0), 37.0),
+            None
+        );
+
+        // Menu bar height smaller than safeAreaInsets.top clamps up to safeAreaInsets.top.
+        let clamped = compute_notch_geometry(1512.0, 34.0, Some(656.0), Some(656.0), 24.0)
+            .expect("clamped menu bar height");
+        assert_eq!(clamped.menu_bar_height, 34.0);
+    }
+
+    #[test]
+    fn appkit_point_to_top_left_converts_primary_and_secondary_coordinates() {
+        // Top edge of a 982 pt tall primary display maps to y = 0.
+        assert_eq!(appkit_point_to_top_left(756.0, 982.0, 982.0), (756.0, 0.0));
+        // Bottom edge of the primary display maps to y = 982.
+        assert_eq!(appkit_point_to_top_left(756.0, 0.0, 982.0), (756.0, 982.0));
+        // Inside the top notch (16 pt from top edge -> AppKit y = 966).
+        assert_eq!(appkit_point_to_top_left(756.0, 966.0, 982.0), (756.0, 16.0));
+        // Secondary display positioned to the left and above the primary display.
+        assert_eq!(
+            appkit_point_to_top_left(-400.0, 1200.0, 982.0),
+            (-400.0, -218.0)
+        );
+    }
+
+    #[test]
+    fn mouse_location_and_notch_geometry_are_safe_off_main_thread() {
+        // Safe to call from a test worker thread without NSApplication initialized.
+        let _notch = notch_geometry();
+        if let Some((x, y)) = mouse_location() {
+            assert!(x.is_finite());
+            assert!(y.is_finite());
+        }
     }
 }

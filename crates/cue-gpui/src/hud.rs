@@ -31,7 +31,7 @@
 //! Developer harness (`cue-gpui --dev`): the same 1:1 HUD surface previewed on paper, followed by
 //! compact pose-preview and SafetyGate demo controls. Logs live only in Settings → Activity.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cue_core::{CuePose, ThemeMode};
 use gpui::{
@@ -46,6 +46,7 @@ use crate::confirm_card::{
     WobblyRect, attached_confirm_card_height, render_attached_confirm_card,
     render_cue_mark_clocked, scribble_surface, wobbly_outline_canvas,
 };
+use crate::motion::{NotchRetractTransform, TransitionProgress, caret_blink_visible};
 use crate::theme::{ScribbleMetrics, ScribblePalette, scribble_seed};
 use crate::{AppActions, ScribbleApp};
 
@@ -59,6 +60,16 @@ use crate::{AppActions, ScribbleApp};
 pub const HUD_NOTCH_W: f32 = 185.0;
 /// Hardware notch height (`NSScreen.safeAreaInsets.top`).
 pub const HUD_NOTCH_H: f32 = 32.0;
+/// Visible strip of the tucked notch-width bar below the hardware notch (Swift `TopBarFormPolicy.notchLip = 4`).
+pub const HUD_NOTCH_LIP: f32 = 4.0;
+/// Tucked/retracted resting height on a notched display: hardware notch (32) + 4 pt lip.
+pub const HUD_TUCKED_H: f32 = HUD_NOTCH_H + HUD_NOTCH_LIP;
+/// Bottom corner radius when tucked flush into the hardware notch (Swift `tuckedNotchCornerRadius = 13`).
+pub const HUD_TUCKED_BOTTOM_RADIUS: f32 = 13.0;
+/// Compact resting pill width on non-notched displays (Windows/Linux/external, Swift `compactSize.width = 96`).
+pub const HUD_COMPACT_W: f32 = 96.0;
+/// Compact resting pill height on non-notched displays (Swift `compactSize.height = 24`).
+pub const HUD_COMPACT_H: f32 = 24.0;
 /// Resting / working notch-docked bar width (Swift `fullBarWidth(... isNotchWide: true)`).
 pub const HUD_COLLAPSED_W: f32 = HUD_NOTCH_W;
 /// Expanded HUD canvas width — Swift `NotchBarLayout.barWidth = 456` (typing bar width).
@@ -107,6 +118,66 @@ pub const HUD_REPLY_ENTRY_OFFSET: f32 = 4.0;
 /// of the macOS screen (Swift Concept A), so there is no gap above it on macOS.
 pub fn hud_top_inset() -> f32 {
     if cfg!(target_os = "macos") { 0.0 } else { 16.0 }
+}
+
+/// Whether the current host platform docks the resting HUD into a hardware top notch.
+pub const fn hud_has_notch_display() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// Resting / expanded form of the Dynamic Island HUD (1:1 with Swift `TopBarForm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Public HUD geometry API consumed by AG-4 integration + unit tests.
+pub enum HudForm {
+    /// Tucked flush into the hardware MacBook notch (`185 × 36`, pure black, cursor-red whisper).
+    Notch,
+    /// Compact resting pill on non-notched displays (`96 × 24`).
+    Compact,
+    /// Full expanded bar (`Ready`, `Typing`, `Working`, `UndoChip`).
+    Full,
+}
+
+/// Resolves the resting/expanded [`HudForm`] from [`CueAppState`] (1:1 with Swift `TopBarFormPolicy`).
+#[allow(dead_code)] // Public HUD geometry API consumed by AG-4 integration + unit tests.
+pub fn resolve_hud_form(state: &CueAppState, has_notch: bool) -> HudForm {
+    if !state.hud_retracted || state.hud_needs_expanded() {
+        HudForm::Full
+    } else if has_notch {
+        HudForm::Notch
+    } else {
+        HudForm::Compact
+    }
+}
+
+/// Smoothly interpolated visible pill shell `(width, height)` between the tucked resting form
+/// (`Notch` or `Compact`) and the expanded row (`Ready`, `Typing`, `Working`, `UndoChip`).
+#[allow(dead_code)] // Public HUD geometry API consumed by AG-4 integration + unit tests.
+pub fn visible_bar_size(
+    state: &CueAppState,
+    anim: &crate::app_state::HudAnimationState,
+    has_notch: bool,
+) -> (f32, f32) {
+    let mode = resolve_hud_mode(state);
+    let (target_w, target_h) = bar_dimensions(state, &mode);
+    let (bar_w, bar_h) = anim.bar_size(target_w, target_h);
+    let tucked_size = if has_notch {
+        (HUD_NOTCH_W, HUD_TUCKED_H)
+    } else {
+        (HUD_COMPACT_W, HUD_COMPACT_H)
+    };
+    let tucked_radius = if has_notch {
+        HUD_TUCKED_BOTTOM_RADIUS
+    } else {
+        HUD_COMPACT_H * 0.5
+    };
+    let xform = anim.retract.notch_retract_transform(
+        tucked_size,
+        (bar_w, bar_h),
+        tucked_radius,
+        HUD_NOTCH_BOTTOM_RADIUS,
+        false,
+    );
+    (xform.width, xform.height)
 }
 
 /// The notch-docked HUD always uses the Chalk-on-Slate (dark) shell tokens so it melts into the
@@ -626,9 +697,32 @@ pub fn render_ambient_hud(
     palette: ScribblePalette,
     actions: &AppActions,
 ) -> Div {
+    let _ = app.state.tick_notch_retract(Instant::now());
+    let _ = app
+        .animation
+        .sync_retract_from_state(&app.state, app.reduce_motion);
+
     let mode = resolve_hud_mode(&app.state);
     let (target_w, target_h) = bar_dimensions(&app.state, &mode);
     let (bar_w, bar_h) = app.animation.bar_size(target_w, target_h);
+    let has_notch = hud_has_notch_display();
+    let tucked_size = if has_notch {
+        (HUD_NOTCH_W, HUD_TUCKED_H)
+    } else {
+        (HUD_COMPACT_W, HUD_COMPACT_H)
+    };
+    let tucked_radius = if has_notch {
+        HUD_TUCKED_BOTTOM_RADIUS
+    } else {
+        HUD_COMPACT_H * 0.5
+    };
+    let retract_xform = app.animation.retract.notch_retract_transform(
+        tucked_size,
+        (bar_w, bar_h),
+        tucked_radius,
+        HUD_NOTCH_BOTTOM_RADIUS,
+        app.reduce_motion,
+    );
     let notch_presentation = app.animation.notch.presentation(false);
     let card_height = app.animation.card_height.max(1.0);
     let card_slide = app.animation.card.confirm_card_slide(card_height, false);
@@ -665,21 +759,27 @@ pub fn render_ambient_hud(
     };
 
     let shell_palette = hud_shell_palette();
+    let reduce_motion = app.reduce_motion;
     let state = &app.state;
     let bar = render_hud_bar(
         state,
         shell_palette,
         actions,
         &mode,
-        bar_w,
-        bar_h,
+        retract_xform,
+        has_notch,
+        reduce_motion,
         live_elapsed,
         bar_mark,
     );
-    let bar: AnyElement = if app.animation.bar_is_animating() {
+    let bar: AnyElement = if app.animation.bar_is_animating() || app.animation.retract.is_active() {
         // A lightweight GPUI animation element only wakes the render loop (our own clock above
         // drives the interpolated width/height), covering row changes that do not toggle `hud_expanded`.
-        let duration = app.animation.bar_animation().duration.max(0.001);
+        let duration = if app.animation.retract.is_active() {
+            app.animation.retract.animation().duration.max(0.001)
+        } else {
+            app.animation.bar_animation().duration.max(0.001)
+        };
         let id = ElementId::Name(SharedString::from(format!(
             "hud-bar-glide-{}",
             app.animation.bar_generation()
@@ -740,47 +840,99 @@ pub fn render_ambient_hud(
         })
 }
 
-/// The single morphing Seamless Ink Notch shell: slate fill, square top, 15 pt bottom corners,
-/// open-top wobbly U border (sides + bottom only).
+/// The single morphing Seamless Ink Notch shell:
+/// - Tucked into the notch (`retract_xform.border_opacity < 0.05` on notched displays): pure
+///   hardware black (`#000000`), zero border, bottom radius 13, showing Cue's razor-thin
+///   cursor-red rule whisper (`32×2`, widening to `42×2` on hover).
+/// - Expanded (`retract_xform.border_opacity → 1.0`): seamlessSlate (`#141413`), square top,
+///   15 pt bottom corners, open-top wobbly U border (sides + bottom only).
 #[allow(clippy::too_many_arguments)]
 fn render_hud_bar(
     state: &CueAppState,
     palette: ScribblePalette,
     actions: &AppActions,
     mode: &HudMode,
-    bar_w: f32,
-    bar_h: f32,
+    retract_xform: NotchRetractTransform,
+    has_notch: bool,
+    reduce_motion: bool,
     live_elapsed: Option<f32>,
     mark: BarMark,
 ) -> Div {
-    let border_color = hud_border_color(hud_border_tone(state, mode), &palette);
+    let bar_w = retract_xform.width;
+    let bar_h = retract_xform.height;
+    let bottom_radius = retract_xform.bottom_radius;
+    let border_opacity = retract_xform.border_opacity;
+    let is_tucked_visual =
+        retract_xform.content_opacity < 0.5 && retract_xform.whisper_opacity > 0.01;
+    let border_color =
+        hud_border_color(hud_border_tone(state, mode), &palette).opacity(border_opacity);
+    let shell_bg: Hsla = if has_notch && border_opacity < 0.05 {
+        rgb(0x000000).into()
+    } else {
+        palette.paper
+    };
 
-    let row: AnyElement = match mode {
-        HudMode::Ready { open_mic } => {
-            render_ready_row(state, &palette, actions, *open_mic, live_elapsed, mark)
-                .into_any_element()
-        }
-        HudMode::Typing { steering } => {
-            render_typing_row(state, &palette, actions, *steering, live_elapsed, mark)
-                .into_any_element()
-        }
-        HudMode::Working => {
-            render_working_row(state, &palette, actions, live_elapsed, mark).into_any_element()
-        }
-        HudMode::UndoChip { summary } => {
-            render_undo_row(state, &palette, actions, summary, live_elapsed, mark)
-                .into_any_element()
-        }
+    let content: AnyElement = if is_tucked_visual {
+        render_tucked_resting_content(
+            state,
+            &palette,
+            actions,
+            has_notch,
+            reduce_motion,
+            retract_xform.whisper_opacity,
+            live_elapsed,
+            mark,
+        )
+        .into_any_element()
+    } else {
+        let row: AnyElement = match mode {
+            HudMode::Ready { open_mic } => {
+                render_ready_row(state, &palette, actions, *open_mic, live_elapsed, mark)
+                    .into_any_element()
+            }
+            HudMode::Typing { steering } => render_typing_row(
+                state,
+                &palette,
+                actions,
+                *steering,
+                reduce_motion,
+                live_elapsed,
+                mark,
+            )
+            .into_any_element(),
+            HudMode::Working => {
+                render_working_row(state, &palette, actions, live_elapsed, mark).into_any_element()
+            }
+            HudMode::UndoChip { summary } => {
+                render_undo_row(state, &palette, actions, summary, live_elapsed, mark)
+                    .into_any_element()
+            }
+        };
+        div()
+            .relative()
+            .top(px(retract_xform.offset_y))
+            .opacity(retract_xform.content_opacity)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .pt(px(HUD_NOTCH_H))
+            .child(row)
+            .into_any_element()
     };
 
     let inset = HUD_NOTCH_STROKE_W / 2.0;
     let border_rect = WobblyRect {
         x: inset,
         y: 0.0,
-        w: bar_w - HUD_NOTCH_STROKE_W,
-        h: bar_h - inset,
-        top_radius: 0.0,
-        bottom_radius: HUD_NOTCH_BOTTOM_RADIUS - inset,
+        w: (bar_w - HUD_NOTCH_STROKE_W).max(1.0),
+        h: (bar_h - inset).max(1.0),
+        top_radius: if has_notch {
+            0.0
+        } else {
+            bottom_radius - inset
+        },
+        bottom_radius: (bottom_radius - inset).max(0.0),
     };
 
     div()
@@ -790,37 +942,94 @@ fn render_hud_bar(
         .flex_shrink_0()
         .w(px(bar_w))
         .h(px(bar_h))
-        // seamlessSlate fill (#141413) clipped to top-square / bottom-15-rounded shell.
+        // seamlessSlate fill (#141413) or hardware black (#000000) when tucked in the notch.
         .child(
             div()
                 .absolute()
                 .inset_0()
                 .flex()
                 .flex_col()
-                .rounded_b(px(HUD_NOTCH_BOTTOM_RADIUS))
+                .rounded_b(px(bottom_radius))
+                .when(!has_notch, |this| this.rounded_t(px(bottom_radius)))
                 .overflow_hidden()
-                .bg(palette.paper)
-                // The first 32 pt sit inside the physical notch; the live row occupies the
-                // 40 / 48 pt below it exactly like Swift's notch-docked full bar.
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .pt(px(HUD_NOTCH_H))
-                        .child(row),
-                ),
+                .bg(shell_bg)
+                .child(content),
         )
-        // Open-top U-shaped Scribble outline: sides + bottom only, wobble 0.35, seed cue.hud.bar.
-        .child(wobbly_outline_canvas(
-            border_rect,
-            HUD_NOTCH_WOBBLE,
-            true,
-            scribble_seed("cue.hud.bar"),
-            HUD_NOTCH_STROKE_W,
-            border_color,
-        ))
+        // Open-top U-shaped Scribble outline: sides + bottom only, faded to 0 while tucked.
+        .when(border_opacity > 0.001, |this| {
+            this.child(wobbly_outline_canvas(
+                border_rect,
+                HUD_NOTCH_WOBBLE,
+                has_notch,
+                scribble_seed("cue.hud.bar"),
+                HUD_NOTCH_STROKE_W,
+                border_color,
+            ))
+        })
+}
+
+/// Concept A tucked resting content:
+/// - On a notched display: razor-thin cursor-red rule whisper (`32×2` pt, widening to `42×2` pt
+///   when hovered) tucked cleanly inside the hardware-black notch seam.
+/// - On a non-notched display: compact `20×20` CueMark centered in the `96×24` resting pill.
+#[allow(clippy::too_many_arguments)]
+fn render_tucked_resting_content(
+    state: &CueAppState,
+    palette: &ScribblePalette,
+    actions: &AppActions,
+    has_notch: bool,
+    reduce_motion: bool,
+    whisper_opacity: f32,
+    live_elapsed: Option<f32>,
+    mark: BarMark,
+) -> impl IntoElement {
+    let dormant = !state.wake_word_enabled;
+    let base = div()
+        .id("hud-tucked-notch")
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .items_center()
+        .w_full()
+        .h_full()
+        .opacity(whisper_opacity)
+        .on_click(actions.click(|this, window, cx| {
+            this.expand_hud();
+            this.focus_prompt_input(window, cx);
+            cx.notify();
+        }));
+
+    if has_notch {
+        let whisper_w = if state.notch_hovered && !reduce_motion {
+            42.0
+        } else {
+            32.0
+        };
+        let accent_alpha = if dormant {
+            0.35
+        } else if state.notch_hovered {
+            1.0
+        } else {
+            0.85
+        };
+        base.pt(px(HUD_NOTCH_H + 1.0)).child(
+            div()
+                .w(px(whisper_w))
+                .h(px(2.0))
+                .rounded(px(999.0))
+                .bg(palette.vermilion.opacity(accent_alpha)),
+        )
+    } else {
+        let pose = if state.notch_hovered {
+            CuePose::Confirming
+        } else if dormant {
+            CuePose::Paused
+        } else {
+            CuePose::Resting
+        };
+        base.justify_center()
+            .child(render_bar_mark(pose, palette, 20.0, live_elapsed, mark))
+    }
 }
 
 /// Whisper-quiet cursor-red indicator for `live_dangerously` (5.5 pt dot in an 11 pt soft halo).
@@ -975,11 +1184,29 @@ fn render_ready_row(
 
 // ---- Mode 2: Typing / Steering row (456 × 48) ------------------------------------------
 
+/// Crisp vertical typing caret (`2 × 16` pt cursor-red bar) that blinks at ~530 ms cadence
+/// without shifting layout when toggling off.
+fn render_typing_caret(visible: bool, palette: &ScribblePalette) -> Stateful<Div> {
+    let color = if visible {
+        palette.vermilion
+    } else {
+        Hsla::transparent_black()
+    };
+    div()
+        .id("hud-typing-caret")
+        .flex_shrink_0()
+        .w(px(2.0))
+        .h(px(16.0))
+        .rounded(px(1.0))
+        .bg(color)
+}
+
 fn render_typing_row(
     state: &CueAppState,
     palette: &ScribblePalette,
     actions: &AppActions,
     steering: bool,
+    reduce_motion: bool,
     live_elapsed: Option<f32>,
     mark: BarMark,
 ) -> impl IntoElement {
@@ -990,17 +1217,88 @@ fn render_typing_row(
     } else {
         "Ask Cue anything…"
     };
-    let display_text = if state.prompt_input.is_empty() {
-        placeholder.to_string()
+    let caret_visible = focused && caret_blink_visible(live_elapsed.unwrap_or(0.0), reduce_motion);
+
+    let field_content: AnyElement = if state.prompt_input.is_empty() {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .min_w_0()
+            .overflow_hidden()
+            .gap(px(1.0))
+            .when(focused, |this| {
+                this.child(render_typing_caret(caret_visible, palette))
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(palette.muted_ink)
+                    .child(placeholder),
+            )
+            .into_any_element()
+    } else if focused && state.prompt_selected_all {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .px(px(2.0))
+                    .rounded(px(3.0))
+                    .bg(palette.vermilion.opacity(0.26))
+                    .text_color(palette.ink)
+                    .child(state.prompt_input.clone()),
+            )
+            .child(render_typing_caret(caret_visible, palette))
+            .into_any_element()
     } else if focused {
-        format!("{}│", state.prompt_input)
+        let (before, after) = state.prompt_text_parts();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .min_w_0()
+            .overflow_hidden()
+            .when(!before.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(palette.ink)
+                        .child(before.to_string()),
+                )
+            })
+            .child(render_typing_caret(caret_visible, palette))
+            .when(!after.is_empty(), |this| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(palette.ink)
+                        .child(after.to_string()),
+                )
+            })
+            .into_any_element()
     } else {
-        state.prompt_input.clone()
-    };
-    let text_color = if state.prompt_input.is_empty() {
-        palette.muted_ink
-    } else {
-        palette.ink
+        div()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_color(palette.ink)
+            .child(state.prompt_input.clone())
+            .into_any_element()
     };
 
     div()
@@ -1033,19 +1331,11 @@ fn render_typing_row(
                 .overflow_hidden()
                 .text_size(px(13.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(text_color)
                 .on_click(actions.click(|this, window, cx| {
                     this.focus_prompt_input(window, cx);
                     cx.notify();
                 }))
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(display_text),
-                ),
+                .child(field_content),
         )
         .when(state.settings.live_dangerously, |this| {
             this.child(live_dangerously_dot(palette))
@@ -1683,8 +1973,15 @@ pub fn render_hud_view(app: &ScribbleApp, actions: &AppActions) -> Div {
                     shell_palette,
                     actions,
                     &mode,
-                    bar_w,
-                    bar_h,
+                    TransitionProgress::settled(1.0).notch_retract_transform(
+                        (HUD_NOTCH_W, HUD_TUCKED_H),
+                        (bar_w, bar_h),
+                        HUD_TUCKED_BOTTOM_RADIUS,
+                        HUD_NOTCH_BOTTOM_RADIUS,
+                        app.reduce_motion,
+                    ),
+                    true,
+                    app.reduce_motion,
                     None,
                     BarMark::settled(bar_mark_pose(state, &mode)),
                 ))
@@ -2734,5 +3031,56 @@ mod tests {
             anim.tick(FRAME_60FPS_DT, false, None, None, None, true, false);
         }
         assert_eq!(ambient_window_size_animated(&state, &anim), settled);
+    }
+
+    #[test]
+    fn hud_form_and_visible_bar_size_retract_into_notch_and_expand_on_hover_or_activity() {
+        use crate::motion::FRAME_60FPS_DT;
+
+        let mut state = CueAppState::default();
+        let mut anim = HudAnimationState::default();
+
+        // Idle default: tucked into the hardware notch on macOS, compact pill on non-notch.
+        assert_eq!(resolve_hud_form(&state, true), HudForm::Notch);
+        assert_eq!(resolve_hud_form(&state, false), HudForm::Compact);
+        assert_eq!(
+            visible_bar_size(&state, &anim, true),
+            (HUD_NOTCH_W, HUD_TUCKED_H)
+        );
+        assert_eq!(
+            visible_bar_size(&state, &anim, false),
+            (HUD_COMPACT_W, HUD_COMPACT_H)
+        );
+
+        // Hover-peek expands smoothly from HUD_TUCKED_H (36) -> HUD_COLLAPSED_H (72).
+        state.set_hud_retracted_immediately(false);
+        assert_eq!(resolve_hud_form(&state, true), HudForm::Full);
+        assert!(anim.sync_retract_from_state(&state, false));
+        for _ in 0..4 {
+            anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
+        }
+        let (_, mid_h) = visible_bar_size(&state, &anim, true);
+        assert!(
+            mid_h > HUD_TUCKED_H && mid_h < HUD_COLLAPSED_H,
+            "mid-expand height should be between 36 and 72, got {mid_h}"
+        );
+        for _ in 0..10 {
+            anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
+        }
+        assert_eq!(
+            visible_bar_size(&state, &anim, true),
+            (HUD_COLLAPSED_W, HUD_COLLAPSED_H)
+        );
+
+        // Returning to tucked retracts smoothly back to 36 pt.
+        state.set_hud_retracted_immediately(true);
+        assert!(anim.sync_retract_from_state(&state, false));
+        for _ in 0..10 {
+            anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
+        }
+        assert_eq!(
+            visible_bar_size(&state, &anim, true),
+            (HUD_NOTCH_W, HUD_TUCKED_H)
+        );
     }
 }

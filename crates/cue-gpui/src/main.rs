@@ -36,8 +36,9 @@ use cue_core::{
 };
 use cue_platform::hotkeys::{HotkeyEvent, HotkeyListener, default_hotkey_listener};
 use cue_platform::{
-    SystemTrayController, TrayCommand, TrayState, apply_to_front_app_windows, default_backend,
-    default_system_tray, tray_pose_label,
+    NotchGeometry, RectF, SystemTrayController, TrayCommand, TrayState, apply_to_front_app_windows,
+    default_backend, default_system_tray, mouse_location, notch_geometry,
+    position_hud_window_by_title, tray_pose_label,
 };
 use futures::StreamExt;
 use gpui::{
@@ -799,6 +800,139 @@ impl Render for MenuPopoverWindow {
 // ScribbleApp
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Global hover-zone state machine for Dynamic Island retract / expand
+// ---------------------------------------------------------------------------
+
+/// How long the pointer must rest inside the top notch / pill hover zone before the
+/// tucked HUD expands (1:1 with Swift `StatusPillController.hoverDwellNanos = 80 ms`).
+const HUD_HOVER_DWELL: Duration = Duration::from_millis(80);
+/// How long the expanded HUD stays open after the pointer leaves the hover zone
+/// (1:1 with Swift `StatusPillController.collapseDelayNanos = 350 ms`).
+const HUD_HOVER_COLLAPSE_DELAY: Duration = Duration::from_millis(350);
+/// Extra hit-zone margin around the notch / pill so hovering the edge never flickers
+/// (1:1 with Swift `hoverZone.insetBy(dx: -6, dy: -6)`).
+const HUD_HOVER_ZONE_PADDING: f32 = 6.0;
+
+/// Transition produced by one tick of [`HudHoverState::update`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HudHoverTransition {
+    /// No state change (pointer stayed outside or stayed hovered).
+    Unchanged,
+    /// Pointer entered the zone and is waiting out the 80 ms dwell.
+    Dwelling,
+    /// Pointer dwelled for 80 ms — expand the Dynamic Island HUD.
+    Entered,
+    /// Pointer left the zone and is waiting out the 350 ms collapse hold.
+    HoldingCollapse,
+    /// Collapse hold elapsed — retract the Dynamic Island HUD if idle.
+    Exited,
+}
+
+/// Global pointer hover tracker for the tucked / expanded Dynamic Island HUD.
+///
+/// Kept cleanly separated from `CueAppState` / `hud.rs` so it integrates cleanly with
+/// any HUD view changes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HudHoverState {
+    /// `true` while the pointer has dwelled over the notch / HUD (including the 350 ms hold).
+    pub is_hovered: bool,
+    /// `true` when hover itself expanded the HUD (so leaving collapses it only if no typing,
+    /// voice, task, or confirmation card took ownership).
+    pub expanded_by_hover: bool,
+    dwell_started_at: Option<Instant>,
+    left_at: Option<Instant>,
+}
+
+impl HudHoverState {
+    /// `true` while a dwell timer, active hover, or collapse-hold timer needs 33 ms polling.
+    pub fn needs_fast_poll(&self) -> bool {
+        self.is_hovered || self.dwell_started_at.is_some() || self.left_at.is_some()
+    }
+
+    /// Resets all hover timers (used when the HUD is hidden).
+    pub fn reset(&mut self) {
+        self.is_hovered = false;
+        self.expanded_by_hover = false;
+        self.dwell_started_at = None;
+        self.left_at = None;
+    }
+
+    /// Advances the hover state machine given the current global top-left mouse coordinate
+    /// and the HUD's top-left `hover_zone`.
+    pub fn update(
+        &mut self,
+        mouse: Option<(f64, f64)>,
+        hover_zone: RectF,
+        now: Instant,
+    ) -> HudHoverTransition {
+        let inside = mouse.is_some_and(|(x, y)| {
+            x.is_finite() && y.is_finite() && hover_zone.contains(x as f32, y as f32)
+        });
+
+        if inside {
+            self.left_at = None;
+            if self.is_hovered {
+                return HudHoverTransition::Unchanged;
+            }
+            match self.dwell_started_at {
+                None => {
+                    self.dwell_started_at = Some(now);
+                    HudHoverTransition::Dwelling
+                }
+                Some(started) if now.saturating_duration_since(started) >= HUD_HOVER_DWELL => {
+                    self.dwell_started_at = None;
+                    self.is_hovered = true;
+                    HudHoverTransition::Entered
+                }
+                Some(_) => HudHoverTransition::Dwelling,
+            }
+        } else {
+            self.dwell_started_at = None;
+            if !self.is_hovered {
+                self.left_at = None;
+                return HudHoverTransition::Unchanged;
+            }
+            match self.left_at {
+                None => {
+                    self.left_at = Some(now);
+                    HudHoverTransition::HoldingCollapse
+                }
+                Some(left) if now.saturating_duration_since(left) >= HUD_HOVER_COLLAPSE_DELAY => {
+                    self.left_at = None;
+                    self.is_hovered = false;
+                    HudHoverTransition::Exited
+                }
+                Some(_) => HudHoverTransition::HoldingCollapse,
+            }
+        }
+    }
+}
+
+/// Computes the top-left screen-space hover zone covering the hardware notch (if present) and
+/// the currently drawn HUD pill, padded by [`HUD_HOVER_ZONE_PADDING`] (`6 pt`) on the sides
+/// and bottom so the pointer resting on the notch never accidentally collapses the bar.
+pub(crate) fn compute_hud_hover_zone(
+    display_bounds: RectF,
+    notch: Option<NotchGeometry>,
+    panel_width: f32,
+    panel_height: f32,
+    top_inset: f32,
+) -> RectF {
+    let notch_w = notch.map_or(0.0, |n| n.width.max(0.0));
+    let notch_h = notch.map_or(0.0, |n| n.height.max(0.0));
+    let effective_w = panel_width.max(notch_w).max(1.0);
+    let effective_h = (top_inset.max(0.0) + panel_height.max(0.0))
+        .max(notch_h)
+        .max(1.0);
+    let center_x = display_bounds.x + display_bounds.width * 0.5;
+    let x = (center_x - effective_w * 0.5 - HUD_HOVER_ZONE_PADDING).max(display_bounds.x);
+    let right = (center_x + effective_w * 0.5 + HUD_HOVER_ZONE_PADDING).min(display_bounds.right());
+    let y = display_bounds.y;
+    let height = (effective_h + HUD_HOVER_ZONE_PADDING).min(display_bounds.height.max(1.0));
+    RectF::new(x, y, (right - x).max(1.0), height)
+}
+
 /// Root GPUI view entity hosting the Aere Cue Scribble application.
 pub struct ScribbleApp {
     pub state: CueAppState,
@@ -832,6 +966,8 @@ pub struct ScribbleApp {
     pub(crate) reduce_motion: bool,
     /// `true` between `Window::resize` and the frame where AppKit applied + re-centered it.
     hud_resize_in_flight: bool,
+    /// Global mouse-hover state for Dynamic Island retract/expand (polled even when tucked).
+    pub(crate) hud_hover: HudHoverState,
     /// Deferred popover action to run in the poll loop (outside the popover's effect cycle).
     pending_popover: Option<PopoverCommand>,
     /// Deferred click-outside dismissal requested by the popover's activation observer.
@@ -929,7 +1065,7 @@ fn popover_settings_destination(command: PopoverCommand) -> Option<SettingsDesti
 /// position (used for the popover's click-outside guard), but unit tests cover it everywhere.
 #[cfg(any(target_os = "macos", test))]
 fn mouse_near_status_anchor(mouse: (f64, f64), anchor: (f64, f64)) -> bool {
-    (mouse.0 - anchor.0).abs() <= 30.0 && mouse.1 >= anchor.1 - 44.0 && mouse.1 <= anchor.1 + 16.0
+    (mouse.0 - anchor.0).abs() <= 42.0 && mouse.1 >= anchor.1 - 44.0 && mouse.1 <= anchor.1 + 16.0
 }
 
 /// Whether the mouse is currently over the status item that opened the popover.
@@ -939,7 +1075,7 @@ fn popover_anchor_points_at_status_item(anchor: (f64, f64)) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(mouse) = mac_hud_window::global_mouse_location_top_left() {
+        if let Some(mouse) = mouse_location() {
             return mouse_near_status_anchor(mouse, anchor);
         }
     }
@@ -1127,6 +1263,14 @@ impl ScribbleApp {
                             changed = true;
                         }
                         app.aux_was_open = aux_open;
+                        // Global notch / pill hover polling (retract/expand even when tucked).
+                        if !app.dev_mode
+                            && app.state.hud_visible
+                            && !app.popover_present(cx)
+                            && app.poll_hud_hover(cx)
+                        {
+                            changed = true;
+                        }
                         if changed {
                             cx.notify();
                         }
@@ -1170,6 +1314,7 @@ impl ScribbleApp {
             animation_ticker_running: false,
             reduce_motion: false,
             hud_resize_in_flight: false,
+            hud_hover: HudHoverState::default(),
             pending_popover: None,
             pending_popover_dismiss: false,
             popover_opening: false,
@@ -1232,29 +1377,56 @@ impl ScribbleApp {
                 // Focus the already-open Settings window instead of opening a duplicate.
                 for any in cx.windows() {
                     if let Some(handle) = any.downcast::<SettingsWindow>() {
-                        let _ = handle.update(cx, |_, window, _| {
+                        let _ = handle.update(cx, |view, window, cx| {
+                            window.focus(&view.aux().focus_handle, cx);
                             window.activate_window();
                         });
+                        #[cfg(target_os = "macos")]
+                        mac_hud_window::activate_window_by_title(role.title());
                         return;
                     }
                 }
-                cx.open_window(options, move |window, cx| {
+                let opened = cx.open_window(options, move |window, cx| {
                     cx.new(|cx| SettingsWindow(AuxWindow::new(AuxRole::Settings, app, window, cx)))
+                });
+                cx.spawn(async move |_this, cx| {
+                    if let Ok(handle) = opened.await {
+                        let _ = handle.update(cx, |view, window, cx| {
+                            window.focus(&view.aux().focus_handle, cx);
+                            window.activate_window();
+                        });
+                        #[cfg(target_os = "macos")]
+                        mac_hud_window::activate_window_by_title(AuxRole::Settings.title());
+                    }
                 })
                 .detach();
             }
             AuxRole::Onboarding => {
-                if cx
-                    .windows()
-                    .iter()
-                    .any(|handle| handle.downcast::<OnboardingWindow>().is_some())
-                {
-                    return;
+                for any in cx.windows() {
+                    if let Some(handle) = any.downcast::<OnboardingWindow>() {
+                        let _ = handle.update(cx, |view, window, cx| {
+                            window.focus(&view.aux().focus_handle, cx);
+                            window.activate_window();
+                        });
+                        #[cfg(target_os = "macos")]
+                        mac_hud_window::activate_window_by_title(role.title());
+                        return;
+                    }
                 }
-                cx.open_window(options, move |window, cx| {
+                let opened = cx.open_window(options, move |window, cx| {
                     cx.new(|cx| {
                         OnboardingWindow(AuxWindow::new(AuxRole::Onboarding, app, window, cx))
                     })
+                });
+                cx.spawn(async move |_this, cx| {
+                    if let Ok(handle) = opened.await {
+                        let _ = handle.update(cx, |view, window, cx| {
+                            window.focus(&view.aux().focus_handle, cx);
+                            window.activate_window();
+                        });
+                        #[cfg(target_os = "macos")]
+                        mac_hud_window::activate_window_by_title(AuxRole::Onboarding.title());
+                    }
                 })
                 .detach();
             }
@@ -1312,6 +1484,42 @@ impl ScribbleApp {
             || self.aux_window_open(cx)
             || !self.onboarding_checked
             || (!self.dev_mode && !self.hud_placed)
+            || (!self.dev_mode && self.state.hud_visible && self.hud_hover.needs_fast_poll())
+    }
+
+    /// Polls global mouse coordinates against the top notch / pill hover zone so the tucked
+    /// Dynamic Island expands smoothly on hover (after 80 ms dwell) and retracts cleanly
+    /// when idle (after 350 ms hold). Returns `true` if HUD expansion state changed.
+    fn poll_hud_hover(&mut self, cx: &App) -> bool {
+        let display_bounds = match cx.primary_display().map(|d| d.bounds()) {
+            Some(b) => RectF::new(
+                b.origin.x.as_f32(),
+                b.origin.y.as_f32(),
+                b.size.width.as_f32(),
+                b.size.height.as_f32(),
+            ),
+            None => RectF::new(0.0, 0.0, 1440.0, 900.0),
+        };
+        let (panel_w, panel_h) = ambient_window_size_animated(&self.state, &self.animation);
+        let hover_zone = compute_hud_hover_zone(
+            display_bounds,
+            notch_geometry(),
+            panel_w,
+            panel_h,
+            hud_top_inset(),
+        );
+        let now = Instant::now();
+        let cursor = mouse_location();
+        let in_zone = cursor.is_some_and(|(mx, my)| {
+            mx >= f64::from(hover_zone.x)
+                && mx <= f64::from(hover_zone.x + hover_zone.width)
+                && my >= f64::from(hover_zone.y)
+                && my <= f64::from(hover_zone.y + hover_zone.height)
+        });
+        let _ = self.hud_hover.update(cursor, hover_zone, now);
+        let hover_changed = self.state.set_notch_hovered(in_zone, now);
+        let retract_changed = self.state.tick_notch_retract(now);
+        hover_changed || retract_changed
     }
 
     pub(crate) fn popover_active_task(&self) -> Option<&str> {
@@ -1454,8 +1662,9 @@ impl ScribbleApp {
     /// Activation observer callback (click-outside): only records a deferred dismissal for
     /// the poll loop; the popover window is never removed from inside its own callback.
     pub fn menu_popover_deactivated(&mut self, cx: &mut Context<Self>) {
-        if self.popover_present(cx) {
+        if self.pending_popover.is_none() && self.popover_present(cx) {
             self.pending_popover_dismiss = true;
+            self.runtime.wake_signal().signal();
             cx.notify();
         }
     }
@@ -1537,6 +1746,7 @@ impl ScribbleApp {
     /// Defers a popover action to the poll loop so the window closes cleanly first.
     pub fn menu_popover_command(&mut self, command: PopoverCommand, cx: &mut Context<Self>) {
         self.pending_popover = Some(command);
+        self.runtime.wake_signal().signal();
         cx.notify();
     }
 
@@ -1553,6 +1763,7 @@ impl ScribbleApp {
                 mac_hud_window::deactivate_app();
             }
             PopoverCommand::CommandBar => {
+                self.hud_hover.expanded_by_hover = false;
                 if self.dev_mode {
                     self.state.set_view(AppView::Hud);
                     self.state.prepare_type_mode();
@@ -1669,6 +1880,8 @@ impl ScribbleApp {
         }
         if visible {
             self.pending_hud_placement = true;
+        } else {
+            self.hud_hover.reset();
         }
         #[cfg(target_os = "macos")]
         {
@@ -1901,6 +2114,7 @@ impl ScribbleApp {
 
     /// Expands the ambient HUD (click on the compact pill).
     pub fn expand_hud(&mut self) {
+        self.hud_hover.expanded_by_hover = false;
         self.state.expand_hud();
     }
 
@@ -2148,6 +2362,7 @@ impl ScribbleApp {
 
     /// Focuses the HUD window and places the text caret in the prompt bar.
     pub fn focus_prompt_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud_hover.expanded_by_hover = false;
         self.state.set_focused_input(Some(InputField::HudPrompt));
         #[cfg(target_os = "macos")]
         if !self.dev_mode {
@@ -2156,6 +2371,10 @@ impl ScribbleApp {
         window.activate_window();
         window.focus(&self.focus_handle, cx);
         cx.activate(true);
+        #[cfg(target_os = "macos")]
+        if !self.dev_mode {
+            mac_hud_window::activate_window_by_title(HUD_WINDOW_TITLE);
+        }
     }
 
     pub fn submit_prompt(&mut self) {
@@ -2172,6 +2391,7 @@ impl ScribbleApp {
 
     /// Dispatches a task prompt (typed or transcribed by voice) straight to the live runtime.
     pub fn start_task_with_prompt(&mut self, prompt: String) {
+        self.hud_hover.expanded_by_hover = false;
         self.state.task_running = true;
         self.state.hud_expanded = true;
         self.state.status_message = format!("Working on: {prompt}");
@@ -2498,16 +2718,17 @@ impl ScribbleApp {
                 self.pending_hud_placement = true;
                 self.hud_size_retries = 0;
                 // GPUI applies `setContentSize:` on the foreground executor. Queue a follow-up
-                // foreground task right behind it that re-centers the resized window in a single
-                // `setFrame:display:` (via `apply_to_front_app_windows(true)`), so an animated
-                // resize step can never show an off-center frame. Skip while a Settings /
-                // Onboarding window is open (the platform helper promotes every app window).
-                if !self.aux_window_open(cx) && !self.popover_present(cx) {
-                    cx.spawn(async move |_this, _cx| {
+                // foreground task right behind it that re-centers ONLY the HUD window flush at
+                // `y = 0` under the hardware notch without touching Settings / Onboarding / Popover.
+                cx.spawn(async move |_this, _cx| {
+                    if !matches!(
+                        position_hud_window_by_title(HUD_WINDOW_TITLE, width, height, true),
+                        Ok(true)
+                    ) {
                         let _ = apply_to_front_app_windows(true);
-                    })
-                    .detach();
-                }
+                    }
+                })
+                .detach();
             }
         }
 
@@ -2535,12 +2756,14 @@ impl ScribbleApp {
         if !(self.pending_hud_placement || !self.hud_placed) {
             return;
         }
-        // Never re-place while a Settings / Onboarding / popover window is open: the platform
-        // helper promotes every app window, so wait until only the ambient HUD remains.
-        if self.aux_window_open(cx) || self.popover_present(cx) {
-            return;
-        }
-        if self.state.hud_visible {
+        if self.state.hud_visible
+            && !matches!(
+                position_hud_window_by_title(HUD_WINDOW_TITLE, width, height, true),
+                Ok(true)
+            )
+            && !self.aux_window_open(cx)
+            && !self.popover_present(cx)
+        {
             let _ = apply_to_front_app_windows(true);
         }
         self.hud_placed = true;
@@ -2812,8 +3035,6 @@ mod mac_hud_window {
             display_count: *mut u32,
         ) -> i32;
         fn CGColorCreateGenericRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *const c_void;
-        fn CGEventCreate(source: *const c_void) -> *const c_void;
-        fn CGEventGetLocation(event: *const c_void) -> CGPoint;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -2877,17 +3098,33 @@ mod mac_hud_window {
         })
     }
 
-    /// Current pointer position in global top-left CoreGraphics points (same coordinate space
-    /// as the popover anchor carried by [`crate::TrayCommand::TogglePopover`]).
-    pub fn global_mouse_location_top_left() -> Option<(f64, f64)> {
+    /// Brings the standard window matched by `title` (Settings, Onboarding, or inline HUD
+    /// typing bar) to the front, activates Cue, and assigns first responder to its `contentView`
+    /// so scroll and keyboard events work immediately.
+    pub fn activate_window_by_title(title: &str) {
+        if title.is_empty() || unsafe { NSApp.is_null() } {
+            return;
+        }
+        let expected = title.as_bytes();
         unsafe {
-            let event = CGEventCreate(std::ptr::null());
-            if event.is_null() {
-                return None;
+            msg_send_void_bool(NSApp, c"activateIgnoringOtherApps:", true);
+            let windows = msg_send_id0(NSApp, c"windows");
+            if windows.is_null() {
+                return;
             }
-            let location = CGEventGetLocation(event);
-            CFRelease(event);
-            Some((location.x, location.y))
+            let count = msg_send_usize0(windows, c"count");
+            for index in 0..count {
+                let window = msg_send_id_usize(windows, c"objectAtIndex:", index);
+                if window.is_null() || !window_matches_title(window, expected) {
+                    continue;
+                }
+                msg_send_void_id(window, c"makeKeyAndOrderFront:", std::ptr::null_mut());
+                let content_view = msg_send_id0(window, c"contentView");
+                if !content_view.is_null() {
+                    msg_send_void_id(window, c"makeFirstResponder:", content_view);
+                }
+                msg_send_void0(window, c"orderFrontRegardless");
+            }
         }
     }
 
@@ -2962,11 +3199,12 @@ mod mac_hud_window {
                 if window.is_null() || !window_matches_title(window, expected) {
                     continue;
                 }
-                msg_send_void_usize(
-                    window,
-                    c"setStyleMask:",
-                    NS_WINDOW_STYLE_MASK_BORDERLESS | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL,
-                );
+                let target_mask =
+                    NS_WINDOW_STYLE_MASK_BORDERLESS | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL;
+                let current_mask = msg_send_usize0(window, c"styleMask");
+                if current_mask != target_mask {
+                    msg_send_void_usize(window, c"setStyleMask:", target_mask);
+                }
                 msg_send_void_isize(window, c"setLevel:", NS_STATUS_WINDOW_LEVEL);
                 msg_send_void_bool(window, c"setOpaque:", false);
                 msg_send_void_bool(window, c"setHasShadow:", false);
@@ -3881,12 +4119,143 @@ mod tests {
     #[test]
     fn status_anchor_hit_test_matches_icon_and_rejects_clicks_elsewhere() {
         let anchor = (1400.0, 37.0);
-        // Typical click on the status icon (icon spans ~18 pt above its bottom edge).
+        // Typical click on the status icon (icon spans ~18 pt above its bottom edge,
+        // and " Cue ⚡" extends up to ~36 pt from the button center).
         assert!(mouse_near_status_anchor((1400.0, 24.0), anchor));
         assert!(mouse_near_status_anchor((1375.0, 37.0), anchor));
+        assert!(mouse_near_status_anchor((1436.0, 24.0), anchor));
         // A click elsewhere in the menu bar or in the content area is not the status icon.
         assert!(!mouse_near_status_anchor((1330.0, 24.0), anchor));
         assert!(!mouse_near_status_anchor((1400.0, 90.0), anchor));
         assert!(!mouse_near_status_anchor((1400.0, -20.0), anchor));
+    }
+
+    #[test]
+    fn compute_hud_hover_zone_covers_notch_and_panel_with_padding() {
+        use super::compute_hud_hover_zone;
+        use cue_platform::{NotchGeometry, RectF};
+
+        let display = RectF::new(0.0, 0.0, 1512.0, 982.0);
+        let notch = NotchGeometry::new(200.0, 32.0, 37.0);
+
+        // Tucked pill narrower than notch still covers the full hardware notch width + 6 pt pad.
+        let tucked = compute_hud_hover_zone(display, Some(notch), 185.0, 32.0, 0.0);
+        assert_eq!(tucked.y, 0.0);
+        assert!((tucked.x - (756.0 - 100.0 - 6.0)).abs() < 0.01);
+        assert!((tucked.width - 212.0).abs() < 0.01);
+        assert!((tucked.height - 38.0).abs() < 0.01);
+        assert!(tucked.contains(756.0, 16.0));
+        assert!(tucked.contains(652.0, 35.0));
+        assert!(!tucked.contains(600.0, 16.0));
+        assert!(!tucked.contains(756.0, 60.0));
+
+        // Expanded typing bar wider than notch widens the hover zone to match.
+        let expanded = compute_hud_hover_zone(display, Some(notch), 456.0, 80.0, 0.0);
+        assert!((expanded.width - 468.0).abs() < 0.01);
+        assert!((expanded.height - 86.0).abs() < 0.01);
+        assert!(expanded.contains(756.0, 82.0));
+
+        // Non-notched display uses the panel dimensions + top inset cleanly.
+        let flat =
+            compute_hud_hover_zone(RectF::new(0.0, 0.0, 1920.0, 1080.0), None, 225.0, 72.0, 0.0);
+        assert_eq!(flat.y, 0.0);
+        assert!((flat.x - (960.0 - 112.5 - 6.0)).abs() < 0.01);
+        assert!((flat.width - 237.0).abs() < 0.01);
+        assert!((flat.height - 78.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn hud_hover_state_enforces_dwell_and_collapse_hold_timings() {
+        use super::{HUD_HOVER_COLLAPSE_DELAY, HUD_HOVER_DWELL, HudHoverState, HudHoverTransition};
+        use cue_platform::RectF;
+        use std::time::{Duration, Instant};
+
+        let zone = RectF::new(650.0, 0.0, 212.0, 44.0);
+        let inside = Some((756.0, 18.0));
+        let outside = Some((756.0, 240.0));
+        let t0 = Instant::now();
+
+        let mut hover = HudHoverState::default();
+        assert!(!hover.is_hovered);
+        assert!(!hover.needs_fast_poll());
+
+        // Sweeping briefly through the notch (< 80 ms) must not expand the bar.
+        assert_eq!(hover.update(inside, zone, t0), HudHoverTransition::Dwelling);
+        assert!(hover.needs_fast_poll());
+        assert_eq!(
+            hover.update(inside, zone, t0 + Duration::from_millis(40)),
+            HudHoverTransition::Dwelling
+        );
+        assert_eq!(
+            hover.update(outside, zone, t0 + Duration::from_millis(50)),
+            HudHoverTransition::Unchanged
+        );
+        assert!(!hover.is_hovered);
+        assert!(!hover.needs_fast_poll());
+
+        // Resting inside for >= 80 ms transitions to Entered.
+        let t1 = t0 + Duration::from_millis(100);
+        assert_eq!(hover.update(inside, zone, t1), HudHoverTransition::Dwelling);
+        assert_eq!(
+            hover.update(inside, zone, t1 + HUD_HOVER_DWELL),
+            HudHoverTransition::Entered
+        );
+        assert!(hover.is_hovered);
+        assert_eq!(
+            hover.update(
+                inside,
+                zone,
+                t1 + HUD_HOVER_DWELL + Duration::from_millis(50)
+            ),
+            HudHoverTransition::Unchanged
+        );
+
+        // Leaving starts the 350 ms collapse hold; re-entering before 350 ms cancels collapse.
+        let t_leave = t1 + Duration::from_millis(200);
+        assert_eq!(
+            hover.update(outside, zone, t_leave),
+            HudHoverTransition::HoldingCollapse
+        );
+        assert!(hover.is_hovered);
+        assert_eq!(
+            hover.update(inside, zone, t_leave + Duration::from_millis(150)),
+            HudHoverTransition::Unchanged
+        );
+        assert!(hover.is_hovered);
+
+        // Leaving and staying outside for >= 350 ms transitions to Exited.
+        let t_leave2 = t_leave + Duration::from_millis(300);
+        assert_eq!(
+            hover.update(outside, zone, t_leave2),
+            HudHoverTransition::HoldingCollapse
+        );
+        assert_eq!(
+            hover.update(outside, zone, t_leave2 + HUD_HOVER_COLLAPSE_DELAY),
+            HudHoverTransition::Exited
+        );
+        assert!(!hover.is_hovered);
+        assert!(!hover.needs_fast_poll());
+
+        // Non-finite or None mouse coordinates are treated as outside cleanly.
+        assert_eq!(
+            hover.update(
+                Some((f64::NAN, 10.0)),
+                zone,
+                t_leave2 + Duration::from_secs(1)
+            ),
+            HudHoverTransition::Unchanged
+        );
+        assert_eq!(
+            hover.update(None, zone, t_leave2 + Duration::from_secs(2)),
+            HudHoverTransition::Unchanged
+        );
+
+        // Reset clears active hover state immediately.
+        hover.is_hovered = true;
+        hover.expanded_by_hover = true;
+        hover.reset();
+        assert!(!hover.is_hovered);
+        assert!(!hover.expanded_by_hover);
+        assert!(!hover.needs_fast_poll());
     }
 }

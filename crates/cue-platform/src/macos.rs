@@ -12,11 +12,12 @@ use cue_core::CuePose;
 
 use crate::{
     AccessibilityProvider, AppInfo, AxAction, AxNode, AxSnapshot, DisplayBounds, InputInjector,
-    KeyChord, KeyCode, MouseButton, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError,
-    PlatformResult, PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, TrayCommand,
-    TrayState, WindowOverlay, browser_ax_unlock_attribute, compute_overlay_placement,
-    format_tray_title, format_tray_tooltip, is_transparent_container_node, normalize_browser_url,
-    parse_key_chord, parse_png_dimensions, tray_pose_label,
+    KeyChord, KeyCode, MouseButton, NotchGeometry, OverlayHints, OverlayPlacement, PlatformBackend,
+    PlatformError, PlatformResult, PngFrame, RectF, ScreenCapture, SecretStore, SystemTray,
+    TrayCommand, TrayState, WindowOverlay, appkit_point_to_top_left, browser_ax_unlock_attribute,
+    compute_notch_geometry, compute_overlay_placement, format_tray_title, format_tray_tooltip,
+    is_transparent_container_node, normalize_browser_url, parse_key_chord, parse_png_dimensions,
+    tray_pose_label,
 };
 
 /// Default macOS Keychain service name for Aere Cue secrets.
@@ -43,6 +44,15 @@ pub(crate) struct CGSize {
 pub(crate) struct CGRect {
     origin: CGPoint,
     size: CGSize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct NSEdgeInsets {
+    top: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
 }
 
 type CGDirectDisplayID = u32;
@@ -113,6 +123,7 @@ pub const NS_STATUS_WINDOW_LEVEL: isize = 25;
 pub const NS_WINDOW_COLLECTION_BEHAVIOR_DEFAULT: usize = 0;
 pub const NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
 pub const NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY: usize = 1 << 4;
+pub const NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE: usize = 1 << 6;
 pub const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY: usize = 1 << 8;
 
 /// Combined collection behavior for a floating non-activating Dynamic Island / Notch HUD.
@@ -227,6 +238,9 @@ unsafe extern "C" {
     fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
     /// Returns whether this process already holds Screen Recording permission.
     fn CGPreflightScreenCaptureAccess() -> bool;
+
+    fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
 
     fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
@@ -1204,6 +1218,224 @@ fn top_left_to_appkit_rect(display_height: f32, frame: RectF) -> CGRect {
     }
 }
 
+/// Calls a zero-argument ObjC method returning an `NSRect` (`frame`, `visibleFrame`,
+/// `auxiliaryTopLeftArea`, `auxiliaryTopRightArea`).
+unsafe fn objc_rect0(receiver: ObjcId, sel: ObjcSel) -> CGRect {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f: unsafe extern "C" fn(*mut CGRect, ObjcId, ObjcSel) =
+            unsafe { std::mem::transmute(objc_msgSend_stret as *const c_void) };
+        let mut out = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 0.0,
+                height: 0.0,
+            },
+        };
+        unsafe { f(&mut out, receiver, sel) };
+        out
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> CGRect =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(receiver, sel) }
+    }
+}
+
+/// Calls a zero-argument ObjC method returning `NSEdgeInsets` (`safeAreaInsets`).
+unsafe fn objc_edge_insets0(receiver: ObjcId, sel: ObjcSel) -> NSEdgeInsets {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f: unsafe extern "C" fn(*mut NSEdgeInsets, ObjcId, ObjcSel) =
+            unsafe { std::mem::transmute(objc_msgSend_stret as *const c_void) };
+        let mut out = NSEdgeInsets {
+            top: 0.0,
+            left: 0.0,
+            bottom: 0.0,
+            right: 0.0,
+        };
+        unsafe { f(&mut out, receiver, sel) };
+        out
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> NSEdgeInsets =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(receiver, sel) }
+    }
+}
+
+/// Calls a zero-argument ObjC method returning `NSPoint` (`+[NSEvent mouseLocation]`).
+/// `CGPoint` is 16 bytes (2 × `f64`), which returns in registers on both `aarch64` and `x86_64`.
+unsafe fn objc_point0(receiver: ObjcId, sel: ObjcSel) -> CGPoint {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> CGPoint =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel) }
+}
+
+/// Last hardware notch geometry observed on the AppKit main thread so off-main-thread callers
+/// (e.g. background tasks reading `display_bounds`) receive real notch metrics safely.
+fn cached_notch_geometry() -> &'static Mutex<Option<Option<NotchGeometry>>> {
+    static CACHED: OnceLock<Mutex<Option<Option<NotchGeometry>>>> = OnceLock::new();
+    CACHED.get_or_init(|| Mutex::new(None))
+}
+
+/// Reads the hardware notch geometry of a specific `NSScreen` via `safeAreaInsets.top`,
+/// `auxiliaryTopLeftArea`, and `auxiliaryTopRightArea` (macOS 12+). Must run on the main thread.
+unsafe fn notch_geometry_for_nsscreen(screen: ObjcId) -> Option<NotchGeometry> {
+    if screen.is_null() {
+        return None;
+    }
+    unsafe {
+        let sel_responds = objc_sel(c"respondsToSelector:");
+        let sel_safe_area = objc_sel(c"safeAreaInsets");
+        let sel_aux_left = objc_sel(c"auxiliaryTopLeftArea");
+        let sel_aux_right = objc_sel(c"auxiliaryTopRightArea");
+        if !msg_send_bool_sel(screen, sel_responds, sel_safe_area)
+            || !msg_send_bool_sel(screen, sel_responds, sel_aux_left)
+            || !msg_send_bool_sel(screen, sel_responds, sel_aux_right)
+        {
+            return None;
+        }
+
+        let frame = objc_rect0(screen, objc_sel(c"frame"));
+        let visible = objc_rect0(screen, objc_sel(c"visibleFrame"));
+        let safe_area = objc_edge_insets0(screen, sel_safe_area);
+        let aux_left = objc_rect0(screen, sel_aux_left);
+        let aux_right = objc_rect0(screen, sel_aux_right);
+
+        let left_width = (aux_left.size.width > 0.0 && aux_left.size.height > 0.0)
+            .then_some(aux_left.size.width);
+        let right_width = (aux_right.size.width > 0.0 && aux_right.size.height > 0.0)
+            .then_some(aux_right.size.width);
+
+        let frame_max_y = frame.origin.y + frame.size.height;
+        let visible_max_y = visible.origin.y + visible.size.height;
+        let menu_bar_height = (frame_max_y - visible_max_y).max(safe_area.top);
+
+        compute_notch_geometry(
+            frame.size.width,
+            safe_area.top,
+            left_width,
+            right_width,
+            menu_bar_height,
+        )
+    }
+}
+
+/// Queries the real hardware notch width & height from `NSScreen.mainScreen` (falling back to
+/// `NSScreen.screens.firstObject`), using `safeAreaInsets.top`, `auxiliaryTopLeftArea`, and
+/// `auxiliaryTopRightArea`.
+///
+/// Safe to call from any thread: off the main thread (or in headless tests without `NSApp`) it
+/// returns the last cached main-thread reading (or `None`).
+pub fn notch_geometry() -> Option<NotchGeometry> {
+    if !is_appkit_main_thread_ready() {
+        return cached_notch_geometry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .flatten();
+    }
+
+    let detected = unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let result = (|| {
+            let screen_cls = objc_class(c"NSScreen");
+            if screen_cls.is_null() {
+                return None;
+            }
+            let mut screen = msg_send_id0(screen_cls, objc_sel(c"mainScreen"));
+            if screen.is_null() {
+                let screens = msg_send_id0(screen_cls, objc_sel(c"screens"));
+                if !screens.is_null() && msg_send_usize0(screens, objc_sel(c"count")) > 0 {
+                    screen = msg_send_id_usize(screens, objc_sel(c"objectAtIndex:"), 0);
+                }
+            }
+            notch_geometry_for_nsscreen(screen)
+        })();
+        objc_autoreleasePoolPop(pool);
+        result
+    };
+
+    *cached_notch_geometry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(detected);
+    detected
+}
+
+/// Returns the hardware notch geometry of the primary display (`NSScreen.screens[0]`, matching
+/// `CGMainDisplayID()`), falling back to `NSScreen.mainScreen` or the cached value off-thread.
+fn primary_screen_notch_geometry() -> Option<NotchGeometry> {
+    if !is_appkit_main_thread_ready() {
+        return cached_notch_geometry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .flatten();
+    }
+
+    let detected = unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let result = (|| {
+            let screen_cls = objc_class(c"NSScreen");
+            if screen_cls.is_null() {
+                return None;
+            }
+            let screens = msg_send_id0(screen_cls, objc_sel(c"screens"));
+            let mut screen =
+                if !screens.is_null() && msg_send_usize0(screens, objc_sel(c"count")) > 0 {
+                    msg_send_id_usize(screens, objc_sel(c"objectAtIndex:"), 0)
+                } else {
+                    std::ptr::null_mut()
+                };
+            if screen.is_null() {
+                screen = msg_send_id0(screen_cls, objc_sel(c"mainScreen"));
+            }
+            notch_geometry_for_nsscreen(screen)
+        })();
+        objc_autoreleasePoolPop(pool);
+        result
+    };
+
+    *cached_notch_geometry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(detected);
+    detected
+}
+
+/// Returns the current global mouse location `(x, y)` in top-left screen coordinates.
+///
+/// Uses `NSEvent.mouseLocation` converted via `appkit_point_to_top_left` on the AppKit main
+/// thread, and falls back to the thread-safe `CGEventCreate` + `CGEventGetLocation` off-thread.
+pub fn mouse_location() -> Option<(f64, f64)> {
+    if is_appkit_main_thread_ready() {
+        let primary_height = unsafe { CGDisplayBounds(CGMainDisplayID()).size.height };
+        if primary_height.is_finite() && primary_height > 0.0 {
+            let event_cls = unsafe { objc_class(c"NSEvent") };
+            if !event_cls.is_null() {
+                let pt = unsafe { objc_point0(event_cls, objc_sel(c"mouseLocation")) };
+                if pt.x.is_finite() && pt.y.is_finite() {
+                    return Some(appkit_point_to_top_left(pt.x, pt.y, primary_height));
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let event = CGEventCreate(std::ptr::null());
+        if event.is_null() {
+            return None;
+        }
+        let loc = CGEventGetLocation(event);
+        CFRelease(event as CFTypeRef);
+        if loc.x.is_finite() && loc.y.is_finite() {
+            Some((loc.x, loc.y))
+        } else {
+            None
+        }
+    }
+}
+
 type TrayCallbackFn = Arc<dyn Fn(TrayCommand) + Send + Sync + 'static>;
 
 static TRAY_CALLBACKS: OnceLock<Mutex<HashMap<usize, TrayCallbackFn>>> = OnceLock::new();
@@ -2164,6 +2396,167 @@ impl Drop for MacOsStatusItem {
     }
 }
 
+/// Auxiliary / non-HUD window titles that must NEVER be stripped of their titlebar or moved
+/// to the top notch by `apply_to_front_app_windows`.
+const NON_HUD_WINDOW_TITLES: &[&str] = &["Aere Cue Menu", "Cue Settings", "Welcome to Cue"];
+
+unsafe fn ns_window_title_bytes<'a>(win: ObjcId) -> Option<&'a [u8]> {
+    unsafe {
+        let ns_title = msg_send_id0(win, objc_sel(c"title"));
+        if ns_title.is_null() {
+            return None;
+        }
+        let utf8 = msg_send_id0(ns_title, objc_sel(c"UTF8String"));
+        if utf8.is_null() {
+            return None;
+        }
+        Some(CStr::from_ptr(utf8.cast::<c_char>()).to_bytes())
+    }
+}
+
+/// Styles and positions ONLY the floating HUD `NSWindow` matching `title`, flush against `y = 0`
+/// centered under the hardware notch (or top-center menu bar on non-notched displays) without
+/// activating the app or stealing keyboard focus.
+pub fn position_hud_window_by_title(
+    title: &str,
+    width: f32,
+    height: f32,
+    notch_attached: bool,
+) -> PlatformResult<bool> {
+    if title.is_empty() || !is_appkit_main_thread_ready() {
+        return Ok(false);
+    }
+    let platform = MacOsPlatform::new();
+    let display = platform.display_bounds()?;
+    let hints = OverlayHints {
+        always_on_top: true,
+        non_activating: true,
+        notch_attached,
+        ..OverlayHints::default()
+    };
+    let placement = compute_overlay_placement(&display, width, height, &hints);
+    let appkit_rect = top_left_to_appkit_rect(display.bounds.height, placement.frame);
+    let expected = title.as_bytes();
+
+    unsafe {
+        let app_cls = objc_class(c"NSApplication");
+        if app_cls.is_null() {
+            return Ok(false);
+        }
+        let app = msg_send_id0(app_cls, objc_sel(c"sharedApplication"));
+        if app.is_null() {
+            return Ok(false);
+        }
+        let windows = msg_send_id0(app, objc_sel(c"windows"));
+        if windows.is_null() {
+            return Ok(false);
+        }
+
+        let count = msg_send_usize0(windows, objc_sel(c"count"));
+        let sel_object_at = objc_sel(c"objectAtIndex:");
+        let sel_is_kind = objc_sel(c"isKindOfClass:");
+        let sel_style_mask = objc_sel(c"styleMask");
+        let sel_set_style_mask = objc_sel(c"setStyleMask:");
+        let sel_set_level = objc_sel(c"setLevel:");
+        let sel_set_behavior = objc_sel(c"setCollectionBehavior:");
+        let sel_set_opaque = objc_sel(c"setOpaque:");
+        let sel_set_background_color = objc_sel(c"setBackgroundColor:");
+        let sel_set_has_shadow = objc_sel(c"setHasShadow:");
+        let sel_set_hides_on_deactivate = objc_sel(c"setHidesOnDeactivate:");
+        let sel_set_title_vis = objc_sel(c"setTitleVisibility:");
+        let sel_set_titlebar_transparent = objc_sel(c"setTitlebarAppearsTransparent:");
+        let sel_set_movable_bg = objc_sel(c"setMovableByWindowBackground:");
+        let sel_set_ignores_mouse = objc_sel(c"setIgnoresMouseEvents:");
+        let sel_content_view = objc_sel(c"contentView");
+        let sel_set_wants_layer = objc_sel(c"setWantsLayer:");
+        let sel_layer = objc_sel(c"layer");
+        let sel_std_btn = objc_sel(c"standardWindowButton:");
+        let sel_set_hidden = objc_sel(c"setHidden:");
+        let sel_set_frame = objc_sel(c"setFrame:display:");
+
+        let panel_cls = objc_class(c"NSPanel");
+        let color_cls = objc_class(c"NSColor");
+        let clear_ns_color = if color_cls.is_null() {
+            std::ptr::null_mut()
+        } else {
+            msg_send_id0(color_cls, objc_sel(c"clearColor"))
+        };
+
+        let mut matched = false;
+        for idx in 0..count {
+            let win = msg_send_id_usize(windows, sel_object_at, idx);
+            if win.is_null() || ns_window_title_bytes(win) != Some(expected) {
+                continue;
+            }
+            let is_panel = !panel_cls.is_null() && msg_send_bool_id(win, sel_is_kind, panel_cls);
+            let target_mask = hud_borderless_style_mask(is_panel);
+            if msg_send_usize0(win, sel_style_mask) != target_mask {
+                msg_send_void_usize(win, sel_set_style_mask, target_mask);
+            }
+
+            msg_send_void_bool(win, sel_set_opaque, false);
+            if !clear_ns_color.is_null() {
+                msg_send_void_id(win, sel_set_background_color, clear_ns_color);
+            }
+            msg_send_void_bool(win, sel_set_has_shadow, false);
+            msg_send_void_bool(win, sel_set_hides_on_deactivate, false);
+            msg_send_void_bool(win, sel_set_movable_bg, false);
+            msg_send_void_bool(win, sel_set_ignores_mouse, false);
+            msg_send_void_isize(win, sel_set_title_vis, NS_WINDOW_TITLE_HIDDEN);
+            msg_send_void_bool(win, sel_set_titlebar_transparent, true);
+
+            let content_view = msg_send_id0(win, sel_content_view);
+            if !content_view.is_null() {
+                msg_send_void_bool(content_view, sel_set_wants_layer, true);
+                let layer = msg_send_id0(content_view, sel_layer);
+                if !layer.is_null() {
+                    let clear_cg = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 0.0);
+                    if !clear_cg.is_null() {
+                        msg_send_void_id(layer, sel_set_background_color, clear_cg as ObjcId);
+                        CFRelease(clear_cg);
+                    }
+                    msg_send_void_bool(layer, sel_set_opaque, false);
+                }
+            }
+
+            // Mirror Swift `StatusPillController`: `NSWindow.Level.statusBar + 1` while resting/working.
+            let target_level = if notch_attached {
+                NS_STATUS_WINDOW_LEVEL + 1
+            } else {
+                NS_FLOATING_WINDOW_LEVEL
+            };
+            msg_send_void_isize(win, sel_set_level, target_level);
+            msg_send_void_usize(
+                win,
+                sel_set_behavior,
+                FLOATING_HUD_COLLECTION_BEHAVIOR | NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE,
+            );
+
+            for btn_kind in [
+                NS_WINDOW_CLOSE_BUTTON,
+                NS_WINDOW_MINIATURIZE_BUTTON,
+                NS_WINDOW_ZOOM_BUTTON,
+            ] {
+                let btn = msg_send_id_usize(win, sel_std_btn, btn_kind);
+                if !btn.is_null() {
+                    msg_send_void_bool(btn, sel_set_hidden, true);
+                }
+            }
+
+            let current_frame = objc_window_frame(win);
+            let frame_differs = (current_frame.origin.x - appkit_rect.origin.x).abs() > 0.5
+                || (current_frame.origin.y - appkit_rect.origin.y).abs() > 0.5
+                || (current_frame.size.width - appkit_rect.size.width).abs() > 0.5
+                || (current_frame.size.height - appkit_rect.size.height).abs() > 0.5;
+            if frame_differs {
+                msg_send_void_rect_bool(win, sel_set_frame, appkit_rect, true);
+            }
+            matched = true;
+        }
+        Ok(matched)
+    }
+}
+
 /// Promotes or restores all windows owned by the current macOS application (`NSApplication.sharedApplication.windows`)
 /// for floating non-activating Dynamic Island / Notch HUD presentation.
 pub fn apply_to_front_app_windows(enabled: bool) -> PlatformResult<()> {
@@ -2434,6 +2827,14 @@ unsafe fn apply_hud_style_on_main(
             // it is not app content, and restyling or moving it would erase the Cue menu bar glyph.
             if !status_bar_window_cls.is_null()
                 && msg_send_bool_id(win, sel_is_kind, status_bar_window_cls)
+            {
+                continue;
+            }
+            // Never strip chrome from Settings, Onboarding, or the Menu Bar Popover windows.
+            if let Some(title_bytes) = ns_window_title_bytes(win)
+                && NON_HUD_WINDOW_TITLES
+                    .iter()
+                    .any(|excluded| excluded.as_bytes() == title_bytes)
             {
                 continue;
             }
@@ -2889,7 +3290,7 @@ impl ScreenCapture for MacOsPlatform {
                 (None, None) => 1.0,
             };
 
-            Ok(DisplayBounds::new(
+            let mut bounds = DisplayBounds::new(
                 RectF::new(
                     rect.origin.x as f32,
                     rect.origin.y as f32,
@@ -2897,7 +3298,11 @@ impl ScreenCapture for MacOsPlatform {
                     logical_h,
                 ),
                 scale_factor,
-            ))
+            );
+            if let Some(notch) = primary_screen_notch_geometry() {
+                bounds = bounds.with_notch(notch);
+            }
+            Ok(bounds)
         }
     }
 }

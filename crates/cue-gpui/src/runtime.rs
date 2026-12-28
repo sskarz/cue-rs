@@ -244,7 +244,7 @@ fn provider_env_var(provider: ModelProvider) -> Option<&'static str> {
 /// the environment (`CUE_LLM_PROVIDER=openrouter`). Lets headless runs and
 /// OpenRouter users bypass the UI provider list without changing settings.
 fn llm_provider_override() -> Option<LlmProvider> {
-    parse_llm_provider_override(&std::env::var("CUE_LLM_PROVIDER").ok()?)
+    parse_llm_provider_override(&cue_core::config::resolve_env_var("CUE_LLM_PROVIDER")?)
 }
 
 fn parse_llm_provider_override(raw: &str) -> Option<LlmProvider> {
@@ -1458,11 +1458,22 @@ async fn run_runtime_loop(
             }
             RuntimeCommand::CheckApiKey { provider } => {
                 let configured = has_api_key(&*backend, provider);
+                let in_keychain = backend
+                    .get_secret(provider_secret_key(provider))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|secret| !secret.trim().is_empty());
                 let message = if provider == ModelProvider::LocalOllama {
                     "Local Ollama does not require an API key (http://localhost:11434/v1)."
                         .to_string()
-                } else if configured {
+                } else if in_keychain {
                     format!("{} API key is configured in OS Keychain.", provider.label())
+                } else if configured {
+                    let env_label = provider_env_var(provider).unwrap_or("environment");
+                    format!(
+                        "{} API key is configured via environment ({env_label}).",
+                        provider.label()
+                    )
                 } else {
                     format!(
                         "No {} API key found. Paste your key below and click Save to Keychain.",
@@ -1633,19 +1644,53 @@ async fn run_runtime_loop(
     }
 }
 
-fn resolve_api_key(backend: &dyn PlatformBackend, provider: ModelProvider) -> Option<String> {
+fn resolve_api_key_with<F>(
+    backend: &dyn PlatformBackend,
+    provider: ModelProvider,
+    env_lookup: F,
+) -> Option<String>
+where
+    F: FnOnce(&str) -> Option<String>,
+{
     if let Ok(Some(secret)) = backend.get_secret(provider_secret_key(provider))
         && !secret.trim().is_empty()
     {
-        return Some(secret);
+        return Some(secret.trim().to_string());
     }
     if let Some(env_name) = provider_env_var(provider)
-        && let Ok(val) = std::env::var(env_name)
+        && let Some(val) = env_lookup(env_name)
         && !val.trim().is_empty()
     {
-        return Some(val);
+        return Some(val.trim().to_string());
     }
     None
+}
+
+fn resolve_api_key(backend: &dyn PlatformBackend, provider: ModelProvider) -> Option<String> {
+    resolve_api_key_with(backend, provider, cue_core::config::resolve_env_var)
+}
+
+/// Resolves the model ID to send for a live task, falling back to the provider's default
+/// model when empty or when `CUE_LLM_PROVIDER=openrouter` overrides a non-OpenRouter UI choice.
+fn effective_task_model(
+    llm_provider: &LlmProvider,
+    prefs_provider: ModelProvider,
+    selected_model: &str,
+) -> String {
+    let trimmed = selected_model.trim();
+    if trimmed.is_empty() {
+        return match llm_provider {
+            LlmProvider::OpenRouter => ModelProvider::OpenRouter.models()[0].to_string(),
+            _ => prefs_provider.models()[0].to_string(),
+        };
+    }
+    if *llm_provider == LlmProvider::OpenRouter
+        && prefs_provider != ModelProvider::OpenRouter
+        && !trimmed.contains('/')
+    {
+        return ModelProvider::OpenRouter.models()[0].to_string();
+    }
+    trimmed.to_string()
 }
 
 fn has_api_key(backend: &dyn PlatformBackend, provider: ModelProvider) -> bool {
@@ -1760,8 +1805,8 @@ async fn execute_live_task(
         return;
     }
 
-    // 1. Resolve the effective provider and that provider's own API key (Keychain or env).
-    let openrouter_env = std::env::var("OPENROUTER_API_KEY").ok();
+    // 1. Resolve the effective provider and that provider's own API key (Keychain or env/shell).
+    let openrouter_env = cue_core::config::resolve_env_var("OPENROUTER_API_KEY");
     let (llm_provider, api_key) = match resolve_llm_credentials(
         &*backend,
         prefs.provider,
@@ -1821,9 +1866,10 @@ async fn execute_live_task(
         pending_confirms,
         next_confirm_id,
     };
+    let model = effective_task_model(&llm_provider, prefs.provider, &prefs.selected_model);
     let planner = LlmActionPlanner {
         client,
-        model: prefs.selected_model.clone(),
+        model: model.clone(),
         backend: Arc::clone(&backend),
         event_tx: event_tx.clone(),
         screen_map,
@@ -1839,7 +1885,7 @@ async fn execute_live_task(
             None
         }
     };
-    let env_override = std::env::var("CUE_SWM_LITE").ok();
+    let env_override = cue_core::config::resolve_env_var("CUE_SWM_LITE");
     world_model.set_enabled(cue_core::config::resolve_swm_lite_enabled(
         env_override.as_deref(),
         saved,
@@ -1868,11 +1914,7 @@ async fn execute_live_task(
     });
 
     let _ = event_tx.send(RuntimeEvent::Log {
-        message: format!(
-            "Running task with {} ({})…",
-            llm_provider.label(),
-            prefs.selected_model
-        ),
+        message: format!("Running task with {} ({})…", llm_provider.label(), model),
     });
 
     let result = orchestrator.run_goal(&prompt).await;
@@ -2602,6 +2644,7 @@ fn supports_images(model: &str) -> bool {
         "o1",
         "o3",
         "o4",
+        "deepseek-v4.1",
         "qwen2.5-vl",
         "qwen2.5vl",
         "qwen-vl",
@@ -3878,8 +3921,8 @@ mod tests {
             matches!(ev, RuntimeEvent::ConfigLoaded { .. })
         });
 
-        // Only run the missing-key check if ANTHROPIC_API_KEY is not set in the test env
-        if std::env::var("ANTHROPIC_API_KEY").is_err() {
+        // Only run the missing-key check if ANTHROPIC_API_KEY is not configured in env/shell.
+        if cue_core::config::resolve_env_var("ANTHROPIC_API_KEY").is_none() {
             bridge.send(RuntimeCommand::RunTask {
                 prompt: "Open my calendar".to_string(),
                 settings: AppSettings::default(),
@@ -4987,6 +5030,8 @@ mod tests {
             "openai/o3-mini",
             "anthropic/claude-sonnet-4",
             "google/gemini-2.5-flash",
+            "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash-1214",
             "ollama/llava:13b",
             "qwen2.5-vl:7b",
             "gemma3:12b",
@@ -4995,7 +5040,7 @@ mod tests {
             assert!(supports_images(model), "{model}");
         }
         for model in [
-            "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4-flash",
             "meta-llama/llama-3-70b",
             "mistralai/mistral-7b-instruct",
             "qwen2.5:14b",
@@ -5231,7 +5276,7 @@ mod tests {
             },
         ]);
         let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatform::new());
-        let (planner, screen_map) = test_planner(&server, "deepseek/deepseek-v4.1-flash", backend);
+        let (planner, screen_map) = test_planner(&server, "deepseek/deepseek-v4-flash", backend);
         let plan = planner
             .next_plan("do it", &WorldState::default(), &[])
             .await
@@ -5288,6 +5333,55 @@ mod tests {
         .unwrap();
         assert_eq!(provider, LlmProvider::Anthropic);
         assert_eq!(key, "sk-ant-test");
+    }
+
+    #[test]
+    fn resolve_api_key_prefers_keychain_over_env_fallback() {
+        let mock = MockPlatform::new();
+        // When Keychain is empty, env/shell fallback supplies the key.
+        assert_eq!(
+            resolve_api_key_with(&mock, ModelProvider::OpenRouter, |name| {
+                assert_eq!(name, "OPENROUTER_API_KEY");
+                Some("  sk-or-from-zshenv  ".to_string())
+            }),
+            Some("sk-or-from-zshenv".to_string())
+        );
+
+        // Once saved in Keychain, Keychain always takes precedence over env/shell.
+        mock.set_secret("api_key_openrouter", "sk-or-from-keychain")
+            .unwrap();
+        assert_eq!(
+            resolve_api_key_with(&mock, ModelProvider::OpenRouter, |_| {
+                Some("sk-or-from-zshenv".to_string())
+            }),
+            Some("sk-or-from-keychain".to_string())
+        );
+    }
+
+    #[test]
+    fn effective_task_model_handles_empty_and_openrouter_override() {
+        assert_eq!(
+            effective_task_model(&LlmProvider::OpenRouter, ModelProvider::OpenRouter, ""),
+            ModelProvider::OpenRouter.models()[0]
+        );
+        // CUE_LLM_PROVIDER=openrouter overriding an Anthropic selection switches to an OpenRouter model ID.
+        assert_eq!(
+            effective_task_model(
+                &LlmProvider::OpenRouter,
+                ModelProvider::Anthropic,
+                "claude-sonnet-4-5"
+            ),
+            ModelProvider::OpenRouter.models()[0]
+        );
+        // Explicit vendor-qualified model ID is preserved.
+        assert_eq!(
+            effective_task_model(
+                &LlmProvider::OpenRouter,
+                ModelProvider::OpenRouter,
+                "anthropic/claude-haiku-4.5"
+            ),
+            "anthropic/claude-haiku-4.5"
+        );
     }
 
     #[test]
@@ -5395,5 +5489,81 @@ mod tests {
             "idle StopTask must not emit TaskFinished: {events:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "hits live OpenRouter API using ~/.zshenv under clean env -i"]
+    fn e2e_openrouter_task_resolves_zshenv_under_clean_env() {
+        cue_core::config::clear_env_var_cache();
+        assert!(
+            std::env::var("OPENROUTER_API_KEY").is_err(),
+            "run this test under `env -i HOME=\"$HOME\" PATH=\"/usr/bin:/bin:/usr/sbin:/sbin\"`"
+        );
+        let resolved = cue_core::config::resolve_env_var("OPENROUTER_API_KEY");
+        assert!(
+            resolved.is_some(),
+            "resolve_env_var must find OPENROUTER_API_KEY from ~/.zshenv"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "cue-gpui-e2e-openrouter-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ConfigStore::new(dir.join("settings.json"));
+        let mock = Arc::new(MockPlatform::new());
+        let audio = CueAudioPlayer::with_cache_dir(dir.join("sounds"));
+        audio.set_muted(true);
+
+        let bridge =
+            RuntimeBridge::spawn_with(store, Arc::clone(&mock) as Arc<dyn PlatformBackend>, audio);
+
+        let loaded = wait_for_event(&bridge, Duration::from_secs(5), |ev| {
+            matches!(ev, RuntimeEvent::ConfigLoaded { .. })
+        });
+        match loaded {
+            RuntimeEvent::ConfigLoaded {
+                api_key_configured,
+                prefs,
+                ..
+            } => {
+                assert!(
+                    api_key_configured,
+                    "ConfigLoaded must report api_key_configured=true from ~/.zshenv"
+                );
+                assert_eq!(prefs.provider, ModelProvider::OpenRouter);
+                assert_eq!(prefs.selected_model, "deepseek/deepseek-v4.1-flash-1214");
+            }
+            _ => unreachable!(),
+        }
+
+        bridge.send(RuntimeCommand::RunTask {
+            prompt: "Do not click anything; simply reply done with summary 'Clean env OpenRouter E2E succeeded'.".to_string(),
+            settings: AppSettings::default(),
+            prefs: UiPreferences {
+                provider: ModelProvider::OpenRouter,
+                selected_model: ModelProvider::OpenRouter.models()[0].to_string(),
+                tactile_cues_enabled: false,
+                ..UiPreferences::default()
+            },
+        });
+
+        let finished = wait_for_event(&bridge, Duration::from_secs(45), |ev| {
+            matches!(ev, RuntimeEvent::TaskFinished { .. })
+        });
+        let _ = fs::remove_dir_all(&dir);
+        match finished {
+            RuntimeEvent::TaskFinished { ok, summary } => {
+                assert!(
+                    ok,
+                    "expected live OpenRouter task to succeed, got: {summary}"
+                );
+                assert!(!summary.trim().is_empty(), "summary must not be empty");
+                eprintln!("E2E OpenRouter summary: {summary}");
+            }
+            _ => unreachable!(),
+        }
     }
 }

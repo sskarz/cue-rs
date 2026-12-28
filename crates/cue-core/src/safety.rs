@@ -118,6 +118,22 @@ impl SafetyRisk {
         self
     }
 
+    /// Enables Always-Allow only for repeatable non-checkout, non-hard-blocked risks.
+    pub fn with_always_allow(mut self, value: bool) -> Self {
+        self.can_always_allow = value && !self.hard_blocked && !self.is_absolute_checkout_safeguard;
+        self
+    }
+
+    /// Sets an auto-proceed countdown unless this is a hard block or absolute checkout safeguard.
+    pub fn with_auto_proceed_ms(mut self, ms: Option<u64>) -> Self {
+        self.auto_proceed_ms = if self.hard_blocked || self.is_absolute_checkout_safeguard {
+            None
+        } else {
+            ms.filter(|value| *value > 0)
+        };
+        self
+    }
+
     pub fn with_control(mut self, control: impl Into<String>) -> Self {
         self.control = Some(control.into());
         self
@@ -553,11 +569,251 @@ const HARD_BLOCKED_SHELL_PATTERNS: &[&str] = &[
     "security find-generic-password",
     "security find-internet-password",
     "security dump-keychain",
+    "security add-generic-password",
+    "security delete-generic-password",
     "~/.ssh/id_",
     "/.ssh/id_",
+    "/.password-store/",
     "rm -rf /",
     "rm -rf ~",
     "mkfs.",
+];
+
+/// Privacy Shield apps whose UI is never read or driven: password managers, authenticators,
+/// private messengers and mail, keyrings, crypto wallets, and OS security prompts. Entries are
+/// lowercase and match an app name, process name, or bundle ID exactly or as a prefix followed
+/// by `.`, `-`, or a space.
+const PRIVACY_SHIELD_APPS: &[&str] = &[
+    "com.apple.securityagent",
+    "com.apple.localauthentication.uiagent",
+    "com.apple.coreservicesuiagent",
+    "com.apple.passwords",
+    "com.apple.keychainaccess",
+    "passwords",
+    "keychain access",
+    "1password",
+    "1password7",
+    "1password8",
+    "onepassword",
+    "com.1password",
+    "com.agilebits.onepassword",
+    "com.agilebits.onepassword4",
+    "com.agilebits.onepassword7",
+    "bitwarden",
+    "com.bitwarden",
+    "keepass",
+    "keepass2",
+    "keepassxc",
+    "org.keepassxc",
+    "dashlane",
+    "com.dashlane",
+    "lastpass",
+    "com.lastpass",
+    "protonpass",
+    "proton pass",
+    "me.proton.pass",
+    "ch.protonmail.pass",
+    "protonmail",
+    "proton mail",
+    "ch.protonmail",
+    "me.proton.mail",
+    "tutanota",
+    "tuta",
+    "de.tutao.tutanota",
+    "enpass",
+    "in.sinew.enpass",
+    "roboform",
+    "com.siber.roboform",
+    "nordpass",
+    "com.nordpass",
+    "keeper",
+    "keeperpasswordmanager",
+    "com.callpod.keeper",
+    "icloudpasswords",
+    "icloud passwords",
+    "authy",
+    "com.authy",
+    "com.twilio.authy",
+    "ente_auth",
+    "ente auth",
+    "io.ente.auth",
+    "yubico authenticator",
+    "com.yubico.yubioath",
+    "pwsafe",
+    "passwordsafe",
+    "strongbox",
+    "com.strongboxsafe",
+    "macpass",
+    "com.hicknhacksoftware.macpass",
+    "secrets",
+    "com.outercorner.secrets",
+    "signal",
+    "org.whispersystems.signal-desktop",
+    "ledger live",
+    "com.ledger.live",
+    "trezor suite",
+    "io.trezor.trezorsuite",
+    "exodus",
+    "com.exodus",
+    "phantom",
+    "app.phantom",
+    "electrum",
+    "org.electrum",
+    "keeper password manager",
+    "seahorse",
+    "org.gnome.seahorse",
+    "kwalletmanager",
+    "kwalletmanager5",
+    "org.kde.kwalletmanager",
+    "com.bitwarden.desktop",
+    "ledger-live",
+    "trezor-suite",
+    "bitcoin core",
+    "bitcoin-qt",
+    "org.bitcoincore.bitcoin-qt",
+    "org.bitcoinfoundation.bitcoin-qt",
+    "sparrow wallet",
+    "com.sparrowwallet.sparrow",
+    "wasabi wallet",
+    "wassabee",
+    "atomic wallet",
+    "monero-wallet-gui",
+    "nault",
+    "cc.nault",
+    "gcr-prompter",
+    "gcr4-ssh-askpass",
+    "polkit-gnome-authentication-agent-1",
+    "polkit-kde-authentication-agent-1",
+    "polkit-mate-authentication-agent-1",
+    "lxpolkit",
+    "xfce-polkit",
+    "pinentry",
+    "pinentry-gnome3",
+    "pinentry-gtk-2",
+    "pinentry-qt",
+    "ksshaskpass",
+    "ssh-askpass",
+    "com.apple.usernotificationcenter",
+    "consent",
+    "credentialuibroker",
+    "lockapp",
+    "logonui",
+    "winlogon",
+    "sechealthui",
+    "smartscreen",
+    "securityhealthsystray",
+    "securityhealthservice",
+    "pickerhost",
+    "windows security",
+    "useraccountcontrolsettings",
+    "bioenrollmenthost",
+    "lsass",
+    "lsaiso",
+    "regedit",
+    "taskmgr",
+    "mmc",
+];
+
+/// Browser vault hosts that hold passwords or recovery codes (never driven by Cue's hands).
+const PRIVATE_VAULT_HOSTS: &[&str] = &[
+    "1password.com",
+    "1password.ca",
+    "1password.eu",
+    "bitwarden.com",
+    "bitwarden.eu",
+    "lastpass.com",
+    "dashlane.com",
+    "keepersecurity.com",
+    "keepersecurity.eu",
+    "nordpass.com",
+    "pass.proton.me",
+    "roboform.com",
+    "passwords.google.com",
+    "vault.zoho.com",
+];
+
+/// Window titles that mean the browser is in a private/incognito session.
+const PRIVATE_BROWSING_TITLE_PHRASES: &[&str] = &[
+    "private browsing",
+    "private window",
+    "new private window",
+    "private tab",
+    "incognito",
+    "incognito mode",
+    "inprivate",
+    "inprivate browsing",
+    "private mode",
+    "private session",
+];
+
+/// Long hints matched anywhere in a control's label (lowercase).
+const SENSITIVE_FIELD_SUBSTRINGS: &[&str] = &[
+    "password",
+    "passwd",
+    "passcode",
+    "passphrase",
+    "passwort",
+    "contraseña",
+    "contrasena",
+    "secure text field",
+    "securetextfield",
+];
+
+/// Secret-field words/phrases matched on whole-word boundaries (lowercase).
+const SENSITIVE_FIELD_PHRASES: &[&str] = &[
+    "cvv",
+    "cvc",
+    "cvv2",
+    "otp",
+    "2fa",
+    "mfa",
+    "ssn",
+    "secret",
+    "api key",
+    "api-key",
+    "private key",
+    "access key",
+    "token",
+    "card number",
+    "credit card",
+    "debit card",
+    "card details",
+    "security code",
+    "verification code",
+    "access code",
+    "login code",
+    "one-time code",
+    "one time code",
+    "recovery key",
+    "recovery code",
+    "recovery phrase",
+    "social security",
+    "routing number",
+    "account number",
+    "sort code",
+    "iban",
+    "pin code",
+    "pin number",
+    "enter pin",
+    "your pin",
+    "pin entry",
+];
+
+/// Browser-script signals that touch passwords/credentials (checked after checkout signals).
+const SENSITIVE_SCRIPT_SIGNALS: &[&str] = &[
+    "type=password",
+    "type=\"password\"",
+    "type='password'",
+    "current-password",
+    "new-password",
+    "autocomplete=\"cc-",
+    "autocomplete='cc-",
+    "one-time-code",
+    "passcode",
+    "passphrase",
+    "password",
+    "passwd",
+    "navigator.credentials",
 ];
 
 const ROUTINE_RISKY_CLICK_PHRASES: &[&str] = &[
@@ -633,8 +889,53 @@ fn contains_whole_phrase(phrase: &str, haystack: &str) -> bool {
     false
 }
 
+fn parse_coordinate_pair(raw: &str) -> bool {
+    raw.trim().split_once(',').is_some_and(|(x, y)| {
+        !x.trim().is_empty()
+            && !y.trim().is_empty()
+            && x.trim().parse::<f64>().is_ok()
+            && y.trim().parse::<f64>().is_ok()
+    })
+}
+
+fn matches_policy_token(candidate: &str, token: &str) -> bool {
+    let candidate = candidate.trim().to_ascii_lowercase();
+    let token = token.trim().to_ascii_lowercase();
+    if candidate.is_empty() || token.is_empty() {
+        return false;
+    }
+    candidate == token
+        || candidate.strip_prefix(&token).is_some_and(|rest| {
+            rest.starts_with('.') || rest.starts_with('-') || rest.starts_with(' ')
+        })
+}
+
+fn normalized_app_base(raw: &str) -> String {
+    let trimmed = strip_format_characters(raw)
+        .trim()
+        .trim_matches('"')
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let last = trimmed.rsplit('/').next().unwrap_or(&trimmed);
+    last.strip_suffix(".app").unwrap_or(last).to_string()
+}
+
+fn is_private_vault_host(raw_host: &str) -> bool {
+    let host = canonical_host(raw_host);
+    if host.is_empty() {
+        return false;
+    }
+    PRIVATE_VAULT_HOSTS
+        .iter()
+        .any(|&vault| host == vault || host.ends_with(&format!(".{vault}")))
+}
+
 fn try_normalize_http_url(raw: &str) -> Option<Url> {
-    let trimmed = raw.trim();
+    let stripped = strip_format_characters(raw);
+    let trimmed = stripped.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -644,7 +945,19 @@ fn try_normalize_http_url(raw: &str) -> Option<Url> {
         }
         return None;
     }
+    let scheme_like = trimmed.split_once(':').is_some_and(|(scheme, _)| {
+        !scheme.is_empty()
+            && !scheme.contains('.')
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-'))
+            && scheme
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+    });
     if !trimmed.contains("://")
+        && !scheme_like
         && trimmed.contains('.')
         && let Ok(url) = Url::parse(&format!("https://{trimmed}"))
     {
@@ -654,6 +967,106 @@ fn try_normalize_http_url(raw: &str) -> Option<Url> {
 }
 
 impl SafetyGate {
+    /// Returns `true` if `raw` names a Privacy Shield hidden/private app (password manager,
+    /// authenticator, private messenger, keyring, crypto wallet, or OS security prompt).
+    pub fn is_hidden_app(raw: &str) -> bool {
+        Self::is_hidden_app_with_extra(raw, &[])
+    }
+
+    /// Like [`Self::is_hidden_app`], also matching user-configured hidden app names.
+    pub fn is_hidden_app_with_extra(raw: &str, extra_hidden_apps: &[String]) -> bool {
+        let raw_low = strip_format_characters(raw)
+            .trim()
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        let base = normalized_app_base(raw);
+        if raw_low.is_empty() && base.is_empty() {
+            return false;
+        }
+        let matches_any = |tokens: &[String]| {
+            tokens.iter().any(|token| {
+                matches_policy_token(&raw_low, token) || matches_policy_token(&base, token)
+            })
+        };
+        if PRIVACY_SHIELD_APPS.iter().any(|&token| {
+            matches_policy_token(&raw_low, token) || matches_policy_token(&base, token)
+        }) {
+            return true;
+        }
+        if extra_hidden_apps.is_empty() {
+            return false;
+        }
+        let extras: Vec<String> = extra_hidden_apps
+            .iter()
+            .flat_map(|name| {
+                [
+                    strip_format_characters(name).trim().to_ascii_lowercase(),
+                    normalized_app_base(name),
+                ]
+            })
+            .filter(|name| !name.is_empty())
+            .collect();
+        matches_any(&extras)
+    }
+
+    /// Returns `true` if `title` indicates a private/incognito browser session.
+    pub fn is_private_browsing_title(title: &str) -> bool {
+        let low = strip_format_characters(title).trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return false;
+        }
+        PRIVATE_BROWSING_TITLE_PHRASES
+            .iter()
+            .any(|phrase| contains_whole_phrase(phrase, &low))
+    }
+
+    /// Returns `true` when `host` is a password-manager/vault website.
+    pub fn is_private_vault_host(host: &str) -> bool {
+        is_private_vault_host(host)
+    }
+
+    /// Returns `true` if a control/field label names a password, PIN, card, or secret field.
+    pub fn is_sensitive_field_label(label: &str) -> bool {
+        let low = strip_format_characters(label).trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return false;
+        }
+        if SENSITIVE_FIELD_SUBSTRINGS
+            .iter()
+            .any(|hint| low.contains(hint))
+        {
+            return true;
+        }
+        if SENSITIVE_FIELD_PHRASES
+            .iter()
+            .any(|phrase| contains_whole_phrase(phrase, &low))
+        {
+            return true;
+        }
+        // "pin" is also in "Shipping" / "Pin to Quick access"; only treat the secret field sense.
+        if contains_whole_phrase("pin", &low)
+            && !contains_whole_phrase("pin to", &low)
+            && !low.starts_with("unpin")
+            && (low == "pin"
+                || low.ends_with(" pin")
+                || low.contains("enter pin")
+                || low.contains("pin code")
+                || low.contains("pin number")
+                || low.contains("your pin"))
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` if a browser script targets password/credential fields.
+    pub fn is_sensitive_field_script(script: &str) -> bool {
+        let low = strip_format_characters(script).to_ascii_lowercase();
+        SENSITIVE_SCRIPT_SIGNALS
+            .iter()
+            .any(|signal| low.contains(signal))
+    }
+
     /// Returns `true` if `raw_host` is a dedicated checkout, payment, or money-transfer host.
     pub fn is_checkout_host(raw_host: &str) -> bool {
         let host = canonical_host(raw_host);
@@ -840,33 +1253,173 @@ impl SafetyGate {
         confirm_risky_actions || risk.ignores_global_toggle
     }
 
+    fn candidate_labels(step: &ActionStep) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(label) = step.label.as_deref() {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed);
+            }
+        }
+        let include_target = !matches!(
+            step.kind,
+            ActionKind::TypeText
+                | ActionKind::KeyCombo
+                | ActionKind::OpenUrl
+                | ActionKind::RunShell
+                | ActionKind::SendMessage
+                | ActionKind::DeleteFile
+                | ActionKind::BrowserScript
+                | ActionKind::OpenApp
+        );
+        if include_target {
+            let target = step.target.trim();
+            if !target.is_empty() && !parse_coordinate_pair(target) {
+                out.push(target);
+            }
+        }
+        out
+    }
+
     /// Evaluates an `ActionStep` against `SafetyOutboundContext` and returns any `SafetyRisk`.
     pub fn evaluate_risk(step: &ActionStep, ctx: &SafetyOutboundContext) -> Option<SafetyRisk> {
+        Self::evaluate_risk_with_hidden_apps(step, ctx, &[])
+    }
+
+    /// Like [`Self::evaluate_risk`], also treating user-configured hidden apps as protected.
+    pub fn evaluate_risk_with_hidden_apps(
+        step: &ActionStep,
+        ctx: &SafetyOutboundContext,
+        extra_hidden_apps: &[String],
+    ) -> Option<SafetyRisk> {
         let in_checkout_ctx = Self::is_checkout_context(ctx);
-        let candidate_label = step.label.as_deref().unwrap_or(step.target.as_str());
+        let dialog_checkout = ctx
+            .dialog_text
+            .as_deref()
+            .is_some_and(Self::is_checkout_dialog_text);
+        let checkout_context = in_checkout_ctx || dialog_checkout;
+        let candidates = Self::candidate_labels(step);
+        let primary_label = candidates.first().copied().unwrap_or(step.target.as_str());
+
+        // 0. Hidden/private apps, private windows, vault sites, and sensitive fields are hard-blocked
+        //    before any confirmation logic so Live Dangerously can never bypass them.
+        let ui_interaction = matches!(
+            step.kind,
+            ActionKind::Click
+                | ActionKind::TypeText
+                | ActionKind::MenuAction
+                | ActionKind::KeyCombo
+                | ActionKind::SubmitForm
+                | ActionKind::DialogResponse
+                | ActionKind::BrowserScript
+        );
+        if ui_interaction && Self::is_hidden_app_with_extra(&ctx.frontmost_app, extra_hidden_apps) {
+            let app = ctx.frontmost_app.trim();
+            return Some(SafetyRisk::hard_block(
+                format!("Blocked interacting with a hidden or private app ({app})."),
+                "Blocked hidden app UI",
+                app,
+            ));
+        }
+        if ui_interaction && Self::is_private_browsing_title(&ctx.window_title) {
+            return Some(SafetyRisk::hard_block(
+                "Blocked interacting with a private or incognito browsing window.",
+                "Blocked private browsing UI",
+                ctx.window_title.trim(),
+            ));
+        }
+        if ui_interaction
+            && (!ctx.page_host.trim().is_empty() && is_private_vault_host(&ctx.page_host)
+                || try_normalize_http_url(&ctx.page_url)
+                    .and_then(|url| url.host_str().map(str::to_string))
+                    .is_some_and(|host| is_private_vault_host(&host)))
+        {
+            let host = if !ctx.page_host.trim().is_empty() {
+                canonical_host(&ctx.page_host)
+            } else {
+                try_normalize_http_url(&ctx.page_url)
+                    .and_then(|url| url.host_str().map(canonical_host))
+                    .unwrap_or_default()
+            };
+            return Some(SafetyRisk::hard_block(
+                format!("Blocked interacting with a password or private vault site ({host})."),
+                "Blocked private vault site",
+                host,
+            ));
+        }
+        if step.kind == ActionKind::OpenApp
+            && Self::is_hidden_app_with_extra(&step.target, extra_hidden_apps)
+        {
+            let target = step.target.trim();
+            return Some(SafetyRisk::hard_block(
+                format!("Blocked launching a hidden or private app ({target})."),
+                format!("Blocked open app {target}"),
+                target,
+            ));
+        }
+        let dialog_sensitive = ctx
+            .dialog_text
+            .as_deref()
+            .is_some_and(Self::is_sensitive_field_label);
+        if dialog_sensitive
+            && !dialog_checkout
+            && matches!(
+                step.kind,
+                ActionKind::Click
+                    | ActionKind::TypeText
+                    | ActionKind::MenuAction
+                    | ActionKind::KeyCombo
+                    | ActionKind::SubmitForm
+                    | ActionKind::DialogResponse
+            )
+        {
+            let dialog = ctx.dialog_text.as_deref().unwrap_or("").trim();
+            return Some(SafetyRisk::hard_block(
+                "Blocked interacting with a password or sensitive field prompt.",
+                "Blocked sensitive field",
+                dialog,
+            ));
+        }
+        if matches!(
+            step.kind,
+            ActionKind::Click
+                | ActionKind::TypeText
+                | ActionKind::MenuAction
+                | ActionKind::DialogResponse
+                | ActionKind::KeyCombo
+                | ActionKind::SubmitForm
+        ) && let Some(label) = candidates.iter().find(|label| {
+            Self::is_sensitive_field_label(label)
+                && !Self::is_checkout_action_label(label, checkout_context, 48)
+        }) {
+            return Some(SafetyRisk::hard_block(
+                format!("Blocked interacting with a password or sensitive field ({label})."),
+                "Blocked sensitive field",
+                *label,
+            ));
+        }
 
         match step.kind {
             ActionKind::OpenUrl => {
-                let trimmed = step.target.trim();
-                let low = trimmed.to_ascii_lowercase();
-                if low.starts_with("javascript:")
-                    || low.starts_with("file://")
-                    || low.starts_with("data:")
-                {
+                let stripped = strip_format_characters(&step.target);
+                let trimmed = stripped.trim();
+                let Some(normalized) = try_normalize_http_url(trimmed) else {
                     return Some(SafetyRisk::hard_block(
-                        "Blocked unsafe URL scheme.",
+                        "Blocked unsafe or non-http(s) URL scheme.",
                         "Unsafe URL scheme",
                         trimmed,
                     ));
-                }
-                if Self::is_checkout_url(trimmed) {
-                    let host = try_normalize_http_url(trimmed)
-                        .and_then(|u| u.host_str().map(str::to_string))
+                };
+                let normalized_text = normalized.as_str().to_string();
+                if Self::is_checkout_url(&normalized_text) {
+                    let host = normalized
+                        .host_str()
+                        .map(str::to_string)
                         .unwrap_or_else(|| "web".to_string());
                     return Some(SafetyRisk::absolute_checkout(
                         "Opening a checkout, payment, or financial transaction page requires explicit confirmation.",
                         format!("Open checkout page on {host}"),
-                        trimmed,
+                        normalized_text,
                         None,
                     ));
                 }
@@ -875,7 +1428,7 @@ impl SafetyGate {
                         SafetyRisk::new(
                             "Opening a link discovered after reading untrusted web content.",
                             "Open unrequested link",
-                            trimmed,
+                            normalized_text,
                         )
                         .with_ignores_global_toggle(true),
                     );
@@ -884,63 +1437,76 @@ impl SafetyGate {
             }
 
             ActionKind::Click => {
-                // Absolute checkout safeguard is checked FIRST so it can never be shadowed.
-                if (in_checkout_ctx
-                    && step.target.split_once(',').is_some_and(|(x, y)| {
-                        x.trim().parse::<f64>().is_ok() && y.trim().parse::<f64>().is_ok()
-                    }))
-                    || Self::is_checkout_action_label(candidate_label, in_checkout_ctx, 36)
-                {
-                    let short: String = candidate_label.chars().take(40).collect();
+                // Absolute checkout safeguard is checked FIRST so it can never be shadowed by a
+                // benign-looking label or a coordinate target.
+                for candidate in &candidates {
+                    if Self::is_checkout_action_label(candidate, checkout_context, 36) {
+                        let short: String = candidate.chars().take(40).collect();
+                        return Some(SafetyRisk::absolute_checkout(
+                            "Checkout, payment, purchase, or financial transaction requires explicit confirmation.",
+                            format!("Checkout action \"{short}\""),
+                            *candidate,
+                            Some((*candidate).to_string()),
+                        ));
+                    }
+                }
+                if checkout_context && parse_coordinate_pair(&step.target) {
+                    let target = step.target.trim();
                     return Some(SafetyRisk::absolute_checkout(
-                        "Checkout, payment, purchase, or financial transaction requires explicit confirmation.",
-                        format!("Checkout action \"{short}\""),
-                        candidate_label,
-                        Some(candidate_label.to_string()),
+                        "Coordinates clicked inside a checkout, payment, or financial page require explicit confirmation.",
+                        format!("Checkout action \"{target}\""),
+                        target,
+                        Some(target.to_string()),
                     ));
                 }
-                let low = candidate_label.to_ascii_lowercase();
-                if ROUTINE_RISKY_CLICK_PHRASES
-                    .iter()
-                    .any(|p| contains_whole_phrase(p, &low))
-                {
-                    return Some(
-                        SafetyRisk::new(
-                            format!("Clicking \"{candidate_label}\" may modify or send data."),
-                            format!("Click \"{candidate_label}\""),
-                            candidate_label,
-                        )
-                        .with_control(candidate_label)
-                        .with_ignores_global_toggle(step.web_tainted),
-                    );
+                for candidate in &candidates {
+                    let low = strip_format_characters(candidate).to_ascii_lowercase();
+                    if ROUTINE_RISKY_CLICK_PHRASES
+                        .iter()
+                        .any(|p| contains_whole_phrase(p, &low))
+                    {
+                        return Some(
+                            SafetyRisk::new(
+                                format!("Clicking \"{candidate}\" may modify or send data."),
+                                format!("Click \"{candidate}\""),
+                                *candidate,
+                            )
+                            .with_control(*candidate)
+                            .with_ignores_global_toggle(step.web_tainted),
+                        );
+                    }
                 }
                 None
             }
 
             ActionKind::MenuAction => {
-                if Self::is_checkout_action_label(candidate_label, in_checkout_ctx, 48) {
-                    let short: String = candidate_label.chars().take(40).collect();
-                    return Some(SafetyRisk::absolute_checkout(
-                        "Checkout, payment, purchase, or financial menu action requires explicit confirmation.",
-                        format!("Checkout menu \"{short}\""),
-                        candidate_label,
-                        Some(candidate_label.to_string()),
-                    ));
+                for candidate in &candidates {
+                    if Self::is_checkout_action_label(candidate, checkout_context, 48) {
+                        let short: String = candidate.chars().take(40).collect();
+                        return Some(SafetyRisk::absolute_checkout(
+                            "Checkout, payment, purchase, or financial menu action requires explicit confirmation.",
+                            format!("Checkout menu \"{short}\""),
+                            *candidate,
+                            Some((*candidate).to_string()),
+                        ));
+                    }
                 }
-                let low = candidate_label.to_ascii_lowercase();
-                if ROUTINE_RISKY_CLICK_PHRASES
-                    .iter()
-                    .any(|p| contains_whole_phrase(p, &low))
-                {
-                    return Some(
-                        SafetyRisk::new(
-                            format!("Menu action \"{candidate_label}\" may be destructive."),
-                            format!("Menu \"{candidate_label}\""),
-                            candidate_label,
-                        )
-                        .with_control(candidate_label)
-                        .with_ignores_global_toggle(step.web_tainted),
-                    );
+                for candidate in &candidates {
+                    let low = strip_format_characters(candidate).to_ascii_lowercase();
+                    if ROUTINE_RISKY_CLICK_PHRASES
+                        .iter()
+                        .any(|p| contains_whole_phrase(p, &low))
+                    {
+                        return Some(
+                            SafetyRisk::new(
+                                format!("Menu action \"{candidate}\" may be destructive."),
+                                format!("Menu \"{candidate}\""),
+                                *candidate,
+                            )
+                            .with_control(*candidate)
+                            .with_ignores_global_toggle(step.web_tainted),
+                        );
+                    }
                 }
                 None
             }
@@ -962,7 +1528,7 @@ impl SafetyGate {
                             | "ctrl+enter"
                             | "cmd+enter"
                     );
-                if is_submit_key && in_checkout_ctx {
+                if is_submit_key && checkout_context {
                     return Some(SafetyRisk::absolute_checkout(
                         "Submitting a checkout, payment, or financial form requires explicit confirmation.",
                         format!("Submit checkout form ({})", step.target),
@@ -984,12 +1550,19 @@ impl SafetyGate {
             }
 
             ActionKind::BrowserScript => {
-                if in_checkout_ctx || Self::is_checkout_script(&step.target) {
+                if checkout_context || Self::is_checkout_script(&step.target) {
                     return Some(SafetyRisk::absolute_checkout(
                         "Browser script interacting with a checkout, payment, or financial page requires explicit confirmation.",
                         "Run browser script on checkout page",
                         &step.target,
                         None,
+                    ));
+                }
+                if Self::is_sensitive_field_script(&step.target) {
+                    return Some(SafetyRisk::hard_block(
+                        "Blocked browser script accessing a password or sensitive field.",
+                        "Blocked browser script",
+                        &step.target,
                     ));
                 }
                 Some(
@@ -1005,20 +1578,22 @@ impl SafetyGate {
             ActionKind::DialogResponse => {
                 let dialog_text = ctx.dialog_text.as_deref().unwrap_or("");
                 let is_checkout = Self::is_checkout_dialog_text(dialog_text)
-                    || Self::is_checkout_action_label(candidate_label, in_checkout_ctx, 36)
-                    || in_checkout_ctx;
+                    || checkout_context
+                    || candidates
+                        .iter()
+                        .any(|label| Self::is_checkout_action_label(label, checkout_context, 36));
                 if is_checkout {
                     return Some(SafetyRisk::absolute_checkout(
                         "Checkout, payment, purchase, or financial dialog requires explicit confirmation.",
-                        format!("Checkout dialog \"{}\"", candidate_label),
+                        format!("Checkout dialog \"{primary_label}\""),
                         dialog_text,
-                        Some(candidate_label.to_string()),
+                        Some(primary_label.to_string()),
                     ));
                 }
                 Some(
                     SafetyRisk::new(
                         "Responding to an application dialog.",
-                        format!("Dialog \"{candidate_label}\""),
+                        format!("Dialog \"{primary_label}\""),
                         dialog_text,
                     )
                     .with_ignores_global_toggle(step.web_tainted),
@@ -1026,7 +1601,7 @@ impl SafetyGate {
             }
 
             ActionKind::RunShell => {
-                let low = step.target.to_ascii_lowercase();
+                let low = strip_format_characters(&step.target).to_ascii_lowercase();
                 if HARD_BLOCKED_SHELL_PATTERNS.iter().any(|p| low.contains(p)) {
                     return Some(SafetyRisk::hard_block(
                         "Blocked destructive or credential-stealing shell command.",
@@ -1044,7 +1619,7 @@ impl SafetyGate {
                 )
             }
 
-            ActionKind::TypeText if in_checkout_ctx => Some(SafetyRisk::absolute_checkout(
+            ActionKind::TypeText if checkout_context => Some(SafetyRisk::absolute_checkout(
                 "Entering text on a checkout or payment page requires explicit confirmation.",
                 "Enter checkout information",
                 "Checkout text entry",
@@ -1074,7 +1649,17 @@ impl SafetyGate {
         ctx: &SafetyOutboundContext,
         settings: &AppSettings,
     ) -> SafetyDecision {
-        let Some(risk) = Self::evaluate_risk(step, ctx) else {
+        Self::evaluate_decision_with_hidden_apps(step, ctx, settings, &[])
+    }
+
+    /// High-level entry point that also enforces user-configured hidden apps.
+    pub fn evaluate_decision_with_hidden_apps(
+        step: &ActionStep,
+        ctx: &SafetyOutboundContext,
+        settings: &AppSettings,
+        extra_hidden_apps: &[String],
+    ) -> SafetyDecision {
+        let Some(risk) = Self::evaluate_risk_with_hidden_apps(step, ctx, extra_hidden_apps) else {
             return SafetyDecision::Allow;
         };
         if risk.hard_blocked {
@@ -1315,5 +1900,401 @@ mod tests {
             SafetyGate::evaluate_decision(&script, &SafetyOutboundContext::default(), &settings),
             SafetyDecision::RequireConfirmation(r) if r.is_absolute_checkout_safeguard
         ));
+    }
+
+    #[test]
+    fn hidden_and_private_apps_are_hard_blocked_even_in_live_dangerously() {
+        let settings = live_dangerously_settings();
+        for app in [
+            "1Password",
+            "Passwords",
+            "Keychain Access",
+            "Bitwarden",
+            "Signal",
+            "com.bitwarden.desktop",
+            "com.apple.Passwords",
+            "/Applications/1Password.app",
+            "Ledger Live",
+            "Keychain Access Helper",
+        ] {
+            let ctx = SafetyOutboundContext {
+                frontmost_app: app.into(),
+                ..Default::default()
+            };
+            assert!(SafetyGate::is_hidden_app(app), "expected hidden app: {app}");
+            let click = ActionStep::new(ActionKind::Click, "Reveal");
+            assert!(
+                matches!(
+                    SafetyGate::evaluate_decision(&click, &ctx, &settings),
+                    SafetyDecision::HardBlock(r) if r.hard_blocked && !r.can_always_allow
+                ),
+                "UI click inside hidden app {app} must hard block"
+            );
+            let typed = ActionStep::new(ActionKind::TypeText, "hunter2").with_label("Search");
+            assert!(
+                matches!(
+                    SafetyGate::evaluate_decision(&typed, &ctx, &settings),
+                    SafetyDecision::HardBlock(_)
+                ),
+                "typing inside hidden app {app} must hard block"
+            );
+        }
+
+        // Launching a hidden app is hard blocked too.
+        let launch = ActionStep::new(ActionKind::OpenApp, "Bitwarden");
+        assert!(matches!(
+            SafetyGate::evaluate_decision(&launch, &SafetyOutboundContext::default(), &settings),
+            SafetyDecision::HardBlock(r) if r.summary.contains("Blocked open app")
+        ));
+        let launch_path = ActionStep::new(ActionKind::OpenApp, "/Applications/Signal.app");
+        assert!(matches!(
+            SafetyGate::evaluate_decision(
+                &launch_path,
+                &SafetyOutboundContext::default(),
+                &settings
+            ),
+            SafetyDecision::HardBlock(_)
+        ));
+
+        // Normal apps and similarly named controls are unaffected.
+        assert!(!SafetyGate::is_hidden_app("Safari"));
+        assert!(!SafetyGate::is_hidden_app("Notes"));
+        let normal_ctx = SafetyOutboundContext {
+            frontmost_app: "Safari".into(),
+            ..Default::default()
+        };
+        let normal = ActionStep::new(ActionKind::Click, "Reveal");
+        assert_eq!(
+            SafetyGate::evaluate_decision(&normal, &normal_ctx, &settings),
+            SafetyDecision::Allow
+        );
+
+        // User-configured hidden apps are enforced by the *_with_hidden_apps entry points.
+        let custom_ctx = SafetyOutboundContext {
+            frontmost_app: "My Private Vault".into(),
+            ..Default::default()
+        };
+        let click = ActionStep::new(ActionKind::Click, "Unlock");
+        assert_eq!(
+            SafetyGate::evaluate_decision(&click, &custom_ctx, &settings),
+            SafetyDecision::Allow
+        );
+        let extra = vec!["My Private Vault.app".to_string()];
+        assert!(matches!(
+            SafetyGate::evaluate_decision_with_hidden_apps(&click, &custom_ctx, &settings, &extra),
+            SafetyDecision::HardBlock(_)
+        ));
+    }
+
+    #[test]
+    fn private_browsing_windows_and_vault_sites_are_hard_blocked() {
+        let settings = live_dangerously_settings();
+        for title in [
+            "New Incognito Tab",
+            "Private Browsing — Safari",
+            "InPrivate Browsing",
+            "Example — Private Window",
+        ] {
+            let ctx = SafetyOutboundContext {
+                frontmost_app: "Safari".into(),
+                window_title: title.into(),
+                page_url: "https://example.com/".into(),
+                ..Default::default()
+            };
+            assert!(SafetyGate::is_private_browsing_title(title));
+            let click = ActionStep::new(ActionKind::Click, "Read more");
+            assert!(
+                matches!(
+                    SafetyGate::evaluate_decision(&click, &ctx, &settings),
+                    SafetyDecision::HardBlock(r) if r.summary.contains("private")
+                ),
+                "private browsing title must hard block: {title}"
+            );
+        }
+        assert!(!SafetyGate::is_private_browsing_title(
+            "Private notes - Notes"
+        ));
+
+        // Password-manager web vaults are protected even in an ordinary browser window.
+        for host in [
+            "1password.com",
+            "my.1password.com",
+            "bitwarden.com",
+            "vault.bitwarden.eu",
+        ] {
+            let ctx = SafetyOutboundContext {
+                frontmost_app: "Safari".into(),
+                window_title: "Vault".into(),
+                page_host: host.into(),
+                ..Default::default()
+            };
+            let click = ActionStep::new(ActionKind::Click, "Reveal");
+            assert!(
+                matches!(
+                    SafetyGate::evaluate_decision(&click, &ctx, &settings),
+                    SafetyDecision::HardBlock(r) if r.summary.contains("vault")
+                ),
+                "vault host must hard block: {host}"
+            );
+        }
+        let url_only_ctx = SafetyOutboundContext {
+            frontmost_app: "Safari".into(),
+            page_url: "https://my.1password.com/vaults".into(),
+            ..Default::default()
+        };
+        let click = ActionStep::new(ActionKind::Click, "Reveal");
+        assert!(matches!(
+            SafetyGate::evaluate_decision(&click, &url_only_ctx, &settings),
+            SafetyDecision::HardBlock(_)
+        ));
+    }
+
+    #[test]
+    fn sensitive_field_labels_and_prompts_are_hard_blocked() {
+        let settings = live_dangerously_settings();
+        for label in [
+            "Password",
+            "Enter password",
+            "Passcode",
+            "Confirm your passphrase",
+            "CVV",
+            "CVC",
+            "Card number",
+            "Card details",
+            "API key",
+            "Private key",
+            "Secret token",
+            "One-time code",
+            "Security code",
+            "PIN",
+            "Enter PIN",
+            "SSN",
+            "IBAN",
+        ] {
+            assert!(
+                SafetyGate::is_sensitive_field_label(label),
+                "expected sensitive label: {label}"
+            );
+        }
+        for label in [
+            "Search",
+            "Email",
+            "Username",
+            "Shipping address",
+            "Pin to Quick access",
+            "Unpin tab",
+            "Shopping list",
+            "Postcode",
+        ] {
+            assert!(
+                !SafetyGate::is_sensitive_field_label(label),
+                "did not expect sensitive label: {label}"
+            );
+        }
+
+        let ctx = SafetyOutboundContext {
+            frontmost_app: "Safari".into(),
+            ..Default::default()
+        };
+        let typed = ActionStep::new(ActionKind::TypeText, "hunter2").with_label("Password");
+        assert!(matches!(
+            SafetyGate::evaluate(&typed, &ctx, &settings),
+            SafetyDecision::HardBlock(r) if r.summary == "Blocked sensitive field"
+        ));
+        let click_card = ActionStep::new(ActionKind::Click, "CVV");
+        assert!(matches!(
+            SafetyGate::evaluate(&click_card, &ctx, &settings),
+            SafetyDecision::HardBlock(_)
+        ));
+        let paste_password = ActionStep::new(ActionKind::KeyCombo, "cmd+v").with_label("Password");
+        assert!(matches!(
+            SafetyGate::evaluate(&paste_password, &ctx, &settings),
+            SafetyDecision::HardBlock(_)
+        ));
+        let click_pin = ActionStep::new(ActionKind::Click, "Pin to Quick access");
+        assert_eq!(
+            SafetyGate::evaluate(&click_pin, &ctx, &settings),
+            SafetyDecision::Allow
+        );
+
+        // A password prompt hard-blocks every response/typing action, even in dangerous mode.
+        let prompt_ctx = SafetyOutboundContext {
+            frontmost_app: "Safari".into(),
+            dialog_text: Some("Enter your password to continue".into()),
+            ..Default::default()
+        };
+        for step in [
+            ActionStep::new(ActionKind::TypeText, "hunter2"),
+            ActionStep::new(ActionKind::DialogResponse, "OK"),
+            ActionStep::new(ActionKind::KeyCombo, "Return"),
+        ] {
+            assert!(matches!(
+                SafetyGate::evaluate_decision(&step, &prompt_ctx, &settings),
+                SafetyDecision::HardBlock(_)
+            ));
+        }
+
+        // Password-targeting browser scripts hard block, while checkout card scripts keep the
+        // absolute checkout confirmation safeguard.
+        let password_script = ActionStep::new(
+            ActionKind::BrowserScript,
+            "document.querySelector('input[type=password]').value = 'x'",
+        );
+        assert!(matches!(
+            SafetyGate::evaluate_decision(&password_script, &ctx, &settings),
+            SafetyDecision::HardBlock(r) if r.summary == "Blocked browser script"
+        ));
+        let card_script = ActionStep::new(
+            ActionKind::BrowserScript,
+            "document.querySelector('[name=cardNumber]').value = '4242'",
+        );
+        assert!(matches!(
+            SafetyGate::evaluate_decision(&card_script, &ctx, &settings),
+            SafetyDecision::RequireConfirmation(r) if r.is_absolute_checkout_safeguard
+        ));
+    }
+
+    #[test]
+    fn checkout_safeguard_inspects_every_label_and_dialog_context() {
+        let settings = live_dangerously_settings();
+        let ctx = SafetyOutboundContext::default();
+
+        // A benign/misleading label cannot shadow a checkout target or routine risky target.
+        let disguised_checkout = ActionStep::new(ActionKind::Click, "Place Order").with_label("OK");
+        assert!(matches!(
+            SafetyGate::evaluate_decision(&disguised_checkout, &ctx, &settings),
+            SafetyDecision::RequireConfirmation(r) if r.is_absolute_checkout_safeguard && r.preview == "Place Order"
+        ));
+        let disguised_menu =
+            ActionStep::new(ActionKind::MenuAction, "Buy Now").with_label("Details");
+        assert!(matches!(
+            SafetyGate::evaluate_decision(&disguised_menu, &ctx, &settings),
+            SafetyDecision::RequireConfirmation(r) if r.is_absolute_checkout_safeguard
+        ));
+        let disguised_delete = ActionStep::new(ActionKind::Click, "Delete").with_label("OK");
+        assert!(matches!(
+            SafetyGate::evaluate_decision(&disguised_delete, &ctx, &default_settings()),
+            SafetyDecision::RequireConfirmation(r) if !r.is_absolute_checkout_safeguard
+        ));
+
+        // A payment dialog turns bare assent, typing, and Return into absolute checkout guards.
+        let payment_dialog = SafetyOutboundContext {
+            frontmost_app: "Safari".into(),
+            dialog_text: Some("Confirm payment of $19.99 to Acme Corp?".into()),
+            ..Default::default()
+        };
+        for step in [
+            ActionStep::new(ActionKind::Click, "OK"),
+            ActionStep::new(ActionKind::Click, "Continue"),
+            ActionStep::new(ActionKind::TypeText, "1234").with_label("Card"),
+            ActionStep::new(ActionKind::KeyCombo, "Return"),
+            ActionStep::new(ActionKind::SubmitForm, "payment"),
+        ] {
+            assert!(
+                matches!(
+                    SafetyGate::evaluate_decision(&step, &payment_dialog, &settings),
+                    SafetyDecision::RequireConfirmation(r)
+                        if r.is_absolute_checkout_safeguard
+                            && !r.can_always_allow
+                            && r.auto_proceed_ms.is_none()
+                ),
+                "payment dialog must keep absolute checkout guard for {step:?}"
+            );
+        }
+        // Cancel remains safe navigation in a checkout dialog.
+        let cancel = ActionStep::new(ActionKind::Click, "Cancel");
+        assert_eq!(
+            SafetyGate::evaluate_decision(&cancel, &payment_dialog, &settings),
+            SafetyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn open_url_blocks_every_non_http_scheme_and_invalid_url() {
+        let settings = live_dangerously_settings();
+        let ctx = SafetyOutboundContext::default();
+        for url in [
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "\u{200B}javascript:alert(1)",
+            "  file:///etc/passwd",
+            "data:text/html,hi",
+            "vbscript:msgbox(1)",
+            "mailto:someone@example.com",
+            "ftp://example.com/file",
+            "ssh://host/path",
+            "chrome://settings",
+            "not a url",
+        ] {
+            let step = ActionStep::new(ActionKind::OpenUrl, url);
+            assert!(
+                matches!(
+                    SafetyGate::evaluate_decision(&step, &ctx, &settings),
+                    SafetyDecision::HardBlock(r) if r.summary == "Unsafe URL scheme"
+                ),
+                "expected unsafe URL hard block for {url:?}"
+            );
+        }
+        let plain = ActionStep::new(ActionKind::OpenUrl, "example.com/path");
+        assert_eq!(
+            SafetyGate::evaluate_decision(&plain, &ctx, &settings),
+            SafetyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn risk_builders_never_enable_always_allow_or_countdown_for_checkout_or_hard_block() {
+        let routine = SafetyRisk::new("r", "s", "p")
+            .with_always_allow(true)
+            .with_auto_proceed_ms(Some(3_000));
+        assert!(routine.can_always_allow);
+        assert_eq!(routine.auto_proceed_ms, Some(3_000));
+
+        let zero = SafetyRisk::new("r", "s", "p").with_auto_proceed_ms(Some(0));
+        assert_eq!(zero.auto_proceed_ms, None);
+
+        let checkout = SafetyRisk::absolute_checkout("r", "s", "p", None)
+            .with_always_allow(true)
+            .with_auto_proceed_ms(Some(3_000));
+        assert!(!checkout.can_always_allow);
+        assert_eq!(checkout.auto_proceed_ms, None);
+        assert!(checkout.ignores_global_toggle);
+        assert!(SafetyGate::should_ask(&checkout, false, true));
+
+        let blocked = SafetyRisk::hard_block("r", "s", "p")
+            .with_always_allow(true)
+            .with_auto_proceed_ms(Some(3_000));
+        assert!(!blocked.can_always_allow);
+        assert_eq!(blocked.auto_proceed_ms, None);
+        assert!(!SafetyGate::should_ask(&blocked, true, false));
+
+        // Even a manually corrupted checkout risk stays guarded in should_ask.
+        let mut corrupted = SafetyRisk::absolute_checkout("r", "s", "p", None);
+        corrupted.can_always_allow = true;
+        corrupted.auto_proceed_ms = Some(1_000);
+        corrupted.ignores_global_toggle = false;
+        assert!(SafetyGate::should_ask(&corrupted, false, true));
+    }
+
+    #[test]
+    fn live_dangerously_still_allows_non_checkout_routine_actions_with_extra_hidden_apps() {
+        let settings = live_dangerously_settings();
+        let ctx = SafetyOutboundContext {
+            frontmost_app: "Notes".into(),
+            ..Default::default()
+        };
+        let extra = vec!["My Private Vault".to_string()];
+        for step in [
+            ActionStep::new(ActionKind::Click, "Delete note"),
+            ActionStep::new(ActionKind::RunShell, "echo hello"),
+            ActionStep::new(ActionKind::BrowserScript, "document.title"),
+            ActionStep::new(ActionKind::SendMessage, "hi"),
+        ] {
+            assert_eq!(
+                SafetyGate::evaluate_decision_with_hidden_apps(&step, &ctx, &settings, &extra),
+                SafetyDecision::Allow,
+                "routine non-checkout action should stay allowed in dangerous mode: {step:?}"
+            );
+        }
     }
 }

@@ -10,22 +10,25 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cue_audio::cues::{CueAudioPlayer, TactileCue};
 use cue_audio::local_stt::{HybridSttProvider, LocalWhisperStt, default_models_dir};
 use cue_audio::stt::WhisperApiStt;
 use cue_core::{
     ActionKind, ActionPlanner, ActionStep, AppSettings, BoxFuture, ConfigStore,
-    ConfirmationHandler, ConfirmationResponse, CuePose, ImageAttachment, LlmClient, LlmMessage,
-    LlmProvider, LlmRequest, Orchestrator, OrchestratorConfig, OrchestratorError, PlannerOutput,
-    SafetyRisk, SpendingGuard, StepExecutor, StepOutput, StepRecord, StreamEvent, TokenUsage,
-    UpdateChecker, UpdateStatus, WorldModel, WorldState,
+    ConfirmationHandler, ConfirmationResponse, CuePose, ImageAttachment, LlmClient, LlmError,
+    LlmMessage, LlmProvider, LlmRequest, Orchestrator, OrchestratorConfig, OrchestratorError,
+    PlannerOutput, SafetyRisk, SpendingGuard, StepExecutor, StepOutput, StepRecord, StreamEvent,
+    TokenUsage, UpdateChecker, UpdateStatus, WorldModel, WorldState,
 };
 use cue_platform::cursor_overlay::AiCursorOverlay;
-use cue_platform::{AxNode, OverlayHints, PlatformBackend};
+use cue_platform::{
+    AxNode, AxSnapshot, DisplayBounds, MouseButton, OverlayHints, PlatformBackend, PngFrame,
+};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
@@ -256,14 +259,6 @@ fn override_api_key_from(
         .map(|val| val.trim().to_owned())
 }
 
-fn override_api_key(backend: &dyn PlatformBackend) -> Option<String> {
-    override_api_key_from(
-        backend,
-        llm_provider_override(),
-        std::env::var("OPENROUTER_API_KEY").ok(),
-    )
-}
-
 /// Maps UI [`ModelProvider`] to `cue_core::LlmProvider`.
 pub fn to_llm_provider(provider: ModelProvider) -> LlmProvider {
     match provider {
@@ -305,6 +300,502 @@ fn save_ui_prefs(settings_path: &Path, prefs: &UiPreferences) -> std::io::Result
     }
     let json = serde_json::to_string_pretty(prefs).unwrap_or_else(|_| "{}".to_string());
     fs::write(path, format!("{json}\n"))
+}
+
+/// Host operating system targeted by a command builder. Kept as a plain value so tests on
+/// any platform can verify the macOS, Windows, and Linux launch commands side by side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum TargetOs {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl TargetOs {
+    const fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            Self::Linux
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", unix)))]
+        {
+            Self::Linux
+        }
+    }
+}
+
+/// Fully-resolved command invocation (no shell interpretation on macOS/Linux).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommandPlan {
+    program: String,
+    args: Vec<String>,
+}
+
+impl CommandPlan {
+    fn new(program: impl Into<String>, args: &[&str]) -> Self {
+        Self {
+            program: program.into(),
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let mut out = self.program.clone();
+        for arg in &self.args {
+            out.push(' ');
+            out.push_str(arg);
+        }
+        out.chars().take(160).collect()
+    }
+}
+
+/// Quotes a value as a PowerShell single-quoted literal (only `'` needs doubling).
+fn powershell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn validate_launch_name<'a>(value: &'a str, what: &str) -> Result<&'a str, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{what} is empty"));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!("{what} contains control characters"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{what} must not start with '-'"));
+    }
+    Ok(trimmed)
+}
+
+/// Windows does not expose macOS/Linux application names like "Calculator" as executables.
+fn windows_app_alias(app: &str) -> Option<&'static str> {
+    match app.trim().to_ascii_lowercase().as_str() {
+        "calculator" | "calc" => Some("calc"),
+        "notepad" => Some("notepad"),
+        "paint" | "microsoft paint" => Some("mspaint"),
+        "file explorer" | "explorer" | "finder" => Some("explorer"),
+        "settings" | "windows settings" => Some("ms-settings:"),
+        "command prompt" | "cmd" => Some("cmd"),
+        "terminal" | "windows terminal" => Some("wt"),
+        "task manager" => Some("taskmgr"),
+        "control panel" => Some("control"),
+        _ => None,
+    }
+}
+
+/// Common Linux desktop-file IDs for user-facing app names that differ from the lowercase slug.
+fn linux_desktop_alias(app: &str) -> Option<&'static str> {
+    match app.trim().to_ascii_lowercase().as_str() {
+        "calculator" | "calc" => Some("org.gnome.Calculator.desktop"),
+        "files" | "file manager" => Some("org.gnome.Nautilus.desktop"),
+        "text editor" | "editor" => Some("org.gnome.TextEditor.desktop"),
+        "terminal" => Some("org.gnome.Terminal.desktop"),
+        "settings" => Some("org.gnome.Settings.desktop"),
+        "firefox" => Some("firefox.desktop"),
+        "google chrome" | "chrome" => Some("google-chrome.desktop"),
+        "visual studio code" | "code" => Some("code.desktop"),
+        _ => None,
+    }
+}
+
+/// Common executable names to try when no `.desktop` entry matches the requested app.
+fn linux_executable_aliases(app: &str) -> &'static [&'static str] {
+    match app.trim().to_ascii_lowercase().as_str() {
+        "calculator" | "calc" => &["gnome-calculator", "kcalc", "galculator"],
+        "files" | "file manager" => &["nautilus", "nemo", "dolphin", "thunar"],
+        "text editor" | "editor" => &["gnome-text-editor", "gedit", "kate"],
+        "terminal" => &["gnome-terminal", "konsole", "xfce4-terminal", "xterm"],
+        "settings" => &["gnome-control-center", "systemsettings"],
+        "web browser" | "browser" => &["firefox", "google-chrome"],
+        _ => &[],
+    }
+}
+
+fn push_unique_plan(plans: &mut Vec<CommandPlan>, plan: CommandPlan) {
+    if !plans.iter().any(|existing| existing == &plan) {
+        plans.push(plan);
+    }
+}
+
+/// Builds the ordered Linux app-launch attempts: `gtk-launch` desktop IDs first, then a
+/// direct executable fallback, then `xdg-open` as a last resort.
+fn linux_open_app_plans(app: &str) -> Vec<CommandPlan> {
+    let mut plans = Vec::new();
+    let looks_like_path = app.contains('/') || app.starts_with('~') || app.starts_with('.');
+    if looks_like_path {
+        if app.ends_with(".desktop") {
+            push_unique_plan(&mut plans, CommandPlan::new("gtk-launch", &[app]));
+            push_unique_plan(&mut plans, CommandPlan::new("xdg-open", &[app]));
+        } else {
+            push_unique_plan(&mut plans, CommandPlan::new(app, &[]));
+            push_unique_plan(&mut plans, CommandPlan::new("xdg-open", &[app]));
+        }
+        return plans;
+    }
+
+    let has_desktop_suffix = app.to_ascii_lowercase().ends_with(".desktop");
+    let stem = if has_desktop_suffix {
+        &app[..app.len() - ".desktop".len()]
+    } else {
+        app
+    };
+    let slug: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() {
+                '-'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+
+    if let Some(alias) = linux_desktop_alias(app) {
+        push_unique_plan(&mut plans, CommandPlan::new("gtk-launch", &[alias]));
+        if let Some(stem) = alias.strip_suffix(".desktop") {
+            push_unique_plan(&mut plans, CommandPlan::new("gtk-launch", &[stem]));
+        }
+    }
+    let slug_desktop = format!("{slug}.desktop");
+    push_unique_plan(&mut plans, CommandPlan::new("gtk-launch", &[&slug_desktop]));
+    push_unique_plan(&mut plans, CommandPlan::new("gtk-launch", &[&slug]));
+    if !has_desktop_suffix {
+        let raw_desktop = format!("{app}.desktop");
+        push_unique_plan(&mut plans, CommandPlan::new("gtk-launch", &[&raw_desktop]));
+        push_unique_plan(&mut plans, CommandPlan::new("gtk-launch", &[app]));
+    }
+    for executable in linux_executable_aliases(app) {
+        push_unique_plan(&mut plans, CommandPlan::new(*executable, &[]));
+    }
+    if slug
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+    {
+        push_unique_plan(&mut plans, CommandPlan::new(&slug, &[]));
+    }
+    push_unique_plan(&mut plans, CommandPlan::new("xdg-open", &[app]));
+    plans
+}
+
+/// Builds the ordered launch commands for `OpenApp` on macOS, Windows, or Linux.
+fn strip_bundle_suffix(app: &str) -> &str {
+    if app.len() >= 4 && app[app.len() - 4..].eq_ignore_ascii_case(".app") {
+        app[..app.len() - 4].trim_end()
+    } else {
+        app
+    }
+}
+
+fn open_app_command_plans(app: &str, os: TargetOs) -> Result<Vec<CommandPlan>, String> {
+    let app = validate_launch_name(app, "Application name")?;
+    let app = strip_bundle_suffix(app);
+    if app.is_empty() {
+        return Err("Application name is empty".to_string());
+    }
+    match os {
+        TargetOs::MacOs => Ok(vec![CommandPlan::new("open", &["-a", app])]),
+        TargetOs::Windows => {
+            let target = windows_app_alias(app).unwrap_or(app);
+            let script = format!(
+                "Start-Process -FilePath {}",
+                powershell_single_quote(target)
+            );
+            Ok(vec![CommandPlan::new(
+                "powershell",
+                &["-NoProfile", "-NonInteractive", "-Command", &script],
+            )])
+        }
+        TargetOs::Linux => Ok(linux_open_app_plans(app)),
+    }
+}
+
+/// Ensures a model-supplied URL has a scheme (`example.com` -> `https://example.com`) while
+/// leaving explicit schemes untouched so `SafetyGate` and the OS handler see what was asked.
+fn normalize_url_target(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL is empty".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("URL contains control characters".to_string());
+    }
+    let has_scheme = trimmed.contains("://")
+        || trimmed.split_once(':').is_some_and(|(scheme, _)| {
+            matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "http"
+                    | "https"
+                    | "mailto"
+                    | "ftp"
+                    | "ftps"
+                    | "file"
+                    | "data"
+                    | "javascript"
+                    | "about"
+                    | "tel"
+                    | "slack"
+                    | "zoom"
+                    | "msteams"
+                    | "sms"
+            )
+        });
+    if has_scheme {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("https://{trimmed}"))
+    }
+}
+
+/// Builds the command that opens `url` in the default browser for `os`.
+fn open_url_command(url: &str, os: TargetOs) -> Result<CommandPlan, String> {
+    let url = normalize_url_target(url)?;
+    match os {
+        TargetOs::MacOs => Ok(CommandPlan::new("open", &[&url])),
+        TargetOs::Windows => {
+            let script = format!("Start-Process -FilePath {}", powershell_single_quote(&url));
+            Ok(CommandPlan::new(
+                "powershell",
+                &["-NoProfile", "-NonInteractive", "-Command", &script],
+            ))
+        }
+        TargetOs::Linux => Ok(CommandPlan::new("xdg-open", &[&url])),
+    }
+}
+
+/// Keyboard chord that selects all text in a field on `os`.
+fn select_all_chord(os: TargetOs) -> &'static str {
+    match os {
+        TargetOs::MacOs => "cmd+a",
+        TargetOs::Windows | TargetOs::Linux => "ctrl+a",
+    }
+}
+
+/// Translates macOS-style "Cmd+..." model chords on Linux, where Cmd maps to Super rather
+/// than the Control key every other platform uses for the same shortcut.
+fn normalize_key_chord_for_os(chord: &str, os: TargetOs) -> String {
+    if os != TargetOs::Linux {
+        return chord.trim().to_string();
+    }
+    chord
+        .split('+')
+        .map(|token| {
+            let trimmed = token.trim();
+            match trimmed.to_ascii_lowercase().as_str() {
+                "cmd" | "command" | "meta" | "win" | "windows" => "ctrl",
+                _ => trimmed,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn press_keys_with_os(
+    backend: &dyn PlatformBackend,
+    chord: &str,
+    os: TargetOs,
+) -> Result<(), String> {
+    let normalized = normalize_key_chord_for_os(chord, os);
+    backend
+        .press_keys(&normalized)
+        .map_err(|err| err.to_string())
+}
+
+fn is_known_browser(name: &str) -> bool {
+    [
+        "Safari",
+        "Google Chrome",
+        "Firefox",
+        "Arc",
+        "Aere Browser",
+        "Chromium",
+        "Microsoft Edge",
+        "Brave",
+    ]
+    .iter()
+    .any(|browser| name.eq_ignore_ascii_case(browser))
+        || {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("chrome") || lower.contains("firefox") || lower.contains("safari")
+        }
+}
+
+/// How long launch/URL commands may take before they are treated as hung.
+const OPEN_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum runtime of a model-requested shell command before it is killed.
+const SHELL_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Runs a non-interactive launch command with a hard timeout, killing it on drop.
+async fn run_command_status(plan: &CommandPlan, timeout: Duration) -> Result<(), String> {
+    let mut cmd = tokio::process::Command::new(&plan.program);
+    cmd.args(&plan.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(timeout, cmd.status()).await {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => Err(format!("`{}` exited with {status}", plan.describe())),
+        Ok(Err(err)) => Err(format!("could not run `{}`: {err}", plan.program)),
+        Err(_) => Err(format!(
+            "`{}` timed out after {:.1}s",
+            plan.describe(),
+            timeout.as_secs_f32()
+        )),
+    }
+}
+
+/// Mapping from screenshot pixel coordinates to global logical screen points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScreenMapping {
+    pixel_width: f32,
+    pixel_height: f32,
+    origin_x: f32,
+    origin_y: f32,
+    logical_width: f32,
+    logical_height: f32,
+}
+
+impl ScreenMapping {
+    fn from_frame(frame: &PngFrame, display: &DisplayBounds) -> Option<Self> {
+        let bounds = display.bounds;
+        let pixel_width = frame.width as f32;
+        let pixel_height = frame.height as f32;
+        let valid = pixel_width > 0.0
+            && pixel_height > 0.0
+            && pixel_width.is_finite()
+            && pixel_height.is_finite()
+            && bounds.width > 0.0
+            && bounds.height > 0.0
+            && bounds.x.is_finite()
+            && bounds.y.is_finite()
+            && bounds.width.is_finite()
+            && bounds.height.is_finite();
+        valid.then_some(Self {
+            pixel_width,
+            pixel_height,
+            origin_x: bounds.x,
+            origin_y: bounds.y,
+            logical_width: bounds.width,
+            logical_height: bounds.height,
+        })
+    }
+
+    /// Converts a point in screenshot pixels into clamped global logical screen points.
+    fn pixel_to_logical(&self, px: f32, py: f32) -> Option<(f32, f32)> {
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        let cx = px.clamp(0.0, self.pixel_width);
+        let cy = py.clamp(0.0, self.pixel_height);
+        let logical_x = self.origin_x + cx * (self.logical_width / self.pixel_width);
+        let logical_y = self.origin_y + cy * (self.logical_height / self.pixel_height);
+        Some((
+            logical_x.clamp(self.origin_x, self.origin_x + self.logical_width),
+            logical_y.clamp(self.origin_y, self.origin_y + self.logical_height),
+        ))
+    }
+}
+
+type ScreenMapSlot = Arc<Mutex<Option<ScreenMapping>>>;
+
+/// Resolves a raw `"x,y"` click target. When a screenshot mapping exists the target is in
+/// screenshot pixels (e.g. Retina 2x pixels); otherwise it is already in logical points.
+fn resolve_click_point(
+    raw_x: f32,
+    raw_y: f32,
+    mapping: Option<ScreenMapping>,
+) -> Option<(f32, f32)> {
+    if !raw_x.is_finite() || !raw_y.is_finite() || raw_x < 0.0 || raw_y < 0.0 {
+        return None;
+    }
+    match mapping {
+        Some(mapping) => mapping.pixel_to_logical(raw_x, raw_y),
+        None => Some((raw_x, raw_y)),
+    }
+}
+
+/// Resolves the LLM provider and API key for a task, keeping a `CUE_LLM_PROVIDER` override
+/// paired with that provider's own credential (never another provider's key).
+fn resolve_llm_credentials(
+    backend: &dyn PlatformBackend,
+    prefs_provider: ModelProvider,
+    override_provider: Option<LlmProvider>,
+    openrouter_env: Option<String>,
+) -> Result<(LlmProvider, String), String> {
+    if let Some(provider) = override_provider {
+        return match provider {
+            LlmProvider::OpenRouter => {
+                match override_api_key_from(backend, Some(LlmProvider::OpenRouter), openrouter_env)
+                {
+                    Some(key) => Ok((LlmProvider::OpenRouter, key)),
+                    None => Err(
+                        "No OpenRouter API key configured for the active CUE_LLM_PROVIDER override. Save it in Settings → General (⌘3) or set OPENROUTER_API_KEY."
+                            .to_string(),
+                    ),
+                }
+            }
+            other => Err(format!(
+                "CUE_LLM_PROVIDER selected {} but no credential resolver exists for it.",
+                other.label()
+            )),
+        };
+    }
+    match prefs_provider {
+        ModelProvider::LocalOllama => Ok((
+            to_llm_provider(prefs_provider),
+            resolve_api_key(backend, prefs_provider).unwrap_or_default(),
+        )),
+        other => match resolve_api_key(backend, other) {
+            Some(key) => Ok((to_llm_provider(other), key)),
+            None => Err(format!(
+                "No {} API key configured. Open Settings → General (⌘3) to save your API key to Keychain.",
+                other.label()
+            )),
+        },
+    }
+}
+
+/// Event sink scoped to one task generation: events from an aborted or superseded task
+/// are dropped so they can never corrupt the newer task's HUD state.
+#[derive(Clone)]
+struct TaskEventSink {
+    tx: mpsc::Sender<RuntimeEvent>,
+    generation: Arc<AtomicU64>,
+    task_generation: u64,
+}
+
+impl TaskEventSink {
+    fn send(&self, event: RuntimeEvent) -> Result<(), ()> {
+        if self.generation.load(Ordering::SeqCst) != self.task_generation {
+            return Err(());
+        }
+        self.tx.send(event).map_err(|_| ())
+    }
+}
+
+/// Denies and removes every pending confirmation request; returns whether any existed.
+fn deny_pending_confirms(pending: &PendingConfirmMap, reason: &str) -> bool {
+    let senders: Vec<_> = match pending.lock() {
+        Ok(mut map) => map.drain().map(|(_, sender)| sender).collect(),
+        Err(_) => return false,
+    };
+    let had_any = !senders.is_empty();
+    for sender in senders {
+        let _ = sender.send(ConfirmationResponse::Denied {
+            reason: Some(reason.to_string()),
+        });
+    }
+    had_any
 }
 
 /// Handle held by the GPUI view to communicate with the background Tokio runtime.
@@ -406,6 +897,7 @@ async fn run_runtime_loop(
     let pending_confirms: PendingConfirmMap = Arc::new(Mutex::new(HashMap::new()));
     let next_confirm_id = Arc::new(AtomicU64::new(1));
     let mut active_task: Option<JoinHandle<()>> = None;
+    let task_generation = Arc::new(AtomicU64::new(0));
     let cursor = CursorDriver::new();
 
     // 2. Process incoming commands from GPUI.
@@ -576,16 +1068,23 @@ async fn run_runtime_loop(
                 }
             }
             RuntimeCommand::StopTask => {
-                if let Some(handle) = active_task.take() {
-                    handle.abort();
+                let had_active = match active_task.take() {
+                    Some(handle) => {
+                        let running = !handle.is_finished();
+                        handle.abort();
+                        running
+                    }
+                    None => false,
+                };
+                if had_active {
+                    task_generation.fetch_add(1, Ordering::SeqCst);
                 }
                 cursor.hide();
-                if let Ok(mut map) = pending_confirms.lock() {
-                    for (_, sender) in map.drain() {
-                        let _ = sender.send(ConfirmationResponse::Denied {
-                            reason: Some("Stopped by user".to_string()),
-                        });
-                    }
+                let had_pending = deny_pending_confirms(&pending_confirms, "Stopped by user");
+                // Stopping nothing (e.g. double Stop, or a task that already finished) must
+                // not emit a bogus "task stopped" failure or overwrite the final status.
+                if !had_active && !had_pending {
+                    continue;
                 }
                 let _ = audio.play(TactileCue::Abort);
                 let _ = backend.set_pose(CuePose::Resting);
@@ -604,10 +1103,14 @@ async fn run_runtime_loop(
                 if trimmed_prompt.is_empty() {
                     continue;
                 }
-                // Abort any previously running task cleanly (its CursorHideGuard hides the cursor).
+                // Invalidate the previous task before aborting it, then drop its pending
+                // confirmations: stale events or stale approvals must never leak into the
+                // newly started task.
+                let task_id = task_generation.fetch_add(1, Ordering::SeqCst) + 1;
                 if let Some(handle) = active_task.take() {
                     handle.abort();
                 }
+                let _ = deny_pending_confirms(&pending_confirms, "Superseded by a newer task");
                 cursor.hide();
 
                 audio.set_enabled(prefs.tactile_cues_enabled);
@@ -615,7 +1118,11 @@ async fn run_runtime_loop(
 
                 let task_backend = Arc::clone(&backend);
                 let task_audio = audio.clone();
-                let task_tx = event_tx.clone();
+                let task_tx = TaskEventSink {
+                    tx: event_tx.clone(),
+                    generation: Arc::clone(&task_generation),
+                    task_generation: task_id,
+                };
                 let task_confirms = Arc::clone(&pending_confirms);
                 let task_confirm_ids = Arc::clone(&next_confirm_id);
                 let task_cursor = cursor.clone();
@@ -642,9 +1149,6 @@ async fn run_runtime_loop(
 }
 
 fn resolve_api_key(backend: &dyn PlatformBackend, provider: ModelProvider) -> Option<String> {
-    if let Some(key) = override_api_key(backend) {
-        return Some(key);
-    }
     if let Ok(Some(secret)) = backend.get_secret(provider_secret_key(provider))
         && !secret.trim().is_empty()
     {
@@ -742,7 +1246,7 @@ async fn execute_live_task(
     prefs: UiPreferences,
     backend: Arc<dyn PlatformBackend>,
     audio: CueAudioPlayer,
-    event_tx: mpsc::Sender<RuntimeEvent>,
+    event_tx: TaskEventSink,
     pending_confirms: PendingConfirmMap,
     next_confirm_id: Arc<AtomicU64>,
     cursor: CursorDriver,
@@ -758,7 +1262,12 @@ async fn execute_live_task(
 
     if !backend.has_accessibility_permission() {
         let message = "Accessibility permission is required to run a task.".to_string();
+        let _ = audio.play(TactileCue::Error);
+        let _ = backend.set_pose(CuePose::Error);
         let _ = event_tx.send(RuntimeEvent::PoseChanged(CuePose::Error));
+        let _ = event_tx.send(RuntimeEvent::Log {
+            message: message.clone(),
+        });
         let _ = event_tx.send(RuntimeEvent::TaskFinished {
             ok: false,
             summary: message,
@@ -766,34 +1275,30 @@ async fn execute_live_task(
         return;
     }
 
-    // 1. Resolve API key from OS Keychain (or env var).
-    let api_key = match prefs.provider {
-        ModelProvider::LocalOllama => {
-            resolve_api_key(&*backend, prefs.provider).unwrap_or_default()
+    // 1. Resolve the effective provider and that provider's own API key (Keychain or env).
+    let openrouter_env = std::env::var("OPENROUTER_API_KEY").ok();
+    let (llm_provider, api_key) = match resolve_llm_credentials(
+        &*backend,
+        prefs.provider,
+        llm_provider_override(),
+        openrouter_env,
+    ) {
+        Ok(credentials) => credentials,
+        Err(msg) => {
+            let _ = audio.play(TactileCue::Error);
+            let _ = backend.set_pose(CuePose::Error);
+            let _ = event_tx.send(RuntimeEvent::PoseChanged(CuePose::Error));
+            let _ = event_tx.send(RuntimeEvent::Log {
+                message: msg.clone(),
+            });
+            let _ = event_tx.send(RuntimeEvent::TaskFinished {
+                ok: false,
+                summary: msg,
+            });
+            return;
         }
-        other => match resolve_api_key(&*backend, other) {
-            Some(key) => key,
-            None => {
-                let _ = audio.play(TactileCue::Error);
-                let _ = backend.set_pose(CuePose::Error);
-                let _ = event_tx.send(RuntimeEvent::PoseChanged(CuePose::Error));
-                let msg = format!(
-                    "No {} API key configured. Open Settings → General (⌘3) to save your API key to Keychain.",
-                    other.label()
-                );
-                let _ = event_tx.send(RuntimeEvent::Log {
-                    message: msg.clone(),
-                });
-                let _ = event_tx.send(RuntimeEvent::TaskFinished {
-                    ok: false,
-                    summary: msg,
-                });
-                return;
-            }
-        },
     };
 
-    let llm_provider = llm_provider_override().unwrap_or_else(|| to_llm_provider(prefs.provider));
     let client = match LlmClient::new(llm_provider.clone(), api_key) {
         Ok(c) => c,
         Err(err) => {
@@ -815,11 +1320,14 @@ async fn execute_live_task(
     let spending =
         SpendingGuard::new(Some(f64::from(prefs.daily_spending_limit_usd))).unwrap_or_default();
 
+    let screen_map: ScreenMapSlot = Arc::new(Mutex::new(None));
     let executor = PlatformStepExecutor {
         backend: Arc::clone(&backend),
         audio: audio.clone(),
         event_tx: event_tx.clone(),
         cursor: cursor.clone(),
+        screen_map: Arc::clone(&screen_map),
+        snapshot_cache: Arc::new(Mutex::new(None)),
     };
     let confirmer = ChannelConfirmationHandler {
         backend: Arc::clone(&backend),
@@ -833,6 +1341,7 @@ async fn execute_live_task(
         model: prefs.selected_model.clone(),
         backend: Arc::clone(&backend),
         event_tx: event_tx.clone(),
+        screen_map,
     };
 
     let mut world_model = WorldModel::default();
@@ -937,46 +1446,323 @@ async fn execute_live_task(
     }
 }
 
+/// Accessibility tree depth used for observation and control lookup.
+const SNAPSHOT_DEPTH: usize = 6;
+/// How long the observation snapshot may be reused by the immediately following action.
+const ACTION_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(8);
+
+#[derive(Clone)]
+struct CachedSnapshot {
+    snapshot: AxSnapshot,
+    captured_at: Instant,
+}
+
+#[derive(Clone)]
 struct PlatformStepExecutor {
     backend: Arc<dyn PlatformBackend>,
     audio: CueAudioPlayer,
-    event_tx: mpsc::Sender<RuntimeEvent>,
+    event_tx: TaskEventSink,
     cursor: CursorDriver,
+    screen_map: ScreenMapSlot,
+    snapshot_cache: Arc<Mutex<Option<CachedSnapshot>>>,
+}
+
+impl PlatformStepExecutor {
+    fn store_snapshot(&self, snapshot: AxSnapshot) {
+        if let Ok(mut guard) = self.snapshot_cache.lock() {
+            *guard = Some(CachedSnapshot {
+                snapshot,
+                captured_at: Instant::now(),
+            });
+        }
+    }
+
+    fn invalidate_snapshot(&self) {
+        if let Ok(mut guard) = self.snapshot_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Reuses the accessibility snapshot that `observe` just captured and the planner saw,
+    /// instead of walking the whole AX tree a second time for every single action.
+    fn snapshot_for_action(&self) -> Result<AxSnapshot, String> {
+        if let Ok(guard) = self.snapshot_cache.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.captured_at.elapsed() <= ACTION_SNAPSHOT_MAX_AGE
+        {
+            return Ok(cached.snapshot.clone());
+        }
+        let snapshot = self
+            .backend
+            .snapshot_tree(SNAPSHOT_DEPTH)
+            .map_err(|err| err.to_string())?;
+        self.store_snapshot(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    fn current_mapping(&self) -> Option<ScreenMapping> {
+        self.screen_map.lock().ok().and_then(|guard| *guard)
+    }
+
+    async fn execute_step_inner(&self, step: &ActionStep) -> Result<StepOutput, OrchestratorError> {
+        let _ = self.audio.play(TactileCue::Action);
+        let _ = self.backend.set_pose(CuePose::Acting);
+        let _ = self
+            .event_tx
+            .send(RuntimeEvent::PoseChanged(CuePose::Acting));
+        let _ = self.event_tx.send(RuntimeEvent::Log {
+            message: if step.kind == ActionKind::TypeText {
+                "Executing text input".into()
+            } else {
+                format!("Executing {:?}: {}", step.kind, step.target)
+            },
+        });
+
+        match step.kind {
+            ActionKind::Click | ActionKind::MenuAction | ActionKind::DialogResponse => {
+                self.click_step(step)
+            }
+            ActionKind::TypeText => self.type_step(step),
+            ActionKind::OpenApp => open_app_step(&step.target).await,
+            ActionKind::KeyCombo => {
+                press_keys_with_os(&*self.backend, &step.target, TargetOs::current())
+                    .map_err(OrchestratorError::ExecutorError)?;
+                Ok(StepOutput::ok(format!("Pressed {}", step.target)))
+            }
+            ActionKind::SubmitForm | ActionKind::SendMessage => self.submit_step(step),
+            ActionKind::OpenUrl => open_url_step(&*self.backend, &step.target).await,
+            ActionKind::RunShell => {
+                let output = run_shell_command(&step.target)
+                    .await
+                    .map_err(OrchestratorError::ExecutorError)?;
+                Ok(StepOutput::ok(output))
+            }
+            ActionKind::BrowserScript | ActionKind::DeleteFile => Ok(StepOutput::failed(format!(
+                "{:?} requires dedicated host confirmation",
+                step.kind
+            ))),
+        }
+    }
+
+    fn click_step(&self, step: &ActionStep) -> Result<StepOutput, OrchestratorError> {
+        // Coordinate clicks (e.g. vision grounding / platforms without accessible titles).
+        if let Some((raw_x, raw_y)) = parse_xy(&step.target) {
+            return self.click_at_coordinates(step, raw_x, raw_y);
+        }
+        let label = step
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| step.target.trim());
+        if label.is_empty() {
+            return Ok(StepOutput::failed("Click step has an empty target"));
+        }
+        let snapshot = self.snapshot_for_action().map_err(|err| {
+            OrchestratorError::ExecutorError(format!(
+                "Could not read the accessibility tree to find \"{label}\": {err}"
+            ))
+        })?;
+        let Some(node) = find_node(&snapshot.nodes, label) else {
+            return Ok(StepOutput::failed(format!(
+                "Could not locate UI control \"{label}\" on screen. Use \"x,y\" coordinates when no listed control matches."
+            )));
+        };
+        let center = anchor_point(&node.bounds);
+        if let Some((cx, cy)) = center {
+            self.cursor.show_click(cx, cy);
+        }
+        match self.backend.perform_press(node.id) {
+            Ok(()) => Ok(StepOutput::ok(match center {
+                Some((cx, cy)) => format!("Clicked \"{label}\" at ({cx:.0}, {cy:.0})"),
+                None => format!("Clicked \"{label}\""),
+            })),
+            Err(ax_err) => {
+                // Windows/Linux do not implement native AXPress, and some AX nodes reject
+                // AXPress even on macOS. Fall back to a real pointer click at the control's
+                // on-screen center instead of failing the whole task.
+                let Some((cx, cy)) = center else {
+                    return Err(OrchestratorError::ExecutorError(format!(
+                        "Could not press \"{label}\": {ax_err}; control has no on-screen bounds for a pointer fallback"
+                    )));
+                };
+                self.backend
+                    .click(cx, cy, MouseButton::Left)
+                    .map_err(|click_err| {
+                        OrchestratorError::ExecutorError(format!(
+                            "Could not press \"{label}\" ({ax_err}) and pointer click at ({cx:.0}, {cy:.0}) failed: {click_err}"
+                        ))
+                    })?;
+                Ok(StepOutput::ok(format!(
+                    "Clicked \"{label}\" at ({cx:.0}, {cy:.0}) via pointer fallback"
+                )))
+            }
+        }
+    }
+
+    fn click_at_coordinates(
+        &self,
+        step: &ActionStep,
+        raw_x: f32,
+        raw_y: f32,
+    ) -> Result<StepOutput, OrchestratorError> {
+        let Some((x, y)) = resolve_click_point(raw_x, raw_y, self.current_mapping()) else {
+            return Err(OrchestratorError::ExecutorError(format!(
+                "Invalid click coordinates \"{}\"",
+                step.target
+            )));
+        };
+        self.cursor.show_click(x, y);
+        self.backend.click(x, y, MouseButton::Left).map_err(|err| {
+            OrchestratorError::ExecutorError(format!(
+                "Pointer click at ({x:.0}, {y:.0}) failed: {err}"
+            ))
+        })?;
+        let description = step
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| step.target.trim());
+        Ok(StepOutput::ok(format!(
+            "Clicked \"{description}\" at ({x:.0}, {y:.0})"
+        )))
+    }
+
+    fn type_step(&self, step: &ActionStep) -> Result<StepOutput, OrchestratorError> {
+        if let Some(label) = step
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+        {
+            let snapshot = self.snapshot_for_action().map_err(|err| {
+                OrchestratorError::ExecutorError(format!(
+                    "Could not read the accessibility tree to find \"{label}\": {err}"
+                ))
+            })?;
+            if let Some(node) = find_typing_node(&snapshot.nodes, label) {
+                let anchor = anchor_point(&node.bounds);
+                if let Some((tx, ty)) = anchor {
+                    self.cursor.show_type(tx, ty);
+                }
+                match self.backend.set_node_value(node.id, &step.target) {
+                    Ok(()) => {
+                        return Ok(StepOutput::ok(format!("Entered text into \"{label}\"")));
+                    }
+                    Err(ax_err) => {
+                        // Windows/Linux do not implement AX SetValue; click the field,
+                        // select its existing contents, and type over them so the result
+                        // matches SetValue's replacement semantics.
+                        let Some((tx, ty)) = anchor else {
+                            return Err(OrchestratorError::ExecutorError(format!(
+                                "Could not set text in \"{label}\" ({ax_err}) and control has no on-screen bounds for click-and-type fallback"
+                            )));
+                        };
+                        self.backend
+                            .click(tx, ty, MouseButton::Left)
+                            .map_err(|err| {
+                                OrchestratorError::ExecutorError(format!(
+                                    "Could not focus \"{label}\" at ({tx:.0}, {ty:.0}) for typing: {err}"
+                                ))
+                            })?;
+                        let select_all = select_all_chord(TargetOs::current());
+                        self.backend.press_keys(select_all).map_err(|err| {
+                            OrchestratorError::ExecutorError(format!(
+                                "Could not select existing text in \"{label}\": {err}"
+                            ))
+                        })?;
+                        self.backend.type_text(&step.target).map_err(|err| {
+                            OrchestratorError::ExecutorError(format!(
+                                "Could not type into \"{label}\": {err}"
+                            ))
+                        })?;
+                        return Ok(StepOutput::ok(format!("Entered text into \"{label}\"")));
+                    }
+                }
+            }
+            // The named field may not be exposed under that title (e.g. web search boxes);
+            // type into the focused control.
+            if let Some((tx, ty)) = find_focused_point(&snapshot.nodes)
+                .or_else(|| find_text_input_point(&snapshot.nodes))
+            {
+                self.cursor.show_type(tx, ty);
+            }
+            self.backend
+                .type_text(&step.target)
+                .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?;
+            return Ok(StepOutput::ok("Entered text"));
+        }
+
+        // No named field: type into the focused control and anchor the Lockstep cursor on
+        // the focused / editable AX node when one is exposed.
+        let anchor = self.snapshot_for_action().ok().and_then(|snap| {
+            find_focused_point(&snap.nodes).or_else(|| find_text_input_point(&snap.nodes))
+        });
+        if let Some((tx, ty)) = anchor {
+            self.cursor.show_type(tx, ty);
+        }
+        self.backend
+            .type_text(&step.target)
+            .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?;
+        Ok(StepOutput::ok("Entered text"))
+    }
+
+    fn submit_step(&self, step: &ActionStep) -> Result<StepOutput, OrchestratorError> {
+        if let Ok(snapshot) = self.snapshot_for_action()
+            && let Some((tx, ty)) = find_focused_point(&snapshot.nodes)
+                .or_else(|| find_text_input_point(&snapshot.nodes))
+        {
+            self.cursor.show_type(tx, ty);
+        }
+        self.backend.type_text(&step.target).map_err(|err| {
+            OrchestratorError::ExecutorError(format!("Could not type text to submit: {err}"))
+        })?;
+        self.backend.press_keys("Return").map_err(|err| {
+            OrchestratorError::ExecutorError(format!("Could not press Return to submit: {err}"))
+        })?;
+        Ok(StepOutput::ok(format!(
+            "Typed and submitted \"{}\"",
+            step.target
+        )))
+    }
 }
 
 impl StepExecutor for PlatformStepExecutor {
     fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
-        let backend = Arc::clone(&self.backend);
-        let event_tx = self.event_tx.clone();
+        let this = self.clone();
         Box::pin(async move {
-            if !backend.has_accessibility_permission() {
+            if !this.backend.has_accessibility_permission() {
                 return Err(OrchestratorError::ExecutorError(
                     "Accessibility permission is required".into(),
                 ));
             }
-            let app_name = backend
-                .frontmost_app()
-                .map_err(|e| OrchestratorError::ExecutorError(e.to_string()))?
-                .name;
-            let window_title = backend.focused_window_title().unwrap_or_default();
-            let page_url = backend
-                .focused_browser_url()
-                .ok()
-                .flatten()
+            // snapshot_tree already reports the frontmost app, window title, and browser
+            // URL. Querying them separately duplicated several slow OS round-trips
+            // (including AppleScript on macOS) on every single observation.
+            let snapshot = this
+                .backend
+                .snapshot_tree(SNAPSHOT_DEPTH)
+                .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?;
+            this.store_snapshot(snapshot.clone());
+
+            let app_name = snapshot.app.name.clone();
+            let window_title = snapshot.window_title.clone();
+            let page_url = snapshot
+                .browser_url
+                .clone()
+                .filter(|url| !url.trim().is_empty())
                 .unwrap_or_default();
             let page_host = Url::parse(&page_url)
                 .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
+                .and_then(|url| url.host_str().map(str::to_string))
                 .unwrap_or_default();
-            let snapshot = backend
-                .snapshot_tree(6)
-                .map_err(|e| OrchestratorError::ExecutorError(e.to_string()))?;
             let visible_controls = collect_control_titles(&snapshot.nodes, 100);
             let focused = find_focused_node(&snapshot.nodes);
             let focused_role = focused.map(|node| node.role.clone());
             let focused_value = focused.and_then(|node| node.value.clone());
 
-            let _ = event_tx.send(RuntimeEvent::Log {
+            let _ = this.event_tx.send(RuntimeEvent::Log {
                 message: format!(
                     "Observed: {app_name}{}",
                     if window_title.is_empty() {
@@ -1004,169 +1790,56 @@ impl StepExecutor for PlatformStepExecutor {
         &self,
         step: &ActionStep,
     ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
-        let backend = Arc::clone(&self.backend);
-        let audio = self.audio.clone();
-        let event_tx = self.event_tx.clone();
-        let cursor = self.cursor.clone();
+        let this = self.clone();
         let step = step.clone();
-
         Box::pin(async move {
-            let _ = audio.play(TactileCue::Action);
-            let _ = backend.set_pose(CuePose::Acting);
-            let _ = event_tx.send(RuntimeEvent::PoseChanged(CuePose::Acting));
-            let _ = event_tx.send(RuntimeEvent::Log {
-                message: if step.kind == ActionKind::TypeText {
-                    "Executing text input".into()
-                } else {
-                    format!("Executing {:?}: {}", step.kind, step.target)
-                },
-            });
-
-            match step.kind {
-                ActionKind::Click | ActionKind::MenuAction | ActionKind::DialogResponse => {
-                    if parse_xy(&step.target).is_some() {
-                        return Err(OrchestratorError::ExecutorError(
-                            "Coordinate clicks require an accessibility label".into(),
-                        ));
-                    }
-                    let label = step.label.as_deref().unwrap_or(&step.target);
-                    // Match the observation depth so controls the planner was
-                    // shown (e.g. page content nested deep in a browser's AX
-                    // tree) can actually be pressed.
-                    if let Ok(snap) = backend.snapshot_tree(6)
-                        && let Some(node) = find_node(&snap.nodes, label)
-                    {
-                        let (cx, cy) = node.bounds.center();
-                        // Lockstep AI Cursor: show the hand-drawn pointer at the control and fire
-                        // the cursor-red click ripple 1:1 with the press.
-                        cursor.show_click(cx, cy);
-                        backend
-                            .perform_press(node.id)
-                            .map_err(|e| OrchestratorError::ExecutorError(e.to_string()))?;
-                        return Ok(StepOutput::ok(format!(
-                            "Clicked \"{label}\" at ({cx:.0}, {cy:.0})"
-                        )));
-                    }
-
-                    Ok(StepOutput::failed(format!(
-                        "Could not locate UI control \"{label}\" on screen"
-                    )))
-                }
-                ActionKind::TypeText => {
-                    if let Some(label) = step.label.as_deref() {
-                        let snap = backend
-                            .snapshot_tree(6)
-                            .map_err(|e| OrchestratorError::ExecutorError(e.to_string()))?;
-                        if let Some(node) = find_node(&snap.nodes, label) {
-                            if let Some((tx, ty)) = anchor_point(&node.bounds) {
-                                cursor.show_type(tx, ty);
-                            }
-                            backend
-                                .set_node_value(node.id, &step.target)
-                                .map_err(|e| OrchestratorError::ExecutorError(e.to_string()))?;
-                        } else {
-                            // The named field may not be exposed under that title
-                            // (e.g. web search boxes); type into the focused control.
-                            if let Some((tx, ty)) = find_focused_point(&snap.nodes)
-                                .or_else(|| find_text_input_point(&snap.nodes))
-                            {
-                                cursor.show_type(tx, ty);
-                            }
-                            backend
-                                .type_text(&step.target)
-                                .map_err(|e| OrchestratorError::ExecutorError(e.to_string()))?;
-                        }
-                    } else {
-                        // No named field: type into the focused control and anchor the Lockstep
-                        // cursor on the focused / editable AX node when one is exposed.
-                        let anchor = backend.snapshot_tree(6).ok().and_then(|snap| {
-                            find_focused_point(&snap.nodes)
-                                .or_else(|| find_text_input_point(&snap.nodes))
-                        });
-                        if let Some((tx, ty)) = anchor {
-                            cursor.show_type(tx, ty);
-                        }
-                        backend
-                            .type_text(&step.target)
-                            .map_err(|e| OrchestratorError::ExecutorError(e.to_string()))?;
-                    }
-                    Ok(StepOutput::ok("Entered text"))
-                }
-                ActionKind::OpenApp => {
-                    #[cfg(target_os = "macos")]
-                    {
-                        let status = tokio::process::Command::new("open")
-                            .args(["-a", &step.target])
-                            .status()
-                            .await
-                            .map_err(|e| OrchestratorError::ExecutorError(e.to_string()))?;
-                        if !status.success() {
-                            return Err(OrchestratorError::ExecutorError(format!(
-                                "Could not open application: {status}"
-                            )));
-                        }
-                        Ok(StepOutput::ok(format!("Opened {}", step.target)))
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        Err(OrchestratorError::ExecutorError(
-                            "Opening apps is unsupported on this platform".into(),
-                        ))
-                    }
-                }
-                ActionKind::KeyCombo => {
-                    backend
-                        .press_keys(&step.target)
-                        .map_err(|e| OrchestratorError::ExecutorError(e.to_string()))?;
-                    Ok(StepOutput::ok(format!("Pressed {}", step.target)))
-                }
-                ActionKind::SubmitForm | ActionKind::SendMessage => {
-                    if let Ok(snap) = backend.snapshot_tree(6)
-                        && let Some((tx, ty)) = find_focused_point(&snap.nodes)
-                            .or_else(|| find_text_input_point(&snap.nodes))
-                    {
-                        cursor.show_type(tx, ty);
-                    }
-                    backend
-                        .type_text(&step.target)
-                        .map_err(|e| OrchestratorError::ExecutorError(e.to_string()))?;
-                    let _ = backend.press_keys("Return");
-                    Ok(StepOutput::ok(format!(
-                        "Typed and submitted \"{}\"",
-                        step.target
-                    )))
-                }
-                ActionKind::OpenUrl => {
-                    // Prefer the browser the user is already looking at
-                    // (e.g. Safari), falling back to the system default browser.
-                    let browser = backend.frontmost_app().ok().map(|a| a.name).filter(|name| {
-                        ["Safari", "Google Chrome", "Firefox", "Arc", "Aere Browser"]
-                            .iter()
-                            .any(|b| name.eq_ignore_ascii_case(b))
-                    });
-                    open_url_maybe_in_app(browser.as_deref(), &step.target)
-                        .await
-                        .map_err(OrchestratorError::ExecutorError)?;
-                    Ok(StepOutput::ok(format!("Opened {}", step.target)))
-                }
-                ActionKind::RunShell => {
-                    let output = run_shell_command(&step.target)
-                        .await
-                        .map_err(OrchestratorError::ExecutorError)?;
-                    Ok(StepOutput::ok(output))
-                }
-                ActionKind::BrowserScript | ActionKind::DeleteFile => Ok(StepOutput::failed(
-                    format!("{:?} requires dedicated host confirmation", step.kind),
-                )),
-            }
+            let result = this.execute_step_inner(&step).await;
+            // The UI may have changed; the next observation always refreshes the cache.
+            this.invalidate_snapshot();
+            result
         })
     }
+}
+
+async fn open_app_step(target: &str) -> Result<StepOutput, OrchestratorError> {
+    let app = target.trim();
+    let plans = open_app_command_plans(app, TargetOs::current())
+        .map_err(OrchestratorError::ExecutorError)?;
+    let mut errors = Vec::new();
+    for plan in &plans {
+        match run_command_status(plan, OPEN_COMMAND_TIMEOUT).await {
+            Ok(()) => return Ok(StepOutput::ok(format!("Opened {app}"))),
+            Err(err) => errors.push(err),
+        }
+    }
+    Err(OrchestratorError::ExecutorError(format!(
+        "Could not open application \"{app}\": {}",
+        errors.join("; ")
+    )))
+}
+
+async fn open_url_step(
+    backend: &dyn PlatformBackend,
+    target: &str,
+) -> Result<StepOutput, OrchestratorError> {
+    let url = normalize_url_target(target).map_err(OrchestratorError::ExecutorError)?;
+    // Prefer the browser the user is already looking at (e.g. Safari), falling back to
+    // the system default browser.
+    let browser = backend
+        .frontmost_app()
+        .ok()
+        .map(|app| app.name)
+        .filter(|name| is_known_browser(name));
+    open_url_maybe_in_app(browser.as_deref(), &url)
+        .await
+        .map_err(OrchestratorError::ExecutorError)?;
+    Ok(StepOutput::ok(format!("Opened {url}")))
 }
 
 struct ChannelConfirmationHandler {
     backend: Arc<dyn PlatformBackend>,
     audio: CueAudioPlayer,
-    event_tx: mpsc::Sender<RuntimeEvent>,
+    event_tx: TaskEventSink,
     pending_confirms: PendingConfirmMap,
     next_confirm_id: Arc<AtomicU64>,
 }
@@ -1197,7 +1870,14 @@ impl ConfirmationHandler for ChannelConfirmationHandler {
             risk: risk.clone(),
         });
 
+        // Clean up the pending entry if this future is dropped before it resolves
+        // (task stopped, superseded, or aborted) so stale request IDs never accumulate.
+        let pending = Arc::clone(&self.pending_confirms);
         Box::pin(async move {
+            let _cleanup = PendingConfirmCleanup {
+                pending,
+                request_id,
+            };
             rx.await.unwrap_or(ConfirmationResponse::Denied {
                 reason: Some("Confirmation cancelled".to_string()),
             })
@@ -1205,12 +1885,32 @@ impl ConfirmationHandler for ChannelConfirmationHandler {
     }
 }
 
+/// Removes a pending-confirmation sender when its awaiter goes away.
+struct PendingConfirmCleanup {
+    pending: PendingConfirmMap,
+    request_id: u64,
+}
+
+impl Drop for PendingConfirmCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(&self.request_id);
+        }
+    }
+}
+
 struct LlmActionPlanner {
     client: LlmClient,
     model: String,
     backend: Arc<dyn PlatformBackend>,
-    event_tx: mpsc::Sender<RuntimeEvent>,
+    event_tx: TaskEventSink,
+    screen_map: ScreenMapSlot,
 }
+
+/// Planner attempts per LLM turn (first try plus one repair/retry).
+const MAX_PLAN_ATTEMPTS: usize = 2;
+/// Backoff before retrying a transient transport / rate-limit error.
+const PLANNER_RETRY_DELAY: Duration = Duration::from_millis(400);
 
 impl ActionPlanner for LlmActionPlanner {
     fn next_plan<'a>(
@@ -1230,11 +1930,12 @@ impl ActionPlanner for LlmActionPlanner {
                 "Shapes:\n",
                 "1) {\"status\":\"done\",\"summary\":\"concise result for the user\"}\n",
                 "2) {\"status\":\"steps\",\"steps\":[{\"op\":\"press\",\"target\":\"exact visible control title\"}]}\n",
-                "Allowed ops: press (click a visible control by its exact accessibility title, never coordinates), ",
+                "Allowed ops: press (click a visible control by its exact accessibility title; prefer titles; only when no listed control matches, use \"x,y\" coordinates as described in the screenshot note), ",
                 "type_text (put the words to type in \"text\"; include \"target\" only when the current screen state lists a field with that exact visible title; does not submit), ",
                 "In a browser, focus the address bar with key \"Cmd+L\", then type_text the URL or search query with no target, then key \"Return\". ",
-                "key (only keyboard chords such as Return, Tab, Escape, Cmd+N; never an app or button name), ",
+                "key (only keyboard chords such as Return, Tab, Escape, Cmd+N; never an app or button name; Cmd maps to the platform modifier on Windows/Linux), ",
                 "open_app (target is the application name), open_url (url is the address). ",
+                "To scroll, use key \"PageDown\"/\"PageUp\"/\"Down\"/\"Up\". ",
                 "Every step must use one of those ops — never add a step with op \"done\"; to finish, return the done shape. ",
                 "A short steps list is fine; each step runs in order and is safety-checked. ",
                 "Check the observed history before repeating an action that already succeeded. ",
@@ -1261,52 +1962,113 @@ impl ActionPlanner for LlmActionPlanner {
                     .join("\n")
             };
 
+            // Capture one screenshot per planning turn for vision models and remember how
+            // its pixel coordinates map to logical screen points for coordinate clicks.
+            let screenshot: Option<PngFrame> = if supports_images(&self.model) {
+                self.backend.capture_primary_png().ok().filter(|frame| {
+                    !frame.png_bytes.is_empty() && frame.width > 0 && frame.height > 0
+                })
+            } else {
+                None
+            };
+            let mapping = screenshot.as_ref().and_then(|frame| {
+                self.backend
+                    .display_bounds()
+                    .ok()
+                    .and_then(|display| ScreenMapping::from_frame(frame, &display))
+            });
+            if let Ok(mut slot) = self.screen_map.lock() {
+                *slot = mapping;
+            }
+
+            let screenshot_note = match (&screenshot, mapping) {
+                (Some(frame), Some(_)) => format!(
+                    "Screenshot attached: {}x{} pixels. Coordinate clicks (\"x,y\") use pixel coordinates in this screenshot.",
+                    frame.width, frame.height
+                ),
+                (Some(frame), None) => format!(
+                    "Screenshot attached: {}x{} pixels (display geometry unavailable). Coordinate clicks (\"x,y\") use global logical screen points matching the bounds listed in Visible controls.",
+                    frame.width, frame.height
+                ),
+                (None, _) => "No screenshot attached. Coordinate clicks (\"x,y\") use global logical screen points matching the bounds listed in Visible controls.".to_string(),
+            };
+            let focused_note = match (&state.focused_role, &state.focused_value) {
+                (Some(role), Some(value)) if !value.is_empty() => {
+                    format!("Focused control: {role} value={value:?}\n")
+                }
+                (Some(role), _) => format!("Focused control: {role}\n"),
+                _ => String::new(),
+            };
+
             let user_text = format!(
-                "Goal: {goal}\nFrontmost app: {}\nWindow title: {}\nPage URL: {}\nVisible controls: {:?}\nHistory:\n{history_summary}",
+                "Goal: {goal}\nFrontmost app: {}\nWindow title: {}\nPage URL: {}\n{focused_note}Visible controls: {:?}\n{screenshot_note}\nHistory:\n{history_summary}",
                 state.frontmost_app, state.window_title, state.page_url, state.visible_controls,
             );
 
-            let mut user_msg = LlmMessage::user(user_text);
-            if supports_images(&self.model)
-                && let Ok(frame) = self.backend.capture_primary_png()
-                && !frame.png_bytes.is_empty()
-            {
-                user_msg =
-                    user_msg.with_image(ImageAttachment::from_bytes("image/png", &frame.png_bytes));
+            let mut messages = vec![LlmMessage::system(system_prompt)];
+            let mut user_message = LlmMessage::user(user_text);
+            if let Some(frame) = &screenshot {
+                user_message = user_message
+                    .with_image(ImageAttachment::from_bytes("image/png", &frame.png_bytes));
+            }
+            messages.push(user_message);
+
+            let mut total_usage: Option<TokenUsage> = None;
+
+            for attempt in 0..MAX_PLAN_ATTEMPTS {
+                let req = LlmRequest::new(self.model.clone(), messages.clone());
+                let response = match self.client.stream_chat(&req).await {
+                    Ok(mut stream) => consume_plan_stream(&mut stream).await,
+                    Err(err) => Err(err),
+                };
+                let accumulated = match response {
+                    Ok((text, usage)) => {
+                        merge_usage(&mut total_usage, usage);
+                        text
+                    }
+                    Err(err) => {
+                        if attempt + 1 < MAX_PLAN_ATTEMPTS && is_retryable_llm_error(&err) {
+                            let _ = self.event_tx.send(RuntimeEvent::Log {
+                                message: format!("Planner request failed ({err}); retrying once…"),
+                            });
+                            tokio::time::sleep(PLANNER_RETRY_DELAY).await;
+                            continue;
+                        }
+                        return Err(OrchestratorError::PlannerError(err.to_string()));
+                    }
+                };
+
+                let usage_pair = total_usage.map(|usage| (self.model.clone(), usage));
+                match parse_plan_strict(&accumulated, usage_pair.clone()) {
+                    Ok(plan) => {
+                        if let Some((_, usage)) = &usage_pair {
+                            let _ = self.event_tx.send(RuntimeEvent::Log {
+                                message: format!(
+                                    "Tokens: {} input, {} output",
+                                    usage.input_tokens, usage.output_tokens
+                                ),
+                            });
+                        }
+                        return Ok(plan);
+                    }
+                    Err(err) => {
+                        let preview: String = accumulated.chars().take(900).collect();
+                        let _ = self.event_tx.send(RuntimeEvent::Log {
+                            message: format!("Unparseable model plan ({err}): {preview}"),
+                        });
+                        if attempt + 1 < MAX_PLAN_ATTEMPTS {
+                            messages.push(LlmMessage::assistant(accumulated.clone()));
+                            messages.push(LlmMessage::user(plan_retry_correction(&err)));
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
             }
 
-            let req = LlmRequest::new(
-                self.model.clone(),
-                vec![LlmMessage::system(system_prompt), user_msg],
-            );
-
-            let mut stream = self
-                .client
-                .stream_chat(&req)
-                .await
-                .map_err(|e| OrchestratorError::PlannerError(e.to_string()))?;
-
-            let (accumulated, usage) = consume_plan_stream(&mut stream)
-                .await
-                .map_err(|err| OrchestratorError::PlannerError(err.to_string()))?;
-
-            let usage_pair = usage.map(|u| (self.model.clone(), u));
-            if let Some((_, u)) = &usage_pair {
-                let _ = self.event_tx.send(RuntimeEvent::Log {
-                    message: format!(
-                        "Tokens: {} input, {} output",
-                        u.input_tokens, u.output_tokens
-                    ),
-                });
-            }
-            let parsed = parse_plan_strict(&accumulated, usage_pair);
-            if let Err(err) = &parsed {
-                let preview: String = accumulated.chars().take(900).collect();
-                let _ = self.event_tx.send(RuntimeEvent::Log {
-                    message: format!("Unparseable model plan ({err}): {preview}"),
-                });
-            }
-            parsed
+            Err(OrchestratorError::PlannerError(
+                "planner retries exhausted".into(),
+            ))
         })
     }
 }
@@ -1347,50 +2109,207 @@ where
 
 fn supports_images(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
-    ["claude", "gemini", "gpt-4", "gpt-5", "qwen2.5-vl", "vision"]
-        .iter()
-        .any(|name| model.contains(name))
+    [
+        "claude",
+        "gemini",
+        "gpt-4",
+        "gpt-5",
+        "o1",
+        "o3",
+        "o4",
+        "qwen2.5-vl",
+        "qwen2.5vl",
+        "qwen-vl",
+        "qwen3-vl",
+        "llava",
+        "vision",
+        "pixtral",
+        "internvl",
+        "minicpm-v",
+        "gemma3",
+        "gemma-3",
+        "grok-2-vision",
+        "grok-4",
+        "llama-4",
+        "llama3.2-vision",
+        "llama-3.2-vision",
+        "mistral-small3",
+        "molmo",
+        "phi-4-multimodal",
+        "kimi-vl",
+    ]
+    .iter()
+    .any(|name| model.contains(name))
+}
+
+/// Accumulates token usage across planner retries (each attempt is billed).
+fn merge_usage(total: &mut Option<TokenUsage>, next: Option<TokenUsage>) {
+    let Some(next) = next else {
+        return;
+    };
+    match total {
+        Some(acc) => {
+            acc.input_tokens = acc.input_tokens.saturating_add(next.input_tokens);
+            acc.output_tokens = acc.output_tokens.saturating_add(next.output_tokens);
+            acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(next.cache_read_tokens);
+        }
+        None => *total = Some(next),
+    }
+}
+
+/// Transient network failures, rate limits, and 5xx responses are worth one immediate retry;
+/// auth/JSON/endpoint errors are deterministic and retrying would only add latency.
+fn is_retryable_llm_error(err: &LlmError) -> bool {
+    match err {
+        LlmError::Http(_)
+        | LlmError::Network { .. }
+        | LlmError::Timeout { .. }
+        | LlmError::EmptyResponse { .. }
+        | LlmError::MalformedStream { .. } => true,
+        LlmError::ApiError { status, .. } => {
+            *status == 408 || *status == 409 || *status == 429 || (500..600).contains(status)
+        }
+        LlmError::Json(_)
+        | LlmError::InvalidJson(_)
+        | LlmError::MissingApiKey(_)
+        | LlmError::InvalidApiKey { .. }
+        | LlmError::InvalidEndpoint(_)
+        | LlmError::InvalidRequest(_) => false,
+    }
+}
+
+fn plan_retry_correction(err: &OrchestratorError) -> String {
+    format!(
+        "Your previous reply could not be used: {err}. Reply with ONE raw JSON object only \
+         (no prose, no markdown fences, no tool calls), either \
+         {{\"status\":\"done\",\"summary\":\"concise result\"}} or \
+         {{\"status\":\"steps\",\"steps\":[{{\"op\":\"press\",\"target\":\"exact visible control title\"}}]}}. \
+         Allowed ops are press, type_text, key, open_app, and open_url."
+    )
+}
+
+fn de_lossy_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(text)) => text,
+        Some(other) => other.to_string(),
+    })
+}
+
+fn de_opt_lossy_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) => Some(text),
+        Some(other) => Some(other.to_string()),
+    })
+}
+
+fn de_opt_f32<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(number)) => number.as_f64().map(|n| n as f32),
+        Some(serde_json::Value::String(text)) => text.trim().parse::<f32>().ok(),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum RawPlannerJson {
-    Done { summary: String },
-    Steps { steps: Vec<RawStepJson> },
+    Done {
+        #[serde(default, deserialize_with = "de_lossy_string")]
+        summary: String,
+    },
+    Steps {
+        #[serde(default)]
+        steps: Vec<RawStepJson>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
 struct RawStepJson {
-    #[serde(default)]
-    kind: Option<ActionKind>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_lossy_string")]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_lossy_string")]
     op: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_string")]
     target: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_lossy_string")]
     text: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_lossy_string")]
     key: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_lossy_string")]
     url: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_lossy_string")]
     value: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_lossy_string")]
     label: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_lossy_string")]
+    app: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
+    x: Option<f32>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
+    y: Option<f32>,
+}
+
+/// Extracts the first balanced top-level JSON object from model text that may contain
+/// leading/trailing prose or markdown fences around it.
+fn extract_json_object(raw: &str) -> Option<&str> {
+    let start = raw.find('{')?;
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in raw[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else {
+            match ch {
+                '"' => in_string = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return raw.get(start..start + offset + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 fn parse_plan_strict(
     raw: &str,
     usage: Option<(String, TokenUsage)>,
 ) -> Result<PlannerOutput, OrchestratorError> {
-    let trimmed = raw
-        .trim()
-        .trim_start_matches("```json")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim();
-    let mut value: serde_json::Value = serde_json::from_str(trimmed)
-        .map_err(|_| OrchestratorError::PlannerError("Invalid model plan".into()))?;
+    let trimmed = raw.trim();
+    let mut value: serde_json::Value = match serde_json::from_str(trimmed) {
+        Ok(value) => value,
+        Err(_) => {
+            let candidate = extract_json_object(trimmed)
+                .ok_or_else(|| OrchestratorError::PlannerError("Invalid model plan".into()))?;
+            serde_json::from_str(candidate)
+                .map_err(|_| OrchestratorError::PlannerError("Invalid model plan".into()))?
+        }
+    };
     // Tolerate a missing "status" tag when the shape is unambiguous.
     if let Some(obj) = value.as_object_mut()
         && !obj.contains_key("status")
@@ -1404,19 +2323,32 @@ fn parse_plan_strict(
     let parsed: RawPlannerJson = serde_json::from_value(value)
         .map_err(|_| OrchestratorError::PlannerError("Invalid model plan".into()))?;
     match parsed {
-        RawPlannerJson::Done { summary } if !summary.trim().is_empty() => {
-            Ok(PlannerOutput::Done { summary, usage })
+        RawPlannerJson::Done { summary } => {
+            let summary = summary.trim();
+            let summary = if summary.is_empty() {
+                "Task completed."
+            } else {
+                summary
+            };
+            Ok(PlannerOutput::Done {
+                summary: summary.to_string(),
+                usage,
+            })
         }
-        RawPlannerJson::Steps { steps } if !steps.is_empty() => {
+        RawPlannerJson::Steps { steps } => {
             // Models frequently return a short batch of steps in one turn; the
             // orchestrator executes them sequentially, each one through the
-            // SafetyGate and confirmation handler. Pure wait/sleep steps are
-            // dropped (the orchestrator already settles between steps).
-            let parsed_steps = steps
-                .into_iter()
-                .filter(|raw| !matches!(raw.op.as_deref(), Some("wait" | "sleep")))
-                .map(parse_planned_step)
-                .collect::<Result<Vec<_>, _>>()?;
+            // SafetyGate and confirmation handler. Pure wait/done placeholder steps
+            // are dropped (the orchestrator already settles between steps).
+            let mut parsed_steps = Vec::new();
+            for raw_step in steps {
+                let Some(kind) =
+                    parse_step_action(raw_step.kind.as_deref(), raw_step.op.as_deref())?
+                else {
+                    continue;
+                };
+                parsed_steps.push(parse_planned_step(raw_step, kind)?);
+            }
             if parsed_steps.is_empty() {
                 return Err(OrchestratorError::PlannerError(
                     "Model plan contained no actionable steps".into(),
@@ -1427,49 +2359,142 @@ fn parse_plan_strict(
                 usage,
             })
         }
-        _ => Err(OrchestratorError::PlannerError(
-            "Expected at least one action or a nonempty done summary".into(),
-        )),
     }
 }
 
-fn parse_planned_step(raw: RawStepJson) -> Result<ActionStep, OrchestratorError> {
-    let kind = match (raw.kind, raw.op.as_deref()) {
-        (Some(kind), None) => kind,
-        (None, Some("press" | "click" | "ax_press" | "focus")) => ActionKind::Click,
-        (None, Some("type_text" | "type" | "input_text" | "ax_set_value")) => ActionKind::TypeText,
-        (None, Some("key" | "hotkey" | "press_key")) => ActionKind::KeyCombo,
-        (None, Some("open_url" | "navigate" | "goto")) => ActionKind::OpenUrl,
-        (None, Some("open_app" | "launch_app")) => ActionKind::OpenApp,
+fn canonical_action_token(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace(['-', ' '], "_")
+}
+
+fn action_kind_from_kind_name(token: &str) -> Option<ActionKind> {
+    match token {
+        "click" => Some(ActionKind::Click),
+        "type_text" => Some(ActionKind::TypeText),
+        "open_app" => Some(ActionKind::OpenApp),
+        "menu_action" => Some(ActionKind::MenuAction),
+        "key_combo" => Some(ActionKind::KeyCombo),
+        "submit_form" => Some(ActionKind::SubmitForm),
+        "open_url" => Some(ActionKind::OpenUrl),
+        "run_shell" => Some(ActionKind::RunShell),
+        "browser_script" => Some(ActionKind::BrowserScript),
+        "dialog_response" => Some(ActionKind::DialogResponse),
+        "send_message" => Some(ActionKind::SendMessage),
+        "delete_file" => Some(ActionKind::DeleteFile),
+        _ => None,
+    }
+}
+
+fn action_kind_from_op_name(token: &str) -> Option<ActionKind> {
+    match token {
+        "press" | "click" | "ax_press" | "tap" | "focus" => Some(ActionKind::Click),
+        "type_text" | "type" | "input_text" | "ax_set_value" | "set_value" => {
+            Some(ActionKind::TypeText)
+        }
+        "key" | "hotkey" | "press_key" | "key_combo" | "shortcut" | "keypress" => {
+            Some(ActionKind::KeyCombo)
+        }
+        "open_url" | "navigate" | "goto" => Some(ActionKind::OpenUrl),
+        "open_app" | "launch_app" | "open_application" | "launch_application" => {
+            Some(ActionKind::OpenApp)
+        }
+        _ => None,
+    }
+}
+
+fn is_ignored_action_token(token: &str) -> bool {
+    matches!(
+        token,
+        "wait" | "sleep" | "pause" | "done" | "finish" | "skip" | "noop" | "none"
+    )
+}
+
+/// Resolves the action kind from a step's `kind` / `op` fields. Returns `Ok(None)` for
+/// pure wait/done placeholder steps that should be dropped from the batch.
+fn parse_step_action(
+    kind: Option<&str>,
+    op: Option<&str>,
+) -> Result<Option<ActionKind>, OrchestratorError> {
+    if let Some(kind_raw) = kind.map(str::trim).filter(|kind| !kind.is_empty()) {
+        let token = canonical_action_token(kind_raw);
+        if is_ignored_action_token(&token) {
+            return Ok(None);
+        }
+        if let Some(action) =
+            action_kind_from_kind_name(&token).or_else(|| action_kind_from_op_name(&token))
+        {
+            return Ok(Some(action));
+        }
+        if op.map(str::trim).filter(|op| !op.is_empty()).is_none() {
+            return Err(OrchestratorError::PlannerError(format!(
+                "Unsupported model action kind: {kind_raw}"
+            )));
+        }
+    }
+    if let Some(op_raw) = op.map(str::trim).filter(|op| !op.is_empty()) {
+        let token = canonical_action_token(op_raw);
+        if is_ignored_action_token(&token) {
+            return Ok(None);
+        }
+        if let Some(action) = action_kind_from_op_name(&token) {
+            return Ok(Some(action));
+        }
+        return Err(OrchestratorError::PlannerError(format!(
+            "Unsupported model action: {op_raw}"
+        )));
+    }
+    Err(OrchestratorError::PlannerError(
+        "Model step has no action".into(),
+    ))
+}
+
+fn parse_planned_step(raw: RawStepJson, kind: ActionKind) -> Result<ActionStep, OrchestratorError> {
+    let RawStepJson {
+        target: raw_target,
+        text,
+        key,
+        url,
+        value,
+        label,
+        app,
+        x,
+        y,
+        ..
+    } = raw;
+    let (target, label) = match &kind {
+        ActionKind::TypeText if text.is_some() || value.is_some() => {
+            let text_target = text.or(value).unwrap_or_default();
+            let field_label =
+                label.or_else(|| (!raw_target.trim().is_empty()).then_some(raw_target));
+            (text_target, field_label)
+        }
+        ActionKind::KeyCombo => {
+            // Some models put the chord in "text" or "value" instead of "key".
+            let chord = key
+                .or_else(|| (!raw_target.trim().is_empty()).then_some(raw_target.clone()))
+                .or(text)
+                .or(value)
+                .unwrap_or_default();
+            (chord, label)
+        }
         _ => {
-            return Err(OrchestratorError::PlannerError(
-                "Unsupported model action".into(),
-            ));
+            let mut target = url.or(key).or(value).or(app).unwrap_or(raw_target);
+            if target.trim().is_empty() {
+                target = text.unwrap_or_default();
+            }
+            if target.trim().is_empty()
+                && let (Some(x), Some(y)) = (x, y)
+            {
+                target = format!("{x},{y}");
+            }
+            if target.trim().is_empty()
+                && let Some(label_text) = label.as_deref()
+                && !label_text.trim().is_empty()
+            {
+                target = label_text.to_string();
+            }
+            (target, label)
         }
     };
-    let (target, label) =
-        if kind == ActionKind::TypeText && (raw.text.is_some() || raw.value.is_some()) {
-            (
-                raw.text.or(raw.value).unwrap_or_default(),
-                raw.label
-                    .or_else(|| (!raw.target.is_empty()).then_some(raw.target)),
-            )
-        } else if kind == ActionKind::KeyCombo {
-            // Some models put the chord in "text" or "value" instead of "key".
-            (
-                raw.key
-                    .or_else(|| (!raw.target.is_empty()).then_some(raw.target.clone()))
-                    .or(raw.text)
-                    .or(raw.value)
-                    .unwrap_or_default(),
-                raw.label,
-            )
-        } else {
-            (
-                raw.url.or(raw.key).or(raw.value).unwrap_or(raw.target),
-                raw.label,
-            )
-        };
     if target.trim().is_empty() {
         return Err(OrchestratorError::PlannerError(
             "Empty action target".into(),
@@ -1492,60 +2517,176 @@ pub fn parse_planner_response(raw: &str, usage: Option<(String, TokenUsage)>) ->
 }
 
 fn collect_control_titles(nodes: &[AxNode], limit: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    fn visit(nodes: &[AxNode], out: &mut Vec<String>, limit: usize) {
+    fn describe(node: &AxNode) -> String {
+        let value = if node.role.to_ascii_lowercase().contains("secure")
+            || node
+                .subrole
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("secure")
+        {
+            "[redacted]"
+        } else {
+            node.value.as_deref().unwrap_or("")
+        };
+        format!(
+            "role={} title={:?} value={:?} placeholder={:?} focused={} bounds={:?}",
+            node.role, node.title, value, node.placeholder, node.focused, node.bounds
+        )
+    }
+
+    fn visit(nodes: &[AxNode], out: &mut Vec<String>, limit: usize, interactive_pass: bool) {
         for node in nodes {
             if out.len() >= limit {
                 return;
             }
-            if !node.title.is_empty()
+            let is_interactive = control_press_priority(node) > 0;
+            let informative = !node.title.is_empty()
                 || node.focused
                 || node.value.is_some()
-                || node.placeholder.is_some()
-            {
-                let value = if node.role.to_ascii_lowercase().contains("secure")
-                    || node
-                        .subrole
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .contains("secure")
-                {
-                    "[redacted]"
+                || node.placeholder.is_some();
+            if node.enabled
+                && informative
+                && (if interactive_pass {
+                    is_interactive
                 } else {
-                    node.value.as_deref().unwrap_or("")
-                };
-                out.push(format!(
-                    "role={} title={:?} value={:?} placeholder={:?} focused={} bounds={:?}",
-                    node.role, node.title, value, node.placeholder, node.focused, node.bounds
-                ));
+                    !is_interactive
+                })
+            {
+                out.push(describe(node));
             }
-            visit(&node.children, out, limit);
+            visit(&node.children, out, limit, interactive_pass);
         }
     }
-    visit(nodes, &mut out, limit);
+
+    // Interactive controls come first so text-heavy pages never crowd them out of the
+    // model's 100-entry visible-controls budget; static/context nodes fill any remainder.
+    let mut out = Vec::new();
+    visit(nodes, &mut out, limit, true);
+    if out.len() < limit {
+        visit(nodes, &mut out, limit, false);
+    }
     out
 }
 
+fn control_press_priority(node: &AxNode) -> i32 {
+    if node.actions.iter().any(|action| {
+        matches!(
+            action.as_str(),
+            "AXPress" | "AXConfirm" | "AXShowMenu" | "AXOpen"
+        )
+    }) {
+        return 30;
+    }
+    let role = node.role.to_ascii_lowercase();
+    let role = role.strip_prefix("ax").unwrap_or(role.as_str());
+    let role = role.strip_prefix("controltype.").unwrap_or(role);
+    match role {
+        "button" | "link" | "menuitem" | "menubutton" | "checkbox" | "radiobutton" | "tab"
+        | "popupbutton" | "switch" | "toolbarbutton" | "disclosuretriangle" | "hyperlink" => 20,
+        "textfield" | "textarea" | "searchfield" | "combobox" | "slider" | "incrementor"
+        | "edit" => 10,
+        _ => 0,
+    }
+}
+
+fn is_editable_node(node: &AxNode) -> bool {
+    let role = node.role.to_ascii_lowercase();
+    matches!(
+        node.role.as_str(),
+        "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
+    ) || matches!(node.subrole.as_deref(), Some("AXSearchField"))
+        || role.contains("textfield")
+        || role.contains("textarea")
+        || role.contains("searchfield")
+        || role.contains("combobox")
+        || role == "edit"
+        || role.ends_with(".edit")
+}
+
+fn node_name_match_score(node: &AxNode, needle: &str) -> Option<i32> {
+    let title_match = !node.title.is_empty() && control_name_matches(&node.title, needle);
+    let placeholder_match = node
+        .placeholder
+        .as_deref()
+        .is_some_and(|placeholder| control_name_matches(placeholder, needle));
+    match (title_match, placeholder_match) {
+        (true, true) => Some(2),
+        (true, false) | (false, true) => Some(1),
+        (false, false) => None,
+    }
+}
+
+fn find_node_with_bonus<'a, F: Fn(&AxNode) -> i32>(
+    nodes: &'a [AxNode],
+    needle: &str,
+    bonus: &F,
+) -> Option<&'a AxNode> {
+    fn visit<'a, F: Fn(&AxNode) -> i32>(
+        nodes: &'a [AxNode],
+        needle: &str,
+        bonus: &F,
+        best: &mut Option<(i32, &'a AxNode)>,
+    ) {
+        for node in nodes {
+            if node.enabled
+                && let Some(name_score) = node_name_match_score(node, needle)
+            {
+                let score = bonus(node) + name_score + control_press_priority(node);
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_score, _)| score > *best_score)
+                {
+                    *best = Some((score, node));
+                }
+            }
+            visit(&node.children, needle, bonus, best);
+        }
+    }
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let mut best = None;
+    visit(nodes, needle, bonus, &mut best);
+    best.map(|(_, node)| node)
+}
+
+/// Best visible control matching `target`: prefers pressable controls over same-titled
+/// static text so clicking "Search" on a page with a "Search" heading hits the button.
 fn find_node<'a>(nodes: &'a [AxNode], target: &str) -> Option<&'a AxNode> {
+    find_node_with_bonus(nodes, target, &|_| 0)
+}
+
+/// Best match for typing: strongly prefers editable text fields over buttons that happen
+/// to share the label (e.g. a "Search" button above a "Search" field). Never returns a
+/// non-editable control, so typing cannot accidentally press a button via pointer fallback.
+fn find_typing_node<'a>(nodes: &'a [AxNode], target: &str) -> Option<&'a AxNode> {
     let needle = target.trim();
     if needle.is_empty() {
         return None;
     }
-    for node in nodes {
-        if node.enabled
-            && [Some(node.title.as_str()), node.placeholder.as_deref()]
-                .into_iter()
-                .flatten()
-                .any(|s| control_name_matches(s, needle))
-        {
-            return Some(node);
-        }
-        if let Some(found) = find_node(&node.children, target) {
-            return Some(found);
+    fn visit<'a>(nodes: &'a [AxNode], needle: &str, best: &mut Option<(i32, &'a AxNode)>) {
+        for node in nodes {
+            if node.enabled
+                && is_editable_node(node)
+                && let Some(name_score) = node_name_match_score(node, needle)
+            {
+                let score = name_score;
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_score, _)| score > *best_score)
+                {
+                    *best = Some((score, node));
+                }
+            }
+            visit(&node.children, needle, best);
         }
     }
-    None
+    let mut best = None;
+    visit(nodes, needle, &mut best);
+    best.map(|(_, node)| node)
 }
 
 /// Center of an AX node's bounds when it is a finite, non-empty on-screen rect (a usable anchor
@@ -1593,11 +2734,9 @@ fn find_focused_point(nodes: &[AxNode]) -> Option<(f32, f32)> {
 /// First editable text-input accessibility node (fallback anchor when no node reports `AXFocused`).
 fn find_text_input_point(nodes: &[AxNode]) -> Option<(f32, f32)> {
     for node in nodes {
-        let is_text_input = matches!(
-            node.role.as_str(),
-            "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
-        ) || matches!(node.subrole.as_deref(), Some("AXSearchField"));
-        if is_text_input && let Some(point) = anchor_point(&node.bounds) {
+        if is_editable_node(node)
+            && let Some(point) = anchor_point(&node.bounds)
+        {
             return Some(point);
         }
         if let Some(point) = find_text_input_point(&node.children) {
@@ -1607,96 +2746,126 @@ fn find_text_input_point(nodes: &[AxNode]) -> Option<(f32, f32)> {
     None
 }
 
-/// Matches a model-supplied control label against a visible accessibility
-/// title. Besides exact (case-insensitive) titles, recognises everyday aliases
-/// for browser address bars (Safari exposes it as "smart search field").
+fn normalize_control_name(raw: &str) -> String {
+    let mut normalized = raw.trim().to_ascii_lowercase().replace('…', "...");
+    while normalized.ends_with("...") {
+        normalized.truncate(normalized.len() - 3);
+        normalized = normalized.trim_end().to_string();
+    }
+    let normalized = normalized.trim_start_matches('&').trim();
+    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Matches a model-supplied control label against a visible accessibility title.
+/// Beyond exact (case-insensitive) titles, tolerates trailing ellipses, `&` accelerators,
+/// collapsed whitespace, and everyday aliases for browser address bars (Safari exposes
+/// it as "smart search field").
 fn control_name_matches(visible: &str, needle: &str) -> bool {
-    if visible.eq_ignore_ascii_case(needle) {
+    if visible.trim().eq_ignore_ascii_case(needle.trim()) {
         return true;
     }
-    let visible_lower = visible.to_ascii_lowercase();
-    let needle_lower = needle.to_ascii_lowercase();
-    visible_lower == "smart search field"
-        && (needle_lower.contains("address") || needle_lower.contains("url"))
+    let visible_norm = normalize_control_name(visible);
+    let needle_norm = normalize_control_name(needle);
+    if visible_norm.is_empty() || needle_norm.is_empty() {
+        return false;
+    }
+    if visible_norm == needle_norm {
+        return true;
+    }
+    visible_norm == "smart search field"
+        && (needle_norm.contains("address")
+            || needle_norm.contains("url")
+            || needle_norm == "search field")
 }
 
 fn parse_xy(target: &str) -> Option<(f32, f32)> {
-    let (xs, ys) = target.split_once(',')?;
-    let x = xs.trim().parse::<f32>().ok()?;
-    let y = ys.trim().parse::<f32>().ok()?;
-    Some((x, y))
+    let trimmed = target
+        .trim()
+        .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'));
+    let (xs, ys) = trimmed.split_once(',')?;
+    let parse_component = |raw: &str| {
+        let cleaned = raw.trim().trim_start_matches(['x', 'X', 'y', 'Y']).trim();
+        let cleaned = cleaned.strip_prefix('=').unwrap_or(cleaned);
+        cleaned.trim().parse::<f32>().ok()
+    };
+    let x = parse_component(xs)?;
+    let y = parse_component(ys)?;
+    (x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0).then_some((x, y))
 }
 
 async fn open_url_maybe_in_app(app: Option<&str>, url: &str) -> Result<(), String> {
+    let url = normalize_url_target(url)?;
     #[cfg(target_os = "macos")]
     if let Some(app) = app {
-        let status = tokio::process::Command::new("open")
-            .args(["-a", app, url])
-            .status()
+        let plan = CommandPlan::new("open", &["-a", app, &url]);
+        if run_command_status(&plan, OPEN_COMMAND_TIMEOUT)
             .await
-            .map_err(|e| e.to_string())?;
-        return if status.success() {
-            Ok(())
-        } else {
-            Err(format!("open -a {app} exited with status {status}"))
-        };
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // The named browser may not be installed/registered; fall back to the default.
     }
     #[cfg(not(target_os = "macos"))]
     let _ = app;
-    open_url_native(url).await
+    open_url_native(&url).await
 }
 
 async fn open_url_native(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = tokio::process::Command::new("open");
-        c.arg(url);
-        c
-    };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = tokio::process::Command::new("cmd");
-        c.args(["/C", "start", "", url]);
-        c
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = tokio::process::Command::new("xdg-open");
-        c.arg(url);
-        c
-    };
-
-    let status = cmd.status().await.map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("open URL exited with status {status}"))
-    }
+    let plan = open_url_command(url, TargetOs::current())?;
+    run_command_status(&plan, OPEN_COMMAND_TIMEOUT).await
 }
 
 async fn run_shell_command(command: &str) -> Result<String, String> {
-    #[cfg(target_os = "windows")]
-    let output = tokio::process::Command::new("cmd")
-        .args(["/C", command])
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
+    run_shell_command_with_timeout(command, SHELL_COMMAND_TIMEOUT).await
+}
 
+async fn run_shell_command_with_timeout(
+    command: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("Shell command is empty".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("cmd");
+        c.args(["/C", trimmed]);
+        c
+    };
     #[cfg(not(target_os = "windows"))]
-    let output = tokio::process::Command::new("sh")
-        .args(["-c", command])
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", trimmed]);
+        c
+    };
+    // A hung shell command must not wedge the task forever; kill it on timeout or cancel.
+    cmd.kill_on_drop(true);
+    let output = match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(err)) => return Err(err.to_string()),
+        Err(_) => {
+            return Err(format!(
+                "Shell command timed out after {:.1}s and was terminated",
+                timeout.as_secs_f32()
+            ));
+        }
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if output.status.success() {
-        Ok(if stdout.is_empty() {
-            "Shell command completed.".to_string()
+        let summary = if stdout.is_empty() {
+            if stderr.is_empty() {
+                "Shell command completed.".to_string()
+            } else {
+                stderr.chars().take(240).collect()
+            }
         } else {
             stdout.chars().take(240).collect()
-        })
+        };
+        Ok(summary)
     } else {
         Err(if stderr.is_empty() {
             format!("Shell exited with {}", output.status)
@@ -1710,7 +2879,14 @@ async fn run_shell_command(command: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use cue_core::ThemeMode;
-    use cue_platform::{MockPlatform, SecretStore};
+    use cue_platform::{
+        AccessibilityProvider, AppInfo, AxAction, InputInjector, KeyCode, MockPlatform, Modifier,
+        PlatformError, PlatformResult, RecordedInput, RectF, ScreenCapture, SecretStore,
+        SystemTray, WindowOverlay,
+    };
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
 
     fn wait_for_event<F>(bridge: &RuntimeBridge, timeout: Duration, mut pred: F) -> RuntimeEvent
@@ -2221,5 +3397,1206 @@ mod tests {
         assert!(driver.overlay.snapshot().visible);
         tokio::time::sleep(CURSOR_CLICK_HOLD + Duration::from_millis(120)).await;
         assert!(!driver.overlay.snapshot().visible);
+    }
+
+    // ---------------------------------------------------------------------
+    // Cross-platform launch commands & URL handling
+    // ---------------------------------------------------------------------
+
+    fn plan_args(plan: &CommandPlan) -> Vec<&str> {
+        plan.args.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn open_app_commands_cover_macos_windows_and_linux() {
+        let mac = open_app_command_plans("Visual Studio Code", TargetOs::MacOs).unwrap();
+        assert_eq!(mac.len(), 1);
+        assert_eq!(mac[0].program, "open");
+        assert_eq!(plan_args(&mac[0]), vec!["-a", "Visual Studio Code"]);
+
+        let windows = open_app_command_plans("Visual Studio Code", TargetOs::Windows).unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].program, "powershell");
+        assert_eq!(
+            plan_args(&windows[0])[0..2],
+            ["-NoProfile", "-NonInteractive"]
+        );
+        assert_eq!(
+            windows[0].args.last().unwrap(),
+            "Start-Process -FilePath 'Visual Studio Code'"
+        );
+
+        // Apostrophes and shell metacharacters are literal inside PowerShell single quotes.
+        let injected =
+            open_app_command_plans("Calc'; Start-Process calc; '", TargetOs::Windows).unwrap();
+        assert_eq!(
+            injected[0].args.last().unwrap(),
+            "Start-Process -FilePath 'Calc''; Start-Process calc; '''"
+        );
+
+        // Common Windows aliases for macOS-style app names.
+        let calc = open_app_command_plans("Calculator", TargetOs::Windows).unwrap();
+        assert!(calc[0].args.last().unwrap().contains("'calc'"));
+
+        let linux = open_app_command_plans("Google Chrome", TargetOs::Linux).unwrap();
+        assert!(
+            linux.iter().any(|plan| plan.program == "gtk-launch"
+                && plan_args(plan) == vec!["google-chrome.desktop"])
+        );
+        assert!(linux.iter().any(|plan| plan.program == "google-chrome"));
+        assert!(
+            linux
+                .iter()
+                .any(|plan| plan.program == "xdg-open" && plan_args(plan) == vec!["Google Chrome"])
+        );
+        let calc_linux = open_app_command_plans("Calculator", TargetOs::Linux).unwrap();
+        assert!(calc_linux.iter().any(|plan| plan.program == "gtk-launch"
+            && plan_args(plan) == vec!["org.gnome.Calculator.desktop"]));
+        assert!(
+            calc_linux
+                .iter()
+                .any(|plan| plan.program == "gnome-calculator")
+        );
+
+        let desktop =
+            open_app_command_plans("/usr/share/applications/firefox.desktop", TargetOs::Linux)
+                .unwrap();
+        assert_eq!(desktop[0].program, "gtk-launch");
+        assert!(
+            linux.iter().any(
+                |plan| plan.program == "gtk-launch" && plan_args(plan) == vec!["google-chrome"]
+            )
+        );
+        let binary = open_app_command_plans("/usr/bin/firefox", TargetOs::Linux).unwrap();
+        assert_eq!(binary[0].program, "/usr/bin/firefox");
+
+        // A trailing .app bundle suffix is stripped on every platform.
+        assert_eq!(
+            plan_args(&open_app_command_plans("Safari.app", TargetOs::MacOs).unwrap()[0]),
+            vec!["-a", "Safari"]
+        );
+        assert!(
+            open_app_command_plans("Calculator.app", TargetOs::Windows).unwrap()[0]
+                .args
+                .last()
+                .unwrap()
+                .contains("'calc'")
+        );
+        assert!(
+            open_app_command_plans("Firefox.app", TargetOs::Linux)
+                .unwrap()
+                .iter()
+                .any(|plan| plan.program == "gtk-launch"
+                    && plan_args(plan) == vec!["firefox.desktop"])
+        );
+        assert!(open_app_command_plans(".app", TargetOs::MacOs).is_err());
+
+        for os in [TargetOs::MacOs, TargetOs::Windows, TargetOs::Linux] {
+            assert!(open_app_command_plans("   ", os).is_err());
+            assert!(open_app_command_plans("-bad", os).is_err());
+            assert!(open_app_command_plans("bad\nname", os).is_err());
+        }
+    }
+
+    #[test]
+    fn url_targets_normalize_and_escape_for_every_platform() {
+        assert_eq!(
+            normalize_url_target("  example.com/path?q=1  ").unwrap(),
+            "https://example.com/path?q=1"
+        );
+        assert_eq!(
+            normalize_url_target("http://localhost:3000").unwrap(),
+            "http://localhost:3000"
+        );
+        assert_eq!(
+            normalize_url_target("mailto:a@b.com").unwrap(),
+            "mailto:a@b.com"
+        );
+        assert_eq!(
+            normalize_url_target("localhost:3000").unwrap(),
+            "https://localhost:3000"
+        );
+        assert!(normalize_url_target("   ").is_err());
+        assert!(normalize_url_target("https://x\nmalicious").is_err());
+
+        let tricky = "https://example.com/search?a=1&b=2'%20";
+        let mac = open_url_command(tricky, TargetOs::MacOs).unwrap();
+        assert_eq!(mac.program, "open");
+        assert_eq!(plan_args(&mac), vec![tricky]);
+
+        let windows = open_url_command(tricky, TargetOs::Windows).unwrap();
+        assert_eq!(windows.program, "powershell");
+        assert_eq!(
+            windows.args.last().unwrap(),
+            "Start-Process -FilePath 'https://example.com/search?a=1&b=2''%20'"
+        );
+
+        let linux = open_url_command(tricky, TargetOs::Linux).unwrap();
+        assert_eq!(linux.program, "xdg-open");
+        assert_eq!(plan_args(&linux), vec![tricky]);
+    }
+
+    #[test]
+    fn cmd_chords_translate_to_ctrl_on_linux_only() {
+        assert_eq!(
+            normalize_key_chord_for_os("Cmd+L", TargetOs::MacOs),
+            "Cmd+L"
+        );
+        assert_eq!(
+            normalize_key_chord_for_os("Cmd+L", TargetOs::Windows),
+            "Cmd+L"
+        );
+        assert_eq!(
+            normalize_key_chord_for_os("Cmd+L", TargetOs::Linux),
+            "ctrl+L"
+        );
+        assert_eq!(
+            normalize_key_chord_for_os("cmd+shift+t", TargetOs::Linux),
+            "ctrl+shift+t"
+        );
+        assert_eq!(
+            normalize_key_chord_for_os("Super+L", TargetOs::Linux),
+            "Super+L"
+        );
+        assert_eq!(
+            normalize_key_chord_for_os("Return", TargetOs::Linux),
+            "Return"
+        );
+        assert_eq!(select_all_chord(TargetOs::MacOs), "cmd+a");
+        assert_eq!(select_all_chord(TargetOs::Windows), "ctrl+a");
+        assert_eq!(select_all_chord(TargetOs::Linux), "ctrl+a");
+    }
+
+    #[test]
+    fn press_keys_with_linux_os_sends_control_not_super() {
+        let mock = MockPlatform::new();
+        press_keys_with_os(&mock, "Cmd+L", TargetOs::Linux).unwrap();
+        let inputs = mock.recorded_inputs();
+        let RecordedInput::PressKeys(chord) = &inputs[0] else {
+            panic!("expected key chord, got {inputs:?}");
+        };
+        assert_eq!(chord.modifiers, vec![Modifier::Control]);
+        assert_eq!(chord.key, KeyCode::Char('l'));
+    }
+
+    // ---------------------------------------------------------------------
+    // Screenshot-pixel -> logical-point coordinate scaling
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn screenshot_pixels_scale_to_logical_points() {
+        let frame = PngFrame {
+            width: 3024,
+            height: 1964,
+            scale_factor: 2.0,
+            png_bytes: Vec::new(),
+        };
+        let display = DisplayBounds::new(RectF::new(0.0, 0.0, 1512.0, 982.0), 2.0);
+        let mapping = ScreenMapping::from_frame(&frame, &display).unwrap();
+        let (x, y) = resolve_click_point(1512.0, 982.0, Some(mapping)).unwrap();
+        assert!(
+            (x - 756.0).abs() < 0.01 && (y - 491.0).abs() < 0.01,
+            "got {x},{y}"
+        );
+
+        // Offset primary display origin + fractional pixel scale.
+        let frame2 = PngFrame {
+            width: 2000,
+            height: 1000,
+            scale_factor: 1.0,
+            png_bytes: Vec::new(),
+        };
+        let display2 = DisplayBounds::new(RectF::new(100.0, 50.0, 1000.0, 500.0), 1.0);
+        let mapping2 = ScreenMapping::from_frame(&frame2, &display2).unwrap();
+        let (x, y) = resolve_click_point(1000.0, 500.0, Some(mapping2)).unwrap();
+        assert!((x - 600.0).abs() < 0.01 && (y - 300.0).abs() < 0.01);
+        // Out-of-image coordinates are clamped into the screen.
+        let (x, y) = resolve_click_point(99999.0, 99999.0, Some(mapping2)).unwrap();
+        assert_eq!((x, y), (1100.0, 550.0));
+
+        // Without a screenshot mapping, coordinates are already logical points.
+        assert_eq!(
+            resolve_click_point(120.0, 240.0, None),
+            Some((120.0, 240.0))
+        );
+        assert_eq!(resolve_click_point(f32::NAN, 10.0, None), None);
+        assert_eq!(resolve_click_point(-1.0, 10.0, None), None);
+        assert!(
+            ScreenMapping::from_frame(
+                &PngFrame {
+                    width: 0,
+                    height: 0,
+                    scale_factor: 1.0,
+                    png_bytes: Vec::new()
+                },
+                &display
+            )
+            .is_none()
+        );
+        assert_eq!(parse_xy("10,20"), Some((10.0, 20.0)));
+        assert_eq!(parse_xy("(300, 400)"), Some((300.0, 400.0)));
+        assert_eq!(parse_xy("x=300, y=400"), Some((300.0, 400.0)));
+        assert_eq!(parse_xy("[120, 240]"), Some((120.0, 240.0)));
+        assert!(parse_xy("NaN,20").is_none());
+        assert!(parse_xy("-5,20").is_none());
+    }
+
+    #[tokio::test]
+    async fn coordinate_click_uses_scaled_logical_point() {
+        let mock = Arc::new(MockPlatform::new());
+        let backend: Arc<dyn PlatformBackend> = mock.clone();
+        let mapping = ScreenMapping {
+            pixel_width: 2.0,
+            pixel_height: 2.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 1440.0,
+            logical_height: 900.0,
+        };
+        let executor = test_executor(backend, Some(mapping));
+        let out = executor
+            .execute_step(&ActionStep::new(ActionKind::Click, "1,1"))
+            .await
+            .unwrap();
+        assert!(out.succeeded);
+        assert_eq!(
+            mock.recorded_inputs(),
+            vec![RecordedInput::Click {
+                x: 720.0,
+                y: 450.0,
+                button: MouseButton::Left
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinate_click_without_screenshot_uses_logical_points() {
+        let mock = Arc::new(MockPlatform::new());
+        let backend: Arc<dyn PlatformBackend> = mock.clone();
+        let executor = test_executor(backend, None);
+        let out = executor
+            .execute_step(&ActionStep::new(ActionKind::Click, "120, 240"))
+            .await
+            .unwrap();
+        assert!(out.succeeded);
+        assert_eq!(
+            mock.recorded_inputs(),
+            vec![RecordedInput::Click {
+                x: 120.0,
+                y: 240.0,
+                button: MouseButton::Left
+            }]
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Executor fallbacks (Windows/Linux) & error propagation
+    // ---------------------------------------------------------------------
+
+    /// Test backend that behaves like Windows/Linux for AX actions: snapshots and pointer
+    /// input work, native AX actions report `NotImplemented`.
+    struct NoAxPlatform {
+        inner: MockPlatform,
+        fail_press_keys: std::sync::atomic::AtomicBool,
+        snapshot_calls: AtomicUsize,
+    }
+
+    impl NoAxPlatform {
+        fn new() -> Self {
+            Self {
+                inner: MockPlatform::new(),
+                fail_press_keys: std::sync::atomic::AtomicBool::new(false),
+                snapshot_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn set_fail_press_keys(&self, fail: bool) {
+            self.fail_press_keys.store(fail, Ordering::SeqCst);
+        }
+
+        fn snapshot_calls(&self) -> usize {
+            self.snapshot_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl ScreenCapture for NoAxPlatform {
+        fn capture_primary_png(&self) -> PlatformResult<PngFrame> {
+            self.inner.capture_primary_png()
+        }
+        fn display_bounds(&self) -> PlatformResult<DisplayBounds> {
+            self.inner.display_bounds()
+        }
+    }
+
+    impl AccessibilityProvider for NoAxPlatform {
+        fn frontmost_app(&self) -> PlatformResult<AppInfo> {
+            self.inner.frontmost_app()
+        }
+        fn focused_window_title(&self) -> PlatformResult<String> {
+            self.inner.focused_window_title()
+        }
+        fn focused_browser_url(&self) -> PlatformResult<Option<String>> {
+            self.inner.focused_browser_url()
+        }
+        fn snapshot_tree(&self, max_depth: usize) -> PlatformResult<AxSnapshot> {
+            self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.snapshot_tree(max_depth)
+        }
+        fn has_accessibility_permission(&self) -> bool {
+            self.inner.has_accessibility_permission()
+        }
+        fn perform_ax_action(&self, _node_id: u32, _action: AxAction) -> PlatformResult<()> {
+            Err(PlatformError::NotImplemented {
+                os: "test-no-ax",
+                capability: "perform_ax_action",
+            })
+        }
+    }
+
+    impl InputInjector for NoAxPlatform {
+        fn click(&self, x: f32, y: f32, button: MouseButton) -> PlatformResult<()> {
+            self.inner.click(x, y, button)
+        }
+        fn double_click(&self, x: f32, y: f32, button: MouseButton) -> PlatformResult<()> {
+            self.inner.double_click(x, y, button)
+        }
+        fn move_mouse(&self, x: f32, y: f32) -> PlatformResult<()> {
+            self.inner.move_mouse(x, y)
+        }
+        fn type_text(&self, text: &str) -> PlatformResult<()> {
+            self.inner.type_text(text)
+        }
+        fn press_keys(&self, chord: &str) -> PlatformResult<()> {
+            if self.fail_press_keys.load(Ordering::SeqCst) {
+                return Err(PlatformError::CommandFailed {
+                    command: "press_keys".into(),
+                    details: "simulated failure".into(),
+                });
+            }
+            self.inner.press_keys(chord)
+        }
+        fn scroll(&self, x: f32, y: f32, delta_x: i32, delta_y: i32) -> PlatformResult<()> {
+            self.inner.scroll(x, y, delta_x, delta_y)
+        }
+    }
+
+    impl SecretStore for NoAxPlatform {
+        fn get_secret(&self, key: &str) -> PlatformResult<Option<String>> {
+            self.inner.get_secret(key)
+        }
+        fn set_secret(&self, key: &str, value: &str) -> PlatformResult<()> {
+            self.inner.set_secret(key, value)
+        }
+        fn delete_secret(&self, key: &str) -> PlatformResult<()> {
+            self.inner.delete_secret(key)
+        }
+    }
+
+    impl SystemTray for NoAxPlatform {
+        fn set_pose(&self, pose: CuePose) -> PlatformResult<()> {
+            self.inner.set_pose(pose)
+        }
+        fn set_tooltip(&self, text: &str) -> PlatformResult<()> {
+            self.inner.set_tooltip(text)
+        }
+        fn current_pose(&self) -> CuePose {
+            self.inner.current_pose()
+        }
+    }
+
+    impl WindowOverlay for NoAxPlatform {
+        fn apply_hints(&self, hints: OverlayHints) -> PlatformResult<()> {
+            self.inner.apply_hints(hints)
+        }
+        fn compute_placement(
+            &self,
+            panel_width: f32,
+            panel_height: f32,
+            hints: &OverlayHints,
+        ) -> PlatformResult<cue_platform::OverlayPlacement> {
+            self.inner
+                .compute_placement(panel_width, panel_height, hints)
+        }
+        fn apply_floating_hud_style(&self, enabled: bool) -> PlatformResult<()> {
+            self.inner.apply_floating_hud_style(enabled)
+        }
+    }
+
+    impl PlatformBackend for NoAxPlatform {
+        fn os_name(&self) -> &'static str {
+            "test-no-ax"
+        }
+    }
+
+    fn test_executor(
+        backend: Arc<dyn PlatformBackend>,
+        screen_map: Option<ScreenMapping>,
+    ) -> PlatformStepExecutor {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "cue-gpui-exec-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let audio = CueAudioPlayer::with_cache_dir(dir);
+        audio.set_muted(true);
+        let (tx, _rx) = mpsc::channel();
+        PlatformStepExecutor {
+            backend,
+            audio,
+            event_tx: TaskEventSink {
+                tx,
+                generation: Arc::new(AtomicU64::new(1)),
+                task_generation: 1,
+            },
+            cursor: CursorDriver::new(),
+            screen_map: Arc::new(Mutex::new(screen_map)),
+            snapshot_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn text_field_node() -> AxNode {
+        let mut node = ax_node(
+            "AXTextField",
+            "Search",
+            rect(100.0, 120.0, 200.0, 24.0),
+            false,
+            vec![],
+        );
+        node.placeholder = Some("Search".to_string());
+        node
+    }
+
+    #[tokio::test]
+    async fn label_click_falls_back_to_pointer_when_native_ax_press_is_unsupported() {
+        let platform = Arc::new(NoAxPlatform::new());
+        let backend: Arc<dyn PlatformBackend> = platform.clone();
+        let executor = test_executor(backend, None);
+        let step = ActionStep::new(ActionKind::Click, "Ask Cue").with_label("Ask Cue");
+        let out = executor.execute_step(&step).await.unwrap();
+        assert!(out.succeeded, "{out:?}");
+        assert!(out.summary.contains("pointer fallback"), "{}", out.summary);
+        // Default mock node "Ask Cue" has bounds (640, 12, 160, 36) -> centre (720, 30).
+        assert_eq!(
+            platform.inner.recorded_inputs(),
+            vec![RecordedInput::Click {
+                x: 720.0,
+                y: 30.0,
+                button: MouseButton::Left
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_control_returns_failed_step_output_with_guidance() {
+        let mock = Arc::new(MockPlatform::new());
+        let backend: Arc<dyn PlatformBackend> = mock.clone();
+        let executor = test_executor(backend, None);
+        let out = executor
+            .execute_step(&ActionStep::new(ActionKind::Click, "Nonexistent Control"))
+            .await
+            .unwrap();
+        assert!(!out.succeeded);
+        assert!(out.summary.contains("Nonexistent Control"));
+        assert!(out.summary.contains("coordinates"));
+        assert!(mock.recorded_inputs().is_empty());
+    }
+
+    #[test]
+    fn node_lookup_prefers_interactive_controls_and_editable_fields() {
+        let button = ax_node(
+            "AXButton",
+            "Search",
+            rect(10.0, 10.0, 80.0, 24.0),
+            false,
+            vec![],
+        );
+        let heading = ax_node(
+            "AXStaticText",
+            "Search",
+            rect(10.0, 100.0, 80.0, 24.0),
+            false,
+            vec![],
+        );
+        let field = ax_node(
+            "AXTextField",
+            "Search",
+            rect(10.0, 200.0, 200.0, 24.0),
+            false,
+            vec![],
+        );
+        let tree = vec![heading.clone(), field, button.clone()];
+        assert_eq!(find_node(&tree, "Search").unwrap().role, "AXButton");
+        assert_eq!(
+            find_typing_node(&tree, "Search").unwrap().role,
+            "AXTextField"
+        );
+        // A button with the label is never chosen as a typing target.
+        let button_only = vec![heading, button];
+        assert!(find_typing_node(&button_only, "Search").is_none());
+    }
+
+    #[test]
+    fn control_names_tolerate_ellipsis_ampersands_and_whitespace() {
+        assert!(control_name_matches("Search…", "Search"));
+        assert!(control_name_matches("Save  As...", "save as"));
+        assert!(control_name_matches("&Save", "Save"));
+        assert!(control_name_matches("smart search field", "search field"));
+        assert!(!control_name_matches("Search history", "Search"));
+    }
+
+    #[test]
+    fn visible_controls_prioritize_interactive_nodes_and_skip_disabled_ones() {
+        let heading = ax_node(
+            "AXStaticText",
+            "Welcome to the page",
+            rect(0.0, 0.0, 300.0, 20.0),
+            false,
+            vec![],
+        );
+        let disabled = {
+            let mut node = ax_node(
+                "AXButton",
+                "Disabled",
+                rect(0.0, 30.0, 80.0, 20.0),
+                false,
+                vec![],
+            );
+            node.enabled = false;
+            node
+        };
+        let button = ax_node(
+            "AXButton",
+            "Search",
+            rect(0.0, 60.0, 80.0, 20.0),
+            false,
+            vec![],
+        );
+        let titles = collect_control_titles(&[heading.clone(), disabled, button], 10);
+        assert_eq!(titles.len(), 2, "{titles:?}");
+        assert!(titles[0].contains("title=\"Search\""), "{titles:?}");
+        assert!(titles[1].contains("Welcome to the page"), "{titles:?}");
+        assert!(!titles.iter().any(|line| line.contains("Disabled")));
+        // The limit applies across both passes, and controls keep priority within it.
+        let limited = collect_control_titles(&[heading], 1);
+        assert_eq!(limited.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn labelled_type_text_falls_back_to_click_select_all_and_type() {
+        let platform = Arc::new(NoAxPlatform::new());
+        platform.inner.set_ax_nodes(vec![text_field_node()]);
+        let backend: Arc<dyn PlatformBackend> = platform.clone();
+        let executor = test_executor(backend, None);
+        let step = ActionStep::new(ActionKind::TypeText, "Rust").with_label("Search");
+        let out = executor.execute_step(&step).await.unwrap();
+        assert!(out.succeeded);
+        let inputs = platform.inner.recorded_inputs();
+        assert_eq!(inputs.len(), 3, "{inputs:?}");
+        assert_eq!(
+            inputs[0],
+            RecordedInput::Click {
+                x: 200.0,
+                y: 132.0,
+                button: MouseButton::Left
+            }
+        );
+        assert_eq!(
+            inputs[1],
+            RecordedInput::PressKeys(
+                cue_platform::parse_key_chord(select_all_chord(TargetOs::current())).unwrap()
+            )
+        );
+        assert_eq!(inputs[2], RecordedInput::TypeText("Rust".to_string()));
+    }
+
+    #[tokio::test]
+    async fn labelled_type_text_uses_native_set_value_when_supported() {
+        let mock = Arc::new(MockPlatform::new());
+        mock.set_ax_nodes(vec![text_field_node()]);
+        let backend: Arc<dyn PlatformBackend> = mock.clone();
+        let executor = test_executor(backend, None);
+        let out = executor
+            .execute_step(&ActionStep::new(ActionKind::TypeText, "Rust").with_label("Search"))
+            .await
+            .unwrap();
+        assert!(out.succeeded);
+        assert_eq!(
+            mock.recorded_inputs(),
+            vec![RecordedInput::AxAction {
+                node_id: 0,
+                action: AxAction::SetValue("Rust".to_string())
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_and_send_message_propagate_return_key_failure() {
+        for kind in [ActionKind::SubmitForm, ActionKind::SendMessage] {
+            let platform = Arc::new(NoAxPlatform::new());
+            platform.set_fail_press_keys(true);
+            let backend: Arc<dyn PlatformBackend> = platform.clone();
+            let executor = test_executor(backend, None);
+            let err = executor
+                .execute_step(&ActionStep::new(kind, "hello"))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, OrchestratorError::ExecutorError(ref msg) if msg.contains("Return")),
+                "{err:?}"
+            );
+            assert_eq!(
+                platform.inner.recorded_inputs(),
+                vec![RecordedInput::TypeText("hello".to_string())]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_commands_are_bounded_by_timeout_and_surface_stderr() {
+        #[cfg(unix)]
+        {
+            let started = Instant::now();
+            let err = run_shell_command_with_timeout("sleep 5", Duration::from_millis(150))
+                .await
+                .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "timeout must kill the hung shell quickly"
+            );
+            let ok = run_shell_command_with_timeout("printf 'hello'", Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(ok, "hello");
+            let fail =
+                run_shell_command_with_timeout("echo boom >&2; exit 3", Duration::from_secs(5))
+                    .await
+                    .unwrap_err();
+            assert_eq!(fail, "boom");
+        }
+        assert!(
+            run_shell_command_with_timeout("   ", Duration::from_secs(5))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_reuses_one_snapshot_and_caches_it_for_the_following_action() {
+        let platform = Arc::new(NoAxPlatform::new());
+        let backend: Arc<dyn PlatformBackend> = platform.clone();
+        let executor = test_executor(backend, None);
+        let state = executor.observe().await.unwrap();
+        assert_eq!(state.frontmost_app, "Aere Browser");
+        assert_eq!(state.window_title, "Aere Cue — Workspace");
+        assert_eq!(state.page_url, "https://aere.dev/cue");
+        assert_eq!(state.page_host, "aere.dev");
+        assert_eq!(state.focused_role.as_deref(), Some("AXButton"));
+        assert_eq!(
+            platform.snapshot_calls(),
+            1,
+            "observe must take exactly one snapshot walk"
+        );
+        let out = executor
+            .execute_step(&ActionStep::new(ActionKind::Click, "Ask Cue").with_label("Ask Cue"))
+            .await
+            .unwrap();
+        assert!(out.succeeded);
+        assert_eq!(
+            platform.snapshot_calls(),
+            1,
+            "the following action reuses the observation snapshot"
+        );
+        let _ = executor.observe().await.unwrap();
+        assert_eq!(platform.snapshot_calls(), 2);
+    }
+
+    // ---------------------------------------------------------------------
+    // Planner robustness (malformed plans, retries, usage)
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn strict_plan_tolerates_fences_prose_and_creative_field_types() {
+        let plan = parse_plan_strict(
+            "Here is the plan:\n```json\n{\"status\":\"steps\",\"steps\":[{\"kind\":\"press\",\"target\":\"5\"}]}\n```\nThanks!",
+            None,
+        )
+        .unwrap();
+        match plan {
+            PlannerOutput::Steps { steps, .. } => {
+                assert_eq!(steps[0].kind, ActionKind::Click);
+                assert_eq!(steps[0].target, "5");
+            }
+            _ => panic!("expected steps"),
+        }
+
+        let plan = parse_plan_strict(
+            r#"{"status":"steps","steps":[
+                {"op":"WAIT"},
+                {"op":"press","target":5},
+                {"op":"press","text":"Search"},
+                {"op":"click","x":300,"y":"400"},
+                {"op":"open_app","app":"Calculator"},
+                {"kind":"key","key":"Return"}
+            ]}"#,
+            None,
+        )
+        .unwrap();
+        match plan {
+            PlannerOutput::Steps { steps, .. } => {
+                assert_eq!(steps.len(), 5);
+                assert_eq!(
+                    (steps[0].kind.clone(), steps[0].target.as_str()),
+                    (ActionKind::Click, "5")
+                );
+                assert_eq!(
+                    (steps[1].kind.clone(), steps[1].target.as_str()),
+                    (ActionKind::Click, "Search")
+                );
+                assert_eq!(
+                    (steps[2].kind.clone(), steps[2].target.as_str()),
+                    (ActionKind::Click, "300,400")
+                );
+                assert_eq!(
+                    (steps[3].kind.clone(), steps[3].target.as_str()),
+                    (ActionKind::OpenApp, "Calculator")
+                );
+                assert_eq!(
+                    (steps[4].kind.clone(), steps[4].target.as_str()),
+                    (ActionKind::KeyCombo, "Return")
+                );
+            }
+            _ => panic!("expected steps"),
+        }
+
+        // Done with missing or blank summary still completes instead of failing the task.
+        assert!(matches!(
+            parse_plan_strict(r#"{"status":"done"}"#, None).unwrap(),
+            PlannerOutput::Done { .. }
+        ));
+        assert!(matches!(
+            parse_plan_strict(r#"{"status":"done","summary":"  "}"#, None).unwrap(),
+            PlannerOutput::Done { summary, .. } if summary == "Task completed."
+        ));
+        assert!(matches!(
+            parse_plan_strict(r#"{"summary":"All done"}"#, None).unwrap(),
+            PlannerOutput::Done { summary, .. } if summary == "All done"
+        ));
+    }
+
+    #[test]
+    fn vision_model_detection_covers_common_providers() {
+        for model in [
+            "openai/gpt-4o-mini",
+            "gpt-4.1",
+            "gpt-5",
+            "openai/o3-mini",
+            "anthropic/claude-sonnet-4",
+            "google/gemini-2.5-flash",
+            "ollama/llava:13b",
+            "qwen2.5-vl:7b",
+            "gemma3:12b",
+            "meta-llama/llama-4-scout",
+        ] {
+            assert!(supports_images(model), "{model}");
+        }
+        for model in [
+            "deepseek/deepseek-v4.1-flash",
+            "meta-llama/llama-3-70b",
+            "mistralai/mistral-7b-instruct",
+            "qwen2.5:14b",
+        ] {
+            assert!(!supports_images(model), "{model}");
+        }
+    }
+
+    enum MockSseResponse {
+        Sse {
+            body: String,
+            input_tokens: u64,
+            output_tokens: u64,
+        },
+        Status {
+            code: u16,
+            body: String,
+        },
+    }
+
+    struct MockLlmServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<serde_json::Value>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockLlmServer {
+        fn start(responses: Vec<MockSseResponse>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock LLM server");
+            let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let shared = Arc::clone(&requests);
+            let handle = std::thread::spawn(move || {
+                for response in responses {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_length = 0usize;
+                    loop {
+                        let n = match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buffer.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let headers =
+                                String::from_utf8_lossy(&buffer[..pos]).to_ascii_lowercase();
+                            for line in headers.lines() {
+                                if let Some(value) = line.strip_prefix("content-length:") {
+                                    content_length = value.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && buffer.len() >= end + content_length
+                        {
+                            break;
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        let body = &buffer[end..buffer.len().min(end + content_length)];
+                        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
+                            shared.lock().unwrap().push(json);
+                        }
+                    }
+                    match response {
+                        MockSseResponse::Status { code, body } => {
+                            let reply = format!(
+                                "HTTP/1.1 {code} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(reply.as_bytes());
+                        }
+                        MockSseResponse::Sse {
+                            body,
+                            input_tokens,
+                            output_tokens,
+                        } => {
+                            let chunk_json =
+                                serde_json::json!({"choices":[{"delta":{"content": body}}]});
+                            let done_json = serde_json::json!({
+                                "choices":[{"delta":{},"finish_reason":"stop"}],
+                                "usage":{"prompt_tokens": input_tokens, "completion_tokens": output_tokens}
+                            });
+                            let sse = format!(
+                                "data: {chunk_json}\n\ndata: {done_json}\n\ndata: [DONE]\n\n"
+                            );
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                                sse.len()
+                            );
+                            let _ = stream.write_all(reply.as_bytes());
+                        }
+                    }
+                    let _ = stream.flush();
+                }
+            });
+            Self {
+                base_url: format!("http://{addr}"),
+                requests,
+                handle: Some(handle),
+            }
+        }
+
+        fn requests(&self) -> Vec<serde_json::Value> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn join(mut self) {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn test_planner(
+        server: &MockLlmServer,
+        model: &str,
+        backend: Arc<dyn PlatformBackend>,
+    ) -> (LlmActionPlanner, ScreenMapSlot) {
+        let client = LlmClient::new(
+            LlmProvider::Custom {
+                base_url: server.base_url.clone(),
+            },
+            "",
+        )
+        .unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let screen_map: ScreenMapSlot = Arc::new(Mutex::new(None));
+        (
+            LlmActionPlanner {
+                client,
+                model: model.to_string(),
+                backend,
+                event_tx: TaskEventSink {
+                    tx,
+                    generation: Arc::new(AtomicU64::new(1)),
+                    task_generation: 1,
+                },
+                screen_map: Arc::clone(&screen_map),
+            },
+            screen_map,
+        )
+    }
+
+    #[tokio::test]
+    async fn planner_retries_once_on_unparseable_reply_and_accumulates_usage() {
+        let server = MockLlmServer::start(vec![
+            MockSseResponse::Sse {
+                body: "Sorry, I cannot comply with JSON today".into(),
+                input_tokens: 100,
+                output_tokens: 12,
+            },
+            MockSseResponse::Sse {
+                body: "{\"status\":\"steps\",\"steps\":[{\"op\":\"press\",\"target\":\"Search\"}]}"
+                    .into(),
+                input_tokens: 150,
+                output_tokens: 20,
+            },
+        ]);
+        let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatform::new());
+        let (planner, screen_map) = test_planner(&server, "gpt-4o-mini", backend);
+        let state = WorldState {
+            frontmost_app: "Safari".into(),
+            window_title: "Example".into(),
+            page_url: "https://example.com".into(),
+            visible_controls: vec!["Search".into()],
+            ..Default::default()
+        };
+        let plan = planner.next_plan("search", &state, &[]).await.unwrap();
+        match plan {
+            PlannerOutput::Steps { steps, usage } => {
+                assert_eq!(steps.len(), 1);
+                assert_eq!(steps[0].kind, ActionKind::Click);
+                let (model, usage) = usage.expect("combined usage from both attempts");
+                assert_eq!(model, "gpt-4o-mini");
+                assert_eq!(usage.input_tokens, 250);
+                assert_eq!(usage.output_tokens, 32);
+            }
+            other => panic!("expected steps, got {other:?}"),
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        let retry_messages = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(
+            retry_messages.len(),
+            4,
+            "system, user, assistant, corrective user"
+        );
+        assert_eq!(
+            retry_messages[2]["content"],
+            "Sorry, I cannot comply with JSON today"
+        );
+        assert!(
+            retry_messages[3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("could not be used")
+        );
+        // Vision model request attached the screenshot and recorded the pixel->logical map.
+        let user_content = requests[0]["messages"][1]["content"]
+            .as_array()
+            .expect("multimodal user content");
+        assert!(user_content.iter().any(|part| part["type"] == "image_url"));
+        let mapping = screen_map.lock().unwrap().expect("screen mapping recorded");
+        assert_eq!((mapping.pixel_width, mapping.pixel_height), (1.0, 1.0));
+        assert_eq!(
+            (mapping.logical_width, mapping.logical_height),
+            (1440.0, 900.0)
+        );
+        server.join();
+    }
+
+    #[tokio::test]
+    async fn planner_retries_transient_api_error_once_without_screenshot_for_text_model() {
+        let server = MockLlmServer::start(vec![
+            MockSseResponse::Status {
+                code: 503,
+                body: "{\"error\":\"overloaded\"}".into(),
+            },
+            MockSseResponse::Sse {
+                body: "{\"status\":\"done\",\"summary\":\"ok\"}".into(),
+                input_tokens: 10,
+                output_tokens: 5,
+            },
+        ]);
+        let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatform::new());
+        let (planner, screen_map) = test_planner(&server, "deepseek/deepseek-v4.1-flash", backend);
+        let plan = planner
+            .next_plan("do it", &WorldState::default(), &[])
+            .await
+            .unwrap();
+        assert!(matches!(plan, PlannerOutput::Done { ref summary, .. } if summary == "ok"));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        // Non-vision model: plain text user content, no screenshot, no coordinate mapping.
+        assert!(requests[1]["messages"][1]["content"].is_string());
+        assert!(screen_map.lock().unwrap().is_none());
+        server.join();
+    }
+
+    // ---------------------------------------------------------------------
+    // Runtime lifecycle: credentials, task generations, confirmations, stop
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn provider_override_never_borrows_another_providers_key() {
+        let mock = MockPlatform::new();
+        mock.set_secret("api_key_anthropic", "sk-ant-test").unwrap();
+        // Anthropic key exists, but the OpenRouter override must not pick it up.
+        let err = resolve_llm_credentials(
+            &mock,
+            ModelProvider::Anthropic,
+            Some(LlmProvider::OpenRouter),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("OpenRouter API key"), "{err}");
+
+        // With an OpenRouter key stored, the override resolves cleanly.
+        mock.set_secret("api_key_openrouter", "sk-or-test").unwrap();
+        let (provider, key) = resolve_llm_credentials(
+            &mock,
+            ModelProvider::Anthropic,
+            Some(LlmProvider::OpenRouter),
+            None,
+        )
+        .unwrap();
+        assert_eq!(provider, LlmProvider::OpenRouter);
+        assert_eq!(key, "sk-or-test");
+
+        // Without an override the preferred provider resolves as before.
+        let err = resolve_llm_credentials(&MockPlatform::new(), ModelProvider::OpenAi, None, None)
+            .unwrap_err();
+        assert!(err.contains("API key"), "{err}");
+        let (provider, key) = resolve_llm_credentials(
+            &mock,
+            ModelProvider::Anthropic,
+            None,
+            Some("sk-or-env".into()),
+        )
+        .unwrap();
+        assert_eq!(provider, LlmProvider::Anthropic);
+        assert_eq!(key, "sk-ant-test");
+    }
+
+    #[test]
+    fn stale_task_generation_events_are_dropped() {
+        let (tx, rx) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(2));
+        let stale = TaskEventSink {
+            tx: tx.clone(),
+            generation: Arc::clone(&generation),
+            task_generation: 1,
+        };
+        assert!(
+            stale
+                .send(RuntimeEvent::Log {
+                    message: "stale".into()
+                })
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        let current = TaskEventSink {
+            tx,
+            generation,
+            task_generation: 2,
+        };
+        assert!(
+            current
+                .send(RuntimeEvent::Log {
+                    message: "fresh".into()
+                })
+                .is_ok()
+        );
+        match rx.try_recv().unwrap() {
+            RuntimeEvent::Log { message } => assert_eq!(message, "fresh"),
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_confirmation_future_cleans_up_pending_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "cue-gpui-confirm-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let audio = CueAudioPlayer::with_cache_dir(dir);
+        audio.set_muted(true);
+        let (tx, _rx) = mpsc::channel();
+        let pending: PendingConfirmMap = Arc::new(Mutex::new(HashMap::new()));
+        let handler = ChannelConfirmationHandler {
+            backend: Arc::new(MockPlatform::new()),
+            audio,
+            event_tx: TaskEventSink {
+                tx,
+                generation: Arc::new(AtomicU64::new(1)),
+                task_generation: 1,
+            },
+            pending_confirms: Arc::clone(&pending),
+            next_confirm_id: Arc::new(AtomicU64::new(1)),
+        };
+        let step = ActionStep::new(ActionKind::Click, "Place order").with_label("Place order");
+        let risk = SafetyRisk::absolute_checkout("checkout", "Place order", "Place order", None);
+        let mut future = handler.confirm(&step, &risk);
+        // Poll once so the future runs up to `rx.await` and registers the pending sender.
+        assert!(futures::poll!(future.as_mut()).is_pending());
+        assert_eq!(pending.lock().unwrap().len(), 1);
+        drop(future);
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "dropped awaiter must remove its pending entry"
+        );
+    }
+
+    #[test]
+    fn stop_task_when_idle_emits_no_bogus_finished_event() {
+        let dir = std::env::temp_dir().join(format!(
+            "cue-gpui-stop-idle-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ConfigStore::new(dir.join("settings.json"));
+        let mock = Arc::new(MockPlatform::new());
+        let audio = CueAudioPlayer::with_cache_dir(dir.join("sounds"));
+        audio.set_muted(true);
+        let bridge =
+            RuntimeBridge::spawn_with(store, Arc::clone(&mock) as Arc<dyn PlatformBackend>, audio);
+        let _ = wait_for_event(&bridge, Duration::from_secs(3), |ev| {
+            matches!(ev, RuntimeEvent::ConfigLoaded { .. })
+        });
+        bridge.send(RuntimeCommand::StopTask);
+        std::thread::sleep(Duration::from_millis(150));
+        let events = bridge.drain_events();
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, RuntimeEvent::TaskFinished { .. })),
+            "idle StopTask must not emit TaskFinished: {events:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

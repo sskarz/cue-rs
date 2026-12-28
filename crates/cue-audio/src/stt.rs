@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
@@ -172,12 +173,18 @@ pub struct WhisperApiStt {
 
 #[derive(Debug, Deserialize)]
 struct WhisperJsonResponse {
+    #[serde(default)]
     text: String,
     #[serde(default)]
     language: Option<String>,
     #[serde(default)]
     duration: Option<f64>,
 }
+
+/// Maximum time to wait for a cloud Whisper transcription response.
+const WHISPER_API_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum time allowed to establish the TLS/HTTP connection to the STT endpoint.
+const WHISPER_API_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl WhisperApiStt {
     /// Create a Whisper STT client using the default OpenAI endpoint.
@@ -187,10 +194,15 @@ impl WhisperApiStt {
 
     /// Create a Whisper-compatible STT client targeting a custom endpoint URL.
     pub fn with_endpoint(endpoint: impl Into<String>, api_key: impl Into<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(WHISPER_API_CONNECT_TIMEOUT)
+            .timeout(WHISPER_API_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             endpoint: endpoint.into(),
             api_key: api_key.into(),
-            client: reqwest::Client::new(),
+            client,
         }
     }
 
@@ -252,7 +264,8 @@ impl SttProvider for WhisperApiStt {
         config: &'a SttConfig,
     ) -> SttFuture<'a, TranscriptChunk> {
         Box::pin(async move {
-            if self.api_key.trim().is_empty() {
+            let api_key = self.api_key.trim();
+            if api_key.is_empty() {
                 return Err(SttError::MissingApiKey);
             }
             if wav_bytes.is_empty() {
@@ -264,8 +277,8 @@ impl SttProvider for WhisperApiStt {
 
             let response = self
                 .client
-                .post(&self.endpoint)
-                .header(AUTHORIZATION, format!("Bearer {}", self.api_key))
+                .post(self.endpoint.trim())
+                .header(AUTHORIZATION, format!("Bearer {api_key}"))
                 .header(
                     CONTENT_TYPE,
                     format!("multipart/form-data; boundary={boundary}"),
@@ -426,5 +439,123 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SttError::MissingApiKey));
+    }
+
+    /// Spawn a one-shot HTTP server that replies with `status_line` and `body`, returning the
+    /// endpoint URL and a handle yielding the raw request headers received.
+    fn spawn_one_shot_http_server(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut headers_end = None;
+            while headers_end.is_none() {
+                let n = match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                raw.extend_from_slice(&buf[..n]);
+                headers_end = raw.windows(4).position(|w| w == b"\r\n\r\n");
+            }
+            let Some(pos) = headers_end else {
+                return String::new();
+            };
+            let headers = String::from_utf8_lossy(&raw[..pos]).to_string();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while raw.len() < pos + 4 + content_length {
+                let n = match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            headers
+        });
+        (format!("http://{addr}/v1/audio/transcriptions"), handle)
+    }
+
+    #[tokio::test]
+    async fn whisper_client_trims_api_key_and_handles_missing_text_field() {
+        let (endpoint, server) = spawn_one_shot_http_server("200 OK", "{}");
+        let client = WhisperApiStt::with_endpoint(endpoint, "  sk-test-key  ");
+        let wav = encode_pcm16_to_wav(&[0; 160], 16_000, 1).unwrap();
+        let cfg = SttConfig {
+            language: Some("en".into()),
+            ..SttConfig::default()
+        };
+        let chunk = client.transcribe_wav(&wav, &cfg).await.unwrap();
+        assert_eq!(chunk.text, "");
+        assert!(chunk.is_final);
+        assert_eq!(chunk.language.as_deref(), Some("en"));
+
+        let headers = server.join().unwrap().to_ascii_lowercase();
+        assert!(
+            headers.contains("\r\nauthorization: bearer sk-test-key\r\n"),
+            "unexpected headers: {headers}"
+        );
+        assert!(headers.contains("multipart/form-data; boundary=----aerecueboundary"));
+    }
+
+    #[tokio::test]
+    async fn whisper_client_parses_text_language_and_duration() {
+        let (endpoint, server) = spawn_one_shot_http_server(
+            "200 OK",
+            r#"{"text":"open calendar","language":"en","duration":1.25}"#,
+        );
+        let client = WhisperApiStt::with_endpoint(endpoint, "sk-key");
+        let chunk = client
+            .transcribe_pcm(&[12i16; 320], 16_000, 1, &SttConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(chunk.text, "open calendar");
+        assert_eq!(chunk.language.as_deref(), Some("en"));
+        assert_eq!(chunk.duration_ms, Some(1_250));
+        let _ = server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn whisper_client_maps_http_failure_to_api_error() {
+        let (endpoint, server) =
+            spawn_one_shot_http_server("500 Internal Server Error", r#"{"error":"boom"}"#);
+        let client = WhisperApiStt::with_endpoint(endpoint, "sk-key");
+        let wav = encode_pcm16_to_wav(&[0; 160], 16_000, 1).unwrap();
+        let err = client
+            .transcribe_wav(&wav, &SttConfig::default())
+            .await
+            .unwrap_err();
+        match err {
+            SttError::ApiError { status, body } => {
+                assert_eq!(status, 500);
+                assert!(body.contains("boom"));
+            }
+            other => panic!("expected ApiError, got {other:?}"),
+        }
+        let _ = server.join().unwrap();
     }
 }

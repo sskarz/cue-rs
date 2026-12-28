@@ -31,12 +31,14 @@
 //! Developer harness (`cue-gpui --dev`): the same 1:1 HUD surface previewed on paper, followed by
 //! compact pose-preview and SafetyGate demo controls. Logs live only in Settings → Activity.
 
+use std::time::Duration;
+
 use cue_core::{CuePose, ThemeMode};
 use gpui::{
-    AnyElement, App, Bounds, Div, FontWeight, Hsla, InteractiveElement, IntoElement, LineCap,
-    LineJoin, ParentElement, PathStyle, Pixels, Point, SharedString, Stateful,
-    StatefulInteractiveElement, StrokeOptions, Styled, Window, canvas, div, point,
-    prelude::FluentBuilder, px, rgb,
+    Animation, AnimationExt, AnyElement, App, Bounds, Div, ElementId, FontWeight, Hsla,
+    InteractiveElement, IntoElement, LineCap, LineJoin, ParentElement, PathStyle, Pixels, Point,
+    SharedString, Stateful, StatefulInteractiveElement, StrokeOptions, Styled, Window, canvas, div,
+    point, prelude::FluentBuilder, px, rgb,
 };
 
 use crate::app_state::{CueAppState, DemoAction, InputField};
@@ -93,6 +95,8 @@ pub const HUD_NOTCH_WOBBLE: f32 = 0.35;
 pub const HUD_MARK_SIZE: f32 = 30.0;
 /// Reply card width (`TypewriterReplyCardView` outer container width = 264).
 pub const HUD_REPLY_W: f32 = 264.0;
+/// Small upward slide paired with the reply card's 140 ms opacity fade-in.
+pub const HUD_REPLY_ENTRY_OFFSET: f32 = 4.0;
 
 /// Top inset inside the ambient window. The notch-docked bar hangs flush from the very top
 /// of the macOS screen (Swift Concept A), so there is no gap above it on macOS.
@@ -133,7 +137,13 @@ fn error_label(state: &CueAppState) -> Option<String> {
         return Some("Voice unavailable".to_string());
     }
     if pose == CuePose::Error {
-        let trimmed = state.status_message.trim();
+        // Collapse newlines/tabs so a multi-line failure can never break the single-line pill.
+        let collapsed = state
+            .status_message
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = collapsed.trim();
         if trimmed.is_empty() || trimmed == CuePose::Error.status_line() {
             return Some("Error".to_string());
         }
@@ -288,11 +298,25 @@ fn reply_text(state: &CueAppState) -> Option<String> {
     }
 }
 
-/// Whether the ambient HUD surface is in its expanded (reply-overlay sized) form: either opened
-/// by click / hotkey / typing / working, or showing a finished-task reply card.
+/// Whether the ambient HUD surface is in its expanded (456 × 224 drawer) form:
+/// * inline typing / steering (focused prompt, or resting drawer opened by click / hotkey), or
+/// * a finished-task reply card (`Done` with reply copy).
+///
+/// Working/listening/paused/confirming/error rows stay notch-docked at their bar size even when
+/// `hud_expanded` was left set from the task launch (a 185 × 72 bar must not hold open a
+/// 456 × 224 transparent hit-target).
 pub fn ambient_expanded(state: &CueAppState) -> bool {
+    let typing_focus = state.focused_input == Some(InputField::HudPrompt)
+        && !state.voice_ptt_active
+        && state.hud_expanded;
+    if typing_focus {
+        return true;
+    }
+    if is_working_state(state) {
+        return false;
+    }
     state.hud_expanded
-        || (state.focused_input == Some(InputField::HudPrompt))
+        || state.focused_input == Some(InputField::HudPrompt)
         || (state.settings.pose == CuePose::Done && reply_text(state).is_some())
 }
 
@@ -309,7 +333,12 @@ pub fn ambient_reply_display(state: &CueAppState) -> Option<String> {
 /// Resolves the visible row from state (`resolvedUnifiedBarMode` adaption for the Rust state).
 pub fn resolve_hud_mode(state: &CueAppState) -> HudMode {
     let pose = state.settings.pose;
-    if state.focused_input == Some(InputField::HudPrompt) && state.hud_expanded {
+    // Push-to-talk always owns the bar while the microphone is capturing; a still-focused prompt
+    // from a previous typing session must not mask the live listening row.
+    if state.focused_input == Some(InputField::HudPrompt)
+        && state.hud_expanded
+        && !state.voice_ptt_active
+    {
         return HudMode::Typing {
             steering: state.task_running,
         };
@@ -392,7 +421,19 @@ pub fn ambient_window_size_animated(
     state: &CueAppState,
     anim: &crate::app_state::HudAnimationState,
 ) -> (f32, f32) {
-    let (surface_w, surface_h) = ambient_surface_size_animated(state, anim.notch_progress());
+    let p = anim.notch_progress();
+    let mode = resolve_hud_mode(state);
+    let (target_bar_w, target_bar_h) = bar_dimensions(state, &mode);
+    let (bar_w, _) = anim.bar_size(target_bar_w, target_bar_h);
+    let surface_w = if ambient_expanded(state) {
+        ambient_surface_size_animated(state, p).0
+    } else if anim.notch.is_active() {
+        let base_w = HUD_COLLAPSED_W.max(target_bar_w);
+        base_w + (HUD_EXPANDED_W - base_w) * p
+    } else {
+        bar_w.max(HUD_COLLAPSED_W)
+    };
+    let surface_h = HUD_COLLAPSED_H + (HUD_EXPANDED_H - HUD_COLLAPSED_H) * p;
     let card_h = anim.card_height.max(0.0);
     let visible_w = if card_h > 0.0 {
         surface_w.max(HUD_EXPANDED_W)
@@ -428,13 +469,128 @@ fn bar_dimensions(state: &CueAppState, mode: &HudMode) -> (f32, f32) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HudBorderTone {
+    /// Muted ink open-top U outline at 36% (`normal` notch-docked shell).
+    Normal,
+    /// Cursor-red accent: open microphone or an active error.
+    Accent,
+    /// Amber warning while paused.
+    Warning,
+}
+
+fn hud_border_tone(state: &CueAppState, mode: &HudMode) -> HudBorderTone {
+    if matches!(mode, HudMode::Ready { open_mic: true }) || error_label(state).is_some() {
+        HudBorderTone::Accent
+    } else if state.settings.pose == CuePose::Paused {
+        HudBorderTone::Warning
+    } else {
+        HudBorderTone::Normal
+    }
+}
+
+fn hud_border_color(tone: HudBorderTone, palette: &ScribblePalette) -> Hsla {
+    match tone {
+        HudBorderTone::Accent => palette.vermilion,
+        HudBorderTone::Warning => palette.amber,
+        HudBorderTone::Normal => palette.ink.opacity(0.36),
+    }
+}
+
+/// Mascot pose blend metadata captured once per bar render (`from → current` over 150 ms).
+#[derive(Debug, Clone, Copy)]
+struct BarMark {
+    from: CuePose,
+    blend: f32,
+}
+
+impl BarMark {
+    const fn settled(pose: CuePose) -> Self {
+        Self {
+            from: pose,
+            blend: 1.0,
+        }
+    }
+}
+
+fn ready_mark_pose(state: &CueAppState, open_mic: bool) -> CuePose {
+    if open_mic {
+        CuePose::Listening
+    } else if !state.wake_word_enabled {
+        CuePose::Paused
+    } else {
+        CuePose::Resting
+    }
+}
+
+fn typing_mark_pose(steering: bool) -> CuePose {
+    if steering {
+        CuePose::Acting
+    } else {
+        CuePose::Confirming
+    }
+}
+
+fn working_mark_pose(state: &CueAppState) -> CuePose {
+    let pose = state.settings.pose;
+    if error_label(state).is_some() {
+        CuePose::Error
+    } else if pose == CuePose::Paused {
+        CuePose::Paused
+    } else if pose == CuePose::Listening || state.voice_ptt_active {
+        CuePose::Listening
+    } else if pose == CuePose::Thinking {
+        CuePose::Thinking
+    } else if pose == CuePose::Confirming || state.pending_guard.is_some() {
+        CuePose::Confirming
+    } else if pose == CuePose::Done {
+        CuePose::Done
+    } else if pose == CuePose::Acting || state.task_running {
+        CuePose::Acting
+    } else {
+        CuePose::Resting
+    }
+}
+
+fn bar_mark_pose(state: &CueAppState, mode: &HudMode) -> CuePose {
+    match mode {
+        HudMode::Ready { open_mic } => ready_mark_pose(state, *open_mic),
+        HudMode::Typing { steering } => typing_mark_pose(*steering),
+        HudMode::Working => working_mark_pose(state),
+        HudMode::UndoChip { .. } => CuePose::Done,
+    }
+}
+
+fn render_bar_mark(
+    pose: CuePose,
+    palette: &ScribblePalette,
+    size: f32,
+    live_elapsed: Option<f32>,
+    mark: BarMark,
+) -> Div {
+    match live_elapsed {
+        Some(elapsed) => {
+            let cycle = crate::mascot::pose_cycle_seconds(pose);
+            let phase = if cycle.is_finite() && cycle > 0.0 && elapsed.is_finite() {
+                (elapsed / cycle).fract()
+            } else {
+                0.0
+            };
+            crate::mascot::render_cue_mascot_at_transition(
+                pose, mark.from, mark.blend, *palette, size, phase,
+            )
+        }
+        None => render_cue_mark_clocked(pose, *palette, size, None),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Production ambient HUD
 // ---------------------------------------------------------------------------
 
 /// Renders the Seamless Ink Notch HUD bar, its reply overlay and any attached Confirm Card,
 /// animated by `app.animation` (CueMotion notch expand/retract, reply fade, Confirm Card
-/// slide-in/slide-out) with the live 60 fps mascot phase.
+/// slide-in/slide-out, pill resize, pose morph) with the live 60 fps mascot phase.
 pub fn render_ambient_hud(
     app: &mut ScribbleApp,
     palette: ScribblePalette,
@@ -459,45 +615,68 @@ pub fn render_ambient_hud(
     });
     app.animation.record_rendered_bar(bar_w, bar_h);
 
-    let expanded = ambient_expanded(&app.state);
-    let card_showing = card_risk.is_some();
-    let reply = if expanded && !matches!(mode, HudMode::Typing { .. }) {
-        reply_text(&app.state)
-    } else if !expanded
-        && card_showing
-        && app.state.pending_guard.is_none()
-        && app.animation.notch.is_active()
-    {
-        // Retracting to make room for an attached Confirm Card: do not also carry a faded reply.
-        None
-    } else if !expanded && !card_showing && app.animation.notch.is_active() {
-        app.animation.reply_hold.clone()
+    let mark_pose = bar_mark_pose(&app.state, &mode);
+    let clock_awake = app
+        .animation
+        .wants_animation_clock(!app.reduce_motion && app.state.live_animation_active());
+    let (pose_from, pose_blend) =
+        app.animation
+            .sync_pose(mark_pose, app.reduce_motion, clock_awake);
+    let bar_mark = BarMark {
+        from: pose_from,
+        blend: pose_blend,
+    };
+    let reply_p = app.animation.reply.value().clamp(0.0, 1.0);
+    // Reply fades/slides independently from the notch; hide immediately under a Confirm Card.
+    let reply = if app.state.pending_guard.is_none() {
+        app.animation.visible_reply().map(str::to_string)
     } else {
         None
     };
 
     let shell_palette = hud_shell_palette();
     let state = &app.state;
+    let bar = render_hud_bar(
+        state,
+        shell_palette,
+        actions,
+        &mode,
+        bar_w,
+        bar_h,
+        live_elapsed,
+        bar_mark,
+    );
+    let bar: AnyElement = if app.animation.bar_is_animating() {
+        // A lightweight GPUI animation element only wakes the render loop (our own clock above
+        // drives the interpolated width/height), covering row changes that do not toggle `hud_expanded`.
+        let duration = app.animation.bar_animation().duration.max(0.001);
+        let id = ElementId::Name(SharedString::from(format!(
+            "hud-bar-glide-{}",
+            app.animation.bar_generation()
+        )));
+        bar.with_animation(
+            id,
+            Animation::new(Duration::from_secs_f32(duration)),
+            |this, _| this,
+        )
+        .into_any_element()
+    } else {
+        bar.into_any_element()
+    };
     div()
         .flex()
         .flex_col()
         .items_center()
         .flex_shrink_0()
-        .child(render_hud_bar(
-            state,
-            shell_palette,
-            actions,
-            &mode,
-            bar_w,
-            bar_h,
-            live_elapsed,
-        ))
+        .child(bar)
         .when_some(reply, |this, text| {
             this.child(
                 div()
                     .relative()
-                    .top(px(notch_presentation.offset_y))
-                    .opacity(notch_presentation.opacity)
+                    .top(px(
+                        notch_presentation.offset_y - (1.0 - reply_p) * HUD_REPLY_ENTRY_OFFSET
+                    ))
+                    .opacity(notch_presentation.opacity * reply_p)
                     .mt(px(HUD_REPLY_GAP))
                     .child(render_reply_card(&text, palette, live_elapsed)),
             )
@@ -529,6 +708,7 @@ pub fn render_ambient_hud(
 
 /// The single morphing Seamless Ink Notch shell: slate fill, square top, 15 pt bottom corners,
 /// open-top wobbly U border (sides + bottom only).
+#[allow(clippy::too_many_arguments)]
 fn render_hud_bar(
     state: &CueAppState,
     palette: ScribblePalette,
@@ -537,30 +717,25 @@ fn render_hud_bar(
     bar_w: f32,
     bar_h: f32,
     live_elapsed: Option<f32>,
+    mark: BarMark,
 ) -> Div {
-    let pose = state.settings.pose;
-    let error = error_label(state).is_some();
-    let paused = pose == CuePose::Paused;
-    let border_color = if matches!(mode, HudMode::Ready { open_mic: false }) || error {
-        palette.vermilion
-    } else if paused {
-        palette.amber
-    } else {
-        palette.ink.opacity(0.36)
-    };
+    let border_color = hud_border_color(hud_border_tone(state, mode), &palette);
 
     let row: AnyElement = match mode {
         HudMode::Ready { open_mic } => {
-            render_ready_row(state, &palette, actions, *open_mic, live_elapsed).into_any_element()
+            render_ready_row(state, &palette, actions, *open_mic, live_elapsed, mark)
+                .into_any_element()
         }
         HudMode::Typing { steering } => {
-            render_typing_row(state, &palette, actions, *steering, live_elapsed).into_any_element()
+            render_typing_row(state, &palette, actions, *steering, live_elapsed, mark)
+                .into_any_element()
         }
         HudMode::Working => {
-            render_working_row(state, &palette, actions, live_elapsed).into_any_element()
+            render_working_row(state, &palette, actions, live_elapsed, mark).into_any_element()
         }
         HudMode::UndoChip { summary } => {
-            render_undo_row(state, &palette, actions, summary, live_elapsed).into_any_element()
+            render_undo_row(state, &palette, actions, summary, live_elapsed, mark)
+                .into_any_element()
         }
     };
 
@@ -663,14 +838,9 @@ fn render_ready_row(
     actions: &AppActions,
     open_mic: bool,
     live_elapsed: Option<f32>,
+    mark: BarMark,
 ) -> impl IntoElement {
-    let pose = if open_mic {
-        CuePose::Listening
-    } else if !state.wake_word_enabled {
-        CuePose::Paused
-    } else {
-        CuePose::Resting
-    };
+    let pose = ready_mark_pose(state, open_mic);
     let partial = state.voice_partial.trim();
     let text = if open_mic && !partial.is_empty() {
         format!("“{partial}”")
@@ -692,8 +862,6 @@ fn render_ready_row(
     };
 
     div()
-        .id("hud-ready-row")
-        .cursor_pointer()
         .flex()
         .flex_row()
         .items_center()
@@ -702,34 +870,36 @@ fn render_ready_row(
         .pl(px(5.0))
         .pr(px(10.0))
         .gap(px(8.0))
-        .on_click(actions.click(|this, window, cx| {
-            if this.state.focused_input == Some(InputField::HudPrompt) {
-                return;
-            }
-            // A finished-task reply already expands the surface; clicking the resting bar
-            // opens inline typing directly. Otherwise the first click reveals the typing row.
-            let reply_showing = this.state.settings.pose == CuePose::Done
-                && !this.state.status_message.trim().is_empty();
-            if this.state.hud_expanded || reply_showing {
-                this.focus_prompt_input(window, cx);
-            } else {
-                this.expand_hud();
-            }
-            cx.notify();
-        }))
+        // The mascot is the voice button (Swift `UnifiedVoiceIndicatorButton`), kept as a sibling
+        // of the text/typing target and the open-mic Stop button so no click bubbles into another
+        // handler.
         .child(
             div()
+                .id("hud-ready-voice-btn")
+                .cursor_pointer()
                 .flex_shrink_0()
                 .pr(px(1.0))
-                .child(render_cue_mark_clocked(
+                .hover(|s| s.opacity(0.85))
+                .on_click(actions.click(|this, _window, _cx| {
+                    if !this.state.wake_word_enabled {
+                        // Re-arm the wake-word setting before speaking, matching Swift's voice
+                        // button turning listening back on when it was off.
+                        this.toggle_wake_word();
+                    }
+                    this.toggle_voice_listening();
+                }))
+                .child(render_bar_mark(
                     pose,
-                    *palette,
+                    palette,
                     HUD_MARK_SIZE,
                     live_elapsed,
+                    mark,
                 )),
         )
         .child(
             div()
+                .id("hud-ready-row")
+                .cursor_pointer()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -737,6 +907,13 @@ fn render_ready_row(
                 .min_w_0()
                 .h_full()
                 .gap(px(6.0))
+                .on_click(actions.click(|this, window, cx| {
+                    // One click opens the typing drawer *and* puts the caret in it, including from
+                    // an implicit Done-reply surface where `hud_expanded` was still false.
+                    this.expand_hud();
+                    this.focus_prompt_input(window, cx);
+                    cx.notify();
+                }))
                 .child(
                     div()
                         .min_w_0()
@@ -752,14 +929,14 @@ fn render_ready_row(
                 .when(state.settings.live_dangerously, |this| {
                     this.child(live_dangerously_dot(palette))
                 })
-                .when(open_mic, |this| {
-                    this.child(stop_circle_button(palette, actions))
-                })
                 .when(
                     !open_mic && !cfg!(target_os = "macos") && !hotkey.is_empty(),
                     |this| this.child(keycap_chip(hotkey, palette)),
                 ),
         )
+        .when(open_mic, |this| {
+            this.child(listen_stop_circle_button(palette, actions))
+        })
 }
 
 // ---- Mode 2: Typing / Steering row (456 × 48) ------------------------------------------
@@ -770,6 +947,7 @@ fn render_typing_row(
     actions: &AppActions,
     steering: bool,
     live_elapsed: Option<f32>,
+    mark: BarMark,
 ) -> impl IntoElement {
     let focused = state.focused_input == Some(InputField::HudPrompt);
     let empty = state.prompt_input.trim().is_empty();
@@ -801,15 +979,12 @@ fn render_typing_row(
         .pl(px(9.0))
         .pr(px(10.0))
         .gap(px(10.0))
-        .child(render_cue_mark_clocked(
-            if steering {
-                CuePose::Acting
-            } else {
-                CuePose::Confirming
-            },
-            *palette,
+        .child(render_bar_mark(
+            typing_mark_pose(steering),
+            palette,
             HUD_MARK_SIZE,
             live_elapsed,
+            mark,
         ))
         .child(
             div()
@@ -861,6 +1036,9 @@ fn typing_mic_button(palette: &ScribblePalette, actions: &AppActions) -> impl In
         .border_color(palette.ink)
         .hover(|s| s.opacity(0.85))
         .on_click(actions.click(|this, _window, _cx| {
+            if !this.state.wake_word_enabled {
+                this.toggle_wake_word();
+            }
             this.toggle_voice_listening();
         }))
         .child(mic_glyph_canvas(palette.ink))
@@ -900,42 +1078,38 @@ fn typing_send_button(
 
 // ---- Mode 3: Working row (264 × 40, paused 344 × 40) -----------------------------------
 
+/// Whether clicking the working-row status text opens the steering prompt (Swift `canSteer`).
+fn working_status_opens_steering(state: &CueAppState) -> bool {
+    state.task_running
+        && state.settings.pose != CuePose::Paused
+        && error_label(state).is_none()
+        && state.pending_guard.is_none()
+        && !state.voice_ptt_active
+        && state.focused_input.is_none()
+}
+
 fn render_working_row(
     state: &CueAppState,
     palette: &ScribblePalette,
     actions: &AppActions,
     live_elapsed: Option<f32>,
+    mark: BarMark,
 ) -> Div {
     let pose = state.settings.pose;
     let paused = pose == CuePose::Paused;
     let is_error = error_label(state).is_some();
     let title = resolved_status_title(state);
-    let listening = !is_error
-        && (pose == CuePose::Listening
-            || state.voice_ptt_active
-            || state.task_running && state.voice_ptt_active);
+    let listening = !is_error && !paused && (pose == CuePose::Listening || state.voice_ptt_active);
     let caption = if listening {
         let partial = state.voice_partial.trim();
         (!partial.is_empty()).then(|| format!("“{partial}”"))
     } else {
         None
     };
-
-    let mark_pose = if is_error {
-        CuePose::Error
-    } else if paused {
-        CuePose::Paused
-    } else if pose == CuePose::Listening || state.voice_ptt_active {
-        CuePose::Listening
-    } else if pose == CuePose::Thinking {
-        CuePose::Thinking
-    } else if pose == CuePose::Confirming || state.pending_guard.is_some() {
-        CuePose::Confirming
-    } else if pose == CuePose::Acting || state.task_running {
-        CuePose::Acting
-    } else {
-        CuePose::Resting
-    };
+    let mark_pose = working_mark_pose(state);
+    // Swift lets the user click the status text during thinking/acting to open the steering
+    // command bar. Errors open Settings instead and paused/confirming rows stay inert.
+    let can_steer = working_status_opens_steering(state);
 
     let text_color = if is_error {
         palette.vermilion
@@ -947,7 +1121,11 @@ fn render_working_row(
         None => (title, 12.5, FontWeight::SEMIBOLD),
     };
 
-    let show_pause = state.task_running && !paused && !is_error && state.pending_guard.is_none();
+    let show_pause = state.task_running
+        && !paused
+        && !is_error
+        && state.pending_guard.is_none()
+        && !state.voice_ptt_active;
 
     div()
         .flex()
@@ -958,19 +1136,16 @@ fn render_working_row(
         .pl(px(5.0))
         .pr(px(5.5))
         .gap(px(8.0))
+        .child(div().flex_shrink_0().pr(px(1.0)).child(render_bar_mark(
+            mark_pose,
+            palette,
+            HUD_MARK_SIZE,
+            live_elapsed,
+            mark,
+        )))
         .child(
             div()
-                .flex_shrink_0()
-                .pr(px(1.0))
-                .child(render_cue_mark_clocked(
-                    mark_pose,
-                    *palette,
-                    HUD_MARK_SIZE,
-                    live_elapsed,
-                )),
-        )
-        .child(
-            div()
+                .id("hud-working-status")
                 .flex()
                 .flex_row()
                 .items_center()
@@ -978,6 +1153,14 @@ fn render_working_row(
                 .min_w_0()
                 .h_full()
                 .gap(px(6.0))
+                .when(can_steer, |this| {
+                    this.cursor_pointer()
+                        .on_click(actions.click(|this, window, cx| {
+                            this.expand_hud();
+                            this.focus_prompt_input(window, cx);
+                            cx.notify();
+                        }))
+                })
                 .child(
                     div()
                         .min_w_0()
@@ -1083,6 +1266,46 @@ fn stop_circle_button(palette: &ScribblePalette, actions: &AppActions) -> impl I
         )
 }
 
+/// Ready-row open-mic Stop button: stops continuous wake listening and returns the mascot to its
+/// dormant Paused pose (the old version called `stop_task`, which left wake monitoring running).
+fn listen_stop_circle_button(palette: &ScribblePalette, actions: &AppActions) -> impl IntoElement {
+    div()
+        .id("hud-ready-stop-btn")
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .w(px(28.0))
+        .h(px(28.0))
+        .hover(|s| s.opacity(0.88))
+        .on_click(actions.click(|this, _window, _cx| {
+            if this.state.wake_word_enabled {
+                this.toggle_wake_word();
+            }
+            if this.state.voice_ptt_active {
+                this.stop_task();
+            }
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(999.0))
+                .bg(palette.ink)
+                .child(
+                    div()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded(px(2.0))
+                        .bg(palette.on_ink),
+                ),
+        )
+}
+
 /// Error-state dismiss button: 20×20 paper circle, ink hairline, bold 9 pt xmark in a 28 hit.
 fn error_dismiss_button(palette: &ScribblePalette, actions: &AppActions) -> impl IntoElement {
     div()
@@ -1099,12 +1322,11 @@ fn error_dismiss_button(palette: &ScribblePalette, actions: &AppActions) -> impl
             this.state.voice_error = None;
             this.stop_task();
             // Dismissing an error returns to the clean resting bar rather than an Undo chip.
-            if this
-                .state
-                .history
-                .last()
-                .is_some_and(|entry| entry.description == "Stopped active task")
-            {
+            // Only drop the stop record created by this dismissal (an Error/hard-block pose or
+            // pending guard), never an earlier unrelated Undo entry.
+            if this.state.history.last().is_some_and(|entry| {
+                entry.description == "Stopped active task" && entry.previous_pose == CuePose::Error
+            }) {
                 this.state.history.pop();
             }
         }))
@@ -1131,6 +1353,7 @@ fn render_undo_row(
     actions: &AppActions,
     summary: &str,
     live_elapsed: Option<f32>,
+    mark: BarMark,
 ) -> impl IntoElement {
     div()
         .id("hud-undo-btn")
@@ -1147,11 +1370,12 @@ fn render_undo_row(
         .on_click(actions.click(|this, _window, _cx| {
             this.undo_last_action();
         }))
-        .child(render_cue_mark_clocked(
+        .child(render_bar_mark(
             CuePose::Done,
-            *palette,
+            palette,
             24.0,
             live_elapsed,
+            mark,
         ))
         .child(
             div()
@@ -1428,6 +1652,7 @@ pub fn render_hud_view(app: &ScribbleApp, actions: &AppActions) -> Div {
                     bar_w,
                     bar_h,
                     None,
+                    BarMark::settled(bar_mark_pose(state, &mode)),
                 ))
                 .when_some(reply, |this, text| {
                     this.child(
@@ -1635,6 +1860,7 @@ fn render_hud_safety_demo(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_state::HudAnimationState;
     use cue_core::SafetyRisk;
 
     fn sample_risk() -> SafetyRisk {
@@ -1985,5 +2211,327 @@ mod tests {
         state.expand_hud();
         state.prepare_type_mode();
         assert_eq!(ambient_reply_display(&state), None);
+    }
+
+    #[test]
+    fn border_tone_is_muted_for_resting_and_accent_only_for_open_mic_or_error() {
+        let mut state = CueAppState::default();
+        assert_eq!(
+            hud_border_tone(&state, &resolve_hud_mode(&state)),
+            HudBorderTone::Normal
+        );
+
+        // Open-mic ready pulses cursor red; regular resting must never be red.
+        state.wake_word_enabled = true;
+        state.voice_wake_active = true;
+        assert_eq!(resolve_hud_mode(&state), HudMode::Ready { open_mic: true });
+        assert_eq!(
+            hud_border_tone(&state, &resolve_hud_mode(&state)),
+            HudBorderTone::Accent
+        );
+
+        // Paused uses the amber warning tone.
+        state.voice_wake_active = false;
+        state.settings.pose = CuePose::Paused;
+        assert_eq!(
+            hud_border_tone(&state, &resolve_hud_mode(&state)),
+            HudBorderTone::Warning
+        );
+
+        // Errors override everything with the accent; typing uses the neutral U stroke.
+        state.settings.pose = CuePose::Error;
+        state.status_message = "Network unavailable".to_string();
+        assert_eq!(
+            hud_border_tone(&state, &resolve_hud_mode(&state)),
+            HudBorderTone::Accent
+        );
+        state.settings.pose = CuePose::Resting;
+        state.status_message.clear();
+        state.prepare_type_mode();
+        assert_eq!(
+            hud_border_tone(&state, &resolve_hud_mode(&state)),
+            HudBorderTone::Normal
+        );
+
+        let palette = hud_shell_palette();
+        assert_eq!(
+            hud_border_color(HudBorderTone::Accent, &palette),
+            palette.vermilion
+        );
+        assert_eq!(
+            hud_border_color(HudBorderTone::Warning, &palette),
+            palette.amber
+        );
+        assert_eq!(
+            hud_border_color(HudBorderTone::Normal, &palette),
+            palette.ink.opacity(0.36)
+        );
+    }
+
+    #[test]
+    fn every_hud_state_resolves_expected_mode_and_surface() {
+        // 1. Idle resting pill.
+        let mut state = CueAppState::default();
+        assert_eq!(resolve_hud_mode(&state), HudMode::Ready { open_mic: false });
+        assert_eq!(
+            ambient_surface_size(&state),
+            (HUD_COLLAPSED_W, HUD_COLLAPSED_H)
+        );
+        assert_eq!(working_mark_pose(&state), CuePose::Resting);
+
+        // 2. Typing (single click expands + focuses; mode is Typing and reply is suppressed).
+        state.prepare_type_mode();
+        assert!(state.hud_expanded);
+        assert_eq!(state.focused_input, Some(InputField::HudPrompt));
+        assert_eq!(
+            resolve_hud_mode(&state),
+            HudMode::Typing { steering: false }
+        );
+        assert_eq!(typing_mark_pose(false), CuePose::Confirming);
+
+        // 3. Push-to-talk listening clears the prompt focus and owns the working row.
+        state.begin_voice_listen();
+        assert_eq!(state.focused_input, None);
+        assert_eq!(resolve_hud_mode(&state), HudMode::Working);
+        assert_eq!(resolved_status_title(&state), "Listening");
+        assert_eq!(working_mark_pose(&state), CuePose::Listening);
+        state.end_voice_listen(true);
+
+        // 4. Running task: Thinking → Working (Acting live status) → steering Typing.
+        state.task_running = true;
+        state.hud_expanded = true;
+        state.settings.pose = CuePose::Thinking;
+        state.status_message = "Thinking".to_string();
+        assert_eq!(resolve_hud_mode(&state), HudMode::Working);
+        assert_eq!(resolved_status_title(&state), "Thinking");
+        assert_eq!(working_mark_pose(&state), CuePose::Thinking);
+        // The working row stays notch-docked even though task launch left `hud_expanded` true.
+        assert!(!ambient_expanded(&state));
+        assert_eq!(
+            ambient_surface_size(&state),
+            (HUD_COLLAPSED_W, HUD_COLLAPSED_H)
+        );
+
+        state.settings.pose = CuePose::Acting;
+        state.status_message = "Opening YouTube".to_string();
+        assert_eq!(resolved_status_title(&state), "Opening YouTube");
+        assert_eq!(working_mark_pose(&state), CuePose::Acting);
+
+        state.prepare_type_mode();
+        assert_eq!(resolve_hud_mode(&state), HudMode::Typing { steering: true });
+        assert_eq!(typing_mark_pose(true), CuePose::Acting);
+
+        // 5. Paused: wider 344 bar, amber warning, Resume button row.
+        state.settings.pose = CuePose::Paused;
+        state.focused_input = None;
+        assert_eq!(resolve_hud_mode(&state), HudMode::Working);
+        assert_eq!(resolved_status_title(&state), "Paused");
+        assert_eq!(
+            bar_dimensions(&state, &HudMode::Working),
+            (HUD_PAUSED_W, HUD_COLLAPSED_H)
+        );
+        assert_eq!(working_mark_pose(&state), CuePose::Paused);
+        assert!(!ambient_expanded(&state));
+
+        // 6. Confirming: waiting title + attached card + confirming mascot.
+        state.settings.pose = CuePose::Confirming;
+        state.pending_guard = Some(crate::app_state::PendingGuard {
+            source: crate::app_state::GuardSource::Demo(DemoAction::StripePlaceOrder),
+            risk: sample_risk(),
+        });
+        assert_eq!(resolve_hud_mode(&state), HudMode::Working);
+        assert_eq!(resolved_status_title(&state), "Waiting for you");
+        assert_eq!(working_mark_pose(&state), CuePose::Confirming);
+
+        // 7. Error: trimmed single-line label, red tone, Error mascot.
+        state.pending_guard = None;
+        state.settings.pose = CuePose::Error;
+        state.status_message = "Network\nunavailable while opening YouTube".to_string();
+        assert_eq!(
+            error_label(&state).as_deref(),
+            Some("Network unavailable whil")
+        );
+        assert_eq!(resolved_status_title(&state), "Network unavailable whil");
+
+        // 8. Done with reply: expands automatically, Ready row + reply overlay.
+        state.task_running = false;
+        state.hud_expanded = false;
+        state.settings.pose = CuePose::Done;
+        state.status_message = "Opened YouTube and searched for lofi beats.".to_string();
+        assert_eq!(resolve_hud_mode(&state), HudMode::Ready { open_mic: false });
+        assert_eq!(
+            ambient_surface_size(&state),
+            (HUD_EXPANDED_W, HUD_EXPANDED_H)
+        );
+        assert_eq!(
+            ambient_reply_display(&state).as_deref(),
+            Some("Opened YouTube and searched for lofi beats.")
+        );
+
+        // 9. Stopped task shows the Undo chip; undo no longer resurrects a phantom Working pose.
+        state.settings.pose = CuePose::Acting;
+        state.task_running = true;
+        state.stop_action();
+        state.task_running = false;
+        state.settings.pose = CuePose::Resting;
+        assert!(matches!(
+            resolve_hud_mode(&state),
+            HudMode::UndoChip { ref summary } if summary == "Stopped active task"
+        ));
+        assert!(state.undo_last_action());
+        assert_eq!(state.settings.pose, CuePose::Resting);
+        assert_eq!(resolve_hud_mode(&state), HudMode::Ready { open_mic: false });
+    }
+
+    #[test]
+    fn done_reply_click_opens_focused_typing_and_escape_restores_reply() {
+        let mut state = CueAppState::default();
+        state.settings.pose = CuePose::Done;
+        state.status_message = "Opened YouTube and searched for lofi beats.".to_string();
+        assert_eq!(resolve_hud_mode(&state), HudMode::Ready { open_mic: false });
+        assert!(ambient_expanded(&state));
+
+        // What the ready-row / reply click handler does (and what `focus_prompt_input` calls):
+        state.expand_hud();
+        state.set_focused_input(Some(InputField::HudPrompt));
+        assert_eq!(
+            resolve_hud_mode(&state),
+            HudMode::Typing { steering: false }
+        );
+        assert_eq!(ambient_reply_display(&state), None);
+        assert_eq!(typing_mark_pose(false), CuePose::Confirming);
+
+        // Escape: clear focus and collapse; the Done reply comes back exactly as before.
+        state.set_focused_input(None);
+        state.collapse_hud_if_idle();
+        assert_eq!(resolve_hud_mode(&state), HudMode::Ready { open_mic: false });
+        assert_eq!(
+            ambient_reply_display(&state).as_deref(),
+            Some("Opened YouTube and searched for lofi beats.")
+        );
+    }
+
+    #[test]
+    fn typing_mode_and_voice_capture_cannot_both_own_the_bar() {
+        let mut state = CueAppState::default();
+        state.prepare_type_mode();
+        assert_eq!(state.focused_input, Some(InputField::HudPrompt));
+        // Even if a caller leaves the prompt focused, an active capture wins the row.
+        state.voice_ptt_active = true;
+        state.settings.pose = CuePose::Listening;
+        assert_eq!(resolve_hud_mode(&state), HudMode::Working);
+        assert_eq!(resolved_status_title(&state), "Listening");
+
+        // Normal voice entry clears the stale prompt focus outright.
+        state.voice_ptt_active = false;
+        state.settings.pose = CuePose::Resting;
+        state.focused_input = Some(InputField::HudPrompt);
+        state.hud_expanded = true;
+        state.begin_voice_listen();
+        assert_eq!(state.focused_input, None);
+        assert_eq!(resolve_hud_mode(&state), HudMode::Working);
+
+        // Collapse is deferred while push-to-talk is still capturing.
+        state.set_focused_input(None);
+        state.collapse_hud_if_idle();
+        assert!(state.hud_expanded);
+        state.end_voice_listen(true);
+        assert!(!state.hud_expanded);
+    }
+
+    #[test]
+    fn working_status_opens_steering_only_during_live_task_work() {
+        let mut state = CueAppState::default();
+        assert!(!working_status_opens_steering(&state));
+
+        state.task_running = true;
+        state.settings.pose = CuePose::Thinking;
+        state.hud_expanded = true;
+        assert!(working_status_opens_steering(&state));
+        state.settings.pose = CuePose::Acting;
+        assert!(working_status_opens_steering(&state));
+
+        state.settings.pose = CuePose::Paused;
+        assert!(!working_status_opens_steering(&state));
+        state.settings.pose = CuePose::Acting;
+        state.pending_guard = Some(crate::app_state::PendingGuard {
+            source: crate::app_state::GuardSource::Demo(DemoAction::StripePlaceOrder),
+            risk: sample_risk(),
+        });
+        assert!(!working_status_opens_steering(&state));
+        state.pending_guard = None;
+        state.voice_ptt_active = true;
+        assert!(!working_status_opens_steering(&state));
+        state.voice_ptt_active = false;
+        state.focused_input = Some(InputField::HudPrompt);
+        assert!(!working_status_opens_steering(&state));
+        state.focused_input = None;
+        state.settings.pose = CuePose::Error;
+        state.status_message = "boom".to_string();
+        assert!(!working_status_opens_steering(&state));
+    }
+
+    #[test]
+    fn stop_on_idle_or_error_leaves_no_spurious_undo_chip() {
+        // Idle Escape / stop with a stale voice error: clears the error, keeps Ready, no history.
+        let mut state = CueAppState {
+            voice_error: Some("Microphone unavailable".to_string()),
+            ..CueAppState::default()
+        };
+        assert_eq!(resolve_hud_mode(&state), HudMode::Working);
+        state.stop_action();
+        assert!(state.voice_error.is_none());
+        assert!(state.history.is_empty());
+        assert_eq!(resolve_hud_mode(&state), HudMode::Ready { open_mic: false });
+
+        // Error dismiss from an actual Error pose is also clean once the transient stop entry
+        // is removed (the handler still pops defensively).
+        state.settings.pose = CuePose::Acting;
+        state.task_running = true;
+        state.stop_action();
+        state.task_running = false;
+        assert_eq!(state.history.len(), 1);
+        if state
+            .history
+            .last()
+            .is_some_and(|entry| entry.description == "Stopped active task")
+        {
+            state.history.pop();
+        }
+        assert_eq!(resolve_hud_mode(&state), HudMode::Ready { open_mic: false });
+    }
+
+    #[test]
+    fn paused_window_width_interpolates_smoothly_between_185_and_344() {
+        use crate::motion::FRAME_60FPS_DT;
+
+        let mut state = CueAppState::default();
+        state.settings.pose = CuePose::Paused;
+        state.task_running = true;
+        let settled = ambient_window_size(&state);
+        assert_eq!(
+            settled.0,
+            HUD_PAUSED_W + HUD_SHADOW_PAD_X * 2.0,
+            "paused static width"
+        );
+
+        let mut anim = HudAnimationState::default();
+        let start = ambient_window_size_animated(&state, &anim);
+        assert_eq!(start.0, HUD_COLLAPSED_W + HUD_SHADOW_PAD_X * 2.0);
+        assert!(anim.bar_is_animating());
+        let mut mid_w = start.0;
+        for _ in 0..4 {
+            anim.tick(FRAME_60FPS_DT, false, None, None, None, true, false);
+            mid_w = ambient_window_size_animated(&state, &anim).0;
+        }
+        assert!(
+            mid_w > HUD_COLLAPSED_W + HUD_SHADOW_PAD_X * 2.0
+                && mid_w < HUD_PAUSED_W + HUD_SHADOW_PAD_X * 2.0,
+            "mid paused width {mid_w}"
+        );
+        for _ in 0..8 {
+            anim.tick(FRAME_60FPS_DT, false, None, None, None, true, false);
+        }
+        assert_eq!(ambient_window_size_animated(&state, &anim), settled);
     }
 }

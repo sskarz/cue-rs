@@ -10,6 +10,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -263,6 +264,11 @@ where
                 debug!(%run_id, %skill_id, step_count = steps.len(), "Executing SWM-Lite skill");
                 let mut all_ok = true;
                 for step in steps {
+                    if steps_executed >= self.config.max_steps {
+                        self.world_model.record_skill_outcome(&skill_id, false);
+                        self.set_pose(CuePose::Error, &mut pose_transitions);
+                        return Err(OrchestratorError::MaxStepsExceeded(self.config.max_steps));
+                    }
                     let output = match self
                         .execute_step_guarded(&step, &state, &mut history, &mut pose_transitions)
                         .await
@@ -280,19 +286,24 @@ where
                         all_ok = false;
                         break;
                     }
-                    let after = self.executor.observe().await?;
+                    // Let the launched app / navigated page settle before observing, the same
+                    // way the LLM loop does. Observing immediately after OpenApp returned the
+                    // previous frontmost app, so the next skill step (e.g. Cmd+F) went to the
+                    // wrong app.
+                    let after = match observe_settled(&self.executor, &step, &state).await {
+                        Ok(after) => after,
+                        Err(err) => {
+                            self.world_model.record_skill_outcome(&skill_id, false);
+                            self.set_pose(CuePose::Error, &mut pose_transitions);
+                            return Err(err);
+                        }
+                    };
                     if step.kind == ActionKind::KeyCombo
                         && matches!(
                             step.target.trim().to_ascii_lowercase().as_str(),
-                            "return" | "enter"
+                            "return" | "enter" | "ret"
                         )
-                        && (state.frontmost_app.is_empty()
-                            || after.frontmost_app.is_empty()
-                            || (state.frontmost_app == after.frontmost_app
-                                && state.window_title == after.window_title
-                                && state.page_url == after.page_url
-                                && state.focused_role == after.focused_role
-                                && state.focused_value == after.focused_value))
+                        && return_outcome_unverified(&state, &after)
                     {
                         all_ok = false;
                         break;
@@ -386,8 +397,7 @@ where
                             return Err(OrchestratorError::ExecutorError(output.summary));
                         }
                         steps_executed += 1;
-                        tokio::time::sleep(settle_delay(&step)).await;
-                        state = match self.executor.observe().await {
+                        state = match observe_settled(&self.executor, &step, &state).await {
                             Ok(s) => s,
                             Err(err) => {
                                 self.set_pose(CuePose::Error, &mut pose_transitions);
@@ -442,22 +452,108 @@ where
         }
 
         self.set_pose(CuePose::Acting, pose_transitions);
-        let output = self.executor.execute_step(step).await?;
-        history.push(StepRecord {
-            step: step.clone(),
-            outcome: StepOutcome::Executed(output.clone()),
-        });
-        Ok(output)
+        match self.executor.execute_step(step).await {
+            Ok(output) => {
+                history.push(StepRecord {
+                    step: step.clone(),
+                    outcome: StepOutcome::Executed(output.clone()),
+                });
+                Ok(output)
+            }
+            Err(err) => {
+                // A failed execution still attempted a side effect on the real desktop:
+                // record it in the audit trail so callers/planners never believe the
+                // action vanished without a trace.
+                history.push(StepRecord {
+                    step: step.clone(),
+                    outcome: StepOutcome::Executed(StepOutput::failed(err.to_string())),
+                });
+                Err(err)
+            }
+        }
     }
 }
 
-/// How long to let the desktop settle after a step before observing again.
-/// Launching or navigating to an app/window takes noticeably longer than an
-/// in-app click, and observing too early reports the previous app as frontmost.
-fn settle_delay(step: &ActionStep) -> std::time::Duration {
+/// Upper bound on how long to let the desktop settle after a step before observing again.
+/// Launching or navigating to an app/window takes noticeably longer than an in-app click,
+/// and observing too early reports the previous app as frontmost. Launch/navigation steps
+/// poll for the state change instead of always sleeping the whole bound (see
+/// [`observe_settled`]), so warm launches continue almost immediately while cold launches
+/// still get enough time to come to the front.
+fn settle_delay(step: &ActionStep) -> Duration {
     match step.kind {
-        ActionKind::OpenApp | ActionKind::OpenUrl => std::time::Duration::from_millis(1500),
-        _ => std::time::Duration::from_millis(350),
+        ActionKind::OpenApp | ActionKind::OpenUrl => Duration::from_millis(4000),
+        ActionKind::KeyCombo if is_submit_key_target(&step.target) => Duration::from_millis(1200),
+        _ => Duration::from_millis(350),
+    }
+}
+
+fn is_submit_key_target(target: &str) -> bool {
+    matches!(
+        target.trim().to_ascii_lowercase().as_str(),
+        "return" | "enter" | "ret"
+    )
+}
+
+/// Whether a step can launch an app or navigate and therefore warrants polling for the
+/// observable state to change instead of a fixed blind sleep.
+fn waits_for_desktop_change(step: &ActionStep) -> bool {
+    matches!(step.kind, ActionKind::OpenApp | ActionKind::OpenUrl)
+        || (step.kind == ActionKind::KeyCombo && is_submit_key_target(&step.target))
+}
+
+/// Cheap observable fingerprint used to decide that a launch/navigation actually took effect.
+fn launch_state_changed(before: &WorldState, after: &WorldState) -> bool {
+    before.frontmost_app != after.frontmost_app
+        || before.window_title != after.window_title
+        || before.page_url != after.page_url
+}
+
+/// SWM-Lite submit verification: a Return/Enter step counts as verified only when the
+/// observable state (app, window, URL, or focus) actually moved away from the pre-step state.
+fn return_outcome_unverified(before: &WorldState, after: &WorldState) -> bool {
+    before.frontmost_app.is_empty()
+        || after.frontmost_app.is_empty()
+        || (before.frontmost_app == after.frontmost_app
+            && before.window_title == after.window_title
+            && before.page_url == after.page_url
+            && before.focused_role == after.focused_role
+            && before.focused_value == after.focused_value)
+}
+
+/// Initial pause before the first post-step observation (lets fast UI updates land).
+const SETTLE_FIRST_POLL: Duration = Duration::from_millis(80);
+/// Poll cadence while waiting for a launch/navigation to change observable state.
+const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Waits for `step` to settle, then captures the new [`WorldState`].
+///
+/// Plain in-app steps wait [`settle_delay`] and observe once. Launch/navigation steps
+/// poll until the frontmost app, window title, or page URL changes (or the settle bound
+/// elapses), which makes warm app launches much faster and tolerates cold launches that
+/// take longer than the old fixed delay.
+async fn observe_settled<E: StepExecutor>(
+    executor: &E,
+    step: &ActionStep,
+    before: &WorldState,
+) -> Result<WorldState, OrchestratorError> {
+    if !waits_for_desktop_change(step) {
+        tokio::time::sleep(settle_delay(step)).await;
+        return executor.observe().await;
+    }
+    let deadline = Instant::now() + settle_delay(step);
+    tokio::time::sleep(SETTLE_FIRST_POLL).await;
+    loop {
+        let observed = executor.observe().await?;
+        if launch_state_changed(before, &observed) {
+            return Ok(observed);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(observed);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(remaining.min(SETTLE_POLL_INTERVAL)).await;
     }
 }
 
@@ -466,7 +562,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use crate::safety::ActionKind;
     use crate::swm::{Skill, StatePredicate};
@@ -606,8 +702,11 @@ mod tests {
         let click = ActionStep::new(ActionKind::Click, "1");
         let open_app = ActionStep::new(ActionKind::OpenApp, "Calculator");
         let open_url = ActionStep::new(ActionKind::OpenUrl, "https://wikipedia.org");
+        let submit = ActionStep::new(ActionKind::KeyCombo, "Return");
         assert!(settle_delay(&open_app) > settle_delay(&click));
         assert_eq!(settle_delay(&open_url), settle_delay(&open_app));
+        assert!(settle_delay(&submit) > settle_delay(&click));
+        assert!(settle_delay(&submit) < settle_delay(&open_app));
     }
 
     #[tokio::test]
@@ -902,5 +1001,313 @@ mod tests {
             Err(OrchestratorError::ExecutorError(_))
         ));
         assert_eq!(orch.planner.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn swm_path_waits_for_launched_app_before_next_step() {
+        struct LaunchSettlingExecutor {
+            initial: WorldState,
+            launched: WorldState,
+            opened: AtomicBool,
+            post_open_observes: AtomicUsize,
+            last_observed: Mutex<WorldState>,
+            executed: Mutex<Vec<ActionStep>>,
+        }
+
+        impl LaunchSettlingExecutor {
+            fn new(initial: WorldState, launched: WorldState) -> Self {
+                Self {
+                    last_observed: Mutex::new(initial.clone()),
+                    initial,
+                    launched,
+                    opened: AtomicBool::new(false),
+                    post_open_observes: AtomicUsize::new(0),
+                    executed: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl StepExecutor for LaunchSettlingExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let state = if !self.opened.load(Ordering::SeqCst) {
+                    self.initial.clone()
+                } else {
+                    let n = self.post_open_observes.fetch_add(1, Ordering::SeqCst);
+                    // The first observe after OpenApp still reports the old app: the launch
+                    // is in flight. A later observe reports the launched app.
+                    if n == 0 {
+                        self.initial.clone()
+                    } else {
+                        self.launched.clone()
+                    }
+                };
+                *self.last_observed.lock().unwrap() = state.clone();
+                Box::pin(async move { Ok(state) })
+            }
+
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.executed.lock().unwrap().push(step.clone());
+                if step.kind == ActionKind::OpenApp {
+                    self.opened.store(true, Ordering::SeqCst);
+                    return Box::pin(async { Ok(StepOutput::ok("Opened Calculator")) });
+                }
+                let frontmost = self.last_observed.lock().unwrap().frontmost_app.clone();
+                Box::pin(async move {
+                    if frontmost == "Calculator" {
+                        Ok(StepOutput::ok("Clicked 1"))
+                    } else {
+                        Ok(StepOutput::failed(format!(
+                            "clicked while {frontmost} was still frontmost"
+                        )))
+                    }
+                })
+            }
+        }
+
+        let launched = WorldState {
+            frontmost_app: "Calculator".into(),
+            window_title: "Calculator".into(),
+            ..WorldState::default()
+        };
+        let executor = LaunchSettlingExecutor::new(default_world(), launched);
+
+        let mut model = WorldModel::new();
+        model.set_enabled(true);
+        model.register_skill(Skill {
+            id: "open-calc-one".into(),
+            name: "Open Calculator and press 1".into(),
+            intent_patterns: vec!["open calculator and press one".into()],
+            precondition: StatePredicate::default(),
+            steps: vec![
+                ActionStep::new(ActionKind::OpenApp, "Calculator"),
+                ActionStep::new(ActionKind::Click, "1"),
+            ],
+            confidence: 0.99,
+            verified_runs: 3,
+            failed_runs: 0,
+        });
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            model,
+            executor,
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![]),
+        );
+
+        let result = orch
+            .run_goal("open calculator and press one")
+            .await
+            .unwrap();
+        assert!(result.used_swm_fast_path);
+        assert_eq!(result.final_pose, CuePose::Done);
+        assert_eq!(result.steps_executed, 2);
+        assert_eq!(orch.executor.executed.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn swm_observe_failure_decays_skill_and_sets_error_pose() {
+        struct ObserveFailAfterOpen {
+            opened: AtomicBool,
+        }
+        impl StepExecutor for ObserveFailAfterOpen {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let opened = self.opened.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if opened {
+                        Err(OrchestratorError::ExecutorError(
+                            "AX snapshot failed".into(),
+                        ))
+                    } else {
+                        Ok(default_world())
+                    }
+                })
+            }
+            fn execute_step(
+                &self,
+                _: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.opened.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(StepOutput::ok("Opened Calculator")) })
+            }
+        }
+
+        let mut model = WorldModel::new();
+        model.set_enabled(true);
+        model.register_skill(Skill {
+            id: "open-calc".into(),
+            name: "Open Calculator".into(),
+            intent_patterns: vec!["open calculator".into()],
+            precondition: StatePredicate::default(),
+            steps: vec![ActionStep::new(ActionKind::OpenApp, "Calculator")],
+            confidence: 0.99,
+            verified_runs: 2,
+            failed_runs: 0,
+        });
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            model,
+            ObserveFailAfterOpen {
+                opened: AtomicBool::new(false),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![]),
+        );
+
+        let err = orch.run_goal("open calculator").await.unwrap_err();
+        assert!(matches!(err, OrchestratorError::ExecutorError(_)));
+        assert_eq!(orch.pose(), CuePose::Error);
+        let skill = &orch.world_model().skills()[0];
+        assert_eq!(skill.failed_runs, 1);
+        assert!(skill.confidence < 0.9);
+    }
+
+    #[tokio::test]
+    async fn swm_path_respects_max_steps_limit() {
+        let executor = MockExecutor::new(default_world());
+        let mut model = WorldModel::new();
+        model.set_enabled(true);
+        model.register_skill(Skill {
+            id: "click-three".into(),
+            name: "Click three buttons".into(),
+            intent_patterns: vec!["click three".into()],
+            precondition: StatePredicate::default(),
+            steps: vec![
+                ActionStep::new(ActionKind::Click, "A"),
+                ActionStep::new(ActionKind::Click, "B"),
+                ActionStep::new(ActionKind::Click, "C"),
+            ],
+            confidence: 0.99,
+            verified_runs: 3,
+            failed_runs: 0,
+        });
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            model,
+            executor,
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![]),
+        )
+        .with_config(OrchestratorConfig {
+            max_steps: 2,
+            estimated_step_cost_usd: 0.01,
+        });
+
+        let err = orch.run_goal("click three").await.unwrap_err();
+        assert!(matches!(err, OrchestratorError::MaxStepsExceeded(2)));
+        assert_eq!(orch.executor.executed_count(), 2);
+        assert_eq!(orch.pose(), CuePose::Error);
+        assert_eq!(orch.world_model().skills()[0].failed_runs, 1);
+    }
+
+    #[tokio::test]
+    async fn observe_settled_polls_launches_until_state_changes() {
+        struct FlipExecutor {
+            calls: AtomicUsize,
+            states: Vec<WorldState>,
+        }
+        impl StepExecutor for FlipExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let state = self.states[idx.min(self.states.len() - 1)].clone();
+                Box::pin(async move { Ok(state) })
+            }
+            fn execute_step(
+                &self,
+                _: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                Box::pin(async { Ok(StepOutput::ok("ok")) })
+            }
+        }
+
+        let safari = default_world();
+        let calculator = WorldState {
+            frontmost_app: "Calculator".into(),
+            window_title: "Calculator".into(),
+            ..WorldState::default()
+        };
+        let launch_executor = FlipExecutor {
+            calls: AtomicUsize::new(0),
+            states: vec![safari.clone(), safari.clone(), calculator.clone()],
+        };
+        let open_app = ActionStep::new(ActionKind::OpenApp, "Calculator");
+        let started = std::time::Instant::now();
+        let observed = observe_settled(&launch_executor, &open_app, &safari)
+            .await
+            .unwrap();
+        assert_eq!(observed.frontmost_app, "Calculator");
+        assert_eq!(launch_executor.calls.load(Ordering::SeqCst), 3);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1500),
+            "polling should return as soon as the state changes"
+        );
+
+        // Plain clicks do not poll: exactly one observe after the fixed settle delay.
+        let click_executor = FlipExecutor {
+            calls: AtomicUsize::new(0),
+            states: vec![safari.clone()],
+        };
+        let click = ActionStep::new(ActionKind::Click, "Search");
+        let observed = observe_settled(&click_executor, &click, &safari)
+            .await
+            .unwrap();
+        assert_eq!(observed.frontmost_app, "Safari");
+        assert_eq!(click_executor.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn executor_failure_is_recorded_in_history() {
+        struct ErroringExecutor;
+        impl StepExecutor for ErroringExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                Box::pin(async { Ok(default_world()) })
+            }
+            fn execute_step(
+                &self,
+                _: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                Box::pin(async { Err(OrchestratorError::ExecutorError("backend exploded".into())) })
+            }
+        }
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::default(),
+            ErroringExecutor,
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![]),
+        );
+        let state = default_world();
+        let mut history = Vec::new();
+        let mut poses = vec![CuePose::Resting];
+        let err = orch
+            .execute_step_guarded(
+                &ActionStep::new(ActionKind::Click, "Search"),
+                &state,
+                &mut history,
+                &mut poses,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, OrchestratorError::ExecutorError(ref m) if m.contains("backend exploded"))
+        );
+        assert_eq!(history.len(), 1);
+        match &history[0].outcome {
+            StepOutcome::Executed(out) => {
+                assert!(!out.succeeded);
+                assert!(out.summary.contains("backend exploded"));
+            }
+            other => panic!("expected failed Executed record, got {other:?}"),
+        }
+        assert!(poses.contains(&CuePose::Acting));
     }
 }

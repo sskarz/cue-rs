@@ -73,12 +73,14 @@ pub struct VoiceActivityDetector {
     pending_pcm: Vec<i16>,
     utterance_pcm: Vec<i16>,
     hangover_elapsed_ms: u64,
+    last_sample_rate: u32,
 }
 
 impl VoiceActivityDetector {
     /// Create a new VAD instance with the given configuration.
     pub fn new(config: VadConfig) -> Self {
         let pre_roll = PcmRingBuffer::for_duration_ms(config.sample_rate, 1, config.pre_roll_ms);
+        let last_sample_rate = config.sample_rate.max(1);
         Self {
             config,
             pre_roll,
@@ -87,6 +89,7 @@ impl VoiceActivityDetector {
             pending_pcm: Vec::new(),
             utterance_pcm: Vec::new(),
             hangover_elapsed_ms: 0,
+            last_sample_rate,
         }
     }
 
@@ -113,6 +116,38 @@ impl VoiceActivityDetector {
         self.pending_pcm.clear();
         self.utterance_pcm.clear();
         self.hangover_elapsed_ms = 0;
+        self.last_sample_rate = self.config.sample_rate.max(1);
+    }
+
+    /// Flush the in-progress speech turn at the end of a capture stream.
+    ///
+    /// Returns [`VadEvent::TurnEnded`] with the accumulated utterance when the detector was
+    /// speaking or had a pending short utterance (so short commands shorter than
+    /// `min_speech_frames` are not clipped when capture ends), otherwise `None`.
+    pub fn flush(&mut self) -> Option<VadEvent> {
+        let sample_rate = u64::from(self.last_sample_rate.max(1));
+        let utterance_pcm = match self.state {
+            VadState::Idle => Vec::new(),
+            VadState::Speaking => std::mem::take(&mut self.utterance_pcm),
+            VadState::PendingSpeech => {
+                let mut pcm = self.pre_roll.drain();
+                pcm.extend_from_slice(&self.pending_pcm);
+                pcm
+            }
+        };
+        self.state = VadState::Idle;
+        self.pending_frames = 0;
+        self.pending_pcm.clear();
+        self.utterance_pcm.clear();
+        self.hangover_elapsed_ms = 0;
+        if utterance_pcm.is_empty() {
+            return None;
+        }
+        let duration_ms = ((utterance_pcm.len() as u64) * 1000) / sample_rate;
+        Some(VadEvent::TurnEnded {
+            utterance_pcm,
+            duration_ms,
+        })
     }
 
     /// Classify a mono 16-bit PCM frame as speech or non-speech using RMS energy and ZCR.
@@ -132,6 +167,8 @@ impl VoiceActivityDetector {
     pub fn process_frame(&mut self, frame: &AudioFrame) -> VadEvent {
         let mono = frame.mono_samples();
         let frame_ms = frame.duration_ms().max(1);
+        let frame_sample_rate = frame.sample_rate.max(1);
+        self.last_sample_rate = frame_sample_rate;
         let is_speech = self.is_speech_samples(&mono);
         let min_frames = self.config.min_speech_frames.max(1);
 
@@ -180,7 +217,7 @@ impl VoiceActivityDetector {
                     self.hangover_elapsed_ms = self.hangover_elapsed_ms.saturating_add(frame_ms);
                     if self.hangover_elapsed_ms >= self.config.hangover_ms {
                         let utterance_pcm = std::mem::take(&mut self.utterance_pcm);
-                        let sr = u64::from(frame.sample_rate.max(1));
+                        let sr = u64::from(frame_sample_rate);
                         let duration_ms = ((utterance_pcm.len() as u64) * 1000) / sr;
                         self.state = VadState::Idle;
                         self.hangover_elapsed_ms = 0;
@@ -346,5 +383,70 @@ mod tests {
             .map(|i| if i % 2 == 0 { 10_000 } else { -10_000 })
             .collect();
         assert!(!vad.is_speech_samples(&samples));
+    }
+
+    #[test]
+    fn flush_promotes_pending_short_utterance_without_clipping() {
+        let mut vad = VoiceActivityDetector::new(test_config());
+        let mut ts = 0u64;
+        for _ in 0..3 {
+            let f = AudioFrame::silence(16_000, 20, ts);
+            assert_eq!(vad.process_frame(&f), VadEvent::Silence);
+            ts += 20;
+        }
+        // A single speech frame stays pending because min_speech_frames = 2.
+        let speech = AudioFrame::sine_wave(16_000, 20, 350.0, 0.3, ts);
+        assert_eq!(vad.process_frame(&speech), VadEvent::Silence);
+        assert!(!vad.is_speaking());
+
+        // Flushing at end of capture still returns the short utterance (pre-roll + speech).
+        match vad.flush() {
+            Some(VadEvent::TurnEnded {
+                utterance_pcm,
+                duration_ms,
+            }) => {
+                assert_eq!(utterance_pcm.len(), 960 + 320);
+                assert_eq!(duration_ms, 80);
+            }
+            other => panic!("expected flushed TurnEnded, got {other:?}"),
+        }
+        assert!(!vad.is_speaking());
+        assert_eq!(vad.flush(), None);
+    }
+
+    #[test]
+    fn flush_ends_active_speech_early_and_resets_state() {
+        let mut vad = VoiceActivityDetector::new(test_config());
+        let mut ts = 0u64;
+        for _ in 0..2 {
+            let f = AudioFrame::sine_wave(16_000, 20, 320.0, 0.3, ts);
+            let _ = vad.process_frame(&f);
+            ts += 20;
+        }
+        assert!(vad.is_speaking());
+
+        match vad.flush() {
+            Some(VadEvent::TurnEnded {
+                utterance_pcm,
+                duration_ms,
+            }) => {
+                assert_eq!(utterance_pcm.len(), 640);
+                assert_eq!(duration_ms, 40);
+            }
+            other => panic!("expected flushed TurnEnded, got {other:?}"),
+        }
+        assert!(!vad.is_speaking());
+        assert_eq!(vad.flush(), None);
+
+        // Detector can be reused for a fresh turn after flushing.
+        let mut started = false;
+        for _ in 0..2 {
+            let f = AudioFrame::sine_wave(16_000, 20, 360.0, 0.3, ts);
+            if matches!(vad.process_frame(&f), VadEvent::SpeechStart { .. }) {
+                started = true;
+            }
+            ts += 20;
+        }
+        assert!(started);
     }
 }

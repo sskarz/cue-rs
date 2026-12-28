@@ -56,7 +56,9 @@ use crate::hud::{
     HUD_SHADOW_PAD_BOTTOM, ambient_expanded, ambient_reply_display, ambient_window_size,
     ambient_window_size_animated, hud_top_inset, render_ambient_hud, render_hud_view,
 };
-use crate::menu_popover::{popover_placement, popover_window_size, render_menu_popover};
+use crate::menu_popover::{
+    popover_placement, popover_shows_stop, popover_window_size_for, render_menu_popover,
+};
 use crate::onboarding::render_onboarding_view;
 use crate::runtime::{RuntimeBridge, RuntimeCommand, RuntimeEvent, UpdateCheckResult};
 use crate::settings::render_settings_view;
@@ -70,7 +72,8 @@ pub const POPOVER_WINDOW_TITLE: &str = "Aere Cue Menu";
 
 /// Builds the canonical [`TrayState`] for the OS menu bar / system tray from [`CueAppState`].
 pub fn tray_state_from_app(state: &CueAppState) -> TrayState {
-    let pose = state.settings.pose;
+    // Mirror the popover's live mascot pose: listening off or Paused shows the sleeping icon.
+    let pose = state.popover_mascot_pose();
     TrayState {
         pose,
         live_dangerously: state.settings.live_dangerously,
@@ -670,18 +673,38 @@ pub enum PopoverCommand {
 pub struct MenuPopoverWindow {
     app: Entity<ScribbleApp>,
     focus_handle: FocusHandle,
+    /// `true` once the popover has actually become the key window, so the initial "not yet
+    /// active" state during creation never dismisses it.
+    was_active: bool,
     _observe_app: Subscription,
+    _observe_activation: Subscription,
 }
 
 impl MenuPopoverWindow {
     fn new(app: Entity<ScribbleApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // The native helpers (`configure_popover_window`, `reposition_popover_window`) locate
+        // this window in `NSApp.windows` by title, so the title must be set before they run.
+        window.set_window_title(POPOVER_WINDOW_TITLE);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let _observe_app = cx.observe(&app, |_, _, cx| cx.notify());
+        let _observe_activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.was_active = true;
+            } else if this.was_active {
+                // Click-outside dismissal: never remove the window inside this activation
+                // observer; the 33 ms poll loop closes it cleanly outside the ObjC callback.
+                this.was_active = false;
+                let app = this.app.clone();
+                app.update(cx, |app, cx| app.menu_popover_deactivated(cx));
+            }
+        });
         Self {
             app,
             focus_handle,
+            was_active: false,
             _observe_app,
+            _observe_activation,
         }
     }
 }
@@ -697,7 +720,7 @@ impl Render for MenuPopoverWindow {
             .id("cue-menu-popover-window")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(
-                |this: &mut MenuPopoverWindow, event: &KeyDownEvent, _window, cx| {
+                |this: &mut MenuPopoverWindow, event: &KeyDownEvent, window, cx| {
                     let key = event.keystroke.key.as_str();
                     let command = if key == "escape" {
                         Some(PopoverCommand::Close)
@@ -710,7 +733,11 @@ impl Render for MenuPopoverWindow {
                     };
                     if let Some(command) = command {
                         let app = this.app.clone();
-                        app.update(cx, |app, cx| app.menu_popover_command(command, cx));
+                        // Defer to the poll loop exactly like mouse clicks so key handling
+                        // never mutates windows re-entrantly inside AppKit's event dispatch.
+                        window.defer(cx, move |_window, cx| {
+                            app.update(cx, |app, cx| app.menu_popover_command(command, cx));
+                        });
                     }
                 },
             ))
@@ -761,12 +788,27 @@ pub struct ScribbleApp {
     hud_resize_in_flight: bool,
     /// Deferred popover action to run in the poll loop (outside the popover's effect cycle).
     pending_popover: Option<PopoverCommand>,
-    /// `true` when the open popover must be resized for a two-line effort caption.
+    /// Deferred click-outside dismissal requested by the popover's activation observer.
+    pending_popover_dismiss: bool,
+    /// `true` while the foreground `open_window` task for the popover is still in flight.
+    popover_opening: bool,
+    /// Generation counter so a superseded open task removes its window instead of leaking it.
+    popover_generation: u64,
+    /// `true` when the open popover must be resized for effort captions / the Stop row.
     pending_popover_resize: bool,
+    /// Window size `(width, height)` the open popover currently requests.
+    popover_layout_size: (f32, f32),
     /// Top-left global position of the open popover window (kept when resizing).
     popover_global_origin: (f32, f32),
+    /// Global top-left bottom-center of the status item button that opened the popover.
+    popover_anchor: (f64, f64),
     /// Horizontal center of the popover's upward pointer caret inside its window.
     popover_caret_x: f32,
+    /// Short window after a deactivation close caused by clicking the status icon itself
+    /// during which the matching `TogglePopover` command is ignored (prevents a reopen).
+    suppress_popover_toggle_until: Option<Instant>,
+    /// Prompt of the task currently dispatched to the runtime, shown in the popover header.
+    active_task_prompt: Option<String>,
 }
 
 /// Display geometry resolved for placing the menu bar popover beneath its status item.
@@ -824,6 +866,37 @@ fn popover_primary_display_context(
             display_origin: (0.0, 0.0),
         },
     }
+}
+
+/// Maps a popover command to the Settings page it deep-links to (if any).
+fn popover_settings_destination(command: PopoverCommand) -> Option<SettingsDestination> {
+    match command {
+        PopoverCommand::Activity => Some(SettingsDestination::Activity),
+        PopoverCommand::Settings => Some(SettingsDestination::General),
+        PopoverCommand::ModelKeys => Some(SettingsDestination::ModelKeys),
+        PopoverCommand::Close | PopoverCommand::CommandBar | PopoverCommand::Quit => None,
+    }
+}
+
+/// Whether a global top-left mouse position is within the menu bar status item hit area
+/// around `anchor` (the icon's global bottom-center).
+fn mouse_near_status_anchor(mouse: (f64, f64), anchor: (f64, f64)) -> bool {
+    (mouse.0 - anchor.0).abs() <= 30.0 && mouse.1 >= anchor.1 - 44.0 && mouse.1 <= anchor.1 + 16.0
+}
+
+/// Whether the mouse is currently over the status item that opened the popover.
+fn popover_anchor_points_at_status_item(anchor: (f64, f64)) -> bool {
+    if anchor == (0.0, 0.0) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(mouse) = mac_hud_window::global_mouse_location_top_left() {
+            return mouse_near_status_anchor(mouse, anchor);
+        }
+    }
+    let _ = anchor;
+    false
 }
 
 impl ScribbleApp {
@@ -905,9 +978,31 @@ impl ScribbleApp {
                         // Menu bar popover actions: close the popover window cleanly before
                         // opening any Settings / HUD window or quitting.
                         if let Some(command) = app.pending_popover.take() {
+                            app.pending_popover_dismiss = false;
                             app.close_menu_popover(cx);
                             app.perform_popover_command(command, cx);
                             changed = true;
+                        } else if app.pending_popover_dismiss {
+                            // Click-outside dismissal requested by the activation observer:
+                            // remove the popover here, outside the popover's update stack.
+                            app.pending_popover_dismiss = false;
+                            let was_open = app.menu_popover_open(cx);
+                            app.close_menu_popover(cx);
+                            if was_open {
+                                app.note_popover_closed_by_deactivation();
+                            }
+                            changed = true;
+                        }
+                        // Keep the open popover's height in sync as the Stop row appears or
+                        // disappears with the live task / pose state.
+                        if app.menu_popover_open(cx) && !app.pending_popover_resize {
+                            let desired = popover_window_size_for(
+                                app.state.effort,
+                                popover_shows_stop(&app.state),
+                            );
+                            if app.popover_layout_size != desired {
+                                app.pending_popover_resize = true;
+                            }
                         }
                         if app.pending_popover_resize {
                             app.pending_popover_resize = false;
@@ -976,9 +1071,16 @@ impl ScribbleApp {
             reduce_motion: false,
             hud_resize_in_flight: false,
             pending_popover: None,
+            pending_popover_dismiss: false,
+            popover_opening: false,
+            popover_generation: 0,
             pending_popover_resize: false,
+            popover_layout_size: (0.0, 0.0),
             popover_global_origin: (0.0, 0.0),
+            popover_anchor: (0.0, 0.0),
             popover_caret_x: menu_popover::POPOVER_OUTER_WIDTH / 2.0,
+            suppress_popover_toggle_until: None,
+            active_task_prompt: None,
         }
     }
 
@@ -1022,6 +1124,9 @@ impl ScribbleApp {
             is_minimizable: true,
             ..Default::default()
         };
+        // Bring Cue forward so the new or already-open auxiliary window actually takes key
+        // focus (and the deep-linked Settings page is visible immediately).
+        cx.activate(true);
         match role {
             AuxRole::Settings => {
                 // Focus the already-open Settings window instead of opening a duplicate.
@@ -1033,7 +1138,6 @@ impl ScribbleApp {
                         return;
                     }
                 }
-                cx.activate(true);
                 cx.open_window(options, move |window, cx| {
                     cx.new(|cx| SettingsWindow(AuxWindow::new(AuxRole::Settings, app, window, cx)))
                 })
@@ -1089,10 +1193,19 @@ impl ScribbleApp {
             .any(|handle| handle.downcast::<MenuPopoverWindow>().is_some())
     }
 
+    /// `true` while the popover is on screen or its async open task has not resolved yet.
+    fn popover_present(&self, cx: &App) -> bool {
+        self.popover_opening || self.menu_popover_open(cx)
+    }
+
+    pub(crate) fn popover_active_task(&self) -> Option<&str> {
+        self.active_task_prompt.as_deref()
+    }
+
     /// Opens the borderless Scribble popover anchored directly beneath the menu bar Cue
     /// icon, or closes it cleanly when the icon is clicked a second time.
     fn toggle_menu_popover(&mut self, anchor_x: f64, anchor_y: f64, cx: &mut Context<Self>) {
-        if self.menu_popover_open(cx) {
+        if self.popover_present(cx) {
             self.close_menu_popover(cx);
             return;
         }
@@ -1100,7 +1213,8 @@ impl ScribbleApp {
     }
 
     fn open_menu_popover(&mut self, anchor_x: f64, anchor_y: f64, cx: &mut Context<Self>) {
-        let (width, height) = popover_window_size(self.state.effort);
+        let (width, height) =
+            popover_window_size_for(self.state.effort, popover_shows_stop(&self.state));
 
         // `(0.0, 0.0)` = no anchor available (programmatic toggle): fall back beneath the menu
         // bar near the trailing edge of the primary display.
@@ -1130,6 +1244,10 @@ impl ScribbleApp {
             (context.display_origin.0 + f64::from(placement.origin_x)) as f32,
             (context.display_origin.1 + f64::from(placement.origin_y)) as f32,
         );
+        self.popover_anchor = (global_anchor_x, global_anchor_y);
+        self.popover_layout_size = (width, height);
+        self.pending_popover_dismiss = false;
+        self.suppress_popover_toggle_until = None;
 
         let bounds = Bounds {
             origin: point(px(placement.origin_x), px(placement.origin_y)),
@@ -1150,26 +1268,51 @@ impl ScribbleApp {
         };
 
         cx.activate(true);
+        self.popover_generation = self.popover_generation.wrapping_add(1);
+        let generation = self.popover_generation;
+        self.popover_opening = true;
         let app = cx.entity();
         let opened = cx.open_window(options, move |window, cx| {
             cx.new(|cx| MenuPopoverWindow::new(app, window, cx))
         });
-        cx.spawn(async move |_this, cx| {
-            if let Ok(handle) = opened.await {
-                let _ = handle.update(cx, |view, window, cx| {
-                    window.focus(&view.focus_handle, cx);
-                    window.activate_window();
+        cx.spawn(async move |this, cx| {
+            let Ok(handle) = opened.await else {
+                let _ = this.update(cx, |app, _cx| {
+                    if app.popover_generation == generation {
+                        app.popover_opening = false;
+                    }
                 });
-                #[cfg(target_os = "macos")]
-                {
+                return;
+            };
+            // A fast second click (or any newer toggle) supersedes this open request: remove
+            // the just-created window instead of leaking a second popover on screen.
+            let is_current = this
+                .update(cx, |app, _cx| {
+                    if app.popover_generation == generation {
+                        app.popover_opening = false;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !is_current {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                return;
+            }
+            let _ = handle.update(cx, |view, window, cx| {
+                window.focus(&view.focus_handle, cx);
+                window.activate_window();
+            });
+            #[cfg(target_os = "macos")]
+            {
+                mac_hud_window::configure_popover_window(POPOVER_WINDOW_TITLE);
+                cx.spawn(async move |_cx| {
+                    // Second pass so the NSStatusWindowLevel / borderless / shadowless
+                    // chrome sticks after GPUI has finished showing the panel.
                     mac_hud_window::configure_popover_window(POPOVER_WINDOW_TITLE);
-                    cx.spawn(async move |_cx| {
-                        // Second pass so the NSStatusWindowLevel / borderless / shadowless
-                        // chrome sticks after GPUI has finished showing the panel.
-                        mac_hud_window::configure_popover_window(POPOVER_WINDOW_TITLE);
-                    })
-                    .detach();
-                }
+                })
+                .detach();
             }
         })
         .detach();
@@ -1179,6 +1322,9 @@ impl ScribbleApp {
 
     /// Removes the popover window if open (always safe to call; runs outside its update stack).
     fn close_menu_popover(&mut self, cx: &mut Context<Self>) {
+        self.popover_opening = false;
+        self.popover_generation = self.popover_generation.wrapping_add(1);
+        self.pending_popover_dismiss = false;
         for any in cx.windows() {
             if let Some(handle) = any.downcast::<MenuPopoverWindow>() {
                 let _ = handle.update(cx, |_, window, _| {
@@ -1188,10 +1334,29 @@ impl ScribbleApp {
         }
     }
 
-    /// Resizes the open popover when switching between one-line (`Balanced`) and two-line
-    /// (`Fast` / `Thorough`) effort captions, keeping its top-left anchored beneath the icon.
+    /// Activation observer callback (click-outside): only records a deferred dismissal for
+    /// the poll loop; the popover window is never removed from inside its own callback.
+    pub fn menu_popover_deactivated(&mut self, cx: &mut Context<Self>) {
+        if self.popover_present(cx) {
+            self.pending_popover_dismiss = true;
+            cx.notify();
+        }
+    }
+
+    /// If the deactivation was caused by clicking the status icon itself (which also emits a
+    /// `TogglePopover`), briefly ignore that toggle so the next tick does not reopen the popup.
+    fn note_popover_closed_by_deactivation(&mut self) {
+        if popover_anchor_points_at_status_item(self.popover_anchor) {
+            self.suppress_popover_toggle_until = Some(Instant::now() + Duration::from_millis(350));
+        }
+    }
+
+    /// Resizes the open popover when switching effort captions or when the `Stop` row appears
+    /// or disappears, keeping its top-left anchored beneath the icon.
     fn resize_menu_popover(&mut self, cx: &mut Context<Self>) {
-        let (width, height) = popover_window_size(self.state.effort);
+        let (width, height) =
+            popover_window_size_for(self.state.effort, popover_shows_stop(&self.state));
+        self.popover_layout_size = (width, height);
         let mut resized = false;
         for any in cx.windows() {
             if let Some(handle) = any.downcast::<MenuPopoverWindow>() {
@@ -1227,14 +1392,21 @@ impl ScribbleApp {
         cx.notify();
     }
 
+    /// Popover `Stop`: aborts the active task (and any pending confirmation) from the menu.
+    pub fn menu_popover_stop_task(&mut self, cx: &mut Context<Self>) {
+        self.stop_task();
+        cx.notify();
+    }
+
     /// Popover effort pill click (`Fast` | `Balanced` | `Thorough`).
     pub fn menu_popover_set_effort(&mut self, effort: EffortLevel, cx: &mut Context<Self>) {
         if self.state.effort == effort {
             return;
         }
-        let before = popover_window_size(self.state.effort);
+        let show_stop = popover_shows_stop(&self.state);
+        let before = popover_window_size_for(self.state.effort, show_stop);
         self.state.set_effort(effort);
-        let after = popover_window_size(self.state.effort);
+        let after = popover_window_size_for(self.state.effort, show_stop);
         if (before.1 - after.1).abs() > 0.5 {
             self.pending_popover_resize = true;
         }
@@ -1254,8 +1426,17 @@ impl ScribbleApp {
     }
 
     fn perform_popover_command(&mut self, command: PopoverCommand, cx: &mut Context<Self>) {
+        if let Some(destination) = popover_settings_destination(command) {
+            self.open_settings_destination(destination, cx);
+            return;
+        }
         match command {
-            PopoverCommand::Close => {}
+            PopoverCommand::Close => {
+                // Esc returns focus to the previously active app, like Swift's
+                // `closePopoverAndYieldFocus`.
+                #[cfg(target_os = "macos")]
+                mac_hud_window::deactivate_app();
+            }
             PopoverCommand::CommandBar => {
                 if self.dev_mode {
                     self.state.set_view(AppView::Hud);
@@ -1269,20 +1450,12 @@ impl ScribbleApp {
                 }
                 cx.notify();
             }
-            PopoverCommand::Activity => {
-                self.open_settings_destination(SettingsDestination::Activity, cx);
-            }
-            PopoverCommand::Settings => {
-                self.open_settings_destination(SettingsDestination::General, cx);
-            }
-            PopoverCommand::ModelKeys => {
-                self.open_settings_destination(SettingsDestination::ModelKeys, cx);
-            }
             PopoverCommand::Quit => {
                 let _ = self.system_tray.stop();
                 let _ = self.hotkey_listener.stop();
                 cx.quit();
             }
+            PopoverCommand::Activity | PopoverCommand::Settings | PopoverCommand::ModelKeys => {}
         }
     }
 
@@ -1319,6 +1492,21 @@ impl ScribbleApp {
     }
 
     fn handle_tray_command(&mut self, command: TrayCommand, cx: &mut Context<Self>) {
+        if let TrayCommand::TogglePopover { anchor_x, anchor_y } = command {
+            // If clicking the status icon just deactivated the popover, the matching toggle
+            // arrives right after the click-outside dismissal — consume it instead of reopening.
+            if let Some(until) = self.suppress_popover_toggle_until.take()
+                && Instant::now() <= until
+            {
+                return;
+            }
+            self.toggle_menu_popover(anchor_x, anchor_y, cx);
+            return;
+        }
+        // Any other tray action dismisses an open popover before acting.
+        if self.popover_present(cx) {
+            self.close_menu_popover(cx);
+        }
         match command {
             TrayCommand::ShowHud => {
                 if self.dev_mode {
@@ -1353,9 +1541,7 @@ impl ScribbleApp {
                 let _ = self.hotkey_listener.stop();
                 cx.quit();
             }
-            TrayCommand::TogglePopover { anchor_x, anchor_y } => {
-                self.toggle_menu_popover(anchor_x, anchor_y, cx);
-            }
+            TrayCommand::TogglePopover { .. } => {}
         }
     }
 
@@ -1483,9 +1669,12 @@ impl ScribbleApp {
                 self.state.hud_expanded = true;
                 self.state.status_message = format!("Working on: {prompt}");
                 self.state.push_log(format!("Prompt: {prompt}"));
+                self.active_task_prompt = Some(prompt);
+                self.sync_system_tray();
             }
             RuntimeEvent::TaskFinished { ok, summary } => {
                 self.state.task_running = false;
+                self.active_task_prompt = None;
                 self.state.status_message = summary.clone();
                 self.state.last_decision_summary = Some(summary);
                 if ok {
@@ -1728,6 +1917,7 @@ impl ScribbleApp {
     pub fn toggle_wake_word(&mut self) {
         self.state.wake_word_enabled = !self.state.wake_word_enabled;
         self.sync_voice_settings();
+        self.sync_system_tray();
         self.persist_config();
     }
 
@@ -1808,7 +1998,9 @@ impl ScribbleApp {
         self.state.task_running = true;
         self.state.hud_expanded = true;
         self.state.status_message = format!("Working on: {prompt}");
+        self.active_task_prompt = Some(prompt.clone());
         self.state.push_log(format!("Prompt: {prompt}"));
+        self.sync_system_tray();
         self.runtime.send(RuntimeCommand::RunTask {
             prompt,
             settings: self.state.settings.clone(),
@@ -1818,6 +2010,7 @@ impl ScribbleApp {
 
     pub fn stop_task(&mut self) {
         self.state.task_running = false;
+        self.active_task_prompt = None;
         self.state.stop_action();
         self.state.hud_expanded = false;
         self.state.set_focused_input(None);
@@ -2119,7 +2312,7 @@ impl ScribbleApp {
                 // `setFrame:display:` (via `apply_to_front_app_windows(true)`), so an animated
                 // resize step can never show an off-center frame. Skip while a Settings /
                 // Onboarding window is open (the platform helper promotes every app window).
-                if !self.aux_window_open(cx) && !self.menu_popover_open(cx) {
+                if !self.aux_window_open(cx) && !self.popover_present(cx) {
                     cx.spawn(async move |_this, _cx| {
                         let _ = apply_to_front_app_windows(true);
                     })
@@ -2154,7 +2347,7 @@ impl ScribbleApp {
         }
         // Never re-place while a Settings / Onboarding / popover window is open: the platform
         // helper promotes every app window, so wait until only the ambient HUD remains.
-        if self.aux_window_open(cx) || self.menu_popover_open(cx) {
+        if self.aux_window_open(cx) || self.popover_present(cx) {
             return;
         }
         if self.state.hud_visible {
@@ -2422,6 +2615,8 @@ mod mac_hud_window {
             display_count: *mut u32,
         ) -> i32;
         fn CGColorCreateGenericRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *const c_void;
+        fn CGEventCreate(source: *const c_void) -> *const c_void;
+        fn CGEventGetLocation(event: *const c_void) -> CGPoint;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -2483,6 +2678,29 @@ mod mac_hud_window {
             width: primary_bounds.size.width,
             height: primary_bounds.size.height,
         })
+    }
+
+    /// Current pointer position in global top-left CoreGraphics points (same coordinate space
+    /// as the popover anchor carried by [`crate::TrayCommand::TogglePopover`]).
+    pub fn global_mouse_location_top_left() -> Option<(f64, f64)> {
+        unsafe {
+            let event = CGEventCreate(std::ptr::null());
+            if event.is_null() {
+                return None;
+            }
+            let location = CGEventGetLocation(event);
+            CFRelease(event);
+            Some((location.x, location.y))
+        }
+    }
+
+    /// Deactivates Cue so focus returns to the previously active app after closing the popover.
+    pub fn deactivate_app() {
+        unsafe {
+            if !NSApp.is_null() {
+                msg_send_void0(NSApp, c"deactivate");
+            }
+        }
     }
 
     /// Configures the GPUI popover window matched by `title` as a borderless, transparent,
@@ -2832,10 +3050,13 @@ fn main() {
 mod tests {
     use cue_core::{CuePose, SafetyDecision, ThemeMode};
 
-    use super::{CliMode, parse_cli_mode};
+    use super::{
+        CliMode, PopoverCommand, mouse_near_status_anchor, parse_cli_mode,
+        popover_settings_destination,
+    };
     use crate::app_state::{
         AppView, CueAppState, DemoAction, HotkeyStatus, InputField, ModelProvider, OnboardingStep,
-        SettingsTab, onboarding_marker_path,
+        SettingsDestination, SettingsTab, onboarding_marker_path,
     };
     use crate::confirm_card::attached_confirm_card_height;
     use crate::hud::{
@@ -3208,5 +3429,95 @@ mod tests {
             UpdateCheckState::UpdateAvailable { ref release_url, .. }
                 if release_url == "https://github.com/sskarz/cue-rs/releases/tag/v0.2.0"
         ));
+    }
+
+    #[test]
+    fn tray_state_from_app_tracks_popover_pose_and_live_dangerously() {
+        let mut state = CueAppState::default();
+        let resting = super::tray_state_from_app(&state);
+        assert_eq!(resting.pose, CuePose::Resting);
+        assert_eq!(resting.tooltip, "Aere Cue — Resting");
+        assert!(!resting.live_dangerously);
+
+        // Listening off mirrors the popover's sleeping mascot pose on the tray icon/tooltip.
+        state.wake_word_enabled = false;
+        let sleeping = super::tray_state_from_app(&state);
+        assert_eq!(sleeping.pose, CuePose::Paused);
+        assert_eq!(sleeping.tooltip, "Aere Cue — Paused");
+
+        // Explicit Paused pose also syncs as Paused; live mode adds the ⚡ badge.
+        state.wake_word_enabled = true;
+        state.set_pose(CuePose::Paused);
+        assert_eq!(super::tray_state_from_app(&state).pose, CuePose::Paused);
+
+        state.set_pose(CuePose::Thinking);
+        state.toggle_live_dangerously();
+        let live = super::tray_state_from_app(&state);
+        assert_eq!(live.pose, CuePose::Thinking);
+        assert!(live.live_dangerously);
+        assert_eq!(cue_platform::format_tray_title(&live), "Cue ◔⚡");
+        assert!(cue_platform::format_tray_tooltip(&live).contains("[Live Dangerously]"));
+    }
+
+    #[test]
+    fn popover_settings_commands_deep_link_to_their_pages() {
+        use crate::settings::open_settings_destination;
+
+        assert_eq!(
+            popover_settings_destination(PopoverCommand::Settings),
+            Some(SettingsDestination::General)
+        );
+        assert_eq!(
+            popover_settings_destination(PopoverCommand::ModelKeys),
+            Some(SettingsDestination::ModelKeys)
+        );
+        assert_eq!(
+            popover_settings_destination(PopoverCommand::Activity),
+            Some(SettingsDestination::Activity)
+        );
+        for command in [
+            PopoverCommand::Close,
+            PopoverCommand::CommandBar,
+            PopoverCommand::Quit,
+        ] {
+            assert_eq!(popover_settings_destination(command), None);
+        }
+
+        let cases = [
+            (
+                PopoverCommand::Settings,
+                SettingsDestination::General,
+                SettingsTab::General,
+            ),
+            (
+                PopoverCommand::ModelKeys,
+                SettingsDestination::ModelKeys,
+                SettingsTab::McpAndShortcuts,
+            ),
+            (
+                PopoverCommand::Activity,
+                SettingsDestination::Activity,
+                SettingsTab::McpAndShortcuts,
+            ),
+        ];
+        for (command, destination, expected_tab) in cases {
+            let mut state = CueAppState::default();
+            let resolved = popover_settings_destination(command).expect("settings command");
+            assert_eq!(resolved, destination);
+            open_settings_destination(&mut state, resolved);
+            assert_eq!(state.settings_tab, expected_tab);
+        }
+    }
+
+    #[test]
+    fn status_anchor_hit_test_matches_icon_and_rejects_clicks_elsewhere() {
+        let anchor = (1400.0, 37.0);
+        // Typical click on the status icon (icon spans ~18 pt above its bottom edge).
+        assert!(mouse_near_status_anchor((1400.0, 24.0), anchor));
+        assert!(mouse_near_status_anchor((1375.0, 37.0), anchor));
+        // A click elsewhere in the menu bar or in the content area is not the status icon.
+        assert!(!mouse_near_status_anchor((1330.0, 24.0), anchor));
+        assert!(!mouse_near_status_anchor((1400.0, 90.0), anchor));
+        assert!(!mouse_near_status_anchor((1400.0, -20.0), anchor));
     }
 }

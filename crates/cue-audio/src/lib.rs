@@ -112,4 +112,4 @@ mod tests {
 }
 
 pub mod controller;
-pub use controller::{ControllerEvent, ListeningMode, VoiceController};
+pub use controller::{ControllerEvent, ListeningMode, VoiceController, WAKE_FOLLOW_UP_WINDOW};

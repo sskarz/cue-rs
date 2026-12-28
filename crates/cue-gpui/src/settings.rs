@@ -15,20 +15,30 @@
 //!   **“I like to live dangerously”** with the clear cursor-red absolute-checkout-safeguard notice.
 
 use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cue_audio::cues::TactileCue;
-use cue_core::{CuePose, MCP_PROTOCOL_VERSION, ThemeMode};
+use cue_core::{
+    ActionKind, ActionStep, ConfigStore, CuePose, LlmClient, LlmMessage, LlmRequest,
+    MCP_PROTOCOL_VERSION, Skill, StreamEvent, ThemeMode,
+};
+use futures::StreamExt;
 use gpui::{
-    Animation, AnimationExt, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId,
-    FillOptions, FontWeight, Hsla, InteractiveElement, KeyDownEvent, LineCap, LineJoin,
-    ParentElement, PathBuilder, PathStyle, Pixels, Point, SharedString, Stateful,
+    Animation, AnimationExt, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Div,
+    ElementId, Entity, FillOptions, FontWeight, Hsla, InteractiveElement, KeyDownEvent, LineCap,
+    LineJoin, ParentElement, PathBuilder, PathStyle, Pixels, Point, SharedString, Stateful,
     StatefulInteractiveElement, StrokeOptions, Styled, TextAlign, Window, canvas, div, point,
     prelude::FluentBuilder, px,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::app_state::{
     CueAppState, InputField, ModelProvider, SettingsDestination, SettingsTab, UpdateCheckState,
+    current_utc_day_index, format_dollars,
 };
 use crate::confirm_card::checker_shadow_canvas;
 use crate::mascot::render_cue_mascot_at;
@@ -41,6 +51,18 @@ use crate::{AppActions, ScribbleApp};
 
 /// macOS Keychain service used by `cue-platform` for every Aere Cue secret.
 const KEYCHAIN_SERVICE: &str = "com.aere.cue";
+
+/// Login-item label used by the macOS LaunchAgent and the Windows Run key value.
+const LAUNCH_AT_LOGIN_LABEL: &str = "com.aere.cue";
+
+/// Sibling settings file holding GPUI-only preferences that are not in `AppSettings`.
+const SETTINGS_UI_FILE_NAME: &str = "settings_ui.json";
+
+/// Learned SWM-Lite skills file stored beside `settings.json`.
+const SWM_SKILLS_FILE_NAME: &str = "swm_skills.json";
+
+/// Cap on text typed into any custom settings field.
+const TEXT_FIELD_CHAR_LIMIT: usize = 260;
 
 /// OS settings deep-link that lands on the Accessibility privacy pane.
 pub const MACOS_ACCESSIBILITY_SETTINGS_URL: &str =
@@ -209,6 +231,7 @@ fn sidebar_pages() -> Vec<SettingsSidebarPage> {
 pub(crate) enum TextTarget {
     Search,
     HiddenApp,
+    ApiKey,
     OnboardingCallMe,
     OnboardingLocalModel,
     OnboardingLocalUrl,
@@ -218,8 +241,10 @@ pub(crate) enum TextTarget {
 pub(crate) struct TextUi {
     focus: Option<gpui::FocusHandle>,
     active: Option<TextTarget>,
+    app: Option<Entity<ScribbleApp>>,
     search: String,
     hidden_app: String,
+    api_key: String,
     call_me: String,
     local_url: String,
     local_model: String,
@@ -231,8 +256,12 @@ impl Default for TextUi {
         Self {
             focus: None,
             active: None,
+            app: None,
             search: String::new(),
             hidden_app: String::new(),
+            // API key input lives canonically in `CueAppState::api_key_input`; this slot is only
+            // here so the shared text-target APIs stay total.
+            api_key: String::new(),
             call_me: String::new(),
             local_url: "http://localhost:11434/v1".to_string(),
             local_model: "qwen2.5-vl:7b".to_string(),
@@ -246,6 +275,7 @@ impl TextUi {
         match target {
             TextTarget::Search => &self.search,
             TextTarget::HiddenApp => &self.hidden_app,
+            TextTarget::ApiKey => &self.api_key,
             TextTarget::OnboardingCallMe => &self.call_me,
             TextTarget::OnboardingLocalModel => &self.local_model,
             TextTarget::OnboardingLocalUrl => &self.local_url,
@@ -257,6 +287,7 @@ impl TextUi {
         match target {
             TextTarget::Search => &mut self.search,
             TextTarget::HiddenApp => &mut self.hidden_app,
+            TextTarget::ApiKey => &mut self.api_key,
             TextTarget::OnboardingCallMe => &mut self.call_me,
             TextTarget::OnboardingLocalModel => &mut self.local_model,
             TextTarget::OnboardingLocalUrl => &mut self.local_url,
@@ -266,7 +297,7 @@ impl TextUi {
 
     pub(crate) fn push_str(&mut self, target: TextTarget, text: &str) {
         let value = self.value_mut(target);
-        if value.chars().count() >= 260 {
+        if value.chars().count() >= TEXT_FIELD_CHAR_LIMIT {
             return;
         }
         for ch in text.chars().filter(|c| !c.is_control()) {
@@ -304,17 +335,36 @@ pub(crate) fn focus_text_target(
     window: &mut Window,
     cx: &mut Context<ScribbleApp>,
 ) {
+    apply_saved_reduce_motion(cx);
     TEXT_UI.with(|t| {
         let mut ui = t.borrow_mut();
         if ui.focus.is_none() {
             ui.focus = Some(cx.focus_handle());
         }
+        ui.app = Some(cx.entity());
         ui.active = Some(target);
         if let Some(handle) = ui.focus.as_ref() {
             window.focus(handle, cx);
         }
     });
     cx.notify();
+}
+
+/// Appends API-key characters to the canonical `CueAppState::api_key_input`, mirroring the
+/// whitespace stripping done by the root HUD/Settings key handler.
+fn push_api_key_text(state: &mut CueAppState, text: &str) -> bool {
+    let mut changed = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            continue;
+        }
+        if state.api_key_input.chars().count() >= TEXT_FIELD_CHAR_LIMIT {
+            break;
+        }
+        state.api_key_input.push(ch);
+        changed = true;
+    }
+    changed
 }
 
 fn handle_text_key_down(event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
@@ -325,6 +375,76 @@ fn handle_text_key_down(event: &KeyDownEvent, window: &mut Window, cx: &mut App)
         return;
     };
     let mut changed = false;
+
+    // The Settings API-key field uses the shared text-focus handle so it works even after the
+    // sidebar search field or another custom field had window focus. Edits are applied to the
+    // canonical `CueAppState::api_key_input` through the stored app entity.
+    if target == TextTarget::ApiKey {
+        let entity = TEXT_UI.with(|t| t.borrow().app.clone());
+        let Some(entity) = entity else {
+            return;
+        };
+        if platform && key.eq_ignore_ascii_case("v") {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                changed = cx.update_entity(&entity, |app, cx| {
+                    let updated = push_api_key_text(&mut app.state, &text);
+                    if updated {
+                        cx.notify();
+                    }
+                    updated
+                });
+            }
+        } else if key == "backspace" {
+            changed = cx.update_entity(&entity, |app, cx| {
+                let updated = app.state.api_key_input.pop().is_some();
+                if updated {
+                    cx.notify();
+                }
+                updated
+            });
+        } else if key == "escape" {
+            TEXT_UI.with(|t| t.borrow_mut().active = None);
+            cx.update_entity(&entity, |app, cx| {
+                app.state.set_focused_input(None);
+                cx.notify();
+            });
+            changed = true;
+        } else if key == "enter" {
+            TEXT_UI.with(|t| t.borrow_mut().active = None);
+            cx.update_entity(&entity, |app, cx| {
+                app.save_api_key();
+                cx.notify();
+            });
+            changed = true;
+        } else if !platform && !event.keystroke.modifiers.alt && key != "space" {
+            let typed: Option<String> = if let Some(ch) = event.keystroke.key_char.as_deref() {
+                if !ch.is_empty() && !ch.chars().all(char::is_control) {
+                    Some(ch.to_string())
+                } else {
+                    None
+                }
+            } else {
+                let mut chars = key.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) if !ch.is_control() => Some(ch.to_string()),
+                    _ => None,
+                }
+            };
+            if let Some(text) = typed {
+                changed = cx.update_entity(&entity, |app, cx| {
+                    let updated = push_api_key_text(&mut app.state, &text);
+                    if updated {
+                        cx.notify();
+                    }
+                    updated
+                });
+            }
+        }
+        if changed {
+            window.refresh();
+        }
+        return;
+    }
 
     if platform && key.eq_ignore_ascii_case("v") {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -373,24 +493,25 @@ fn handle_text_key_down(event: &KeyDownEvent, window: &mut Window, cx: &mut App)
     }
 }
 
-#[derive(Debug, Clone)]
-struct SettingsSnapshot {
-    show_advanced_general: bool,
-    show_advanced_privacy: bool,
-    stealth_on_screen_share: bool,
-    remembers_conversation: bool,
-    allow_shell_commands: bool,
-    background_mode: bool,
-    browser_cdp: bool,
-    hidden_apps: Vec<String>,
-    copied_mcp: bool,
-    copied_stdio: bool,
-    last_redaction_count: usize,
+fn default_hidden_apps() -> Vec<String> {
+    // Swift `AppState.defaultHiddenApps` order.
+    vec![
+        "1Password".to_string(),
+        "Passwords".to_string(),
+        "Keychain Access".to_string(),
+        "Bitwarden".to_string(),
+        "Signal".to_string(),
+    ]
 }
 
-struct SettingsUi {
-    /// Page chosen within the `SettingsTab::McpAndShortcuts` group (Permissions / MCP / About).
-    bottom_page: SettingsSidebarPage,
+/// Persisted GPUI settings preferences (stored in `settings_ui.json` beside `settings.json`).
+///
+/// `AppSettings` in `cue-core` carries the four core safety/theme fields; the remaining
+/// Settings-window controls live here so every toggle survives a restart without duplicating
+/// or clobbering `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct SettingsUiPrefs {
     launch_at_login: bool,
     show_advanced_general: bool,
     show_advanced_privacy: bool,
@@ -400,15 +521,12 @@ struct SettingsUi {
     background_mode: bool,
     browser_cdp: bool,
     hidden_apps: Vec<String>,
-    mcp_copied_until: Option<Instant>,
-    stdio_copied_until: Option<Instant>,
-    last_redaction_count: usize,
+    reduce_motion: bool,
 }
 
-impl Default for SettingsUi {
+impl Default for SettingsUiPrefs {
     fn default() -> Self {
         Self {
-            bottom_page: SettingsSidebarPage::Permissions,
             launch_at_login: false,
             show_advanced_general: false,
             show_advanced_privacy: false,
@@ -417,17 +535,94 @@ impl Default for SettingsUi {
             allow_shell_commands: true,
             background_mode: false,
             browser_cdp: false,
-            // Swift `AppState.defaultHiddenApps` order.
-            hidden_apps: vec![
-                "1Password".to_string(),
-                "Passwords".to_string(),
-                "Keychain Access".to_string(),
-                "Bitwarden".to_string(),
-                "Signal".to_string(),
-            ],
+            hidden_apps: default_hidden_apps(),
+            reduce_motion: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SettingsSnapshot {
+    launch_at_login: bool,
+    launch_at_login_error: Option<String>,
+    show_advanced_general: bool,
+    show_advanced_privacy: bool,
+    stealth_on_screen_share: bool,
+    remembers_conversation: bool,
+    allow_shell_commands: bool,
+    background_mode: bool,
+    browser_cdp: bool,
+    hidden_apps: Vec<String>,
+    swm_lite_enabled: bool,
+    swm_lite_error: Option<String>,
+    reduce_motion: bool,
+    copied_mcp: bool,
+    copied_stdio: bool,
+    copied_diagnostics: bool,
+    last_redaction_count: usize,
+}
+
+struct SettingsUi {
+    /// Page chosen within the `SettingsTab::McpAndShortcuts` group (Permissions / MCP / About).
+    bottom_page: SettingsSidebarPage,
+    /// True once `settings_ui.json` and `settings.json`'s SWM-Lite flag have been read.
+    loaded: bool,
+    launch_at_login: bool,
+    launch_at_login_error: Option<String>,
+    show_advanced_general: bool,
+    show_advanced_privacy: bool,
+    stealth_on_screen_share: bool,
+    remembers_conversation: bool,
+    allow_shell_commands: bool,
+    background_mode: bool,
+    browser_cdp: bool,
+    hidden_apps: Vec<String>,
+    swm_lite_enabled: bool,
+    swm_lite_error: Option<String>,
+    reduce_motion: bool,
+    /// The OS Reduce Motion value observed before Cue applied its own override.
+    reduce_motion_baseline: Option<bool>,
+    mcp_copied_until: Option<Instant>,
+    stdio_copied_until: Option<Instant>,
+    diagnostics_copied_until: Option<Instant>,
+    last_redaction_count: usize,
+    local_key_status_seen: Option<String>,
+    local_key_present: Option<bool>,
+    testing_api_provider: Option<ModelProvider>,
+    permissions_refresh_running: bool,
+    skills_message: Option<String>,
+    api_key_deeplink_page: bool,
+}
+
+impl Default for SettingsUi {
+    fn default() -> Self {
+        Self {
+            bottom_page: SettingsSidebarPage::Permissions,
+            loaded: false,
+            launch_at_login: false,
+            launch_at_login_error: None,
+            show_advanced_general: false,
+            show_advanced_privacy: false,
+            stealth_on_screen_share: false,
+            remembers_conversation: true,
+            allow_shell_commands: true,
+            background_mode: false,
+            browser_cdp: false,
+            hidden_apps: default_hidden_apps(),
+            swm_lite_enabled: true,
+            swm_lite_error: None,
+            reduce_motion: false,
+            reduce_motion_baseline: None,
             mcp_copied_until: None,
             stdio_copied_until: None,
+            diagnostics_copied_until: None,
             last_redaction_count: 0,
+            local_key_status_seen: None,
+            local_key_present: None,
+            testing_api_provider: None,
+            permissions_refresh_running: false,
+            skills_message: None,
+            api_key_deeplink_page: false,
         }
     }
 }
@@ -436,6 +631,8 @@ impl SettingsUi {
     fn snapshot(&self) -> SettingsSnapshot {
         let now = Instant::now();
         SettingsSnapshot {
+            launch_at_login: self.launch_at_login,
+            launch_at_login_error: self.launch_at_login_error.clone(),
             show_advanced_general: self.show_advanced_general,
             show_advanced_privacy: self.show_advanced_privacy,
             stealth_on_screen_share: self.stealth_on_screen_share,
@@ -444,23 +641,373 @@ impl SettingsUi {
             background_mode: self.background_mode,
             browser_cdp: self.browser_cdp,
             hidden_apps: self.hidden_apps.clone(),
+            swm_lite_enabled: self.swm_lite_enabled,
+            swm_lite_error: self.swm_lite_error.clone(),
+            reduce_motion: self.reduce_motion,
             copied_mcp: self.mcp_copied_until.is_some_and(|t| now < t),
             copied_stdio: self.stdio_copied_until.is_some_and(|t| now < t),
+            copied_diagnostics: self.diagnostics_copied_until.is_some_and(|t| now < t),
             last_redaction_count: self.last_redaction_count,
         }
+    }
+
+    fn to_prefs(&self) -> SettingsUiPrefs {
+        SettingsUiPrefs {
+            launch_at_login: self.launch_at_login,
+            show_advanced_general: self.show_advanced_general,
+            show_advanced_privacy: self.show_advanced_privacy,
+            stealth_on_screen_share: self.stealth_on_screen_share,
+            remembers_conversation: self.remembers_conversation,
+            allow_shell_commands: self.allow_shell_commands,
+            background_mode: self.background_mode,
+            browser_cdp: self.browser_cdp,
+            hidden_apps: self.hidden_apps.clone(),
+            reduce_motion: self.reduce_motion,
+        }
+    }
+
+    fn apply_prefs(&mut self, prefs: SettingsUiPrefs) {
+        self.launch_at_login = prefs.launch_at_login;
+        self.show_advanced_general = prefs.show_advanced_general;
+        self.show_advanced_privacy = prefs.show_advanced_privacy;
+        self.stealth_on_screen_share = prefs.stealth_on_screen_share;
+        self.remembers_conversation = prefs.remembers_conversation;
+        self.allow_shell_commands = prefs.allow_shell_commands;
+        self.background_mode = prefs.background_mode;
+        self.browser_cdp = prefs.browser_cdp;
+        self.hidden_apps = prefs.hidden_apps;
+        self.reduce_motion = prefs.reduce_motion;
     }
 }
 
 thread_local! {
     static SETTINGS_UI: RefCell<SettingsUi> = RefCell::new(SettingsUi::default());
+    /// Test hook: redirects settings persistence to a temporary `settings.json` path.
+    static SETTINGS_PATH_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn effective_settings_path() -> Option<PathBuf> {
+    if let Some(path) = SETTINGS_PATH_OVERRIDE.with(|path| path.borrow().clone()) {
+        return Some(path);
+    }
+    if cfg!(test) {
+        // Never read or write the developer's real Application Support directory under tests.
+        return None;
+    }
+    ConfigStore::default_settings_path().ok()
+}
+
+fn settings_ui_prefs_path(settings_path: &Path) -> PathBuf {
+    settings_path.with_file_name(SETTINGS_UI_FILE_NAME)
+}
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("settings.json");
+    let tmp_path = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&tmp_path, bytes)?;
+    #[cfg(target_os = "windows")]
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn load_settings_ui_prefs(path: &Path) -> SettingsUiPrefs {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => SettingsUiPrefs::default(),
+    }
+}
+
+fn save_settings_ui_prefs(path: &Path, prefs: &SettingsUiPrefs) -> std::io::Result<()> {
+    let mut json =
+        serde_json::to_vec_pretty(prefs).map_err(|err| std::io::Error::other(err.to_string()))?;
+    json.push(b'\n');
+    atomic_write_bytes(path, &json)
+}
+
+fn load_swm_lite_enabled_at(settings_path: &Path, env_override: Option<&str>) -> bool {
+    let saved = ConfigStore::new(settings_path)
+        .swm_lite_enabled()
+        .ok()
+        .flatten();
+    cue_core::config::resolve_swm_lite_enabled(env_override, saved)
+}
+
+fn set_swm_lite_enabled_at(settings_path: &Path, enabled: bool) -> Result<(), String> {
+    ConfigStore::new(settings_path)
+        .set_swm_lite_enabled(Some(enabled))
+        .map_err(|err| err.to_string())
+}
+
+fn ensure_settings_loaded() {
+    SETTINGS_UI.with(|cell| {
+        let mut ui = cell.borrow_mut();
+        if ui.loaded {
+            return;
+        }
+        ui.loaded = true;
+        let Some(settings_path) = effective_settings_path() else {
+            return;
+        };
+        let prefs = load_settings_ui_prefs(&settings_ui_prefs_path(&settings_path));
+        ui.apply_prefs(prefs);
+        let env_override = std::env::var("CUE_SWM_LITE").ok();
+        ui.swm_lite_enabled = load_swm_lite_enabled_at(&settings_path, env_override.as_deref());
+    });
+}
+
+fn persist_current_ui_prefs() {
+    let Some(settings_path) = effective_settings_path() else {
+        return;
+    };
+    let prefs = SETTINGS_UI.with(|cell| cell.borrow().to_prefs());
+    let _ = save_settings_ui_prefs(&settings_ui_prefs_path(&settings_path), &prefs);
+}
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[allow(dead_code)]
+fn launch_agent_plist(executable: &Path) -> String {
+    let exe = xml_escape(&executable.to_string_lossy());
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+    <key>Label</key>\n\
+    <string>{LAUNCH_AT_LOGIN_LABEL}</string>\n\
+    <key>ProgramArguments</key>\n\
+    <array>\n\
+        <string>{exe}</string>\n\
+    </array>\n\
+    <key>RunAtLoad</key>\n\
+    <true/>\n\
+    <key>ProcessType</key>\n\
+    <string>Interactive</string>\n\
+</dict>\n\
+</plist>\n"
+    )
+}
+
+#[allow(dead_code)]
+fn autostart_desktop_entry(executable: &Path) -> String {
+    let exe = executable
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Name=Aere Cue\n\
+Comment=Hands-free voice control for your Mac\n\
+Exec=\"{exe}\"\n\
+Terminal=false\n\
+X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn current_uid() -> Option<String> {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|uid| !uid.is_empty())
+}
+
+/// Registers or removes the OS login item for Cue. In unit tests this is a no-op so tests never
+/// touch the developer's real LaunchAgents / registry / autostart folder.
+fn apply_launch_at_login(enabled: bool) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "HOME is not set".to_string())?;
+        let plist = home
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{LAUNCH_AT_LOGIN_LABEL}.plist"));
+        if enabled {
+            let executable = std::env::current_exe().map_err(|err| err.to_string())?;
+            let parent = plist
+                .parent()
+                .ok_or_else(|| "LaunchAgents path has no parent".to_string())?;
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            fs::write(&plist, launch_agent_plist(&executable)).map_err(|err| err.to_string())?;
+            if let Some(uid) = current_uid() {
+                let _ = Command::new("launchctl")
+                    .args(["bootstrap", &format!("gui/{uid}"), &plist.to_string_lossy()])
+                    .status();
+            }
+        } else {
+            if let Some(uid) = current_uid() {
+                let _ = Command::new("launchctl")
+                    .args(["bootout", &format!("gui/{uid}/{LAUNCH_AT_LOGIN_LABEL}")])
+                    .status();
+            }
+            match fs::remove_file(&plist) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let executable = std::env::current_exe().map_err(|err| err.to_string())?;
+        let run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        let status = if enabled {
+            Command::new("reg")
+                .args([
+                    "add",
+                    run_key,
+                    "/v",
+                    LAUNCH_AT_LOGIN_LABEL,
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &format!("\"{}\"", executable.display()),
+                    "/f",
+                ])
+                .status()
+                .map_err(|err| err.to_string())?
+        } else {
+            Command::new("reg")
+                .args(["delete", run_key, "/v", LAUNCH_AT_LOGIN_LABEL, "/f"])
+                .status()
+                .map_err(|err| err.to_string())?
+        };
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("reg exited with status {status}"))
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|home| home.join(".config"))
+            })
+            .ok_or_else(|| "neither XDG_CONFIG_HOME nor HOME is set".to_string())?;
+        let entry = config_dir.join("autostart").join("aere-cue.desktop");
+        if enabled {
+            let executable = std::env::current_exe().map_err(|err| err.to_string())?;
+            let parent = entry
+                .parent()
+                .ok_or_else(|| "autostart path has no parent".to_string())?;
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            fs::write(&entry, autostart_desktop_entry(&executable))
+                .map_err(|err| err.to_string())?;
+        } else {
+            match fs::remove_file(&entry) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn launch_at_login_enabled() -> bool {
+    ensure_settings_loaded();
     SETTINGS_UI.with(|s| s.borrow().launch_at_login)
 }
 
 pub(crate) fn set_launch_at_login(enabled: bool) {
-    SETTINGS_UI.with(|s| s.borrow_mut().launch_at_login = enabled);
+    let previous = launch_at_login_enabled();
+    let result = apply_launch_at_login(enabled);
+    let (effective, error) = match result {
+        Ok(()) => (enabled, None),
+        Err(err) => (previous, Some(err)),
+    };
+    SETTINGS_UI.with(|s| {
+        let mut ui = s.borrow_mut();
+        ui.launch_at_login = effective;
+        ui.launch_at_login_error = error;
+    });
+    persist_current_ui_prefs();
+}
+
+fn swm_lite_enabled() -> bool {
+    ensure_settings_loaded();
+    SETTINGS_UI.with(|s| s.borrow().swm_lite_enabled)
+}
+
+fn toggle_swm_lite_enabled() {
+    ensure_settings_loaded();
+    let next = !swm_lite_enabled();
+    let Some(settings_path) = effective_settings_path() else {
+        SETTINGS_UI.with(|s| {
+            let mut ui = s.borrow_mut();
+            ui.swm_lite_enabled = next;
+            ui.swm_lite_error = None;
+        });
+        return;
+    };
+    match set_swm_lite_enabled_at(&settings_path, next) {
+        Ok(()) => {
+            let env_override = std::env::var("CUE_SWM_LITE").ok();
+            let effective = load_swm_lite_enabled_at(&settings_path, env_override.as_deref());
+            SETTINGS_UI.with(|s| {
+                let mut ui = s.borrow_mut();
+                ui.swm_lite_enabled = effective;
+                ui.swm_lite_error = if effective != next {
+                    Some("Saved, but CUE_SWM_LITE overrides it while set.".to_string())
+                } else {
+                    None
+                };
+            });
+        }
+        Err(err) => {
+            SETTINGS_UI.with(|s| {
+                s.borrow_mut().swm_lite_error =
+                    Some(format!("Could not save SWM-Lite setting: {err}"));
+            });
+        }
+    }
+}
+
+fn remove_hidden_app(name: &str) {
+    SETTINGS_UI.with(|s| {
+        s.borrow_mut().hidden_apps.retain(|entry| entry != name);
+    });
+    persist_current_ui_prefs();
 }
 
 fn add_hidden_app_from_input() -> bool {
@@ -481,6 +1028,7 @@ fn add_hidden_app_from_input() -> bool {
             ui.hidden_apps.push(name);
         }
     });
+    persist_current_ui_prefs();
     true
 }
 
@@ -492,6 +1040,7 @@ fn copy_feedback(text: &str, which: CopyWhich, cx: &mut Context<ScribbleApp>) {
         match which {
             CopyWhich::McpConfig => ui.mcp_copied_until = Some(until),
             CopyWhich::Stdio => ui.stdio_copied_until = Some(until),
+            CopyWhich::Diagnostics => ui.diagnostics_copied_until = Some(until),
         }
     });
     cx.spawn(async move |this, cx| {
@@ -508,6 +1057,9 @@ fn copy_feedback(text: &str, which: CopyWhich, cx: &mut Context<ScribbleApp>) {
                 if ui.stdio_copied_until.is_some_and(|t| now >= t) {
                     ui.stdio_copied_until = None;
                 }
+                if ui.diagnostics_copied_until.is_some_and(|t| now >= t) {
+                    ui.diagnostics_copied_until = None;
+                }
             });
             cx.notify();
         });
@@ -519,6 +1071,7 @@ fn copy_feedback(text: &str, which: CopyWhich, cx: &mut Context<ScribbleApp>) {
 enum CopyWhich {
     McpConfig,
     Stdio,
+    Diagnostics,
 }
 
 // ---------------------------------------------------------------------------
@@ -2094,6 +2647,98 @@ fn resolve_active_page(tab: SettingsTab) -> SettingsSidebarPage {
     }
 }
 
+fn sync_api_key_status_cache(status: Option<&str>) {
+    SETTINGS_UI.with(|s| {
+        let mut ui = s.borrow_mut();
+        if ui.local_key_status_seen.as_deref() != status {
+            ui.local_key_status_seen = status.map(str::to_string);
+            // The runtime just reported a key save/remove/check result; re-read the optional
+            // local provider key from the OS Keychain on the next render.
+            ui.local_key_present = None;
+        }
+    });
+}
+
+/// Applies Cue's persisted Reduce Motion preference while preserving an OS-level Reduce Motion
+/// setting (if the Mac already asks for reduced motion, toggling ours off never disables it).
+fn apply_reduce_motion_pref(cx: &mut Context<ScribbleApp>, pref: bool) {
+    let baseline = SETTINGS_UI.with(|s| {
+        let mut ui = s.borrow_mut();
+        *ui.reduce_motion_baseline
+            .get_or_insert_with(|| cx.reduce_motion())
+    });
+    cx.set_reduce_motion(baseline || pref);
+}
+
+fn apply_saved_reduce_motion(cx: &mut Context<ScribbleApp>) {
+    ensure_settings_loaded();
+    let pref = SETTINGS_UI.with(|s| s.borrow().reduce_motion);
+    apply_reduce_motion_pref(cx, pref);
+}
+
+fn toggle_reduce_motion(cx: &mut Context<ScribbleApp>) {
+    ensure_settings_loaded();
+    let next = SETTINGS_UI.with(|s| {
+        let mut ui = s.borrow_mut();
+        ui.reduce_motion = !ui.reduce_motion;
+        ui.reduce_motion
+    });
+    apply_reduce_motion_pref(cx, next);
+    persist_current_ui_prefs();
+}
+
+fn reduced_motion_active(app: &ScribbleApp) -> bool {
+    app.reduce_motion || SETTINGS_UI.with(|s| s.borrow().reduce_motion)
+}
+
+/// Polls native permission state once a second while the Permissions page is open, so grants
+/// made in System Settings show up without reopening the window.
+fn start_permissions_live_refresh(cx: &mut Context<ScribbleApp>) {
+    let already_running = SETTINGS_UI.with(|s| {
+        let mut ui = s.borrow_mut();
+        if ui.permissions_refresh_running {
+            true
+        } else {
+            ui.permissions_refresh_running = true;
+            false
+        }
+    });
+    if already_running {
+        return;
+    }
+    cx.spawn(async move |this, cx| {
+        let mut last: Option<PermissionSnapshot> = None;
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(1000))
+                .await;
+            let Ok(keep_going) = this.update(cx, |app, cx| {
+                let page = resolve_active_page(app.state.settings_tab);
+                let settings_open = cx
+                    .windows()
+                    .iter()
+                    .any(|handle| handle.downcast::<crate::SettingsWindow>().is_some());
+                if page != SettingsSidebarPage::Permissions || !settings_open {
+                    return false;
+                }
+                let snapshot = permission_snapshot(&app.state);
+                if last.as_ref() != Some(&snapshot) {
+                    last = Some(snapshot);
+                    cx.notify();
+                }
+                true
+            }) else {
+                break;
+            };
+            if !keep_going {
+                break;
+            }
+        }
+        SETTINGS_UI.with(|s| s.borrow_mut().permissions_refresh_running = false);
+    })
+    .detach();
+}
+
 fn select_page(page: SettingsSidebarPage, this: &mut ScribbleApp, cx: &mut Context<ScribbleApp>) {
     let tab = match page {
         SettingsSidebarPage::General => SettingsTab::General,
@@ -2108,14 +2753,21 @@ fn select_page(page: SettingsSidebarPage, this: &mut ScribbleApp, cx: &mut Conte
         | SettingsSidebarPage::About => SettingsTab::McpAndShortcuts,
     };
     this.state.set_settings_tab(tab);
+    this.state.set_focused_input(None);
     SETTINGS_UI.with(|s| {
-        s.borrow_mut().bottom_page = page;
+        let mut ui = s.borrow_mut();
+        ui.bottom_page = page;
+        ui.api_key_deeplink_page = false;
     });
     TEXT_UI.with(|t| {
         let mut ui = t.borrow_mut();
         ui.active = None;
         ui.search.clear();
     });
+    apply_saved_reduce_motion(cx);
+    if page == SettingsSidebarPage::Permissions {
+        start_permissions_live_refresh(cx);
+    }
     cx.notify();
 }
 
@@ -2142,7 +2794,9 @@ pub fn open_settings_destination(state: &mut CueAppState, destination: SettingsD
     };
     state.set_settings_tab(tab);
     SETTINGS_UI.with(|s| {
-        s.borrow_mut().bottom_page = page;
+        let mut ui = s.borrow_mut();
+        ui.bottom_page = page;
+        ui.api_key_deeplink_page = false;
     });
     TEXT_UI.with(|t| {
         let mut ui = t.borrow_mut();
@@ -2154,8 +2808,24 @@ pub fn open_settings_destination(state: &mut CueAppState, destination: SettingsD
 /// Renders the 1:1 Scribble Settings window: 224 pt sidebar, 1.1 pt `inkFaint` divider and
 /// the active page over the Warm Paper / Chalk on Slate dot-grid canvas.
 pub fn render_settings_view(app: &ScribbleApp, actions: &AppActions) -> Div {
+    ensure_settings_loaded();
+    sync_api_key_status_cache(app.state.api_key_status.as_deref());
     let palette = ScribblePalette::for_mode(app.state.settings.theme);
-    let active = resolve_active_page(app.state.settings_tab);
+    // Onboarding's "Add API key" deep link focuses the API field on the General tab; land on
+    // Model & Keys, which is where the field actually lives, and stay there after saving until
+    // the user chooses another page.
+    let api_key_deeplink = app.state.settings_tab == SettingsTab::General
+        && app.state.focused_input == Some(InputField::SettingsApiKey);
+    if api_key_deeplink {
+        SETTINGS_UI.with(|s| s.borrow_mut().api_key_deeplink_page = true);
+    }
+    let active = if SETTINGS_UI.with(|s| s.borrow().api_key_deeplink_page)
+        && app.state.settings_tab == SettingsTab::General
+    {
+        SettingsSidebarPage::ModelKeys
+    } else {
+        resolve_active_page(app.state.settings_tab)
+    };
 
     let page = match active {
         SettingsSidebarPage::General => render_general_page(app, palette, actions),
@@ -2165,9 +2835,14 @@ pub fn render_settings_view(app: &ScribbleApp, actions: &AppActions) -> Div {
         SettingsSidebarPage::Permissions => render_permissions_page(app, palette, actions),
         SettingsSidebarPage::Privacy => render_privacy_page(app, palette, actions),
         SettingsSidebarPage::LocalModels => render_local_models_page(app, palette, actions),
-        SettingsSidebarPage::Activity => render_activity_page(app, palette),
+        SettingsSidebarPage::Activity => render_activity_page(app, palette, actions),
         SettingsSidebarPage::Mcp => render_mcp_page(palette, actions),
         SettingsSidebarPage::About => render_about_page(palette, actions),
+    };
+    let page = if reduced_motion_active(app) {
+        div().w_full().child(page)
+    } else {
+        page_fade(format!("settings-page-{}", active.key()), page)
     };
 
     div()
@@ -2198,7 +2873,7 @@ pub fn render_settings_view(app: &ScribbleApp, actions: &AppActions) -> Div {
                 .px(px(26.0))
                 .pt(px(20.0))
                 .pb(px(26.0))
-                .child(page_fade(format!("settings-page-{}", active.key()), page)),
+                .child(page),
         )
 }
 
@@ -2667,8 +3342,14 @@ fn provider_model_rows(
                     false,
                     palette,
                     actions.click(move |this, _window, _cx| {
-                        blur_text_targets();
-                        this.select_provider(item);
+                        if this.state.provider != item {
+                            blur_text_targets();
+                            this.state.set_focused_input(None);
+                            this.state.api_key_input.clear();
+                            this.state.show_api_key = false;
+                            this.state.api_key_status = None;
+                            this.select_provider(item);
+                        }
                     }),
                 ))
             })
@@ -2728,63 +3409,346 @@ fn provider_model_rows(
     ]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApiKeyStatusKind {
+    Success,
+    Warning,
+    Info,
+}
+
+fn api_key_status_kind(status: &str) -> ApiKeyStatusKind {
+    let lower = status.trim().to_ascii_lowercase();
+    if lower.contains("failed")
+        || lower.contains("failure")
+        || lower.contains("could not")
+        || lower.contains("unable")
+        || lower.contains("error")
+        || lower.contains("invalid")
+        || lower.contains("missing")
+        || lower.contains("no ")
+        || lower.starts_with("enter a non-empty")
+    {
+        ApiKeyStatusKind::Warning
+    } else if lower.contains("passed")
+        || lower.starts_with("saved")
+        || lower.starts_with("removed")
+        || lower.contains("configured")
+    {
+        ApiKeyStatusKind::Success
+    } else {
+        ApiKeyStatusKind::Info
+    }
+}
+
+fn provider_env_var_name(provider: ModelProvider) -> Option<&'static str> {
+    match provider {
+        ModelProvider::OpenRouter => Some("OPENROUTER_API_KEY"),
+        ModelProvider::Anthropic => Some("ANTHROPIC_API_KEY"),
+        ModelProvider::OpenAi => Some("OPENAI_API_KEY"),
+        ModelProvider::Google => Some("GEMINI_API_KEY"),
+        ModelProvider::LocalOllama => None,
+    }
+}
+
+fn resolve_api_key_for_test(
+    provider: ModelProvider,
+    typed_key: &str,
+    stored_key: Option<String>,
+    env_value: Option<String>,
+) -> Option<String> {
+    let typed = typed_key.trim();
+    if !typed.is_empty() {
+        return Some(typed.to_string());
+    }
+    if let Some(stored) = stored_key.filter(|value| !value.trim().is_empty()) {
+        return Some(stored.trim().to_string());
+    }
+    if let Some(env_value) = env_value.filter(|value| !value.trim().is_empty()) {
+        return Some(env_value.trim().to_string());
+    }
+    // Local OpenAI-compatible servers (Ollama, LM Studio) usually need no key at all.
+    (provider == ModelProvider::LocalOllama).then(String::new)
+}
+
+fn keychain_secret_for(provider: ModelProvider) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let backend = cue_platform::default_backend();
+    backend
+        .get_secret(crate::runtime::provider_secret_key(provider))
+        .ok()
+        .flatten()
+        .map(|secret| secret.trim().to_string())
+        .filter(|secret| !secret.is_empty())
+}
+
+fn local_api_key_present() -> bool {
+    let cached = SETTINGS_UI.with(|s| s.borrow().local_key_present);
+    if let Some(present) = cached {
+        return present;
+    }
+    let present = keychain_secret_for(ModelProvider::LocalOllama).is_some();
+    SETTINGS_UI.with(|s| s.borrow_mut().local_key_present = Some(present));
+    present
+}
+
+fn short_error(message: &str) -> String {
+    let flattened = message.trim().replace(['\r', '\n'], " ");
+    let mut chars = flattened.chars();
+    let short: String = chars.by_ref().take(220).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
+fn api_key_test_request(model: &str) -> LlmRequest {
+    let mut request = LlmRequest::new(model, vec![LlmMessage::user("Reply with OK.")]);
+    request.max_tokens = 8;
+    request
+}
+
+async fn test_provider_connection(
+    provider: ModelProvider,
+    api_key: &str,
+    model: &str,
+) -> Result<String, String> {
+    let llm_provider = crate::runtime::to_llm_provider(provider);
+    let client = LlmClient::new(llm_provider, api_key).map_err(|err| err.to_string())?;
+    let mut stream = client
+        .stream_chat(&api_key_test_request(model))
+        .await
+        .map_err(|err| err.to_string())?;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(StreamEvent::Done { .. }) => return Ok("model replied".to_string()),
+            Ok(_) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok("stream ended".to_string())
+}
+
+fn start_api_key_test(
+    this: &mut ScribbleApp,
+    provider: ModelProvider,
+    typed_key: String,
+    model: String,
+    cx: &mut Context<ScribbleApp>,
+) {
+    let stored = keychain_secret_for(provider);
+    let env_value = provider_env_var_name(provider).and_then(|name| std::env::var(name).ok());
+    let Some(api_key) = resolve_api_key_for_test(provider, &typed_key, stored, env_value) else {
+        this.state.api_key_status = Some(format!(
+            "Enter or save a {} API key before testing.",
+            provider.label()
+        ));
+        cx.notify();
+        return;
+    };
+    SETTINGS_UI.with(|s| {
+        s.borrow_mut().testing_api_provider = Some(provider);
+    });
+    this.state.api_key_status = Some(format!("Testing {} connection…", provider.label()));
+    cx.notify();
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let spawn_result = std::thread::Builder::new()
+        .name("cue-api-key-test".to_string())
+        .spawn(move || {
+            let result: Result<String, String> = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => match runtime.block_on(async {
+                    let request_model = model.clone();
+                    tokio::time::timeout(
+                        Duration::from_secs(20),
+                        test_provider_connection(provider, &api_key, &request_model),
+                    )
+                    .await
+                }) {
+                    Ok(inner) => inner,
+                    Err(_) => Err("timed out after 20 seconds".to_string()),
+                },
+                Err(err) => Err(format!("could not start network runtime: {err}")),
+            };
+            let message = match result {
+                Ok(detail) => format!(
+                    "Connection test passed for {} ({}): {detail}.",
+                    provider.label(),
+                    model
+                ),
+                Err(err) => format!(
+                    "Connection test failed for {}: {}",
+                    provider.label(),
+                    short_error(&err)
+                ),
+            };
+            let _ = tx.send(message);
+        });
+    if let Err(err) = spawn_result {
+        SETTINGS_UI.with(|s| s.borrow_mut().testing_api_provider = None);
+        this.state.api_key_status = Some(format!("Could not start connection test: {err}"));
+        cx.notify();
+        return;
+    }
+
+    cx.spawn(async move |this, cx| {
+        let message = match rx.await {
+            Ok(message) => message,
+            Err(_) => format!(
+                "Connection test failed for {}: test thread stopped.",
+                provider.label()
+            ),
+        };
+        let _ = this.update(cx, |app, cx| {
+            SETTINGS_UI.with(|s| {
+                let mut ui = s.borrow_mut();
+                if ui.testing_api_provider == Some(provider) {
+                    ui.testing_api_provider = None;
+                }
+            });
+            app.state.api_key_status = Some(message.clone());
+            app.state.push_log(message);
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
 fn api_key_rows(state: &CueAppState, palette: ScribblePalette, actions: &AppActions) -> Vec<Div> {
     let provider = state.provider;
-    let showing_saved = state.api_key_configured && state.api_key_input.is_empty();
-    let key_trailing: Vec<Div> = if showing_saved {
-        vec![
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .child(icon(Icon::Check, 13.0, palette.emerald))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(palette.muted_ink)
-                        .child("Saved in Keychain"),
-                ),
-            form_button(
+    let typed_key = state.api_key_input.clone();
+    let is_testing = SETTINGS_UI.with(|s| s.borrow().testing_api_provider == Some(provider));
+    let configured = if provider == ModelProvider::LocalOllama {
+        local_api_key_present()
+    } else {
+        state.api_key_configured
+    };
+    let showing_saved = configured && typed_key.is_empty();
+    let can_test = !is_testing
+        && (provider == ModelProvider::LocalOllama
+            || !typed_key.trim().is_empty()
+            || state.api_key_configured);
+
+    let mut controls = div().flex().flex_row().items_center().gap(px(8.0));
+    if showing_saved {
+        controls = controls
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(icon(Icon::Check, 13.0, palette.emerald))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(palette.muted_ink)
+                            .child("Saved in Keychain"),
+                    ),
+            )
+            .child(form_button(
+                "settings-api-key-test",
+                if is_testing { "Testing…" } else { "Test" },
+                palette,
+                false,
+                !can_test,
+                false,
+                actions.click(move |this, _window, cx| {
+                    let key = this.state.api_key_input.clone();
+                    let model = this.state.selected_model.clone();
+                    start_api_key_test(this, provider, key, model, cx);
+                }),
+            ))
+            .child(form_button(
                 "settings-api-key-remove",
                 "Remove",
                 palette,
                 false,
                 false,
                 false,
-                actions.click(|this, _window, _cx| {
+                actions.click(|this, _window, cx| {
+                    this.state.api_key_input.clear();
+                    this.state.show_api_key = false;
+                    blur_text_targets();
+                    this.state.set_focused_input(None);
                     this.delete_api_key();
+                    SETTINGS_UI.with(|s| s.borrow_mut().local_key_present = None);
+                    cx.notify();
                 }),
-            ),
-        ]
+            ));
     } else {
-        vec![
-            div().child(api_key_field(state, palette, actions, 230.0, 28.0)),
-            form_button(
+        controls = controls
+            .child(div().child(api_key_field(state, palette, actions, 210.0, 30.0)))
+            .child(form_button(
+                "settings-api-key-reveal",
+                if state.show_api_key { "Hide" } else { "Show" },
+                palette,
+                false,
+                false,
+                false,
+                actions.click(|this, _window, _cx| {
+                    this.state.show_api_key = !this.state.show_api_key;
+                }),
+            ))
+            .child(form_button(
+                "settings-api-key-test",
+                if is_testing { "Testing…" } else { "Test" },
+                palette,
+                false,
+                !can_test,
+                false,
+                actions.click(move |this, _window, cx| {
+                    let key = this.state.api_key_input.clone();
+                    let model = this.state.selected_model.clone();
+                    start_api_key_test(this, provider, key, model, cx);
+                }),
+            ))
+            .child(form_button(
                 "settings-api-key-save",
                 "Save",
                 palette,
                 true,
-                state.api_key_input.trim().is_empty(),
+                typed_key.trim().is_empty(),
                 false,
-                actions.click(|this, _window, _cx| {
+                actions.click(|this, _window, cx| {
+                    this.state.api_key_input = this.state.api_key_input.trim().to_string();
+                    this.state.show_api_key = false;
+                    blur_text_targets();
+                    this.state.set_focused_input(None);
                     this.save_api_key();
+                    SETTINGS_UI.with(|s| s.borrow_mut().local_key_present = None);
+                    cx.notify();
                 }),
-            ),
-        ]
-    };
-    let mut rows = vec![labeled_row(
-        setting_label(
-            format!("{} API key", provider.label()),
-            Some(&provider_key_detail(provider)),
-            None,
-            palette,
-        ),
-        key_trailing,
-        palette,
-    )];
+            ));
+    }
+
+    let mut rows = vec![
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .child(setting_label(
+                format!("{} API key", provider.label()),
+                Some(&provider_key_detail(provider)),
+                None,
+                palette,
+            ))
+            .child(controls),
+    ];
     if let Some(status) = state.api_key_status.as_deref().filter(|s| !s.is_empty()) {
-        rows.push(note_row(palette, Some(Icon::Info), None, status));
+        let (kind_icon, tint) = match api_key_status_kind(status) {
+            ApiKeyStatusKind::Success => (Icon::Check, Some(palette.emerald)),
+            ApiKeyStatusKind::Warning => (Icon::Info, Some(palette.amber)),
+            ApiKeyStatusKind::Info => (Icon::Info, None),
+        };
+        rows.push(note_row(palette, Some(kind_icon), tint, status));
     }
     rows
 }
@@ -2891,15 +3855,24 @@ fn menu_picker_button(
 fn render_general_page(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions) -> Div {
     let state = &app.state;
     let theme = state.settings.theme;
+    let snapshot = SETTINGS_UI.with(|s| s.borrow().snapshot());
 
     // ---- Startup (Swift `GeneralSettingsPage`: Launch at login)
+    let launch_detail = snapshot
+        .launch_at_login_error
+        .clone()
+        .unwrap_or_else(|| "Start Cue when you sign in to your Mac.".to_string());
+    let launch_detail_tint = snapshot
+        .launch_at_login_error
+        .as_ref()
+        .map(|_| palette.amber);
     let startup_rows = vec![toggle_row(
         palette,
         "settings-launch-at-login",
         "Launch at login",
-        Some("Start Cue when you sign in to your Mac."),
-        None,
-        launch_at_login_enabled(),
+        Some(launch_detail.as_str()),
+        launch_detail_tint,
+        snapshot.launch_at_login,
         None,
         actions,
         |_this, _window, _cx| {
@@ -3004,8 +3977,50 @@ fn render_general_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
         palette,
     )];
 
-    let snapshot = SETTINGS_UI.with(|s| s.borrow().snapshot());
+    // ---- World model (SWM-Lite: wired to settings.json's `swm_lite_enabled` via ConfigStore)
+    let mut swm_rows = vec![toggle_row(
+        palette,
+        "settings-swm-lite",
+        "SWM-Lite (Symbolic World Model)",
+        Some(
+            "Remembers verified steps between runs so repeated tasks need fewer turns. On by default; applies to the next task.",
+        ),
+        None,
+        snapshot.swm_lite_enabled,
+        None,
+        actions,
+        |_this, _window, _cx| {
+            toggle_swm_lite_enabled();
+        },
+    )];
+    if let Some(error) = snapshot.swm_lite_error.as_deref() {
+        swm_rows.push(note_row(
+            palette,
+            Some(Icon::Info),
+            Some(palette.amber),
+            error,
+        ));
+    }
 
+    // ---- Appearance (theme + Reduce Motion)
+    let mut appearance_rows = theme_rows(theme, palette, actions);
+    appearance_rows.push(toggle_row(
+        palette,
+        "settings-reduce-motion",
+        "Reduce Motion",
+        Some(
+            "Uses short fades instead of sliding and scaling animations. Also follows your Mac's Reduce Motion setting.",
+        ),
+        None,
+        snapshot.reduce_motion,
+        None,
+        actions,
+        |_this, _window, cx| {
+            toggle_reduce_motion(cx);
+        },
+    ));
+
+    // Show advanced (General): Stop shortcut + Integrations → MCP server (Swift layout)
     let mut page = div()
         .flex()
         .flex_col()
@@ -3020,15 +4035,18 @@ fn render_general_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
             palette,
             update_rows,
         ))
-        // Compact appearance control kept at the bottom so the theme stays reachable without
-        // cluttering Swift's Startup / Shortcuts / Updates General page.
+        .child(section_card(
+            "World model",
+            Some("SWM-Lite is stored as swm_lite_enabled in settings.json."),
+            palette,
+            swm_rows,
+        ))
         .child(section_card(
             "Appearance",
             None,
             palette,
-            theme_rows(theme, palette, actions),
+            appearance_rows,
         ))
-        // Show advanced (General): Stop shortcut + Integrations → MCP server (Swift layout)
         .child(advanced_toggle(
             palette,
             snapshot.show_advanced_general,
@@ -3038,6 +4056,7 @@ fn render_general_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
                     let mut ui = s.borrow_mut();
                     ui.show_advanced_general = !ui.show_advanced_general;
                 });
+                persist_current_ui_prefs();
             },
         ));
     if snapshot.show_advanced_general {
@@ -3095,7 +4114,8 @@ fn api_key_field(
     width: f32,
     height: f32,
 ) -> Stateful<Div> {
-    let is_focused = state.focused_input == Some(InputField::SettingsApiKey);
+    let is_focused = state.focused_input == Some(InputField::SettingsApiKey)
+        || text_is_active(TextTarget::ApiKey);
     let placeholder = provider_placeholder(state.provider);
     let shown = if state.api_key_input.is_empty() {
         if is_focused {
@@ -3123,7 +4143,7 @@ fn api_key_field(
     } else {
         palette.ink
     };
-    div()
+    let field = div()
         .id("settings-api-key-input")
         .cursor_text()
         .flex()
@@ -3146,13 +4166,20 @@ fn api_key_field(
         .text_size(px(12.0))
         .line_height(px(height - 2.0))
         .text_color(text_color)
-        .on_click(actions.click(|this, _window, cx| {
-            blur_text_targets();
+        .on_click(actions.click(|this, window, cx| {
             this.state
                 .set_focused_input(Some(InputField::SettingsApiKey));
-            cx.notify();
+            focus_text_target(TextTarget::ApiKey, window, cx);
         }))
-        .child(shown)
+        .child(shown);
+    TEXT_UI.with(|t| {
+        let ui = t.borrow();
+        if let Some(handle) = ui.focus.as_ref() {
+            field.track_focus(handle).on_key_down(handle_text_key_down)
+        } else {
+            field
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3184,29 +4211,230 @@ fn pill_badge(text: &str, tint: Hsla, palette: ScribblePalette) -> Div {
         .bg(palette.paper)
 }
 
+fn swm_skills_path(settings_path: &Path) -> PathBuf {
+    settings_path.with_file_name(SWM_SKILLS_FILE_NAME)
+}
+
+fn load_skills_from_path(path: &Path) -> Result<Vec<Skill>, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<Vec<Skill>>(&bytes).map_err(|err| err.to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn save_skills_to_path(path: &Path, skills: &[Skill]) -> Result<(), String> {
+    let mut json = serde_json::to_vec_pretty(skills).map_err(|err| err.to_string())?;
+    json.push(b'\n');
+    atomic_write_bytes(path, &json).map_err(|err| err.to_string())
+}
+
+fn delete_skill_from_path(path: &Path, id: &str) -> Result<bool, String> {
+    let mut skills = load_skills_from_path(path)?;
+    let before = skills.len();
+    skills.retain(|skill| skill.id != id);
+    if skills.len() == before {
+        return Ok(false);
+    }
+    save_skills_to_path(path, &skills)?;
+    Ok(true)
+}
+
+fn describe_action_step(step: &ActionStep) -> String {
+    let kind = match step.kind {
+        ActionKind::Click => "Click",
+        ActionKind::TypeText => "Type",
+        ActionKind::OpenApp => "Open app",
+        ActionKind::MenuAction => "Menu",
+        ActionKind::KeyCombo => "Press keys",
+        ActionKind::SubmitForm => "Submit",
+        ActionKind::OpenUrl => "Open URL",
+        ActionKind::RunShell => "Run command",
+        ActionKind::BrowserScript => "Browser script",
+        ActionKind::DialogResponse => "Answer dialog",
+        ActionKind::SendMessage => "Send",
+        ActionKind::DeleteFile => "Delete",
+    };
+    let target = step
+        .label
+        .as_deref()
+        .filter(|label| !label.trim().is_empty())
+        .unwrap_or(step.target.trim());
+    if target.is_empty() {
+        kind.to_string()
+    } else {
+        format!("{kind}: {target}")
+    }
+}
+
+fn skill_rows(skills: &[Skill], palette: ScribblePalette, actions: &AppActions) -> Vec<Div> {
+    let mut rows = Vec::new();
+    for skill in skills {
+        let steps = skill.steps.len();
+        let mut detail = format!(
+            "{steps} {}, {:.0}% confidence, {} verified / {} failed",
+            if steps == 1 { "step" } else { "steps" },
+            skill.confidence.clamp(0.0, 1.0) * 100.0,
+            skill.verified_runs,
+            skill.failed_runs
+        );
+        if !skill.intent_patterns.is_empty() {
+            detail.push_str(&format!(" · says: {}", skill.intent_patterns.join(", ")));
+        }
+        let skill_id = skill.id.clone();
+        let skill_name = skill.name.clone();
+        let skill_title = if skill.name.trim().is_empty() {
+            skill.id.clone()
+        } else {
+            skill.name.clone()
+        };
+        let mut row = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(setting_label(skill_title, Some(&detail), None, palette))
+                    .child(form_button(
+                        SharedString::from(format!("settings-skill-delete-{skill_id}")),
+                        "Remove",
+                        palette,
+                        false,
+                        false,
+                        false,
+                        actions.click(move |_this, _window, cx| {
+                            let result = effective_settings_path()
+                                .map(|path| {
+                                    delete_skill_from_path(&swm_skills_path(&path), &skill_id)
+                                })
+                                .unwrap_or_else(|| Ok(false));
+                            let message = match result {
+                                Ok(true) => format!("Removed skill \u{201C}{skill_name}\u{201D}."),
+                                Ok(false) => format!(
+                                    "Skill \u{201C}{skill_name}\u{201D} was already removed."
+                                ),
+                                Err(err) => format!("Could not remove skill: {err}"),
+                            };
+                            SETTINGS_UI.with(|s| s.borrow_mut().skills_message = Some(message));
+                            cx.notify();
+                        }),
+                    )),
+            );
+        for (index, step) in skill.steps.iter().enumerate() {
+            row = row.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(palette.muted_ink)
+                    .child(format!("{}. {}", index + 1, describe_action_step(step))),
+            );
+        }
+        rows.push(row);
+    }
+    rows
+}
+
 fn render_skills_page(palette: ScribblePalette, actions: &AppActions) -> Div {
-    let rows = vec![labeled_row(
+    ensure_settings_loaded();
+    let swm_on = swm_lite_enabled();
+    let message = SETTINGS_UI.with(|s| s.borrow().skills_message.clone());
+    let skills_path = effective_settings_path().map(|path| swm_skills_path(&path));
+    let (skills, load_error) = match skills_path.as_deref() {
+        Some(path) => match load_skills_from_path(path) {
+            Ok(skills) => (skills, None),
+            Err(err) => (Vec::new(), Some(err)),
+        },
+        None => (Vec::new(), None),
+    };
+
+    let mut rows: Vec<Div> = vec![labeled_row(
         setting_label(
-            "No skills yet",
+            "Saved skills",
             Some(
-                "Ask Cue to remember a routine, or add a skill file under skills.md. Saved skills show up here for you to review.",
+                "Read from swm_skills.json next to settings.json. Skills stay on this Mac and only run when you ask for them.",
             ),
             None,
             palette,
         ),
         vec![form_button(
-            "settings-skills-open-general",
-            "Open General",
+            "settings-skills-refresh",
+            "Refresh",
             palette,
             false,
             false,
             false,
-            actions.click(|this, _window, cx| {
-                select_page(SettingsSidebarPage::General, this, cx);
+            actions.click(|_this, _window, cx| {
+                SETTINGS_UI.with(|s| s.borrow_mut().skills_message = None);
+                cx.notify();
             }),
         )],
         palette,
     )];
+
+    if let Some(error) = load_error.as_deref() {
+        rows.push(note_row(
+            palette,
+            Some(Icon::Info),
+            Some(palette.amber),
+            format!("Could not read saved skills: {error}"),
+        ));
+    }
+    if let Some(message) = message.as_deref() {
+        rows.push(note_row(
+            palette,
+            Some(Icon::Info),
+            None,
+            message.to_string(),
+        ));
+    }
+    if !swm_on {
+        rows.push(labeled_row(
+            setting_label(
+                "SWM-Lite is off",
+                Some(
+                    "Saved skills are kept, but they are paused until SWM-Lite is turned back on.",
+                ),
+                Some(palette.amber),
+                palette,
+            ),
+            vec![form_button(
+                "settings-skills-open-general",
+                "Open General",
+                palette,
+                false,
+                false,
+                false,
+                actions.click(|this, _window, cx| {
+                    select_page(SettingsSidebarPage::General, this, cx);
+                }),
+            )],
+            palette,
+        ));
+    }
+    if skills.is_empty() {
+        rows.push(labeled_row(
+            setting_label(
+                "No skills yet",
+                Some(
+                    "Ask Cue to remember a routine, or add a skill file under swm_skills.json. Saved skills show up here for you to review.",
+                ),
+                None,
+                palette,
+            ),
+            vec![],
+            palette,
+        ));
+    } else {
+        rows.extend(skill_rows(&skills, palette, actions));
+    }
+
     simple_settings_page(SettingsSidebarPage::Skills, palette).child(section_card(
         "Skills",
         Some("Skills stay on this Mac and only run when you ask for them."),
@@ -3255,7 +4483,25 @@ fn render_local_models_page(
     } else {
         pill_badge("Optional", palette.muted_ink, palette)
     };
-    let rows = vec![labeled_row(
+    let mut rows = Vec::new();
+    if using_local {
+        rows.push(labeled_row(
+            setting_label(
+                "Selected local model",
+                Some("Served through http://localhost:11434/v1 with the Ollama provider."),
+                None,
+                palette,
+            ),
+            vec![status_badge(
+                app.state.selected_model.clone(),
+                Some(Icon::Drive),
+                palette.emerald,
+                palette,
+            )],
+            palette,
+        ));
+    }
+    rows.push(labeled_row(
         setting_label(
             if using_local {
                 "Local model selected"
@@ -3283,6 +4529,10 @@ fn render_local_models_page(
                 false,
                 actions.click(|this, _window, cx| {
                     if this.state.provider != ModelProvider::LocalOllama {
+                        blur_text_targets();
+                        this.state.set_focused_input(None);
+                        this.state.api_key_input.clear();
+                        this.state.show_api_key = false;
                         this.select_provider(ModelProvider::LocalOllama);
                     }
                     select_page(SettingsSidebarPage::ModelKeys, this, cx);
@@ -3290,7 +4540,7 @@ fn render_local_models_page(
             ),
         ],
         palette,
-    )];
+    ));
     simple_settings_page(SettingsSidebarPage::LocalModels, palette).child(section_card(
         "Local models",
         Some("Nothing leaves this Mac when you use a local model."),
@@ -3299,43 +4549,244 @@ fn render_local_models_page(
     ))
 }
 
-fn render_activity_page(app: &ScribbleApp, palette: ScribblePalette) -> Div {
+fn code_lines_box(palette: ScribblePalette, lines: &[String]) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(0.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(8.0))
+        .bg(palette.paper)
+        .border(px(ScribbleMetrics::HAIRLINE))
+        .border_color(palette.ink_faint)
+        .font_family("Menlo")
+        .text_size(px(10.5))
+        .line_height(px(16.0))
+        .text_color(palette.muted_ink)
+        .children(lines.iter().map(|line| {
+            div().child(if line.is_empty() {
+                " ".to_string()
+            } else {
+                line.clone()
+            })
+        }))
+}
+
+/// Plain-text diagnostics report copied from the Activity page. Never includes API keys,
+/// prompts or transcripts — only configuration, spending totals and the recent event log.
+fn diagnostics_report(state: &CueAppState, swm_lite_on: bool) -> String {
+    let today = state
+        .usage_ledger
+        .aggregate_last_days(current_utc_day_index(), 1)
+        .0;
+    let month = state.monthly_spend_usd_now();
+    let mut report = String::new();
+    report.push_str(&format!("Aere Cue {APP_VERSION}\n"));
+    report.push_str(&format!(
+        "Platform: {} {}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    report.push_str(&format!(
+        "Provider: {} / {}\n",
+        state.provider.label(),
+        state.selected_model
+    ));
+    report.push_str(&format!(
+        "API key configured: {}\n",
+        if state.api_key_configured {
+            "yes"
+        } else {
+            "no"
+        }
+    ));
+    report.push_str(&format!("Theme: {:?}\n", state.settings.theme));
+    report.push_str(&format!(
+        "Confirm risky actions: {}\n",
+        state.settings.confirm_risky_actions
+    ));
+    report.push_str(&format!(
+        "Live dangerously: {}\n",
+        state.settings.live_dangerously
+    ));
+    report.push_str(&format!(
+        "SWM-Lite: {}\n",
+        if swm_lite_on { "on" } else { "off" }
+    ));
+    report.push_str(&format!(
+        "Daily spending limit: ${}.00\n",
+        state.daily_spending_limit_usd
+    ));
+    report.push_str(&format!("Spend today: {}\n", format_dollars(today)));
+    report.push_str(&format!(
+        "Session spend: {}\n",
+        format_dollars(state.session_spend_usd)
+    ));
+    report.push_str(&format!("Last 30 days: {}\n", format_dollars(month)));
+    report.push_str(&format!("Session: {}\n", state.session_state_label()));
+    report.push_str(&format!("Session turns: {}\n", state.session_turns));
+    report.push_str(&format!("Recent log entries: {}\n", state.live_log.len()));
+    report.push_str("Recent log:\n");
+    for line in &state.live_log {
+        report.push_str("- ");
+        if line.trim_start().starts_with("Prompt:") {
+            report.push_str("Prompt: [omitted]");
+        } else {
+            report.push_str(line);
+        }
+        report.push('\n');
+    }
+    report
+}
+
+fn render_activity_page(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions) -> Div {
     let state = &app.state;
-    let mut rows: Vec<Div> = Vec::new();
-    let recent: Vec<&String> = state.live_log.iter().rev().take(8).collect();
-    if recent.is_empty() {
-        rows.push(labeled_row(
+    let snapshot = SETTINGS_UI.with(|s| s.borrow().snapshot());
+    let today = state
+        .usage_ledger
+        .aggregate_last_days(current_utc_day_index(), 1)
+        .0;
+    let month = state.monthly_spend_usd_now();
+
+    let mut spending = vec![
+        labeled_row(
             setting_label(
-                "Nothing yet",
-                Some("Tasks, confirmations and voice events show up here while Cue is open."),
+                "This session",
+                Some("Since the current session began."),
                 None,
                 palette,
             ),
-            vec![],
+            vec![status_badge(
+                format_dollars(state.session_spend_usd),
+                None,
+                palette.ink,
+                palette,
+            )],
             palette,
-        ));
-    } else {
-        for entry in recent {
-            rows.push(
-                div()
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .text_size(px(11.5))
-                    .line_height(px(16.0))
-                    .text_color(palette.ink)
-                    .child(entry.clone()),
-            );
-        }
-    }
-    simple_settings_page(SettingsSidebarPage::Activity, palette).child(section_card(
-        "Recent activity",
-        Some(&format!(
-            "Daily spending limit: ${}.00. Cue asks before going past it.",
-            state.daily_spending_limit_usd
-        )),
+        ),
+        labeled_row(
+            setting_label(
+                "Today",
+                Some("Estimated from token counts. Models on this Mac are free."),
+                None,
+                palette,
+            ),
+            vec![status_badge(
+                format_dollars(today),
+                None,
+                palette.ink,
+                palette,
+            )],
+            palette,
+        ),
+        labeled_row(
+            setting_label(
+                "Last 30 days",
+                Some("Rolling daily totals kept on this Mac. Never prompts or transcripts."),
+                None,
+                palette,
+            ),
+            vec![status_badge(
+                format_dollars(month),
+                None,
+                palette.ink,
+                palette,
+            )],
+            palette,
+        ),
+        labeled_row(
+            setting_label(
+                "Conversation",
+                Some("Turns completed in the current session."),
+                None,
+                palette,
+            ),
+            vec![status_badge(
+                state.session_state_label(),
+                None,
+                palette.muted_ink,
+                palette,
+            )],
+            palette,
+        ),
+    ];
+    spending.extend(spending_rows(state, palette, actions));
+
+    let log_lines: Vec<String> = {
+        let start = state.live_log.len().saturating_sub(40);
+        state.live_log[start..].to_vec()
+    };
+    let mut log_rows = vec![labeled_row(
+        setting_label(
+            "Activity log",
+            Some(
+                "The most recent events, newest at the bottom. Clearing only affects this in-memory log.",
+            ),
+            None,
+            palette,
+        ),
+        vec![form_button(
+            "settings-activity-clear-log",
+            "Clear Log",
+            palette,
+            false,
+            log_lines.is_empty(),
+            false,
+            actions.click(|this, _window, _cx| {
+                this.state.live_log.clear();
+            }),
+        )],
         palette,
-        rows,
-    ))
+    )];
+    if log_lines.is_empty() {
+        log_rows.push(note_row(palette, None, None, "Nothing yet."));
+    } else {
+        log_rows.push(
+            div()
+                .px(px(14.0))
+                .py(px(10.0))
+                .child(code_lines_box(palette, &log_lines)),
+        );
+    }
+
+    let diagnostics_rows = vec![labeled_row(
+        setting_label(
+            "Copy diagnostics",
+            Some(
+                "Settings, spending totals, session state and the recent log. No API keys; prompt lines are omitted.",
+            ),
+            None,
+            palette,
+        ),
+        vec![form_button(
+            "settings-activity-diagnostics",
+            if snapshot.copied_diagnostics {
+                "Copied!"
+            } else {
+                "Copy Diagnostics"
+            },
+            palette,
+            false,
+            false,
+            false,
+            actions.click(|this, _window, cx| {
+                let report = diagnostics_report(&this.state, swm_lite_enabled());
+                copy_feedback(&report, CopyWhich::Diagnostics, cx);
+            }),
+        )],
+        palette,
+    )];
+
+    simple_settings_page(SettingsSidebarPage::Activity, palette)
+        .child(section_card(
+            "Spending",
+            Some("Estimated from token counts; a single command that passes the daily limit asks first."),
+            palette,
+            spending,
+        ))
+        .child(section_card("Recent activity", None, palette, log_rows))
+        .child(section_card("Diagnostics", None, palette, diagnostics_rows))
 }
 
 // ---------------------------------------------------------------------------
@@ -3644,11 +5095,7 @@ fn hidden_apps_chips(apps: &[String], palette: ScribblePalette, actions: &AppAct
                     .rounded(px(7.0))
                     .hover(|style| style.opacity(0.65))
                     .on_click(actions.click(move |_this, _window, _cx| {
-                        SETTINGS_UI.with(|s| {
-                            s.borrow_mut()
-                                .hidden_apps
-                                .retain(|entry| entry != &remove_name);
-                        });
+                        remove_hidden_app(&remove_name);
                     }))
                     .child(icon(Icon::X, 8.5, palette.muted_ink)),
             );
@@ -3740,6 +5187,7 @@ fn render_privacy_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
                     let mut ui = s.borrow_mut();
                     ui.stealth_on_screen_share = !ui.stealth_on_screen_share;
                 });
+                persist_current_ui_prefs();
             },
         ),
         toggle_row(
@@ -3758,6 +5206,7 @@ fn render_privacy_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
                     let mut ui = s.borrow_mut();
                     ui.remembers_conversation = !ui.remembers_conversation;
                 });
+                persist_current_ui_prefs();
             },
         ),
     ];
@@ -3826,6 +5275,7 @@ fn render_privacy_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
                 let mut ui = s.borrow_mut();
                 ui.show_advanced_privacy = !ui.show_advanced_privacy;
             });
+            persist_current_ui_prefs();
         },
     ));
     if snapshot.show_advanced_privacy {
@@ -3846,6 +5296,7 @@ fn render_privacy_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
                         let mut ui = s.borrow_mut();
                         ui.allow_shell_commands = !ui.allow_shell_commands;
                     });
+                    persist_current_ui_prefs();
                 },
             ),
             toggle_row(
@@ -3864,6 +5315,7 @@ fn render_privacy_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
                         let mut ui = s.borrow_mut();
                         ui.background_mode = !ui.background_mode;
                     });
+                    persist_current_ui_prefs();
                 },
             ),
             toggle_row(
@@ -3882,6 +5334,7 @@ fn render_privacy_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
                         let mut ui = s.borrow_mut();
                         ui.browser_cdp = !ui.browser_cdp;
                     });
+                    persist_current_ui_prefs();
                 },
             ),
         ];
@@ -3978,6 +5431,30 @@ fn render_permissions_page(
     let perms = permission_snapshot(state);
 
     let needed_rows = vec![
+        labeled_row(
+            setting_label(
+                "Permission status",
+                Some(
+                    "Updates on its own while this page is open after you change a permission in System Settings. Refresh also retries the global shortcut listener.",
+                ),
+                None,
+                palette,
+            ),
+            vec![form_button(
+                "settings-permissions-refresh",
+                "Refresh Now",
+                palette,
+                false,
+                false,
+                false,
+                actions.click(|this, _window, cx| {
+                    this.retry_hotkeys();
+                    start_permissions_live_refresh(cx);
+                    cx.notify();
+                }),
+            )],
+            palette,
+        ),
         permission_row(
             PermissionRowSpec {
                 title: "Microphone",
@@ -4317,6 +5794,54 @@ fn link_rows() -> Vec<(&'static str, &'static str, &'static str)> {
     ]
 }
 
+#[allow(dead_code)]
+fn find_licence_path_for(executable: &Path, cwd: &Path) -> Option<PathBuf> {
+    let exe_dir = executable.parent().unwrap_or(cwd);
+    let candidates = [
+        exe_dir.join("LICENSE"),
+        exe_dir.join("..").join("Resources").join("LICENSE"),
+        exe_dir
+            .join("..")
+            .join("..")
+            .join("Resources")
+            .join("LICENSE"),
+        cwd.join("LICENSE"),
+        cwd.join("..").join("LICENSE"),
+    ];
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .map(|path| {
+            // Resolve `MacOS/../Resources` so the caller gets a clean, clickable path.
+            fs::canonicalize(&path).unwrap_or(path)
+        })
+}
+
+fn find_licence_path() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    find_licence_path_for(&executable, &cwd)
+}
+
+fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let status = Command::new("open").arg("-R").arg(path).status();
+    #[cfg(target_os = "windows")]
+    let status = Command::new("explorer")
+        .arg(format!("/select,{}", path.display()))
+        .status();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(path))
+        .status();
+    let status = status.map_err(|err| err.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("file manager exited with status {status}"))
+    }
+}
+
 fn render_about_page(palette: ScribblePalette, actions: &AppActions) -> Div {
     let hero = div()
         .flex()
@@ -4394,12 +5919,22 @@ fn render_about_page(palette: ScribblePalette, actions: &AppActions) -> Div {
         ),
         vec![form_button(
             "about-show-licences",
-            "Show in Finder",
+            if cfg!(target_os = "macos") {
+                "Show in Finder"
+            } else {
+                "Show in Folder"
+            },
             palette,
             false,
-            true,
             false,
-            |_, _, _| {},
+            false,
+            actions.click(|this, _window, _cx| {
+                let revealed =
+                    find_licence_path().is_some_and(|path| reveal_in_file_manager(&path).is_ok());
+                if !revealed {
+                    this.open_external_url(format!("{GITHUB_REPO_URL}/blob/main/LICENSE"));
+                }
+            }),
         )],
         palette,
     ));
@@ -4721,5 +6256,446 @@ mod tests {
         }
         assert_eq!(provider_short_label(ModelProvider::Google), "Gemini");
         assert_eq!(ModelProvider::Google.label(), "Google Gemini");
+    }
+
+    // -----------------------------------------------------------------------
+    // Persistence, API key, skills, Activity and About coverage
+    // -----------------------------------------------------------------------
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "cue-settings-test-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn reset_thread_state() {
+        SETTINGS_UI.with(|s| *s.borrow_mut() = SettingsUi::default());
+        TEXT_UI.with(|t| *t.borrow_mut() = TextUi::default());
+        SETTINGS_PATH_OVERRIDE.with(|path| *path.borrow_mut() = None);
+    }
+
+    fn with_temp_settings<T>(f: impl FnOnce(&Path) -> T) -> T {
+        let dir = TempDir::new("settings");
+        let settings_path = dir.path().join("settings.json");
+        reset_thread_state();
+        SETTINGS_PATH_OVERRIDE.with(|path| *path.borrow_mut() = Some(settings_path.clone()));
+        let result = f(&settings_path);
+        reset_thread_state();
+        result
+    }
+
+    fn sample_skill(id: &str, name: &str) -> Skill {
+        Skill {
+            id: id.to_string(),
+            name: name.to_string(),
+            intent_patterns: vec![name.to_lowercase()],
+            precondition: cue_core::StatePredicate::default(),
+            steps: vec![
+                ActionStep::new(ActionKind::OpenApp, "Safari"),
+                ActionStep::new(ActionKind::TypeText, "hello").with_label("Search field"),
+            ],
+            confidence: 0.9,
+            verified_runs: 2,
+            failed_runs: 0,
+        }
+    }
+
+    #[test]
+    fn settings_ui_prefs_round_trip_persists_every_control() {
+        with_temp_settings(|settings_path| {
+            let prefs = SettingsUiPrefs {
+                launch_at_login: true,
+                show_advanced_general: true,
+                show_advanced_privacy: true,
+                stealth_on_screen_share: true,
+                remembers_conversation: false,
+                allow_shell_commands: false,
+                background_mode: true,
+                browser_cdp: true,
+                hidden_apps: vec!["Arc".to_string(), "bank.example".to_string()],
+                reduce_motion: true,
+            };
+            let prefs_path = settings_ui_prefs_path(settings_path);
+            assert_eq!(
+                prefs_path.file_name().and_then(|n| n.to_str()),
+                Some("settings_ui.json")
+            );
+            assert_eq!(
+                prefs_path.parent(),
+                settings_path.parent(),
+                "settings_ui.json must live beside settings.json"
+            );
+            save_settings_ui_prefs(&prefs_path, &prefs).unwrap();
+            assert_eq!(load_settings_ui_prefs(&prefs_path), prefs);
+
+            SETTINGS_UI.with(|s| *s.borrow_mut() = SettingsUi::default());
+            ensure_settings_loaded();
+            let reloaded = SETTINGS_UI.with(|s| s.borrow().to_prefs());
+            assert_eq!(reloaded, prefs);
+
+            // Changing the live UI state and persisting updates the same file.
+            SETTINGS_UI.with(|s| {
+                let mut ui = s.borrow_mut();
+                ui.stealth_on_screen_share = false;
+                ui.remembers_conversation = true;
+                ui.hidden_apps = vec!["Mail".to_string()];
+            });
+            persist_current_ui_prefs();
+            let after = load_settings_ui_prefs(&prefs_path);
+            assert!(!after.stealth_on_screen_share);
+            assert!(after.remembers_conversation);
+            assert_eq!(after.hidden_apps, vec!["Mail".to_string()]);
+            assert!(after.launch_at_login);
+            assert!(after.reduce_motion);
+        });
+    }
+
+    #[test]
+    fn settings_ui_prefs_missing_fields_fall_back_to_defaults() {
+        let partial: SettingsUiPrefs = serde_json::from_str(r#"{"reduce_motion":true}"#).unwrap();
+        assert!(partial.reduce_motion);
+        assert!(partial.remembers_conversation);
+        assert!(partial.allow_shell_commands);
+        assert!(!partial.stealth_on_screen_share);
+        assert!(!partial.background_mode);
+        assert!(!partial.browser_cdp);
+        assert_eq!(partial.hidden_apps, default_hidden_apps());
+    }
+
+    #[test]
+    fn hidden_app_add_and_remove_persist_to_disk() {
+        with_temp_settings(|settings_path| {
+            ensure_settings_loaded();
+            assert!(
+                SETTINGS_UI.with(|s| s.borrow().hidden_apps.contains(&"Passwords".to_string()))
+            );
+
+            TEXT_UI.with(|t| t.borrow_mut().hidden_app = "  WhatsApp ".to_string());
+            assert!(add_hidden_app_from_input());
+            assert!(text_value(TextTarget::HiddenApp).is_empty());
+            let saved = load_settings_ui_prefs(&settings_ui_prefs_path(settings_path));
+            assert!(saved.hidden_apps.contains(&"WhatsApp".to_string()));
+            assert!(saved.hidden_apps.contains(&"Passwords".to_string()));
+
+            remove_hidden_app("WhatsApp");
+            let saved = load_settings_ui_prefs(&settings_ui_prefs_path(settings_path));
+            assert!(!saved.hidden_apps.contains(&"WhatsApp".to_string()));
+            assert!(saved.hidden_apps.contains(&"Passwords".to_string()));
+        });
+    }
+
+    #[test]
+    fn swm_lite_toggle_persists_via_config_store_without_clobbering_settings() {
+        with_temp_settings(|settings_path| {
+            let env_override = std::env::var("CUE_SWM_LITE").ok();
+            ensure_settings_loaded();
+            assert_eq!(
+                swm_lite_enabled(),
+                cue_core::config::resolve_swm_lite_enabled(env_override.as_deref(), None),
+                "SWM-Lite defaults to on unless an env override is set"
+            );
+
+            set_swm_lite_enabled_at(settings_path, false).unwrap();
+            assert!(!load_swm_lite_enabled_at(settings_path, None));
+            assert!(
+                load_swm_lite_enabled_at(settings_path, Some("1")),
+                "CUE_SWM_LITE env override still wins when set"
+            );
+
+            // A save via ConfigStore keeps the SWM-Lite preference intact.
+            let store = ConfigStore::new(settings_path);
+            let custom = cue_core::AppSettings {
+                confirm_risky_actions: false,
+                live_dangerously: true,
+                theme: ThemeMode::ChalkOnSlate,
+                pose: CuePose::Thinking,
+            };
+            store.save(&custom).unwrap();
+            set_swm_lite_enabled_at(settings_path, true).unwrap();
+            let loaded = store.load().unwrap();
+            assert_eq!(loaded, custom);
+            assert_eq!(store.swm_lite_enabled().unwrap(), Some(true));
+
+            // A fresh settings thread picks up the persisted value.
+            SETTINGS_UI.with(|s| *s.borrow_mut() = SettingsUi::default());
+            ensure_settings_loaded();
+            assert_eq!(
+                swm_lite_enabled(),
+                cue_core::config::resolve_swm_lite_enabled(env_override.as_deref(), Some(true))
+            );
+        });
+    }
+
+    #[test]
+    fn launch_at_login_persists_and_plist_is_well_formed() {
+        with_temp_settings(|settings_path| {
+            assert!(!launch_at_login_enabled());
+            set_launch_at_login(true);
+            assert!(launch_at_login_enabled());
+            assert_eq!(
+                SETTINGS_UI.with(|s| s.borrow().launch_at_login_error.clone()),
+                None
+            );
+            let saved = load_settings_ui_prefs(&settings_ui_prefs_path(settings_path));
+            assert!(saved.launch_at_login);
+
+            SETTINGS_UI.with(|s| *s.borrow_mut() = SettingsUi::default());
+            ensure_settings_loaded();
+            assert!(launch_at_login_enabled());
+            set_launch_at_login(false);
+            assert!(!launch_at_login_enabled());
+            assert!(
+                !load_settings_ui_prefs(&settings_ui_prefs_path(settings_path)).launch_at_login
+            );
+        });
+
+        let plist = launch_agent_plist(Path::new(
+            "/Applications/Aere & Cue.app/Contents/MacOS/cue-gpui",
+        ));
+        assert!(plist.contains("<string>com.aere.cue</string>"));
+        assert!(plist.contains("RunAtLoad"));
+        assert!(plist.contains("Aere &amp; Cue.app"));
+        assert!(!plist.contains("Aere & Cue.app"));
+        let desktop = autostart_desktop_entry(Path::new("/opt/Aere Cue/cue-gpui"));
+        assert!(desktop.contains("Exec=\"/opt/Aere Cue/cue-gpui\""));
+        assert!(desktop.contains("X-GNOME-Autostart-enabled=true"));
+    }
+
+    #[test]
+    fn api_key_helpers_cover_all_providers() {
+        assert_eq!(
+            api_key_status_kind("Saved OpenRouter API key securely to OS Keychain."),
+            ApiKeyStatusKind::Success
+        );
+        assert_eq!(
+            api_key_status_kind("Removed OpenAI API key from OS Keychain."),
+            ApiKeyStatusKind::Success
+        );
+        assert_eq!(
+            api_key_status_kind(
+                "Connection test passed for Anthropic (claude-sonnet-4-5): model replied."
+            ),
+            ApiKeyStatusKind::Success
+        );
+        assert_eq!(
+            api_key_status_kind("Connection test failed for Local: connection refused"),
+            ApiKeyStatusKind::Warning
+        );
+        assert_eq!(
+            api_key_status_kind("Could not remove API key: denied"),
+            ApiKeyStatusKind::Warning
+        );
+        assert_eq!(
+            api_key_status_kind("Testing OpenAI connection…"),
+            ApiKeyStatusKind::Info
+        );
+        assert_eq!(
+            api_key_status_kind(
+                "Local Ollama does not require an API key (http://localhost:11434/v1)."
+            ),
+            ApiKeyStatusKind::Info
+        );
+
+        for provider in ModelProvider::ALL {
+            assert!(!provider_placeholder(provider).is_empty());
+            assert!(crate::runtime::provider_secret_key(provider).starts_with("api_key_"));
+        }
+        assert_eq!(
+            provider_env_var_name(ModelProvider::OpenRouter),
+            Some("OPENROUTER_API_KEY")
+        );
+        assert_eq!(
+            provider_env_var_name(ModelProvider::Anthropic),
+            Some("ANTHROPIC_API_KEY")
+        );
+        assert_eq!(
+            provider_env_var_name(ModelProvider::OpenAi),
+            Some("OPENAI_API_KEY")
+        );
+        assert_eq!(provider_env_var_name(ModelProvider::LocalOllama), None);
+
+        // Typed input takes precedence, then Keychain, then env; Local allows no key.
+        assert_eq!(
+            resolve_api_key_for_test(
+                ModelProvider::OpenRouter,
+                "  typed  ",
+                Some("stored".into()),
+                Some("env".into())
+            ),
+            Some("typed".to_string())
+        );
+        assert_eq!(
+            resolve_api_key_for_test(
+                ModelProvider::Anthropic,
+                " ",
+                Some(" stored ".into()),
+                Some("env".into())
+            ),
+            Some("stored".to_string())
+        );
+        assert_eq!(
+            resolve_api_key_for_test(ModelProvider::OpenAi, "", None, Some(" env ".into())),
+            Some("env".to_string())
+        );
+        assert_eq!(
+            resolve_api_key_for_test(ModelProvider::OpenAi, "", None, None),
+            None
+        );
+        assert_eq!(
+            resolve_api_key_for_test(ModelProvider::LocalOllama, "", None, None),
+            Some(String::new())
+        );
+
+        let request = api_key_test_request("gpt-4.1");
+        assert_eq!(request.model, "gpt-4.1");
+        assert_eq!(request.max_tokens, 8);
+        assert_eq!(request.messages.len(), 1);
+
+        let long = "x".repeat(400);
+        let shortened = short_error(&long);
+        assert!(shortened.ends_with('…'));
+        assert!(shortened.chars().count() <= 221);
+    }
+
+    #[test]
+    fn api_key_input_strips_whitespace_and_respects_limit() {
+        let mut state = CueAppState::default();
+        assert!(push_api_key_text(&mut state, " sk-ant-123\n"));
+        assert_eq!(state.api_key_input, "sk-ant-123");
+        assert!(!push_api_key_text(&mut state, " \t\r\n"));
+        assert_eq!(state.api_key_input, "sk-ant-123");
+        push_api_key_text(&mut state, &"a".repeat(400));
+        assert_eq!(state.api_key_input.chars().count(), TEXT_FIELD_CHAR_LIMIT);
+    }
+
+    #[test]
+    fn skills_load_describe_and_delete_round_trip() {
+        let dir = TempDir::new("skills");
+        let skills_path = dir.path().join("swm_skills.json");
+        let skills = vec![
+            sample_skill("skill-1", "Morning setup"),
+            sample_skill("skill-2", "Order coffee"),
+        ];
+        save_skills_to_path(&skills_path, &skills).unwrap();
+        let loaded = load_skills_from_path(&skills_path).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].name, "Morning setup");
+        assert_eq!(
+            describe_action_step(&loaded[0].steps[0]),
+            "Open app: Safari"
+        );
+        assert_eq!(
+            describe_action_step(&loaded[0].steps[1]),
+            "Type: Search field"
+        );
+        assert_eq!(
+            describe_action_step(&ActionStep::new(ActionKind::DeleteFile, "")),
+            "Delete"
+        );
+
+        assert!(delete_skill_from_path(&skills_path, "skill-1").unwrap());
+        let remaining = load_skills_from_path(&skills_path).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "skill-2");
+        assert!(!delete_skill_from_path(&skills_path, "missing").unwrap());
+
+        // Missing file is an empty catalog; malformed JSON is an error.
+        assert!(
+            load_skills_from_path(&dir.path().join("absent.json"))
+                .unwrap()
+                .is_empty()
+        );
+        fs::write(&skills_path, "{ not json").unwrap();
+        assert!(load_skills_from_path(&skills_path).is_err());
+    }
+
+    #[test]
+    fn diagnostics_report_includes_real_activity_data_and_no_keys_or_prompts() {
+        let state = CueAppState {
+            provider: ModelProvider::Anthropic,
+            selected_model: "claude-sonnet-4-5".to_string(),
+            api_key_input: "sk-ant-super-secret".to_string(),
+            prompt_input: "secret typed prompt".to_string(),
+            session_spend_usd: 0.42,
+            daily_spending_limit_usd: 10,
+            session_turns: 3,
+            live_log: vec![
+                "Loaded settings".to_string(),
+                "Prompt: buy milk please".to_string(),
+            ],
+            settings: cue_core::AppSettings {
+                live_dangerously: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let report = diagnostics_report(&state, true);
+        assert!(report.contains("Aere Cue"));
+        assert!(report.contains("Anthropic / claude-sonnet-4-5"));
+        assert!(report.contains("$0.42"));
+        assert!(report.contains("Daily spending limit: $10.00"));
+        assert!(report.contains("Session turns: 3"));
+        assert!(report.contains("Live dangerously: true"));
+        assert!(report.contains("SWM-Lite: on"));
+        assert!(report.contains("Prompt: [omitted]"));
+        assert!(!report.contains("sk-ant-super-secret"));
+        assert!(!report.contains("secret typed prompt"));
+        assert!(!report.contains("buy milk"));
+        assert!(report.contains("Loaded settings"));
+    }
+
+    #[test]
+    fn licence_lookup_finds_bundle_resources_and_cwd_fallback() {
+        let dir = TempDir::new("licence");
+        let bundle_exe = dir
+            .path()
+            .join("Cue.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("cue-gpui");
+        let resources = dir
+            .path()
+            .join("Cue.app")
+            .join("Contents")
+            .join("Resources");
+        fs::create_dir_all(bundle_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(&resources).unwrap();
+        fs::write(resources.join("LICENSE"), "MIT").unwrap();
+        let found = find_licence_path_for(&bundle_exe, dir.path()).unwrap();
+        assert!(found.is_file());
+        assert!(found.ends_with(Path::new("Contents/Resources/LICENSE")));
+
+        let other_cwd = TempDir::new("licence-cwd");
+        fs::write(other_cwd.path().join("LICENSE"), "MIT").unwrap();
+        let outside_exe = other_cwd.path().join("bin").join("cue-gpui");
+        fs::create_dir_all(outside_exe.parent().unwrap()).unwrap();
+        let found = find_licence_path_for(&outside_exe, other_cwd.path()).unwrap();
+        assert!(found.is_file());
+        assert!(found.ends_with("LICENSE"));
+        assert_eq!(fs::read_to_string(&found).unwrap(), "MIT");
+
+        let empty = TempDir::new("licence-none");
+        let missing_exe = empty.path().join("bin").join("cue-gpui");
+        assert_eq!(find_licence_path_for(&missing_exe, empty.path()), None);
     }
 }

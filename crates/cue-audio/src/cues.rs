@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -270,7 +270,7 @@ impl CueAudioPlayer {
 
     /// Returns `true` when tactile audio playback is enabled (not muted).
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.enabled.load(Ordering::Acquire)
     }
 
     /// Returns `true` when tactile audio playback is muted.
@@ -280,7 +280,7 @@ impl CueAudioPlayer {
 
     /// Enable or disable tactile audio playback.
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        self.enabled.store(enabled, Ordering::Release);
     }
 
     /// Mute or unmute tactile audio playback.
@@ -289,8 +289,12 @@ impl CueAudioPlayer {
     }
 
     /// Toggle mute state and return the new `is_muted` value.
+    ///
+    /// `fetch_xor` returns the *previous* enabled flag. Because the new muted flag is the
+    /// inverse of the new enabled flag, it equals the previous enabled flag.
     pub fn toggle_mute(&self) -> bool {
-        self.enabled.fetch_xor(true, Ordering::Relaxed)
+        // `fetch_xor` returns the previous enabled flag, which equals the new muted flag.
+        self.enabled.fetch_xor(true, Ordering::AcqRel)
     }
 
     /// Directory where cached WAV files are materialized for native playback.
@@ -298,18 +302,33 @@ impl CueAudioPlayer {
         &self.cache_dir
     }
 
-    /// Ensure the WAV file for `cue` exists on disk in [`Self::cache_dir`] with the exact embedded
-    /// byte length, returning its path.
+    /// Ensure the WAV file for `cue` exists on disk in [`Self::cache_dir`] matching the exact
+    /// embedded bytes (not merely the same length), returning its path.
     pub fn ensure_cached(&self, cue: TactileCue) -> Result<PathBuf, CueAudioError> {
         fs::create_dir_all(&self.cache_dir)?;
         let path = self.cache_dir.join(format!("{}.wav", cue.name()));
         let bytes = cue.wav_bytes();
-        let needs_write = match fs::metadata(&path) {
-            Ok(meta) => meta.len() != bytes.len() as u64,
-            Err(_) => true,
-        };
-        if needs_write {
-            fs::write(&path, bytes)?;
+        let up_to_date = fs::read(&path).is_ok_and(|existing| existing == bytes);
+        if !up_to_date {
+            // Write to a sibling temp file and rename atomically so concurrent playback never
+            // observes a partially written WAV.
+            let tmp_path = self.cache_dir.join(format!(
+                ".{}.{}.tmp",
+                cue.name(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            fs::write(&tmp_path, bytes)?;
+            if let Err(err) = fs::rename(&tmp_path, &path) {
+                // Windows cannot rename over an existing file; remove and retry once.
+                if path.exists()
+                    && fs::remove_file(&path).is_ok()
+                    && fs::rename(&tmp_path, &path).is_ok()
+                {
+                    return Ok(path);
+                }
+                let _ = fs::remove_file(&tmp_path);
+                return Err(CueAudioError::Io(err));
+            }
         }
         Ok(path)
     }
@@ -348,15 +367,29 @@ impl CueAudioPlayer {
     }
 }
 
+/// Spawn a short-lived background thread that reaps a playback child process so long-running
+/// app sessions do not accumulate zombie processes.
+fn reap_in_background(mut child: Child) {
+    let spawn_result = std::thread::Builder::new()
+        .name("cue-cue-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if let Err(err) = spawn_result {
+        tracing::warn!(error = %err, "failed to spawn tactile cue reaper thread");
+    }
+}
+
 fn spawn_native_wav_playback(path: &Path) -> Result<(), CueAudioError> {
     #[cfg(target_os = "macos")]
     {
-        Command::new("afplay")
+        let child = Command::new("afplay")
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        reap_in_background(child);
         Ok(())
     }
 
@@ -364,7 +397,7 @@ fn spawn_native_wav_playback(path: &Path) -> Result<(), CueAudioError> {
     {
         let escaped = path.to_string_lossy().replace('\'', "''");
         let script = format!("(New-Object Media.SoundPlayer '{escaped}').PlaySync()");
-        Command::new("powershell")
+        let child = Command::new("powershell")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -377,31 +410,51 @@ fn spawn_native_wav_playback(path: &Path) -> Result<(), CueAudioError> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        reap_in_background(child);
         Ok(())
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let paplay = Command::new("paplay")
+        match Command::new("paplay")
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
-        match paplay {
-            Ok(_) => Ok(()),
+            .spawn()
+        {
+            Ok(child) => {
+                reap_in_background(child);
+                return Ok(());
+            }
             Err(err) => {
-                tracing::warn!(error = %err, "paplay unavailable, falling back to aplay");
-                Command::new("aplay")
-                    .arg("-q")
-                    .arg(path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()?;
-                Ok(())
+                tracing::warn!(error = %err, "paplay unavailable, falling back to pw-play/aplay");
             }
         }
+        match Command::new("pw-play")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                reap_in_background(child);
+                return Ok(());
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "pw-play unavailable, falling back to aplay");
+            }
+        }
+        let child = Command::new("aplay")
+            .arg("-q")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        reap_in_background(child);
+        Ok(())
     }
 }
 
@@ -512,6 +565,74 @@ mod tests {
         // Toggle back -> unmuted.
         assert!(!player.toggle_mute());
         assert!(player.is_enabled());
+        assert_eq!(player.toggle_mute(), player.is_muted());
+        assert_eq!(player.toggle_mute(), player.is_muted());
+        player.set_muted(false);
+        assert!(player.is_enabled());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_cached_rewrites_corrupt_file_with_same_length() {
+        let dir = std::env::temp_dir().join(format!("cue-audio-test-{}", uuid::Uuid::new_v4()));
+        let player = CueAudioPlayer::with_cache_dir(&dir);
+
+        let path = player.ensure_cached(TactileCue::Done).unwrap();
+        let expected = TactileCue::Done.wav_bytes();
+        // Corrupt the cached file without changing its length.
+        let corrupt = vec![0xAA_u8; expected.len()];
+        fs::write(&path, &corrupt).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+
+        let path_again = player.ensure_cached(TactileCue::Done).unwrap();
+        assert_eq!(path_again, path);
+        assert_eq!(fs::read(&path).unwrap(), expected);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_playback_processes_are_reaped_in_background() {
+        let dir = std::env::temp_dir().join(format!("cue-audio-reap-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("finished");
+        let script = format!("sleep 0.05; echo done > \"{}\"", marker.display());
+        let child = Command::new("sh")
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id().to_string();
+        let started = std::time::Instant::now();
+        reap_in_background(child);
+        // Reaping must not block the caller (play() should return immediately).
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !marker.exists() {
+            assert!(std::time::Instant::now() < deadline, "child never finished");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Once reaped, the pid must disappear (not remain as a zombie).
+        loop {
+            let output = Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if stat.is_empty() || !stat.contains('Z') {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child remained a zombie: {stat}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

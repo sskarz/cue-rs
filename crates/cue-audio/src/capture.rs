@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -471,6 +472,41 @@ struct StreamProcessor {
     frame_callback: Option<FrameCallback>,
 }
 
+/// Convert any cpal-supported sample slice into normalized `f32` samples.
+fn convert_samples_to_f32<T>(samples: &[T]) -> Vec<f32>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    samples.iter().map(|&s| f32::from_sample(s)).collect()
+}
+
+/// Build a typed cpal input stream whose callback forwards converted `f32` samples
+/// into the shared [`StreamProcessor`].
+fn build_input_stream<T>(
+    device: &cpal::Device,
+    stream_config: &cpal::StreamConfig,
+    processor: Arc<Mutex<StreamProcessor>>,
+) -> Result<cpal::Stream, cpal::BuildStreamError>
+where
+    T: SizedSample + Send + 'static,
+    f32: FromSample<T>,
+{
+    device.build_input_stream(
+        stream_config,
+        move |data: &[T], _: &cpal::InputCallbackInfo| {
+            if let Ok(mut guard) = processor.lock() {
+                let converted = convert_samples_to_f32(data);
+                guard.ingest_f32(&converted);
+            }
+        },
+        |err: cpal::StreamError| {
+            warn!("cpal input stream error: {err}");
+        },
+        None,
+    )
+}
+
 impl StreamProcessor {
     fn new(
         device_sample_rate: u32,
@@ -507,32 +543,54 @@ impl StreamProcessor {
             let chunk: Vec<f32> = self.pending_f32.drain(..self.frame_samples).collect();
             let frame = AudioFrame::from_f32(&chunk, self.target_sample_rate, 1, self.timestamp_ms);
             self.timestamp_ms = self.timestamp_ms.saturating_add(self.frame_duration_ms);
-
-            self.ring_buffer.push(&frame.samples);
-
-            if let Some(ref cb) = self.frame_callback {
-                cb(&frame);
-            }
-
-            let mut queue = self
-                .frame_queue
-                .lock()
-                .expect("CpalAudioCapture queue mutex poisoned");
-            if queue.len() >= self.max_queued_frames {
-                queue.pop_front();
-            }
-            queue.push_back(frame);
+            self.emit_frame(frame);
         }
     }
 
+    #[cfg(test)]
     fn ingest_i16(&mut self, interleaved: &[i16]) {
         let f32_buf: Vec<f32> = interleaved.iter().copied().map(i16_to_f32).collect();
         self.ingest_f32(&f32_buf);
     }
 
+    #[cfg(test)]
     fn ingest_u16(&mut self, interleaved: &[u16]) {
         let f32_buf: Vec<f32> = interleaved.iter().copied().map(u16_to_f32).collect();
         self.ingest_f32(&f32_buf);
+    }
+
+    /// Flush any buffered sub-frame audio as a final zero-padded frame so the tail of a
+    /// recording is not silently dropped when capture stops.
+    fn flush_pending(&mut self) {
+        if self.pending_f32.is_empty() {
+            return;
+        }
+        let mut chunk = std::mem::take(&mut self.pending_f32);
+        if chunk.len() < self.frame_samples {
+            chunk.resize(self.frame_samples, 0.0);
+        } else if chunk.len() > self.frame_samples {
+            chunk.truncate(self.frame_samples);
+        }
+        let frame = AudioFrame::from_f32(&chunk, self.target_sample_rate, 1, self.timestamp_ms);
+        self.timestamp_ms = self.timestamp_ms.saturating_add(self.frame_duration_ms);
+        self.emit_frame(frame);
+    }
+
+    fn emit_frame(&mut self, frame: AudioFrame) {
+        self.ring_buffer.push(&frame.samples);
+
+        if let Some(ref cb) = self.frame_callback {
+            cb(&frame);
+        }
+
+        let mut queue = self
+            .frame_queue
+            .lock()
+            .expect("CpalAudioCapture queue mutex poisoned");
+        if queue.len() >= self.max_queued_frames {
+            queue.pop_front();
+        }
+        queue.push_back(frame);
     }
 }
 
@@ -548,6 +606,7 @@ pub struct CpalAudioCapture {
     frame_queue: Arc<Mutex<VecDeque<AudioFrame>>>,
     frame_callback: Option<FrameCallback>,
     running: Arc<AtomicBool>,
+    processor: Option<Arc<Mutex<StreamProcessor>>>,
     stop_tx: Option<mpsc::Sender<()>>,
     worker_thread: Option<JoinHandle<()>>,
 }
@@ -587,6 +646,7 @@ impl CpalAudioCapture {
             frame_queue: Arc::new(Mutex::new(VecDeque::new())),
             frame_callback: None,
             running: Arc::new(AtomicBool::new(false)),
+            processor: None,
             stop_tx: None,
             worker_thread: None,
         }
@@ -636,8 +696,14 @@ impl AudioCaptureSource for CpalAudioCapture {
         let frame_queue = Arc::clone(&self.frame_queue);
         let frame_callback = self.frame_callback.clone();
         let running_flag = Arc::clone(&self.running);
+        self.ring_buffer.clear();
+        self.frame_queue
+            .lock()
+            .expect("CpalAudioCapture queue mutex poisoned")
+            .clear();
 
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), CaptureError>>();
+        let (ready_tx, ready_rx) =
+            mpsc::channel::<Result<Arc<Mutex<StreamProcessor>>, CaptureError>>();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
 
         let handle = thread::Builder::new()
@@ -683,49 +749,36 @@ impl AudioCaptureSource for CpalAudioCapture {
                     frame_callback,
                 )));
 
-                let err_fn = |err: cpal::StreamError| {
-                    warn!("cpal input stream error: {err}");
-                };
-
                 let stream_result = match sample_format {
-                    cpal::SampleFormat::F32 => {
-                        let proc = Arc::clone(&processor);
-                        device.build_input_stream(
-                            &stream_config,
-                            move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                                if let Ok(mut guard) = proc.lock() {
-                                    guard.ingest_f32(data);
-                                }
-                            },
-                            err_fn,
-                            None,
-                        )
+                    SampleFormat::F32 => {
+                        build_input_stream::<f32>(&device, &stream_config, Arc::clone(&processor))
                     }
-                    cpal::SampleFormat::I16 => {
-                        let proc = Arc::clone(&processor);
-                        device.build_input_stream(
-                            &stream_config,
-                            move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                                if let Ok(mut guard) = proc.lock() {
-                                    guard.ingest_i16(data);
-                                }
-                            },
-                            err_fn,
-                            None,
-                        )
+                    SampleFormat::F64 => {
+                        build_input_stream::<f64>(&device, &stream_config, Arc::clone(&processor))
                     }
-                    cpal::SampleFormat::U16 => {
-                        let proc = Arc::clone(&processor);
-                        device.build_input_stream(
-                            &stream_config,
-                            move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                                if let Ok(mut guard) = proc.lock() {
-                                    guard.ingest_u16(data);
-                                }
-                            },
-                            err_fn,
-                            None,
-                        )
+                    SampleFormat::I8 => {
+                        build_input_stream::<i8>(&device, &stream_config, Arc::clone(&processor))
+                    }
+                    SampleFormat::I16 => {
+                        build_input_stream::<i16>(&device, &stream_config, Arc::clone(&processor))
+                    }
+                    SampleFormat::I32 => {
+                        build_input_stream::<i32>(&device, &stream_config, Arc::clone(&processor))
+                    }
+                    SampleFormat::I64 => {
+                        build_input_stream::<i64>(&device, &stream_config, Arc::clone(&processor))
+                    }
+                    SampleFormat::U8 => {
+                        build_input_stream::<u8>(&device, &stream_config, Arc::clone(&processor))
+                    }
+                    SampleFormat::U16 => {
+                        build_input_stream::<u16>(&device, &stream_config, Arc::clone(&processor))
+                    }
+                    SampleFormat::U32 => {
+                        build_input_stream::<u32>(&device, &stream_config, Arc::clone(&processor))
+                    }
+                    SampleFormat::U64 => {
+                        build_input_stream::<u64>(&device, &stream_config, Arc::clone(&processor))
                     }
                     other => {
                         let _ = ready_tx.send(Err(CaptureError::Backend(format!(
@@ -753,7 +806,11 @@ impl AudioCaptureSource for CpalAudioCapture {
                 }
 
                 running_flag.store(true, Ordering::SeqCst);
-                let _ = ready_tx.send(Ok(()));
+                if ready_tx.send(Ok(Arc::clone(&processor))).is_err() {
+                    drop(stream);
+                    running_flag.store(false, Ordering::SeqCst);
+                    return;
+                }
 
                 // Keep stream alive until `stop()` signals shutdown.
                 let _ = stop_rx.recv();
@@ -765,7 +822,8 @@ impl AudioCaptureSource for CpalAudioCapture {
             })?;
 
         match ready_rx.recv() {
-            Ok(Ok(())) => {
+            Ok(Ok(processor)) => {
+                self.processor = Some(processor);
                 self.stop_tx = Some(stop_tx);
                 self.worker_thread = Some(handle);
                 Ok(())
@@ -791,6 +849,13 @@ impl AudioCaptureSource for CpalAudioCapture {
         if let Some(handle) = self.worker_thread.take() {
             let _ = handle.join();
         }
+        // The audio callback is no longer running; flush any partial frame so the tail of
+        // the final utterance remains available to `next_frame()`.
+        if let Some(processor) = self.processor.take()
+            && let Ok(mut guard) = processor.lock()
+        {
+            guard.flush_pending();
+        }
         Ok(())
     }
 
@@ -799,14 +864,17 @@ impl AudioCaptureSource for CpalAudioCapture {
     }
 
     fn next_frame(&mut self) -> Result<Option<AudioFrame>, CaptureError> {
-        if !self.is_running() {
-            return Err(CaptureError::NotRunning);
-        }
         let mut queue = self
             .frame_queue
             .lock()
             .expect("CpalAudioCapture queue mutex poisoned");
-        Ok(queue.pop_front())
+        if let Some(frame) = queue.pop_front() {
+            return Ok(Some(frame));
+        }
+        if !self.is_running() {
+            return Err(CaptureError::NotRunning);
+        }
+        Ok(None)
     }
 }
 
@@ -1004,6 +1072,57 @@ mod tests {
         assert_eq!(up.len(), 9);
         assert!((up[1] - 0.1).abs() < 1e-6);
         assert!((up[5] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stream_processor_flushes_partial_final_frame_on_stop() {
+        let config = CpalCaptureConfig::default(); // 16kHz, 20ms = 320 samples
+        let ring = Arc::new(PcmRingBuffer::for_duration_ms(16_000, 1, 500));
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let mut proc = StreamProcessor::new(
+            16_000,
+            1,
+            &config,
+            Arc::clone(&ring),
+            Arc::clone(&queue),
+            None,
+        );
+
+        // Feed 100 samples (6.25 ms): not enough for a full 20 ms frame.
+        proc.ingest_f32(&[0.5_f32; 100]);
+        assert!(queue.lock().unwrap().is_empty());
+        assert_eq!(ring.len(), 0);
+
+        proc.flush_pending();
+        let q = queue.lock().unwrap();
+        assert_eq!(q.len(), 1);
+        let frame = q.front().unwrap();
+        assert_eq!(frame.samples.len(), 320);
+        assert_eq!(frame.timestamp_ms, 0);
+        // First 100 samples preserved, remainder zero-padded.
+        assert!((frame.samples[99] - 16_383).abs() <= 2);
+        assert!(frame.samples[100..].iter().all(|&s| s == 0));
+        drop(q);
+        assert_eq!(ring.len(), 320);
+        assert_eq!(proc.timestamp_ms, 20);
+
+        // Flushing again with no pending audio must not emit a duplicate frame.
+        proc.flush_pending();
+        assert_eq!(queue.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn convert_samples_to_f32_supports_extra_cpal_formats() {
+        let f64_samples = convert_samples_to_f32(&[0.5_f64, -0.5]);
+        assert_eq!(f64_samples, vec![0.5, -0.5]);
+
+        let i32_samples = convert_samples_to_f32(&[i32::MAX, i32::MIN]);
+        assert!(i32_samples[0] > 0.99);
+        assert!(i32_samples[1] < -0.99);
+
+        let u32_samples = convert_samples_to_f32(&[u32::MAX, 1 << 30]);
+        assert!(u32_samples[0] > 0.99);
+        assert!(u32_samples[1] >= -1.0 && u32_samples[1] <= 1.0);
     }
 
     #[test]

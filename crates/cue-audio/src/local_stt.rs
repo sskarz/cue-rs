@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::process::Command;
 use tracing::{debug, warn};
@@ -77,6 +78,27 @@ pub fn default_models_dir() -> Option<PathBuf> {
     }
 }
 
+/// Default maximum runtime for a local `whisper-cli` invocation before it is killed.
+const DEFAULT_WHISPER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Returns `true` if `path` is a regular file that can be executed on this platform.
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .map(|meta| meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Candidate executable filenames for a base binary name on the current platform.
 fn candidate_binary_filenames(base_name: &str) -> Vec<String> {
     if cfg!(windows) {
@@ -92,7 +114,7 @@ pub fn discover_whisper_binary_in(search_dirs: &[PathBuf]) -> Option<PathBuf> {
         for base in WHISPER_BINARY_NAMES {
             for filename in candidate_binary_filenames(base) {
                 let candidate = dir.join(filename);
-                if candidate.is_file() {
+                if is_executable_file(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -108,10 +130,23 @@ pub fn discover_whisper_binary() -> Option<PathBuf> {
         .map(|raw| std::env::split_paths(&raw).collect())
         .unwrap_or_default();
 
-    for extra in [
+    #[cfg(not(windows))]
+    let extra_dirs: Vec<PathBuf> = {
+        let mut dirs = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join(".local").join("bin"));
+        }
+        dirs
+    };
+    #[cfg(windows)]
+    let extra_dirs: Vec<PathBuf> = vec![
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
-    ] {
+    ];
+    for extra in extra_dirs {
         if !dirs.contains(&extra) {
             dirs.push(extra);
         }
@@ -217,7 +252,16 @@ fn is_blank_audio_marker(text: &str) -> bool {
     let normalized = text.trim().to_ascii_lowercase();
     matches!(
         normalized.as_str(),
-        "[blank_audio]" | "(blank audio)" | "[silence]" | "(silence)" | "[no_speech]"
+        "[blank_audio]"
+            | "(blank audio)"
+            | "(blank_audio)"
+            | "[blank audio]"
+            | "*blank_audio*"
+            | "[silence]"
+            | "(silence)"
+            | "[no_speech]"
+            | "[no speech]"
+            | "(no speech)"
     )
 }
 
@@ -276,6 +320,7 @@ impl Drop for TempFileGuard {
 pub struct LocalWhisperStt {
     binary_path: Option<PathBuf>,
     model_path: Option<PathBuf>,
+    timeout: Duration,
 }
 
 impl LocalWhisperStt {
@@ -284,6 +329,7 @@ impl LocalWhisperStt {
         Self {
             binary_path: Some(binary_path.into()),
             model_path: Some(model_path.into()),
+            timeout: DEFAULT_WHISPER_TIMEOUT,
         }
     }
 
@@ -292,6 +338,7 @@ impl LocalWhisperStt {
         Self {
             binary_path,
             model_path,
+            timeout: DEFAULT_WHISPER_TIMEOUT,
         }
     }
 
@@ -300,6 +347,7 @@ impl LocalWhisperStt {
         Self {
             binary_path: discover_whisper_binary(),
             model_path: discover_default_model(),
+            timeout: DEFAULT_WHISPER_TIMEOUT,
         }
     }
 
@@ -309,7 +357,14 @@ impl LocalWhisperStt {
         Self {
             binary_path: None,
             model_path: None,
+            timeout: DEFAULT_WHISPER_TIMEOUT,
         }
+    }
+
+    /// Override the maximum runtime before an in-flight `whisper-cli` child is killed.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Returns `true` when both the local Whisper binary and GGML model file exist on disk.
@@ -347,9 +402,11 @@ impl SttProvider for LocalWhisperStt {
             let binary = self
                 .binary_path
                 .as_deref()
-                .filter(|p| p.is_file())
+                .filter(|p| is_executable_file(p))
                 .ok_or_else(|| {
-                    SttError::Unavailable("local whisper-cli/whisper-cpp binary not found".into())
+                    SttError::Unavailable(
+                        "local whisper-cli/whisper-cpp binary not found or not executable".into(),
+                    )
                 })?;
 
             let model = self
@@ -364,17 +421,31 @@ impl SttProvider for LocalWhisperStt {
                 "aere-cue-local-stt-{}.wav",
                 Uuid::new_v4().simple()
             ));
-            tokio::fs::write(&temp_wav_path, wav_bytes).await?;
+            // Construct the guard before writing so a failed/partial write is cleaned up too.
             let guard = TempFileGuard::new(temp_wav_path);
+            tokio::fs::write(guard.path(), wav_bytes).await?;
 
             let args = build_whisper_cli_args(model, guard.path(), config);
-            let output = Command::new(binary)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .await?;
+            let output = match tokio::time::timeout(
+                self.timeout,
+                Command::new(binary)
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(SttError::ProcessFailed(format!(
+                        "whisper-cli timed out after {} ms",
+                        self.timeout.as_millis()
+                    )));
+                }
+            };
 
             // Drop temp file immediately after whisper-cli finishes.
             drop(guard);
@@ -458,7 +529,26 @@ where
         Box::pin(async move {
             if self.local.is_available() {
                 match self.local.transcribe_wav(wav_bytes, config).await {
-                    Ok(chunk) => return Ok(chunk),
+                    Ok(chunk) if !chunk.text.trim().is_empty() => return Ok(chunk),
+                    Ok(empty_local) => {
+                        // Local Whisper produced no text (e.g. a short/noisy utterance). Give the
+                        // cloud provider a chance, but never turn a usable empty local result
+                        // into a hard error if the cloud is unconfigured or unreachable.
+                        match self.cloud.transcribe_wav(wav_bytes, config).await {
+                            Ok(cloud_chunk) if !cloud_chunk.text.trim().is_empty() => {
+                                return Ok(cloud_chunk);
+                            }
+                            Ok(_) => return Ok(empty_local),
+                            Err(err) => {
+                                warn!(
+                                    error = %err,
+                                    fallback = self.cloud.name(),
+                                    "cloud fallback failed after empty local transcript; returning empty result"
+                                );
+                                return Ok(empty_local);
+                            }
+                        }
+                    }
                     Err(err) => {
                         warn!(
                             error = %err,
@@ -486,6 +576,17 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn write_dummy_binary(path: &Path) {
+        std::fs::write(path, b"bin").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
     }
 
     #[test]
@@ -560,7 +661,7 @@ mod tests {
             "whisper-cpp"
         };
         let cpp_path = dir.join(cpp_name);
-        std::fs::write(&cpp_path, b"bin").unwrap();
+        write_dummy_binary(&cpp_path);
         assert_eq!(
             discover_whisper_binary_in(std::slice::from_ref(&dir)),
             Some(cpp_path)
@@ -572,7 +673,7 @@ mod tests {
             "whisper-cli"
         };
         let cli_path = dir.join(cli_name);
-        std::fs::write(&cli_path, b"bin").unwrap();
+        write_dummy_binary(&cli_path);
         // whisper-cli has higher priority than whisper-cpp.
         assert_eq!(
             discover_whisper_binary_in(std::slice::from_ref(&dir)),
@@ -638,6 +739,10 @@ mod tests {
         );
         assert_eq!(parse_whisper_transcript("  [BLANK_AUDIO]  \n"), "");
         assert_eq!(parse_whisper_transcript("  plain text  "), "plain text");
+        assert_eq!(
+            parse_whisper_transcript(" (blank_audio)\n[blank audio]\n[no speech]\n"),
+            ""
+        );
     }
 
     #[test]
@@ -649,7 +754,7 @@ mod tests {
         let stt = LocalWhisperStt::new(&bin, &model);
         assert!(!stt.is_available());
 
-        std::fs::write(&bin, b"bin").unwrap();
+        write_dummy_binary(&bin);
         assert!(!stt.is_available());
 
         std::fs::write(&model, b"model").unwrap();
@@ -786,6 +891,111 @@ mod tests {
             assert_eq!(hybrid_fail.cloud().recorded_wav_sizes().len(), 1);
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn local_whisper_timeout_kills_child_and_cleans_temp_wav() {
+            let dir = unique_temp_dir("timeout");
+            let bin = dir.join("whisper-cli");
+            let model = dir.join("ggml-base.en.bin");
+            let wav_log = dir.join("timeout-wav.txt");
+            std::fs::write(&model, b"fake-ggml").unwrap();
+
+            let script = format!(
+                "#!/bin/sh\n\
+                 while [ $# -gt 0 ]; do\n\
+                   if [ \"$1\" = \"-f\" ]; then\n\
+                     shift\n\
+                     printf '%s' \"$1\" > \"{}\"\n\
+                   fi\n\
+                   shift\n\
+                 done\n\
+                 sleep 5\n\
+                 printf 'too late\\n'\n",
+                wav_log.display()
+            );
+            write_executable_script(&bin, &script);
+
+            let stt = LocalWhisperStt::new(&bin, &model).with_timeout(Duration::from_millis(150));
+            assert!(stt.is_available());
+
+            let started = std::time::Instant::now();
+            let err = stt
+                .transcribe_pcm(&[10i16; 320], 16_000, 1, &SttConfig::default())
+                .await
+                .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "timed out transcription should abort promptly"
+            );
+            assert!(matches!(err, SttError::ProcessFailed(ref msg) if msg.contains("timed out")));
+
+            let seen_wav = std::fs::read_to_string(&wav_log).unwrap();
+            assert!(!seen_wav.is_empty());
+            assert!(
+                !Path::new(&seen_wav).exists(),
+                "temp WAV should be removed after timeout"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn hybrid_falls_back_to_cloud_on_empty_local_transcript() {
+            let dir = unique_temp_dir("hybrid-empty");
+            let blank_bin = dir.join("whisper-cli-blank");
+            let model = dir.join("ggml-base.en.bin");
+            std::fs::write(&model, b"fake-ggml").unwrap();
+            write_executable_script(&blank_bin, "#!/bin/sh\nprintf '[BLANK_AUDIO]\\n'\n");
+
+            let cloud = MockSttProvider::with_responses(vec![TranscriptChunk {
+                text: "recovered from cloud".into(),
+                is_final: true,
+                language: None,
+                confidence: None,
+                duration_ms: None,
+            }]);
+            let hybrid = HybridSttProvider::new(LocalWhisperStt::new(&blank_bin, &model), cloud);
+            let wav = encode_pcm16_to_wav(&[42i16; 320], 16_000, 1).unwrap();
+            let chunk = hybrid
+                .transcribe_wav(&wav, &SttConfig::default())
+                .await
+                .unwrap();
+            assert_eq!(chunk.text, "recovered from cloud");
+            assert_eq!(hybrid.cloud().recorded_wav_sizes().len(), 1);
+
+            // If the cloud is unconfigured/unavailable, an empty local transcript still
+            // succeeds cleanly rather than surfacing the cloud error.
+            let hybrid_no_cloud = HybridSttProvider::new(
+                LocalWhisperStt::new(&blank_bin, &model),
+                WhisperApiStt::new(""),
+            );
+            let chunk = hybrid_no_cloud
+                .transcribe_wav(&wav, &SttConfig::default())
+                .await
+                .unwrap();
+            assert_eq!(chunk.text, "");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn binary_discovery_ignores_non_executable_file_on_unix() {
+            let dir = unique_temp_dir("non-exec");
+            let other = unique_temp_dir("non-exec-good");
+            let bad = dir.join("whisper-cli");
+            std::fs::write(&bad, b"bin").unwrap();
+            assert_eq!(discover_whisper_binary_in(std::slice::from_ref(&dir)), None);
+
+            let good = other.join("whisper-cpp");
+            write_dummy_binary(&good);
+            assert_eq!(
+                discover_whisper_binary_in(&[dir.clone(), other.clone()]),
+                Some(good)
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&other);
         }
     }
 }

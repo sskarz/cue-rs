@@ -3,6 +3,7 @@
 //! Kept independent of GPUI window handles so all transitions can be thoroughly unit-tested
 //! with `cargo test -p cue-gpui`.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
 
@@ -12,7 +13,7 @@ use cue_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::motion::TransitionProgress;
+use crate::motion::{CueAnimation, TransitionProgress};
 use crate::runtime::{LocalSttStatus, UiPreferences, UpdateCheckResult};
 
 /// File name of the tiny first-run marker persisted next to `ConfigStore::default_settings_path()`.
@@ -656,6 +657,9 @@ pub struct CueAppState {
     pub hud_visible: bool,
     /// Push-to-talk / voice-command capture is active (`Option+Space`).
     pub voice_ptt_active: bool,
+    /// Set when voice capture took over from an inline typing session, so the drawer
+    /// collapses back to the pill when the microphone closes instead of lingering unfocused.
+    pub voice_collapse_after_listen: bool,
     /// Background wake-word monitoring (`Cue`) is active.
     pub voice_wake_active: bool,
     /// Live partial transcript while listening.
@@ -714,6 +718,7 @@ impl Default for CueAppState {
             onboarding_completed: false,
             hud_visible: true,
             voice_ptt_active: false,
+            voice_collapse_after_listen: false,
             voice_wake_active: false,
             voice_partial: String::new(),
             voice_error: None,
@@ -792,6 +797,11 @@ impl CueAppState {
     }
 
     pub fn set_focused_input(&mut self, field: Option<InputField>) {
+        if field == Some(InputField::HudPrompt) {
+            // Focusing the inline prompt always opens the typing drawer, even from a Done reply
+            // whose expanded surface is only implicit — otherwise keystrokes go into a hidden field.
+            self.hud_expanded = true;
+        }
         self.focused_input = field;
     }
 
@@ -1009,23 +1019,39 @@ impl CueAppState {
         self.hud_expanded = true;
     }
 
-    /// Collapses the ambient HUD back to the compact pill (unless a task or guard still needs it).
+    /// Collapses the ambient HUD back to the compact pill (unless a task, guard, or live
+    /// microphone capture still needs it).
     pub fn collapse_hud_if_idle(&mut self) {
-        if !self.task_running && self.pending_guard.is_none() && self.focused_input.is_none() {
+        if !self.task_running
+            && !self.voice_ptt_active
+            && self.pending_guard.is_none()
+            && self.focused_input.is_none()
+        {
             self.hud_expanded = false;
         }
     }
 
     /// Opens typed command mode: expands the HUD and focuses the prompt bar.
     pub fn prepare_type_mode(&mut self) {
-        self.hud_expanded = true;
+        // Typing always takes over from push-to-talk; leaving the capture flag set would keep the
+        // listening row/mascot overriding the newly focused prompt.
+        self.voice_ptt_active = false;
+        self.voice_partial.clear();
         self.voice_error = None;
-        self.focused_input = Some(InputField::HudPrompt);
-        self.status_message = "Type a task for Cue… (Enter to run · Esc to cancel)".to_string();
+        self.set_focused_input(Some(InputField::HudPrompt));
+        // Deliberately keep `status_message`: a Done reply must return after cancelling typing.
     }
 
     /// Enters push-to-talk listening mode (single `Option+Space`, tray Listen, or mic tap).
     pub fn begin_voice_listen(&mut self) {
+        if self.focused_input == Some(InputField::HudPrompt) {
+            // Switching from typed input to voice releases the prompt focus so the listening row
+            // owns the bar and no stale caret/focus survives after the microphone closes.
+            self.focused_input = None;
+            self.voice_collapse_after_listen = true;
+        } else {
+            self.voice_collapse_after_listen = false;
+        }
         self.voice_ptt_active = true;
         self.voice_wake_active = false;
         self.voice_error = None;
@@ -1039,17 +1065,21 @@ impl CueAppState {
     pub fn end_voice_listen(&mut self, collapse_if_idle: bool) {
         self.voice_ptt_active = false;
         self.voice_partial.clear();
+        let collapse_after_typing = std::mem::take(&mut self.voice_collapse_after_listen);
         if self.settings.pose == CuePose::Listening {
             self.settings.pose = CuePose::Resting;
         }
-        if collapse_if_idle
+        if (collapse_if_idle || collapse_after_typing)
             && !self.task_running
             && self.pending_guard.is_none()
             && self.focused_input.is_none()
         {
             self.hud_expanded = false;
         }
-        if self.settings.pose == CuePose::Resting && !self.task_running {
+        if self.settings.pose == CuePose::Resting
+            && !self.task_running
+            && !self.status_message.starts_with("Cue didn't catch")
+        {
             self.status_message = CuePose::Resting.status_line().to_string();
         }
     }
@@ -1083,6 +1113,7 @@ impl CueAppState {
         self.voice_error = Some(message.clone());
         if during_listen {
             self.voice_ptt_active = false;
+            self.voice_collapse_after_listen = false;
             self.voice_partial.clear();
             if self.settings.pose == CuePose::Listening {
                 self.settings.pose = CuePose::Resting;
@@ -1148,13 +1179,31 @@ impl CueAppState {
     }
 
     pub fn stop_action(&mut self) {
+        let had_active_work = self.task_running
+            || self.voice_ptt_active
+            || self.pending_guard.is_some()
+            || matches!(
+                self.settings.pose,
+                CuePose::Listening
+                    | CuePose::Thinking
+                    | CuePose::Acting
+                    | CuePose::Confirming
+                    | CuePose::Paused
+            );
         self.pending_guard = None;
-        self.history.push(ActionHistoryEntry {
-            description: "Stopped active task".to_string(),
-            previous_pose: self.settings.pose,
-        });
+        self.voice_error = None;
+        if had_active_work {
+            self.history.push(ActionHistoryEntry {
+                description: "Stopped active task".to_string(),
+                previous_pose: self.settings.pose,
+            });
+        }
         self.settings.pose = CuePose::Resting;
-        self.status_message = "Stopped. Cue is ready.".to_string();
+        self.status_message = if had_active_work {
+            "Stopped. Cue is ready.".to_string()
+        } else {
+            CuePose::Resting.status_line().to_string()
+        };
     }
 
     pub fn toggle_pause(&mut self) {
@@ -1168,7 +1217,26 @@ impl CueAppState {
 
     pub fn undo_last_action(&mut self) -> bool {
         if let Some(entry) = self.history.pop() {
-            self.settings.pose = entry.previous_pose;
+            // Undoing a stop must not resurrect a working pose with no live task behind it
+            // (that left an endless "Working" animation with a dead Stop button). Explicit pose
+            // previews still restore their previous pose.
+            let stopped_phantom_pose = entry.description == "Stopped active task"
+                && self.pending_guard.is_none()
+                && !self.voice_ptt_active
+                && !self.task_running
+                && matches!(
+                    entry.previous_pose,
+                    CuePose::Listening
+                        | CuePose::Thinking
+                        | CuePose::Acting
+                        | CuePose::Confirming
+                        | CuePose::Paused
+                );
+            self.settings.pose = if stopped_phantom_pose {
+                CuePose::Resting
+            } else {
+                entry.previous_pose
+            };
             self.status_message = format!("Undid: {}", entry.description);
             true
         } else {
@@ -1290,6 +1358,10 @@ impl CueAppState {
         let summary = format!("User DENIED: {}", pending.risk.summary);
         self.status_message = summary.clone();
         self.last_decision_summary = Some(summary);
+        if req_id.is_some() {
+            // A live confirmation always resolves back to the ambient HUD, just like Allow.
+            self.active_view = AppView::Hud;
+        }
         (true, req_id)
     }
 
@@ -1445,6 +1517,45 @@ pub const fn pose_is_live(pose: CuePose) -> bool {
 /// is `false` so the HUD rests at zero animation CPU.
 ///
 /// [`wants_animation_clock`]: Self::wants_animation_clock
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BarTransition {
+    from_w: f32,
+    from_h: f32,
+    to_w: f32,
+    to_h: f32,
+    progress: TransitionProgress,
+    generation: u64,
+}
+
+impl BarTransition {
+    fn settled(width: f32, height: f32) -> Self {
+        Self {
+            from_w: width,
+            from_h: height,
+            to_w: width,
+            to_h: height,
+            progress: TransitionProgress::settled(1.0),
+            generation: 0,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.progress.is_active()
+    }
+
+    fn value(&self) -> (f32, f32) {
+        let p = self.progress.value().clamp(0.0, 1.0);
+        if self.is_active() {
+            (
+                self.from_w + (self.to_w - self.from_w) * p,
+                self.from_h + (self.to_h - self.from_h) * p,
+            )
+        } else {
+            (self.to_w, self.to_h)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HudAnimationState {
     /// Seconds elapsed on the live 60 fps clock (reset to `0.0` once the HUD returns to rest).
@@ -1461,19 +1572,31 @@ pub struct HudAnimationState {
     /// Held Confirm Card height (pt) reserved in the window geometry while the card is attached
     /// or still sliding out.
     pub card_height: f32,
-    /// Last reply overlay copy, retained while the notch retracts so it can fade out cleanly.
+    /// Last reply overlay copy, retained while the reply fades out so it can animate cleanly.
     pub reply_hold: Option<String>,
+    /// Reply overlay opacity/slide progress `0.0` (hidden) → `1.0` (shown):
+    /// `fastStart` 140 ms in (`CueAnimation::reply_in`), `exit` 100 ms out.
+    pub reply: TransitionProgress,
+    /// Pose the mascot is morphing away from and the current pose it is morphing to.
+    pub pose_from: CuePose,
+    pub pose: CuePose,
+    /// Pose tilt/accessory morph progress `0.0` (previous pose) → `1.0` (current pose), 150 ms
+    /// `fastStart` (`CueAnimation::morph`).
+    pub pose_blend: TransitionProgress,
     /// Whether the 60 fps clock is running right now.
     running: bool,
-    /// Last requested notch (expanded surface) and Confirm Card (visible) targets.
+    /// Last requested notch (expanded surface), Confirm Card (visible) and reply (shown) targets.
     notch_target: bool,
     card_target: bool,
-    /// Last bar size painted by `hud::render_ambient_hud` (start state for the next notch glide).
+    reply_target: bool,
+    /// OS Reduce Motion preference captured on the last sync/tick (used by bar resizing).
+    reduce_motion: bool,
+    /// Last bar size painted by `hud::render_ambient_hud` (start state for the next pill glide).
     rendered_bar_w: f32,
     rendered_bar_h: f32,
-    /// Bar size captured when the notch transition was retargeted.
-    bar_from_w: f32,
-    bar_from_h: f32,
+    /// Pill `(width, height)` transition; replaces hard snaps when the row mode changes inside a
+    /// settled notch (typing ↔ working, working ↔ paused).
+    bar: Cell<BarTransition>,
 }
 
 impl Default for HudAnimationState {
@@ -1485,6 +1608,8 @@ impl Default for HudAnimationState {
 impl HudAnimationState {
     /// A settled, idle HUD: compact pill at notch progress `0.0`, no attached card, clock stopped.
     pub fn new() -> Self {
+        let w = crate::hud::HUD_COLLAPSED_W;
+        let h = crate::hud::HUD_COLLAPSED_H;
         Self {
             elapsed_secs: 0.0,
             notch: TransitionProgress::settled(0.0),
@@ -1492,20 +1617,57 @@ impl HudAnimationState {
             card_risk: None,
             card_height: 0.0,
             reply_hold: None,
+            reply: TransitionProgress::settled(0.0),
+            pose_from: CuePose::Resting,
+            pose: CuePose::Resting,
+            pose_blend: TransitionProgress::settled(1.0),
             running: false,
             notch_target: false,
             card_target: false,
-            rendered_bar_w: crate::hud::HUD_COLLAPSED_W,
-            rendered_bar_h: crate::hud::HUD_COLLAPSED_H,
-            bar_from_w: crate::hud::HUD_COLLAPSED_W,
-            bar_from_h: crate::hud::HUD_COLLAPSED_H,
+            reply_target: false,
+            reduce_motion: false,
+            rendered_bar_w: w,
+            rendered_bar_h: h,
+            bar: Cell::new(BarTransition::settled(w, h)),
         }
     }
 
     /// Whether the 60 fps clock should be ticking right now: a transition is in flight or settled
     /// mid-change, the clock was running on the previous frame, or a live pose is on screen.
     pub fn wants_animation_clock(&self, live_pose: bool) -> bool {
-        self.running || live_pose || self.notch.is_active() || self.card.is_active()
+        self.running
+            || live_pose
+            || self.notch.is_active()
+            || self.card.is_active()
+            || self.reply.is_active()
+            || self.pose_blend.is_active()
+            || self.bar.get().is_active()
+    }
+
+    /// Current bar render generation (bumped whenever the pill retargets its size).
+    pub fn bar_generation(&self) -> u64 {
+        self.bar.get().generation
+    }
+
+    /// Whether the pill is currently interpolating between two row sizes.
+    pub fn bar_is_animating(&self) -> bool {
+        self.bar.get().is_active()
+    }
+
+    /// Animation (curve + duration) of the active pill resize, if any.
+    pub fn bar_animation(&self) -> CueAnimation {
+        self.bar.get().progress.animation()
+    }
+
+    /// Reply copy to paint while its fade-in/out transition has visible progress.
+    pub fn visible_reply(&self) -> Option<&str> {
+        if self.reply_hold.is_some()
+            && (self.reply_target || self.reply.is_active() || self.reply.value() > 0.001)
+        {
+            self.reply_hold.as_deref()
+        } else {
+            None
+        }
     }
 
     /// Seamless Ink Notch progress `0.0..=1.0` (`0.0` compact pill, `1.0` expanded drawer).
@@ -1513,7 +1675,7 @@ impl HudAnimationState {
         self.notch.value().clamp(0.0, 1.0)
     }
 
-    /// Aligns the CueMotion transitions with the HUD's desired notch / card targets.
+    /// Aligns the CueMotion transitions with the HUD's desired notch / card / reply targets.
     ///
     /// * `expanded`: the surface wants the expanded drawer canvas (`hud::ambient_expanded`).
     /// * `card_risk` / `card_height`: the pending Confirm Card risk and its reserved height.
@@ -1528,12 +1690,10 @@ impl HudAnimationState {
         reply_text: Option<String>,
         reduce_motion: bool,
     ) -> bool {
+        self.reduce_motion = reduce_motion;
         let mut changed = false;
         if expanded != self.notch_target {
             self.notch_target = expanded;
-            // Capture the bar size that was on screen so the pill glides from it instead of snapping.
-            self.bar_from_w = self.rendered_bar_w;
-            self.bar_from_h = self.rendered_bar_h;
             self.notch.retarget_notch(expanded, reduce_motion);
             changed = true;
         }
@@ -1549,11 +1709,49 @@ impl HudAnimationState {
             self.card.retarget_confirm_card(card_visible, reduce_motion);
             changed = true;
         }
-        if let Some(text) = reply_text.filter(|text| !text.trim().is_empty()) {
-            self.reply_hold = Some(text);
-        } else if self.notch_target {
-            // Stable expanded surface without a reply overlay (typing / working): drop stale copy.
-            self.reply_hold = None;
+        let reply_visible = reply_text
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty());
+        if reply_visible {
+            self.reply_hold = reply_text;
+        }
+        if reply_visible != self.reply_target {
+            self.reply_target = reply_visible;
+            if reply_visible {
+                self.reply
+                    .retarget(1.0, CueAnimation::reply_in(reduce_motion));
+            } else {
+                self.reply
+                    .retarget(0.0, CueAnimation::reply_out(reduce_motion));
+            }
+            changed = true;
+        }
+        // Turning Reduce Motion on mid-flight shortens any active motion to the 0.10 s linear fade
+        // from its current value instead of letting the full curve finish.
+        if reduce_motion {
+            let fade = CueAnimation::reduce_motion_fade();
+            if self.notch.is_active() && self.notch.animation() != fade {
+                self.notch.retime_animation(fade);
+                changed = true;
+            }
+            if self.card.is_active() && self.card.animation() != fade {
+                self.card.retime_animation(fade);
+                changed = true;
+            }
+            if self.reply.is_active() && self.reply.animation() != fade {
+                self.reply.retime_animation(fade);
+                changed = true;
+            }
+            if self.pose_blend.is_active() && self.pose_blend.animation() != fade {
+                self.pose_blend.retime_animation(fade);
+                changed = true;
+            }
+            let mut bar = self.bar.get();
+            if bar.is_active() && bar.progress.animation() != fade {
+                bar.progress.retime_animation(fade);
+                self.bar.set(bar);
+                changed = true;
+            }
         }
         changed
     }
@@ -1573,7 +1771,11 @@ impl HudAnimationState {
     ) -> bool {
         let target_changed =
             self.sync_targets(expanded, card_risk, card_height, reply_text, reduce_motion);
-        let transition_active = self.notch.is_active() || self.card.is_active();
+        let transition_active = self.notch.is_active()
+            || self.card.is_active()
+            || self.reply.is_active()
+            || self.pose_blend.is_active()
+            || self.bar.get().is_active();
         if !(transition_active || live_pose) {
             // Idle rest: settle any exit-animation holds, stop the clock and zero the mascot phase.
             let was_running = self.running;
@@ -1598,7 +1800,25 @@ impl HudAnimationState {
         if self.card.is_active() {
             self.card.advance(dt);
         }
-        let still_transitioning = self.notch.is_active() || self.card.is_active();
+        if self.reply.is_active() {
+            self.reply.advance(dt);
+        }
+        if self.pose_blend.is_active() {
+            self.pose_blend.advance(dt);
+        }
+        let mut bar = self.bar.get();
+        if bar.is_active() {
+            bar.progress.advance(dt);
+            self.bar.set(bar);
+        }
+        if !self.reply_target && !self.reply.is_active() && self.reply_hold.is_some() {
+            self.reply_hold = None;
+        }
+        let still_transitioning = self.notch.is_active()
+            || self.card.is_active()
+            || self.reply.is_active()
+            || self.pose_blend.is_active()
+            || self.bar.get().is_active();
         if !still_transitioning && !live_pose {
             // The last transition just settled and the HUD is back at idle rest: clear exit holds
             // and zero the mascot clock on this same final frame so no ticker is needed again.
@@ -1609,6 +1829,35 @@ impl HudAnimationState {
         }
         self.running = still_transitioning || live_pose;
         true
+    }
+
+    /// Synchronizes the mascot's pose morph so tilt and newly revealed accessories blend in over
+    /// the 150 ms `morph` curve instead of snapping. Returns `(from_pose, eased_blend 0..=1)`.
+    ///
+    /// When the HUD clock is not going to tick (settled idle / OS Reduce Motion), the new pose
+    /// snaps to its canonical frame so the blend can never stall halfway.
+    pub fn sync_pose(
+        &mut self,
+        pose: CuePose,
+        reduce_motion: bool,
+        clock_awake: bool,
+    ) -> (CuePose, f32) {
+        if pose != self.pose {
+            self.pose_from = self.pose;
+            self.pose = pose;
+            if reduce_motion || !clock_awake {
+                self.pose_blend = TransitionProgress::settled(1.0);
+            } else {
+                self.pose_blend =
+                    TransitionProgress::transition(0.0, 1.0, CueAnimation::morph(reduce_motion));
+            }
+        }
+        let blend = if self.pose_blend.is_active() {
+            self.pose_blend.value().clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        (self.pose_from, blend)
     }
 
     /// Clears exit-animation holds once their transitions have settled. Returns `true` when held
@@ -1625,25 +1874,58 @@ impl HudAnimationState {
                 changed = true;
             }
         }
-        if !self.notch_target && !self.notch.is_active() && self.reply_hold.is_some() {
+        if !self.reply_target && !self.reply.is_active() && self.reply_hold.is_some() {
             self.reply_hold = None;
             changed = true;
         }
         changed
     }
 
-    /// Bar `(width, height)` for this frame: glides from the pre-transition rendered bar to
-    /// `target` along the CueMotion notch curve while a transition is in flight, otherwise `target`.
-    pub fn bar_size(&self, target_w: f32, target_h: f32) -> (f32, f32) {
-        if self.notch.is_active() {
-            let t = self.notch.eased().clamp(0.0, 1.0);
-            (
-                self.bar_from_w + (target_w - self.bar_from_w) * t,
-                self.bar_from_h + (target_h - self.bar_from_h) * t,
-            )
-        } else {
-            (target_w, target_h)
+    /// Starts/retargets the pill's own size transition when the requested `(width, height)`
+    /// changes. It glides from the last painted bar size with the Swift mode animation
+    /// (`notchExpand` 0.20 s when opening typing, otherwise `morph` 0.15 s; 0.10 s linear fade
+    /// under Reduce Motion) so row changes inside a settled notch never snap.
+    fn sync_bar_target(&self, target_w: f32, target_h: f32) {
+        if !target_w.is_finite() || !target_h.is_finite() {
+            return;
         }
+        let mut bar = self.bar.get();
+        if (bar.to_w - target_w).abs() < 0.001 && (bar.to_h - target_h).abs() < 0.001 {
+            return;
+        }
+        let from_w = self.rendered_bar_w;
+        let from_h = self.rendered_bar_h;
+        let is_typing = target_w >= crate::hud::HUD_TYPING_W - 0.5;
+        let animation = CueAnimation::state_switch(is_typing, self.reduce_motion);
+        let clock_awake = self.running
+            || self.notch.is_active()
+            || self.card.is_active()
+            || self.reply.is_active()
+            || self.pose_blend.is_active();
+        // Under Reduce Motion with no clock running (no live pose, no notch/card update) there is
+        // nothing to drive a frame loop, so settle immediately instead of stalling mid-resize.
+        let snap = (self.reduce_motion && !clock_awake)
+            || animation.duration <= 0.0
+            || ((from_w - target_w).abs() < 0.001 && (from_h - target_h).abs() < 0.001);
+        let progress = if snap {
+            TransitionProgress::settled(1.0)
+        } else {
+            TransitionProgress::transition(0.0, 1.0, animation)
+        };
+        bar.from_w = from_w;
+        bar.from_h = from_h;
+        bar.to_w = target_w;
+        bar.to_h = target_h;
+        bar.progress = progress;
+        bar.generation = bar.generation.wrapping_add(1);
+        self.bar.set(bar);
+    }
+
+    /// Bar `(width, height)` for this frame: glides from the last painted bar to `target` with
+    /// the CueMotion mode animation while a resize is in flight, otherwise returns `target`.
+    pub fn bar_size(&self, target_w: f32, target_h: f32) -> (f32, f32) {
+        self.sync_bar_target(target_w, target_h);
+        self.bar.get().value()
     }
 
     /// Records the bar size painted this frame (captured as the start state of the next glide).
@@ -1663,7 +1945,14 @@ impl CueAppState {
     /// `Resting` (or `Paused`) on the collapsed pill with no pending work is the low-CPU idle
     /// state: the animation clock stops completely.
     pub fn live_animation_active(&self) -> bool {
+        // A voice failure on the resting pill is rendered with the live Error mascot (`error_label`).
+        let resting_voice_error = self.settings.pose == CuePose::Resting
+            && self.voice_error.is_some()
+            && !self.voice_ptt_active
+            && !self.task_running
+            && self.pending_guard.is_none();
         pose_is_live(self.settings.pose)
+            || resting_voice_error
             || self.hud_expanded
             || self.focused_input == Some(InputField::HudPrompt)
             || self.voice_ptt_active
@@ -1833,13 +2122,15 @@ mod animation_tests {
     fn bar_glides_from_rendered_size_to_target_and_back() {
         let mut anim = HudAnimationState::default();
         anim.record_rendered_bar(264.0, 40.0);
-        // Stable expanded bar: no transition → target size directly.
-        assert_eq!(anim.bar_size(456.0, 48.0), (456.0, 48.0));
 
-        // Expand: the pill glides from the painted compact bar (264 × 40) to the typing bar (456 × 48).
-        anim.tick(0.0, true, None, None, None, false, false);
+        // A target change starts the Swift mode transition from the painted bar (200 ms
+        // notchExpand fastStart when opening typing) instead of snapping to 456 × 48.
         assert_eq!(anim.bar_size(456.0, 48.0), (264.0, 40.0));
-        for _ in 0..4 {
+        assert!(anim.bar_is_animating());
+        assert_eq!(anim.bar_animation().duration, Timing::NOTCH_EXPAND);
+        assert_eq!(anim.bar_animation().curve, CubicBezier::FAST_START);
+
+        for _ in 0..6 {
             anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
             let (w, h) = anim.bar_size(456.0, 48.0);
             anim.record_rendered_bar(w, h);
@@ -1847,25 +2138,82 @@ mod animation_tests {
         let (w, h) = anim.bar_size(456.0, 48.0);
         assert!(w > 264.0 && w < 456.0, "mid-expand width was {w}");
         assert!(h > 40.0 && h < 48.0, "mid-expand height was {h}");
-        for _ in 0..8 {
+        for _ in 0..6 {
             anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
         }
         assert_eq!(anim.bar_size(456.0, 48.0), (456.0, 48.0));
+        assert!(!anim.bar_is_animating());
 
-        // Retract: starts from the last painted bar (456 × 48) and lands on the compact pill.
+        // Retract: starts from the last painted bar (456 × 48) with the 150 ms morph curve and
+        // lands on the compact pill.
         anim.record_rendered_bar(456.0, 48.0);
-        anim.tick(0.0, false, None, None, None, false, false);
         assert_eq!(anim.bar_size(264.0, 40.0), (456.0, 48.0));
+        assert_eq!(anim.bar_animation().duration, Timing::MORPH);
         for _ in 0..4 {
             anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
         }
         let (w, h) = anim.bar_size(264.0, 40.0);
         assert!(w > 264.0 && w < 456.0, "mid-retract width was {w}");
         assert!(h > 40.0 && h < 48.0, "mid-retract height was {h}");
-        for _ in 0..9 {
+        for _ in 0..6 {
             anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
         }
         assert_eq!(anim.bar_size(264.0, 40.0), (264.0, 40.0));
+        assert!(!anim.bar_is_animating());
+    }
+
+    #[test]
+    fn bar_resize_animates_mode_changes_even_when_notch_is_settled() {
+        // Typing ↔ Working inside an expanded HUD: notch is already at 1.0, only the bar changes.
+        let mut anim = HudAnimationState::default();
+        anim.tick(0.0, true, None, None, None, false, false);
+        for _ in 0..14 {
+            anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
+        }
+        assert_eq!(anim.notch_progress(), 1.0);
+        assert_eq!(anim.bar_size(456.0, 80.0), (185.0, 72.0));
+        for _ in 0..5 {
+            anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
+        }
+        let (w, h) = anim.bar_size(456.0, 80.0);
+        assert!(w > 185.0 && w < 456.0, "mid typing resize width {w}");
+        assert!(h > 72.0 && h < 80.0, "mid typing resize height {h}");
+
+        // Retargeting back to Working mid-flight continues from the painted size, no jump.
+        anim.record_rendered_bar(w, h);
+        assert_eq!(anim.bar_size(185.0, 72.0), (w, h));
+        for _ in 0..3 {
+            anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
+        }
+        let (w2, h2) = anim.bar_size(185.0, 72.0);
+        assert!(w2 <= w && h2 <= h, "retarget jumped forward: {w2}×{h2}");
+        for _ in 0..10 {
+            anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
+        }
+        assert_eq!(anim.bar_size(185.0, 72.0), (185.0, 72.0));
+    }
+
+    #[test]
+    fn paused_bar_width_animates_between_working_and_paused() {
+        let mut anim = HudAnimationState::default();
+        assert_eq!(anim.bar_size(185.0, 72.0), (185.0, 72.0));
+        assert!(!anim.bar_is_animating());
+        assert_eq!(anim.bar_size(344.0, 72.0), (185.0, 72.0));
+        assert!(anim.bar_is_animating());
+        assert_eq!(anim.bar_animation().duration, Timing::MORPH);
+        for _ in 0..4 {
+            anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
+        }
+        let (w, _) = anim.bar_size(344.0, 72.0);
+        assert!(w > 185.0 && w < 344.0, "mid pause resize width {w}");
+        for _ in 0..6 {
+            anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
+        }
+        assert_eq!(anim.bar_size(344.0, 72.0), (344.0, 72.0));
+        assert!(
+            !anim.wants_animation_clock(false),
+            "the clock stops once the resize settles"
+        );
     }
 
     #[test]
@@ -1876,6 +2224,113 @@ mod animation_tests {
         assert_eq!(notch.duration, Timing::REDUCE_MOTION_FADE);
         assert_eq!(notch.curve, CubicBezier::LINEAR);
         let _ = anim.notch_progress();
+    }
+
+    #[test]
+    fn reduce_motion_retimes_an_in_flight_transition_from_its_current_value() {
+        let mut anim = HudAnimationState::default();
+        anim.tick(0.0, true, None, None, None, false, false);
+        for _ in 0..6 {
+            anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
+        }
+        let mid = anim.notch_progress();
+        assert!(mid > 0.5 && mid < 1.0);
+
+        // OS Reduce Motion flips on mid-flight: same value, retimed to 100 ms linear fade.
+        anim.tick(0.0, true, None, None, None, false, true);
+        assert_eq!(anim.notch.animation(), CueAnimation::reduce_motion_fade());
+        assert!(anim.notch.is_active());
+        assert!((anim.notch_progress() - mid).abs() < 1e-6, "retime jumped");
+        for _ in 0..6 {
+            anim.tick(FRAME_60FPS_DT, true, None, None, None, false, true);
+        }
+        assert_eq!(anim.notch_progress(), 1.0);
+        assert!(!anim.notch.is_active());
+    }
+
+    #[test]
+    fn reply_fades_in_with_140ms_fast_start_and_out_with_100ms_exit() {
+        let mut anim = HudAnimationState::default();
+        let text = Some("Opened YouTube and searched for lofi beats.".to_string());
+        assert!(anim.tick(0.0, true, None, None, text.clone(), true, false));
+        assert!(anim.reply.is_active());
+        assert_eq!(anim.reply.animation().duration, Timing::OVERLAY_IN);
+        assert_eq!(anim.reply.animation().curve, CubicBezier::FAST_START);
+        assert_eq!(
+            anim.visible_reply(),
+            Some("Opened YouTube and searched for lofi beats.")
+        );
+        assert_eq!(anim.reply.value(), 0.0);
+        for _ in 0..5 {
+            anim.tick(FRAME_60FPS_DT, true, None, None, text.clone(), true, false);
+        }
+        let mid = anim.reply.value();
+        assert!(mid > 0.5 && mid < 1.0, "reply mid opacity {mid}");
+        for _ in 0..5 {
+            anim.tick(FRAME_60FPS_DT, true, None, None, text.clone(), true, false);
+        }
+        assert_eq!(anim.reply.value(), 1.0);
+        assert!(!anim.reply.is_active());
+
+        // Typing hides the reply: fade out with the 100 ms exit curve while keeping the copy.
+        anim.tick(0.0, true, None, None, None, true, false);
+        assert!(anim.reply.is_active());
+        assert_eq!(anim.reply.animation().duration, Timing::OVERLAY_OUT);
+        assert_eq!(anim.reply.animation().curve, CubicBezier::EXIT);
+        assert!(anim.visible_reply().is_some());
+        for _ in 0..7 {
+            anim.tick(FRAME_60FPS_DT, true, None, None, None, true, false);
+        }
+        assert_eq!(anim.reply.value(), 0.0);
+        assert!(!anim.reply.is_active());
+        assert_eq!(anim.visible_reply(), None);
+        assert!(anim.reply_hold.is_none());
+    }
+
+    #[test]
+    fn pose_morph_blends_tilt_from_previous_pose_and_honors_clock_and_reduce_motion() {
+        let mut anim = HudAnimationState::default();
+        let (from, blend) = anim.sync_pose(CuePose::Listening, false, true);
+        assert_eq!(from, CuePose::Resting);
+        assert_eq!(blend, 0.0);
+        assert!(anim.pose_blend.is_active());
+        assert!(anim.wants_animation_clock(false));
+        for _ in 0..5 {
+            anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
+        }
+        let (from, blend) = anim.sync_pose(CuePose::Listening, false, true);
+        assert_eq!(from, CuePose::Resting);
+        assert!(blend > 0.5 && blend < 1.0);
+        for _ in 0..6 {
+            anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
+        }
+        assert!(!anim.pose_blend.is_active());
+        let (_, blend) = anim.sync_pose(CuePose::Listening, false, true);
+        assert_eq!(blend, 1.0);
+
+        // Without a running clock (settled idle) or under Reduce Motion the pose snaps.
+        let mut idle = HudAnimationState::default();
+        let (from, blend) = idle.sync_pose(CuePose::Paused, true, false);
+        assert_eq!(from, CuePose::Resting);
+        assert_eq!(blend, 1.0);
+        assert!(!idle.pose_blend.is_active());
+    }
+
+    #[test]
+    fn resting_voice_error_keeps_the_error_mascot_clock_running() {
+        let mut state = CueAppState::default();
+        assert!(!state.live_animation_active());
+        state.voice_error = Some("Microphone unavailable".to_string());
+        assert!(state.live_animation_active());
+        // A stale wake-monitor error never animates while a task is already live elsewhere.
+        state.task_running = true;
+        assert!(state.live_animation_active());
+        state.task_running = false;
+        state.voice_ptt_active = true;
+        assert!(state.live_animation_active());
+        state.voice_ptt_active = false;
+        state.voice_error = None;
+        assert!(!state.live_animation_active());
     }
 }
 
@@ -2043,5 +2498,168 @@ mod popover_state_tests {
         assert_eq!(state.model_title(), "Deepseek V4.1 Flash 1214 · OpenRouter");
         state.select_provider(ModelProvider::Anthropic);
         assert_eq!(state.model_title(), "Claude Sonnet 4.5 · Anthropic");
+    }
+}
+
+#[cfg(test)]
+mod hud_state_tests {
+    use super::*;
+
+    fn sample_risk() -> SafetyRisk {
+        SafetyRisk::new(
+            "Submitting a checkout, payment, or financial form requires explicit confirmation.",
+            "Submit checkout form",
+            "Pay now",
+        )
+    }
+
+    #[test]
+    fn focusing_the_hud_prompt_always_expands_the_typing_drawer() {
+        let mut state = CueAppState::default();
+        assert!(!state.hud_expanded);
+        state.set_focused_input(Some(InputField::HudPrompt));
+        assert!(state.hud_expanded);
+        assert_eq!(state.focused_input, Some(InputField::HudPrompt));
+
+        // Settings focus never forces the HUD open.
+        let mut settings = CueAppState::default();
+        settings.set_focused_input(Some(InputField::SettingsApiKey));
+        assert!(!settings.hud_expanded);
+    }
+
+    #[test]
+    fn prepare_type_mode_preserves_done_reply_and_clears_voice_capture() {
+        let mut state = CueAppState::default();
+        state.settings.pose = CuePose::Done;
+        state.status_message = "Opened YouTube and searched for lofi beats.".to_string();
+        state.voice_ptt_active = true;
+        state.voice_partial = "hello".to_string();
+
+        state.prepare_type_mode();
+        assert!(state.hud_expanded);
+        assert_eq!(state.focused_input, Some(InputField::HudPrompt));
+        assert!(!state.voice_ptt_active);
+        assert!(state.voice_partial.is_empty());
+        assert_eq!(
+            state.status_message, "Opened YouTube and searched for lofi beats.",
+            "cancelling typing must not destroy the finished reply copy"
+        );
+
+        // Escape path: clear focus + collapse brings the Done reply back.
+        state.set_focused_input(None);
+        state.collapse_hud_if_idle();
+        assert!(!state.hud_expanded);
+        assert_eq!(state.settings.pose, CuePose::Done);
+        assert_eq!(
+            state.status_message,
+            "Opened YouTube and searched for lofi beats."
+        );
+    }
+
+    #[test]
+    fn beginning_voice_listen_releases_stale_prompt_focus_and_defers_collapse() {
+        let mut state = CueAppState::default();
+        state.prepare_type_mode();
+        state.begin_voice_listen();
+        assert_eq!(state.focused_input, None);
+        assert!(state.voice_ptt_active);
+        assert!(state.hud_expanded);
+        state.set_focused_input(None);
+        state.collapse_hud_if_idle();
+        assert!(
+            state.hud_expanded,
+            "active push-to-talk must keep the listening surface open"
+        );
+        state.end_voice_listen(true);
+        assert!(!state.hud_expanded);
+        assert_eq!(state.settings.pose, CuePose::Resting);
+
+        // Typing → mic → voice end: even if the caller passes collapse_if_idle=false (HUD was
+        // already expanded), taking over from a focused prompt still collapses the unfocused
+        // drawer when the microphone closes.
+        let mut from_typing = CueAppState::default();
+        from_typing.prepare_type_mode();
+        from_typing.begin_voice_listen();
+        assert!(from_typing.voice_collapse_after_listen);
+        from_typing.end_voice_listen(false);
+        assert!(!from_typing.hud_expanded);
+        assert_eq!(from_typing.focused_input, None);
+    }
+
+    #[test]
+    fn stop_action_is_a_noop_on_idle_and_clears_stale_voice_errors() {
+        let mut state = CueAppState {
+            voice_error: Some("Microphone unavailable".to_string()),
+            status_message: "Voice unavailable — see Settings".to_string(),
+            ..CueAppState::default()
+        };
+        state.stop_action();
+        assert!(
+            state.history.is_empty(),
+            "idle stop must not add an undo chip"
+        );
+        assert!(state.voice_error.is_none());
+        assert_eq!(state.settings.pose, CuePose::Resting);
+        assert_eq!(state.status_message, CuePose::Resting.status_line());
+
+        // Real active work still records the stop for the Undo chip.
+        state.set_pose(CuePose::Acting);
+        state.stop_action();
+        assert_eq!(state.history.len(), 2); // Pose changed + Stopped active task
+        assert_eq!(
+            state.history.last().unwrap().description,
+            "Stopped active task"
+        );
+        assert_eq!(state.status_message, "Stopped. Cue is ready.");
+    }
+
+    #[test]
+    fn undoing_a_stop_never_resurrects_a_phantom_working_pose() {
+        let mut state = CueAppState::default();
+        state.set_pose(CuePose::Acting);
+        state.stop_action();
+        assert_eq!(state.settings.pose, CuePose::Resting);
+        assert!(state.undo_last_action());
+        assert_eq!(
+            state.settings.pose,
+            CuePose::Resting,
+            "no live task exists behind an Undo of Stop"
+        );
+        assert!(!state.live_animation_active());
+
+        // Explicit pose previews (dev shortcuts) still undo to their previous pose.
+        let mut preview = CueAppState::default();
+        preview.set_pose(CuePose::Error);
+        assert!(preview.undo_last_action());
+        assert_eq!(preview.settings.pose, CuePose::Resting);
+    }
+
+    #[test]
+    fn denying_a_live_confirmation_returns_to_the_hud_view() {
+        let mut state = CueAppState::default();
+        state.set_live_pending_guard(
+            42,
+            ActionStep::new(ActionKind::Click, "Pay now"),
+            sample_risk(),
+        );
+        assert_eq!(state.active_view, AppView::ConfirmCard);
+        assert_eq!(state.settings.pose, CuePose::Confirming);
+        let (handled, request_id) = state.deny_pending_with_request_id();
+        assert!(handled);
+        assert_eq!(request_id, Some(42));
+        assert_eq!(state.active_view, AppView::Hud);
+        assert_eq!(state.settings.pose, CuePose::Resting);
+        assert!(state.pending_guard.is_none());
+    }
+
+    #[test]
+    fn end_voice_listen_does_not_erase_didnt_catch_message() {
+        let mut state = CueAppState::default();
+        state.begin_voice_listen();
+        state.voice_ptt_active = false;
+        state.settings.pose = CuePose::Resting;
+        state.status_message = "Cue didn't catch that — try again.".to_string();
+        state.end_voice_listen(true);
+        assert_eq!(state.status_message, "Cue didn't catch that — try again.");
     }
 }

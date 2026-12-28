@@ -6,9 +6,11 @@
 //!   hard `+3 pt` 50% checkerboard offset shadow, and a small upward pointer caret touching the
 //!   status item icon.
 //! - Header: `36 pt` Cue mascot (sleeping while listening is off + `zZz`), bold italic serif
-//!   `Cue`, live status subtitle, right-aligned `16 pt` Scribble power checkbox.
-//! - `SESSION`: dark speech-bubble icon tile, `Remembers last time` / `N turns` / `Fresh session`,
-//!   right-aligned `New Session` action.
+//!   `Cue`, live status subtitle (including the active task while working), an optional
+//!   clickable `⚡ LIVE` Live Dangerously badge, and the right-aligned `16 pt` Scribble power
+//!   checkbox.
+//! - `SESSION`: while a task is working, a `Stop` row; a dark speech-bubble icon tile,
+//!   `Remembers last time` / `N turns` / `Fresh session`, right-aligned `New Session` action.
 //! - `EFFORT`: three compact Scribble pills (`Fast` | `Balanced` | `Thorough`) with hard checker
 //!   shadows, ink selected state, hand-drawn red marker arcs around the selected pill, and the
 //!   explanatory caption underneath.
@@ -24,6 +26,8 @@ use gpui::{
     ParentElement, PathBuilder, PathStyle, Pixels, Point, SharedString, StatefulInteractiveElement,
     StrokeOptions, Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
 };
+
+use cue_core::CuePose;
 
 use crate::app_state::{CueAppState, EffortLevel};
 use crate::confirm_card::{
@@ -75,13 +79,21 @@ pub fn detail_line_count(effort: EffortLevel) -> usize {
     }
 }
 
-/// Card face height for `effort` (excludes the shadow strip and caret strip).
-pub fn popover_face_height(effort: EffortLevel) -> f32 {
+/// Whether the popover's `SESSION` section shows the `Stop` row: whenever a task is running
+/// or the live pose is thinking/acting (matches Swift's `Session.showsStop`).
+pub fn popover_shows_stop(state: &CueAppState) -> bool {
+    state.task_running || matches!(state.settings.pose, CuePose::Thinking | CuePose::Acting)
+}
+
+/// Card face height for `effort` with an optional `Stop` row (excludes the shadow and caret).
+pub fn popover_face_height_for(effort: EffortLevel, show_stop: bool) -> f32 {
     let extra_lines = detail_line_count(effort).saturating_sub(1) as f32;
+    let stop_row = if show_stop { PLAIN_ROW_H } else { 0.0 };
     CARD_PAD_TOP
         + HEADER_H
         + SEPARATOR_H
         + (SECTION_HEADER_H + ICON_ROW_H)
+        + stop_row
         + SEPARATOR_H
         + (EFFORT_SECTION_BASE_H + extra_lines * EFFORT_DETAIL_LINE_H)
         + SEPARATOR_H
@@ -91,12 +103,63 @@ pub fn popover_face_height(effort: EffortLevel) -> f32 {
         + CARD_PAD_BOTTOM
 }
 
-/// Full borderless GPUI window size `(width, height)` for the popover at `effort`.
-pub fn popover_window_size(effort: EffortLevel) -> (f32, f32) {
+/// Card face height for `effort` when no task is working (excludes the shadow/caret strips).
+#[allow(dead_code)]
+pub fn popover_face_height(effort: EffortLevel) -> f32 {
+    popover_face_height_for(effort, false)
+}
+
+/// Full borderless GPUI window size `(width, height)` for `effort` with an optional `Stop` row.
+pub fn popover_window_size_for(effort: EffortLevel, show_stop: bool) -> (f32, f32) {
     (
         POPOVER_OUTER_WIDTH,
-        POPOVER_CARET_HEIGHT + popover_face_height(effort) + POPOVER_SHADOW,
+        POPOVER_CARET_HEIGHT + popover_face_height_for(effort, show_stop) + POPOVER_SHADOW,
     )
+}
+
+/// Full borderless GPUI window size `(width, height)` for the idle popover at `effort`.
+#[allow(dead_code)]
+pub fn popover_window_size(effort: EffortLevel) -> (f32, f32) {
+    popover_window_size_for(effort, false)
+}
+
+/// Shortens a task command for the header subtitle the same way Swift's `shortTask` does:
+/// newlines collapse to spaces, commands over `max_len` characters are cut at a word boundary
+/// (or hard-cut when no word break exists) and end with an ellipsis. Empty commands return
+/// `None` so the caller can fall back to the plain pose status.
+pub fn short_task(command: &str, max_len: usize) -> Option<String> {
+    let clean = command.replace(['\r', '\n'], " ");
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if clean.chars().count() <= max_len {
+        return Some(clean.to_string());
+    }
+    let cut: String = clean.chars().take(max_len).collect();
+    let word_end = cut.rfind(' ').map(|index| &cut[..index]).unwrap_or(&cut);
+    let trimmed = word_end
+        .trim_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+        .to_string();
+    let head = if trimmed.is_empty() { cut } else { trimmed };
+    Some(format!("{head}…"))
+}
+
+/// Live popover header subtitle. While a task is working (pose `Thinking`/`Acting`, or
+/// `task_running` on an otherwise idle pose) and listening is enabled, shows
+/// `Working: <short task>`; more urgent poses (`Confirming`, `Paused`, `Error`, `Listening`)
+/// and listening-off keep their canonical `popover_status_line`.
+pub fn popover_status_text(state: &CueAppState, active_task: Option<&str>) -> String {
+    let pose = state.settings.pose;
+    let working = state.task_running || matches!(pose, CuePose::Thinking | CuePose::Acting);
+    let task_pose = matches!(pose, CuePose::Thinking | CuePose::Acting | CuePose::Resting);
+    if state.wake_word_enabled && working && task_pose {
+        if let Some(task) = active_task.and_then(|task| short_task(task, 34)) {
+            return format!("Working: {task}");
+        }
+        return "Working…".to_string();
+    }
+    state.popover_status_line()
 }
 
 /// Where the borderless popover window should sit, in the display's local top-left points.
@@ -156,10 +219,12 @@ pub fn render_menu_popover(
 ) -> gpui::Stateful<Div> {
     let state = &app.state;
     let palette = ScribblePalette::for_mode(state.settings.theme);
-    let face_h = popover_face_height(state.effort);
+    let show_stop = popover_shows_stop(state);
+    let face_h = popover_face_height_for(state.effort, show_stop);
     let outer_h = face_h + POPOVER_SHADOW;
+    let status = popover_status_text(state, app.popover_active_task());
 
-    let body = div()
+    let mut body = div()
         .w_full()
         .h_full()
         .flex()
@@ -167,9 +232,13 @@ pub fn render_menu_popover(
         .px(px(CONTENT_INSET))
         .pt(px(CARD_PAD_TOP))
         .pb(px(CARD_PAD_BOTTOM))
-        .child(header_row(state, palette, actions))
+        .child(header_row(state, palette, actions, &status))
         .child(separator(palette))
-        .child(section_header("SESSION", palette))
+        .child(section_header("SESSION", palette));
+    if show_stop {
+        body = body.child(stop_row(palette, actions));
+    }
+    let body = body
         .child(session_row(state, palette, actions))
         .child(separator(palette))
         .child(effort_section(state, palette, actions))
@@ -213,10 +282,14 @@ pub fn render_menu_popover(
 // Header
 // ---------------------------------------------------------------------------
 
-fn header_row(state: &CueAppState, palette: ScribblePalette, actions: &AppActions) -> Div {
+fn header_row(
+    state: &CueAppState,
+    palette: ScribblePalette,
+    actions: &AppActions,
+    status: &str,
+) -> Div {
     let pose = state.popover_mascot_pose();
-    let status = state.popover_status_line();
-    div()
+    let mut row = div()
         .w_full()
         .h(px(HEADER_H))
         .flex()
@@ -248,10 +321,40 @@ fn header_row(state: &CueAppState, palette: ScribblePalette, actions: &AppAction
                         .text_ellipsis()
                         .text_size(px(11.0))
                         .text_color(palette.muted_ink)
-                        .child(SharedString::from(status)),
+                        .child(SharedString::from(status.to_string())),
                 ),
-        )
-        .child(power_checkbox(state.wake_word_enabled, palette, actions))
+        );
+    if state.settings.live_dangerously {
+        row = row.child(live_dangerously_badge(palette, actions));
+    }
+    row.child(power_checkbox(state.wake_word_enabled, palette, actions))
+}
+
+/// Clickable `⚡ LIVE` chip shown while "I like to live dangerously" is enabled. Toggling it
+/// goes through the same persisted + tray-synced path as the Settings switch.
+fn live_dangerously_badge(palette: ScribblePalette, actions: &AppActions) -> gpui::Stateful<Div> {
+    div()
+        .id("cue-popover-live-dangerously")
+        .cursor_pointer()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(18.0))
+        .px(px(6.0))
+        .rounded(px(4.0))
+        .border(px(1.0))
+        .border_color(palette.vermilion)
+        .bg(palette.vermilion_soft)
+        .font_family("Menlo")
+        .font_weight(FontWeight::BOLD)
+        .text_size(px(9.5))
+        .text_color(palette.vermilion)
+        .child("⚡ LIVE")
+        .on_click(actions.click(|this, _window, cx| {
+            this.toggle_live_dangerously();
+            cx.notify();
+        }))
 }
 
 /// `CueScribbleToggleStyle`: a 16×16 wobbly checkbox inside a 24×24 hit target.
@@ -387,6 +490,62 @@ fn highlight_row(id: &'static str, palette: ScribblePalette) -> gpui::Stateful<D
         .border(px(ScribbleMetrics::HAIRLINE))
         .border_color(palette.ink.opacity(0.0))
         .hover(move |style| style.bg(palette.paper).border_color(palette.ink))
+}
+
+/// `Stop` row shown above `New Session` while Cue is working (Swift `row: .stop`).
+fn stop_row(palette: ScribblePalette, actions: &AppActions) -> gpui::Stateful<Div> {
+    highlight_row("cue-popover-stop", palette)
+        .h(px(PLAIN_ROW_H))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .on_click(actions.click(|this, _window, cx| this.menu_popover_stop_task(cx)))
+        .child(
+            div()
+                .relative()
+                .flex_shrink_0()
+                .w(px(22.0))
+                .h(px(22.0))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(5.0))
+                        .top(px(5.0))
+                        .w(px(12.0))
+                        .h(px(12.0))
+                        .rounded(px(6.0))
+                        .bg(palette.vermilion),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(8.5))
+                        .top(px(8.5))
+                        .w(px(5.0))
+                        .h(px(5.0))
+                        .rounded(px(1.0))
+                        .bg(palette.on_accent),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.ink)
+                .child("Stop"),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .font_family("Menlo")
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.muted_ink)
+                .child("Esc Esc"),
+        )
 }
 
 fn session_row(
@@ -991,5 +1150,127 @@ mod tests {
         let off_display = popover_placement(40.0, 30.0, size, (-1920.0, 0.0, 1920.0, 1080.0));
         assert!(off_display.origin_x >= -1920.0 + 6.0);
         assert!(off_display.origin_y >= 6.0);
+    }
+
+    #[test]
+    fn stop_row_adds_one_plain_row_and_only_shows_while_working() {
+        // Idle geometry is unchanged.
+        assert_eq!(popover_face_height_for(EffortLevel::Balanced, false), 359.0);
+        assert_eq!(popover_face_height_for(EffortLevel::Fast, false), 377.0);
+        // Stop row adds exactly one 24 pt plain row.
+        assert_eq!(popover_face_height_for(EffortLevel::Balanced, true), 383.0);
+        assert_eq!(popover_face_height_for(EffortLevel::Thorough, true), 401.0);
+        assert_eq!(
+            popover_window_size_for(EffortLevel::Balanced, true),
+            (315.0, 396.0)
+        );
+        assert_eq!(
+            popover_window_size_for(EffortLevel::Fast, true),
+            (315.0, 414.0)
+        );
+
+        let mut state = CueAppState::default();
+        assert!(!popover_shows_stop(&state));
+        state.task_running = true;
+        assert!(popover_shows_stop(&state));
+        state.task_running = false;
+        state.set_pose(CuePose::Thinking);
+        assert!(popover_shows_stop(&state));
+        state.set_pose(CuePose::Acting);
+        assert!(popover_shows_stop(&state));
+        state.set_pose(CuePose::Paused);
+        assert!(!popover_shows_stop(&state));
+        state.set_pose(CuePose::Confirming);
+        assert!(!popover_shows_stop(&state));
+        state.set_pose(CuePose::Resting);
+        assert!(!popover_shows_stop(&state));
+    }
+
+    #[test]
+    fn short_task_shortens_like_swift_and_rejects_empty_commands() {
+        assert_eq!(short_task("", 34), None);
+        assert_eq!(short_task("  \n\t ", 34), None);
+        assert_eq!(
+            short_task("summarize this page", 34).as_deref(),
+            Some("summarize this page")
+        );
+        assert_eq!(
+            short_task("summarize\nthis page and tell me what changed", 20).as_deref(),
+            Some("summarize this page…")
+        );
+        // Hard cut when there is no word boundary in the first max_len characters.
+        assert_eq!(
+            short_task("supercalifragilisticexpialidocious", 10).as_deref(),
+            Some("supercalif…")
+        );
+        // Punctuation at the break is trimmed before appending the ellipsis.
+        assert_eq!(
+            short_task("alpha beta, gamma delta", 12).as_deref(),
+            Some("alpha beta…")
+        );
+    }
+
+    #[test]
+    fn popover_status_text_shows_active_task_and_respects_urgent_poses() {
+        let mut state = CueAppState::default();
+        assert_eq!(popover_status_text(&state, None), "Ready");
+
+        // Working pose with an active task shows the shortened command.
+        state.set_pose(CuePose::Thinking);
+        state.task_running = true;
+        assert_eq!(
+            popover_status_text(&state, Some("book a flight to Tokyo")),
+            "Working: book a flight to Tokyo"
+        );
+        assert_eq!(popover_status_text(&state, None), "Working…");
+
+        // task_running on a Resting pose still reads Working.
+        state.set_pose(CuePose::Resting);
+        state.task_running = true;
+        assert_eq!(
+            popover_status_text(&state, Some("open the invoice")),
+            "Working: open the invoice"
+        );
+
+        // Confirming / Paused / Listening-off take precedence over the task label.
+        state.set_pose(CuePose::Confirming);
+        assert_eq!(
+            popover_status_text(&state, Some("open the invoice")),
+            "Waiting for you to confirm"
+        );
+        state.set_pose(CuePose::Paused);
+        assert_eq!(
+            popover_status_text(&state, Some("open the invoice")),
+            "Paused"
+        );
+        state.set_pose(CuePose::Thinking);
+        state.wake_word_enabled = false;
+        assert_eq!(
+            popover_status_text(&state, Some("open the invoice")),
+            "Listening is off"
+        );
+        state.wake_word_enabled = true;
+        state.task_running = false;
+        state.set_pose(CuePose::Done);
+        assert_eq!(
+            popover_status_text(&state, Some("open the invoice")),
+            "Done"
+        );
+        state.set_pose(CuePose::Error);
+        assert_eq!(
+            popover_status_text(&state, Some("open the invoice")),
+            "Something went wrong"
+        );
+
+        // Long commands are cut to a 34-character word boundary.
+        state.task_running = true;
+        state.set_pose(CuePose::Acting);
+        let status = popover_status_text(
+            &state,
+            Some("summarize every open pull request in this repository and list the risky ones"),
+        );
+        assert!(status.starts_with("Working: "));
+        assert!(status.ends_with('…'));
+        assert!(status.chars().count() <= "Working: ".len() + 35);
     }
 }

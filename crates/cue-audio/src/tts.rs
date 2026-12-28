@@ -114,6 +114,8 @@ pub fn build_speech_command(
             }
             args.push("-r".to_string());
             args.push(wpm.to_string());
+            // Terminate option parsing so speech beginning with `-` is spoken, not parsed.
+            args.push("--".to_string());
             args.push(text.to_string());
             SpeechCommandSpec {
                 program: "say".to_string(),
@@ -160,6 +162,7 @@ pub fn build_speech_command(
                 args.push("-v".to_string());
                 args.push(v.to_string());
             }
+            args.push("--".to_string());
             args.push(text.to_string());
             SpeechCommandSpec {
                 program: "espeak-ng".to_string(),
@@ -175,6 +178,7 @@ pub fn build_speech_command(
                 args.push("-t".to_string());
                 args.push(v.to_string());
             }
+            args.push("--".to_string());
             args.push(text.to_string());
             SpeechCommandSpec {
                 program: "spd-say".to_string(),
@@ -240,26 +244,26 @@ impl SystemTts {
 
     /// Speak `text` asynchronously using the native OS speech synthesizer.
     ///
-    /// Any currently playing utterance is cancelled before starting the new one.
+    /// Any currently playing utterance is cancelled before starting the new one. The lock is
+    /// held across cancel, spawn, and store so concurrent `speak` calls cannot leak an
+    /// overlapping speech process.
     pub fn speak(&self, text: &str, voice: &TtsVoice) -> Result<(), TtsError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err(TtsError::EmptyText);
         }
 
-        // Cancel any in-flight utterance first so speech never overlaps.
-        self.stop()?;
+        let mut guard = self
+            .active_child
+            .lock()
+            .expect("SystemTts active_child mutex poisoned");
+        terminate_child(guard.take());
 
         let child = if let Some(ref custom) = self.custom_command {
             spawn_spec(custom)?
         } else {
             spawn_native_speech(trimmed, voice)?
         };
-
-        let mut guard = self
-            .active_child
-            .lock()
-            .expect("SystemTts active_child mutex poisoned");
         *guard = Some(child);
         Ok(())
     }
@@ -270,12 +274,7 @@ impl SystemTts {
             .active_child
             .lock()
             .expect("SystemTts active_child mutex poisoned");
-        if let Some(mut child) = guard.take() {
-            if child.try_wait().ok().flatten().is_none() {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
-        }
+        terminate_child(guard.take());
         Ok(())
     }
 
@@ -354,6 +353,25 @@ fn spawn_spec(spec: &SpeechCommandSpec) -> Result<Child, TtsError> {
         .map_err(|e| TtsError::SynthesisFailed(format!("failed to spawn `{}`: {e}", spec.program)))
 }
 
+fn terminate_child(child: Option<Child>) {
+    if let Some(mut child) = child {
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+}
+
+/// Ordered Linux speech synthesis fallbacks: `espeak-ng`, classic `espeak`, then `spd-say`.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn linux_speech_command_candidates(text: &str, voice: &TtsVoice) -> Vec<SpeechCommandSpec> {
+    let espeak_ng = build_speech_command(SpeechPlatform::LinuxEspeak, text, voice);
+    let mut espeak_classic = espeak_ng.clone();
+    espeak_classic.program = "espeak".to_string();
+    let spd_say = build_speech_command(SpeechPlatform::LinuxSpdSay, text, voice);
+    vec![espeak_ng, espeak_classic, spd_say]
+}
+
 fn spawn_native_speech(text: &str, voice: &TtsVoice) -> Result<Child, TtsError> {
     #[cfg(target_os = "macos")]
     {
@@ -369,14 +387,18 @@ fn spawn_native_speech(text: &str, voice: &TtsVoice) -> Result<Child, TtsError> 
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let espeak = build_speech_command(SpeechPlatform::LinuxEspeak, text, voice);
-        match spawn_spec(&espeak) {
-            Ok(child) => Ok(child),
-            Err(_) => {
-                let spd = build_speech_command(SpeechPlatform::LinuxSpdSay, text, voice);
-                spawn_spec(&spd)
+        let mut last_error = None;
+        for spec in linux_speech_command_candidates(text, voice) {
+            match spawn_spec(&spec) {
+                Ok(child) => return Ok(child),
+                Err(err) => last_error = Some(err),
             }
         }
+        Err(last_error.unwrap_or_else(|| {
+            TtsError::SynthesisFailed(
+                "no Linux speech synthesizer available (tried espeak-ng, espeak, spd-say)".into(),
+            )
+        }))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", unix)))]
@@ -472,13 +494,13 @@ mod tests {
 
         let mac_default = build_speech_command(SpeechPlatform::MacOs, "Hello Cue", &default_voice);
         assert_eq!(mac_default.program, "say");
-        assert_eq!(mac_default.args, vec!["-r", "175", "Hello Cue"]);
+        assert_eq!(mac_default.args, vec!["-r", "175", "--", "Hello Cue"]);
 
         let mac_custom = build_speech_command(SpeechPlatform::MacOs, "Hello Cue", &custom_voice);
         assert_eq!(mac_custom.program, "say");
         assert_eq!(
             mac_custom.args,
-            vec!["-v", "Samantha", "-r", "210", "Hello Cue"]
+            vec!["-v", "Samantha", "-r", "210", "--", "Hello Cue"]
         );
 
         let win = build_speech_command(SpeechPlatform::Windows, "Open calendar", &custom_voice);
@@ -495,11 +517,45 @@ mod tests {
 
         let espeak = build_speech_command(SpeechPlatform::LinuxEspeak, "All done", &default_voice);
         assert_eq!(espeak.program, "espeak-ng");
-        assert_eq!(espeak.args, vec!["-s", "175", "All done"]);
+        assert_eq!(espeak.args, vec!["-s", "175", "--", "All done"]);
 
         let spd = build_speech_command(SpeechPlatform::LinuxSpdSay, "All done", &custom_voice);
         assert_eq!(spd.program, "spd-say");
-        assert_eq!(spd.args, vec!["-r", "20", "-t", "Samantha", "All done"]);
+        assert_eq!(
+            spd.args,
+            vec!["-r", "20", "-t", "Samantha", "--", "All done"]
+        );
+    }
+
+    #[test]
+    fn speech_text_starting_with_dash_is_after_option_terminator() {
+        let voice = TtsVoice::default();
+        let text = "-50 degrees";
+        for platform in [
+            SpeechPlatform::MacOs,
+            SpeechPlatform::LinuxEspeak,
+            SpeechPlatform::LinuxSpdSay,
+        ] {
+            let spec = build_speech_command(platform, text, &voice);
+            let terminator = spec
+                .args
+                .iter()
+                .position(|arg| arg == "--")
+                .unwrap_or_else(|| panic!("{platform:?} spec missing `--`: {:?}", spec.args));
+            assert_eq!(spec.args.last().map(String::as_str), Some(text));
+            assert_eq!(terminator + 2, spec.args.len());
+        }
+
+        let win = build_speech_command(SpeechPlatform::Windows, text, &voice);
+        assert!(win.env.contains(&("CUE_TTS_TEXT".into(), text.into())));
+    }
+
+    #[test]
+    fn linux_speech_candidates_try_espeak_ng_then_espeak_then_spd_say() {
+        let specs = linux_speech_command_candidates("hello", &TtsVoice::default());
+        let programs: Vec<&str> = specs.iter().map(|s| s.program.as_str()).collect();
+        assert_eq!(programs, vec!["espeak-ng", "espeak", "spd-say"]);
+        assert_eq!(specs[0].args, specs[1].args);
     }
 
     #[tokio::test]
@@ -535,6 +591,78 @@ mod tests {
 
         tts.cancel().unwrap();
         assert!(!tts.is_speaking());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_tts_speaking_again_cancels_and_reaps_previous_child() {
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("cue-tts-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("pids.log");
+        let script = format!("echo $$ >> \"{}\"; exec sleep 5", log.display());
+        let tts = SystemTts::with_custom_command(SpeechCommandSpec {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            env: Vec::new(),
+        });
+
+        let wait_for_lines = |count: usize| -> Vec<String> {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(content) = std::fs::read_to_string(&log) {
+                    let lines: Vec<String> = content
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if lines.len() >= count {
+                        return lines;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {count} speech process pid(s)"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let is_alive = |pid: &str| -> bool {
+            Command::new("kill")
+                .args(["-0", pid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        let wait_for_exit = |pid: &str| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while is_alive(pid) {
+                assert!(Instant::now() < deadline, "pid {pid} still running");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        tts.speak("first", &TtsVoice::default()).unwrap();
+        let first_pid = wait_for_lines(1)[0].clone();
+        assert!(is_alive(&first_pid));
+
+        // Speaking a new utterance must stop the previous child rather than overlap it.
+        tts.speak("second", &TtsVoice::default()).unwrap();
+        let pids = wait_for_lines(2);
+        let second_pid = pids[1].clone();
+        wait_for_exit(&first_pid);
+        assert!(is_alive(&second_pid));
+
+        // Cancel on barge-in/emergency stop stops the active child too.
+        tts.cancel().unwrap();
+        wait_for_exit(&second_pid);
+        assert!(!tts.is_speaking());
+        let _ = std::fs::remove_dir_all(Path::new(&dir));
     }
 
     #[tokio::test]

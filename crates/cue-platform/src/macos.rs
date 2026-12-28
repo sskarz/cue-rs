@@ -12,11 +12,11 @@ use cue_core::CuePose;
 
 use crate::{
     AccessibilityProvider, AppInfo, AxAction, AxNode, AxSnapshot, DisplayBounds, InputInjector,
-    MouseButton, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult,
-    PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, TrayCommand, TrayState, WindowOverlay,
-    browser_ax_unlock_attribute, compute_overlay_placement, format_tray_title, format_tray_tooltip,
-    is_transparent_container_node, normalize_browser_url, parse_key_chord, parse_png_dimensions,
-    tray_pose_label,
+    KeyChord, KeyCode, MouseButton, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError,
+    PlatformResult, PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, TrayCommand,
+    TrayState, WindowOverlay, browser_ax_unlock_attribute, compute_overlay_placement,
+    format_tray_title, format_tray_tooltip, is_transparent_container_node, normalize_browser_url,
+    parse_key_chord, parse_png_dimensions, tray_pose_label,
 };
 
 /// Default macOS Keychain service name for Aere Cue secrets.
@@ -66,9 +66,19 @@ type AXError = i32;
 type AXValueType = u32;
 
 const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+const K_CF_NUMBER_DOUBLE_TYPE: i32 = 13;
 const K_AX_ERROR_SUCCESS: AXError = 0;
 const K_AX_VALUE_TYPE_CG_POINT: AXValueType = 1;
 const K_AX_VALUE_TYPE_CG_SIZE: AXValueType = 2;
+
+/// `CGEventFlags` shift mask (`kCGEventFlagMaskShift`).
+const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+/// `CGEventKeyboardSetUnicodeString` accepts at most 20 UTF-16 code units per event.
+const MAX_UNICODE_CHUNK_UNITS: usize = 20;
+/// Bounded pause between the two clicks of a synthesized double-click.
+const DOUBLE_CLICK_GAP: std::time::Duration = std::time::Duration::from_millis(12);
+/// Upper bound on remembered unlocked browser PIDs before the cache is reset.
+const MAX_UNLOCKED_BROWSER_PIDS: usize = 2048;
 
 /// Hard caps on AX tree traversal so huge browser/Electron trees never hang snapshots.
 const MAX_AX_DEPTH: usize = 16;
@@ -183,6 +193,8 @@ unsafe extern "C" {
         context: *mut c_void,
         work: unsafe extern "C" fn(*mut c_void),
     );
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -213,6 +225,8 @@ unsafe extern "C" {
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
     fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
+    /// Returns whether this process already holds Screen Recording permission.
+    fn CGPreflightScreenCaptureAccess() -> bool;
 
     fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
@@ -321,6 +335,8 @@ unsafe extern "C" {
     ) -> bool;
     fn CFBooleanGetTypeID() -> CFTypeID;
     fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
+    fn CFNumberGetTypeID() -> CFTypeID;
+    fn CFNumberGetValue(number: CFTypeRef, the_type: i32, value_ptr: *mut c_void) -> bool;
     fn CFArrayGetTypeID() -> CFTypeID;
     fn CFArrayGetCount(the_array: CFTypeRef) -> CFIndex;
     fn CFArrayGetValueAtIndex(the_array: CFTypeRef, idx: CFIndex) -> *const c_void;
@@ -435,25 +451,79 @@ fn cf_string_or_url_to_rust(cf: CFTypeRef) -> Option<String> {
     None
 }
 
-fn ax_copy_attr(elem: AXUIElementRef, attr: &str) -> Option<CfRef> {
+fn cf_number_to_string(cf: CFTypeRef) -> Option<String> {
+    if cf.is_null() {
+        return None;
+    }
+    unsafe {
+        if CFGetTypeID(cf) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut value: f64 = 0.0;
+        if !CFNumberGetValue(
+            cf,
+            K_CF_NUMBER_DOUBLE_TYPE,
+            (&mut value as *mut f64).cast::<c_void>(),
+        ) {
+            return None;
+        }
+        if !value.is_finite() {
+            return None;
+        }
+        if value.fract() == 0.0 && value.abs() < 1.0e15 {
+            Some(format!("{}", value as i64))
+        } else {
+            Some(format!("{value}"))
+        }
+    }
+}
+
+/// Returns the interned CoreFoundation string for an AX attribute name.
+///
+/// Attribute names are looked up for every node visited, so caching the CFString avoids
+/// thousands of allocations/releases per snapshot. Cached strings live for the process.
+fn ax_attr_name_cf(attr: &'static str) -> Option<CFTypeRef> {
+    static AX_ATTR_NAMES: OnceLock<Mutex<HashMap<&'static str, usize>>> = OnceLock::new();
+    let cache = AX_ATTR_NAMES.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(&raw) = guard.get(attr) {
+            return Some(raw as CFTypeRef);
+        }
+    }
+    let cf = cf_string_from_str(attr)?;
+    let raw = cf.as_ptr() as usize;
+    std::mem::forget(cf);
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    Some(*guard.entry(attr).or_insert(raw) as CFTypeRef)
+}
+
+fn ax_copy_attr(elem: AXUIElementRef, attr: &'static str) -> Option<CfRef> {
     if elem.is_null() {
         return None;
     }
-    let attr_cf = cf_string_from_str(attr)?;
+    let attr_cf = ax_attr_name_cf(attr)?;
     let mut out: CFTypeRef = std::ptr::null();
-    let err = unsafe { AXUIElementCopyAttributeValue(elem, attr_cf.as_ptr(), &mut out) };
+    let err = unsafe { AXUIElementCopyAttributeValue(elem, attr_cf, &mut out) };
     if err != K_AX_ERROR_SUCCESS || out.is_null() {
         return None;
     }
     unsafe { CfRef::from_owned(out) }
 }
 
-fn ax_attr_string(elem: AXUIElementRef, attr: &str) -> Option<String> {
+fn ax_attr_string(elem: AXUIElementRef, attr: &'static str) -> Option<String> {
     let val = ax_copy_attr(elem, attr)?;
     cf_string_or_url_to_rust(val.as_ptr())
 }
 
-fn ax_attr_bool(elem: AXUIElementRef, attr: &str) -> Option<bool> {
+/// Like [`ax_attr_string`] but also stringifies numeric `AXValue` payloads (sliders,
+/// steppers, checkboxes, progress indicators) so numeric controls stay visible in snapshots.
+fn ax_attr_value_text(elem: AXUIElementRef, attr: &'static str) -> Option<String> {
+    let val = ax_copy_attr(elem, attr)?;
+    cf_string_or_url_to_rust(val.as_ptr()).or_else(|| cf_number_to_string(val.as_ptr()))
+}
+
+fn ax_attr_bool(elem: AXUIElementRef, attr: &'static str) -> Option<bool> {
     let val = ax_copy_attr(elem, attr)?;
     unsafe {
         if CFGetTypeID(val.as_ptr()) == CFBooleanGetTypeID() {
@@ -464,7 +534,7 @@ fn ax_attr_bool(elem: AXUIElementRef, attr: &str) -> Option<bool> {
     }
 }
 
-fn ax_attr_cgpoint(elem: AXUIElementRef, attr: &str) -> Option<CGPoint> {
+fn ax_attr_cgpoint(elem: AXUIElementRef, attr: &'static str) -> Option<CGPoint> {
     let val = ax_copy_attr(elem, attr)?;
     unsafe {
         if CFGetTypeID(val.as_ptr()) != AXValueGetTypeID() {
@@ -483,7 +553,7 @@ fn ax_attr_cgpoint(elem: AXUIElementRef, attr: &str) -> Option<CGPoint> {
     }
 }
 
-fn ax_attr_cgsize(elem: AXUIElementRef, attr: &str) -> Option<CGSize> {
+fn ax_attr_cgsize(elem: AXUIElementRef, attr: &'static str) -> Option<CGSize> {
     let val = ax_copy_attr(elem, attr)?;
     unsafe {
         if CFGetTypeID(val.as_ptr()) != AXValueGetTypeID() {
@@ -582,15 +652,29 @@ fn unlock_browser_ax_tree(
         return;
     };
     {
-        let guard = unlocked_pids.lock().unwrap();
+        let guard = unlocked_pids.lock().unwrap_or_else(|p| p.into_inner());
         if guard.contains(&pid) {
             return;
         }
     }
-    if let Some(attr) = cf_string_from_str(unlock_attr.as_ax_attribute()) {
-        let _ = unsafe { AXUIElementSetAttributeValue(app_elem, attr.as_ptr(), kCFBooleanTrue) };
+    // Only remember the PID after the attribute actually took effect. Chromium-based apps
+    // frequently reject the first request while the web process is still starting up; caching
+    // the PID on failure would permanently leave the browser's DOM tree inaccessible.
+    let applied = match ax_attr_name_cf(unlock_attr.as_ax_attribute()) {
+        Some(attr) => {
+            let err = unsafe { AXUIElementSetAttributeValue(app_elem, attr, kCFBooleanTrue) };
+            err == K_AX_ERROR_SUCCESS
+        }
+        None => false,
+    };
+    if !applied {
+        return;
     }
-    unlocked_pids.lock().unwrap().insert(pid);
+    let mut guard = unlocked_pids.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.len() >= MAX_UNLOCKED_BROWSER_PIDS {
+        guard.clear();
+    }
+    guard.insert(pid);
 }
 
 fn ax_focused_window_for_pid(
@@ -658,7 +742,7 @@ fn walk_ax_element(
     if title.is_empty() {
         title = ax_attr_string(elem, "AXDescription").unwrap_or_default();
     }
-    let value = ax_attr_string(elem, "AXValue")
+    let value = ax_attr_value_text(elem, "AXValue")
         .filter(|v| !v.is_empty())
         .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
     let placeholder = ax_attr_string(elem, "AXPlaceholderValue")
@@ -870,6 +954,56 @@ fn is_appkit_main_thread_ready() -> bool {
     unsafe { pthread_main_np() != 0 && !NSApp.is_null() }
 }
 
+/// Fast, permission-free frontmost-app lookup via `NSWorkspace.sharedWorkspace.frontmostApplication`.
+/// Avoids spawning `osascript` (and triggering the System Events Automation consent prompt) for
+/// every snapshot; callers fall back to System Events only when this returns `None`.
+fn frontmost_app_via_workspace() -> Option<AppInfo> {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let result = (|| {
+            let workspace_cls = objc_class(c"NSWorkspace");
+            if workspace_cls.is_null() {
+                return None;
+            }
+            let workspace = msg_send_id0(workspace_cls, objc_sel(c"sharedWorkspace"));
+            if workspace.is_null() {
+                return None;
+            }
+            let app = msg_send_id0(workspace, objc_sel(c"frontmostApplication"));
+            if app.is_null() {
+                return None;
+            }
+            let name = {
+                let raw = msg_send_id0(app, objc_sel(c"localizedName"));
+                if raw.is_null() {
+                    None
+                } else {
+                    cf_string_to_rust(raw as CFTypeRef)
+                }
+            }
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())?;
+            let bundle_id = {
+                let raw = msg_send_id0(app, objc_sel(c"bundleIdentifier"));
+                if raw.is_null() {
+                    None
+                } else {
+                    cf_string_to_rust(raw as CFTypeRef)
+                }
+            }
+            .filter(|b| !b.trim().is_empty());
+            let pid = u32::try_from(msg_send_isize0(app, objc_sel(c"processIdentifier"))).ok();
+            Some(AppInfo {
+                name,
+                bundle_id,
+                pid,
+            })
+        })();
+        objc_autoreleasePoolPop(pool);
+        result
+    }
+}
+
 unsafe fn objc_class(name: &CStr) -> ObjcClass {
     unsafe { objc_getClass(name.as_ptr()) }
 }
@@ -930,6 +1064,13 @@ unsafe fn msg_send_usize0(receiver: ObjcId, sel: ObjcSel) -> usize {
     let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> usize =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     unsafe { f(receiver, sel) }
+}
+
+/// Calls a zero-argument ObjC method returning `BOOL` (`isOpaque`, `hasShadow`, …).
+unsafe fn msg_send_bool0(receiver: ObjcId, sel: ObjcSel) -> bool {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> i8 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel) != 0 }
 }
 
 unsafe fn msg_send_void0(receiver: ObjcId, sel: ObjcSel) {
@@ -2065,11 +2206,140 @@ fn restored_titled_style_mask(is_panel: bool) -> usize {
     }
 }
 
-/// Original `styleMask` of each window promoted to seamless borderless HUD chrome, keyed by
-/// window pointer, so disabling HUD mode restores the window's exact pre-HUD style.
-fn saved_hud_style_masks() -> &'static Mutex<HashMap<usize, usize>> {
-    static SAVED: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+/// Complete pre-HUD chrome of an `NSWindow`, captured the first time the window is promoted so
+/// disabling HUD mode restores its exact appearance (style mask, level, shadow, opacity, …).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HudWindowChrome {
+    style_mask: usize,
+    level: isize,
+    collection_behavior: usize,
+    opaque: bool,
+    has_shadow: bool,
+    hides_on_deactivate: bool,
+    movable_by_background: bool,
+    ignores_mouse: bool,
+    title_visibility: isize,
+    titlebar_transparent: bool,
+}
+
+impl HudWindowChrome {
+    /// Sensible titled-window defaults for a window that was never promoted by us.
+    fn titled_default(is_panel: bool) -> Self {
+        Self {
+            style_mask: restored_titled_style_mask(is_panel),
+            level: NS_NORMAL_WINDOW_LEVEL,
+            collection_behavior: NS_WINDOW_COLLECTION_BEHAVIOR_DEFAULT,
+            opaque: true,
+            has_shadow: true,
+            hides_on_deactivate: false,
+            movable_by_background: false,
+            ignores_mouse: false,
+            title_visibility: NS_WINDOW_TITLE_VISIBLE,
+            titlebar_transparent: false,
+        }
+    }
+}
+
+/// Retained ObjC object (e.g. `NSColor` / `CGColor`) owned by [`SavedHudChrome`].
+#[derive(Debug)]
+struct OwnedObjc(ObjcId);
+
+// SAFETY: CoreFoundation colours and immutable NSColor objects may be retained/released from
+// any thread.
+unsafe impl Send for OwnedObjc {}
+
+impl Drop for OwnedObjc {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { msg_send_void0(self.0, objc_sel(c"release")) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+struct SavedHudChrome {
+    chrome: HudWindowChrome,
+    /// `NSWindow.backgroundColor` (`NSColor*`, an Objective-C object).
+    background_color: Option<OwnedObjc>,
+    /// `contentView.layer.backgroundColor` (`CGColorRef`, a CoreFoundation object).
+    layer_background_color: Option<CfRef>,
+}
+
+/// Pre-HUD chrome saved per promoted window pointer. Entries are pruned whenever a window
+/// disappears so a recycled pointer can never inherit stale chrome.
+fn saved_hud_chrome() -> &'static Mutex<HashMap<usize, SavedHudChrome>> {
+    static SAVED: OnceLock<Mutex<HashMap<usize, SavedHudChrome>>> = OnceLock::new();
     SAVED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn retain_objc(ptr: ObjcId) -> Option<OwnedObjc> {
+    if ptr.is_null() {
+        None
+    } else {
+        let retained = unsafe { msg_send_id0(ptr, objc_sel(c"retain")) };
+        if retained.is_null() {
+            None
+        } else {
+            Some(OwnedObjc(retained))
+        }
+    }
+}
+
+/// Reads the full current chrome of `win` (must run on the main thread).
+unsafe fn read_hud_chrome(win: ObjcId) -> SavedHudChrome {
+    unsafe {
+        let chrome = HudWindowChrome {
+            style_mask: msg_send_usize0(win, objc_sel(c"styleMask")),
+            level: msg_send_isize0(win, objc_sel(c"level")),
+            collection_behavior: msg_send_usize0(win, objc_sel(c"collectionBehavior")),
+            opaque: msg_send_bool0(win, objc_sel(c"isOpaque")),
+            has_shadow: msg_send_bool0(win, objc_sel(c"hasShadow")),
+            hides_on_deactivate: msg_send_bool0(win, objc_sel(c"hidesOnDeactivate")),
+            movable_by_background: msg_send_bool0(win, objc_sel(c"isMovableByWindowBackground")),
+            ignores_mouse: msg_send_bool0(win, objc_sel(c"ignoresMouseEvents")),
+            title_visibility: msg_send_isize0(win, objc_sel(c"titleVisibility")),
+            titlebar_transparent: msg_send_bool0(win, objc_sel(c"titlebarAppearsTransparent")),
+        };
+        let background_color = retain_objc(msg_send_id0(win, objc_sel(c"backgroundColor")));
+        let content_view = msg_send_id0(win, objc_sel(c"contentView"));
+        let layer_background_color = if content_view.is_null() {
+            None
+        } else {
+            let layer = msg_send_id0(content_view, objc_sel(c"layer"));
+            if layer.is_null() {
+                None
+            } else {
+                // `CALayer.backgroundColor` is a CGColorRef (CoreFoundation), so retain it with
+                // CFRetain rather than Objective-C messaging.
+                CfRef::from_borrowed(msg_send_id0(layer, objc_sel(c"backgroundColor")))
+            }
+        };
+        SavedHudChrome {
+            chrome,
+            background_color,
+            layer_background_color,
+        }
+    }
+}
+
+struct HudStyleRequest {
+    enabled: bool,
+    hints: OverlayHints,
+    display: DisplayBounds,
+}
+
+// SAFETY: the payload is plain copy data consumed on the AppKit main queue.
+unsafe impl Send for HudStyleRequest {}
+
+unsafe extern "C" fn apply_hud_style_trampoline(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let request = unsafe { Box::from_raw(ctx.cast::<HudStyleRequest>()) };
+    if !is_appkit_main_thread_ready() {
+        return;
+    }
+    let _ = unsafe { apply_hud_style_on_main(request.enabled, &request.hints, &request.display) };
 }
 
 fn apply_to_front_app_windows_with_hints(
@@ -2077,25 +2347,49 @@ fn apply_to_front_app_windows_with_hints(
     hints: &OverlayHints,
     platform: &MacOsPlatform,
 ) -> PlatformResult<usize> {
-    if !is_appkit_main_thread_ready() {
+    // Headless (no NSApplication) or pre-launch: nothing to restyle.
+    if unsafe { NSApp.is_null() } {
         return Ok(0);
     }
-
     let display = platform.display_bounds()?;
+    if is_appkit_main_thread_ready() {
+        return Ok(unsafe { apply_hud_style_on_main(enabled, hints, &display) });
+    }
+    // AppKit window mutation must run on the main thread; marshal the request instead of
+    // silently dropping it when callers invoke this from a worker/runtime thread.
+    unsafe {
+        let request = Box::new(HudStyleRequest {
+            enabled,
+            hints: *hints,
+            display,
+        });
+        let ctx = Box::into_raw(request).cast::<c_void>();
+        dispatch_async_f(&raw const _dispatch_main_q, ctx, apply_hud_style_trampoline);
+    }
+    Ok(0)
+}
+
+/// Applies HUD chrome to every non-status-bar window of the shared `NSApplication`.
+/// Must be called on the AppKit main thread with a live `NSApplication`.
+unsafe fn apply_hud_style_on_main(
+    enabled: bool,
+    hints: &OverlayHints,
+    display: &DisplayBounds,
+) -> usize {
     let mut updated = 0usize;
 
     unsafe {
         let app_cls = objc_class(c"NSApplication");
         if app_cls.is_null() {
-            return Ok(0);
+            return 0;
         }
         let app = msg_send_id0(app_cls, objc_sel(c"sharedApplication"));
         if app.is_null() {
-            return Ok(0);
+            return 0;
         }
         let windows = msg_send_id0(app, objc_sel(c"windows"));
         if windows.is_null() {
-            return Ok(0);
+            return 0;
         }
 
         let count = msg_send_usize0(windows, objc_sel(c"count"));
@@ -2129,6 +2423,8 @@ fn apply_to_front_app_windows_with_hints(
             msg_send_id0(color_cls, objc_sel(c"clearColor"))
         };
 
+        let mut alive_windows: HashSet<usize> = HashSet::with_capacity(count);
+
         for idx in 0..count {
             let win = msg_send_id_usize(windows, sel_object_at, idx);
             if win.is_null() {
@@ -2141,6 +2437,7 @@ fn apply_to_front_app_windows_with_hints(
             {
                 continue;
             }
+            alive_windows.insert(win as usize);
 
             let is_panel = !panel_cls.is_null() && msg_send_bool_id(win, sel_is_kind, panel_cls);
 
@@ -2157,6 +2454,16 @@ fn apply_to_front_app_windows_with_hints(
                     88.0
                 };
 
+                // Capture the full pre-HUD chrome once so disabling restores it exactly.
+                {
+                    let mut saved = saved_hud_chrome()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    saved
+                        .entry(win as usize)
+                        .or_insert_with(|| read_hud_chrome(win));
+                }
+
                 // 1. Strip titled / closable / miniaturizable / resizable / full-size-content bits
                 //    down to Swift's exact `StatusPillPanel` mask: [.borderless, .nonactivatingPanel].
                 //    Only rewrite when the mask actually differs, so repeated HUD placements never
@@ -2164,11 +2471,6 @@ fn apply_to_front_app_windows_with_hints(
                 let target_mask = hud_borderless_style_mask(is_panel);
                 let current_mask = msg_send_usize0(win, sel_style_mask);
                 if current_mask != target_mask {
-                    saved_hud_style_masks()
-                        .lock()
-                        .unwrap()
-                        .entry(win as usize)
-                        .or_insert(current_mask);
                     msg_send_void_usize(win, sel_set_style_mask, target_mask);
                 }
 
@@ -2222,29 +2524,57 @@ fn apply_to_front_app_windows_with_hints(
                 }
 
                 // 5. Hug the top notch / menu bar flush and centered.
-                if let Ok(placement) = platform.place_overlay(panel_w, panel_h, hints) {
-                    let appkit_rect =
-                        top_left_to_appkit_rect(display.bounds.height, placement.frame);
-                    msg_send_void_rect_bool(win, sel_set_frame, appkit_rect, true);
-                }
+                let placement = compute_overlay_placement(display, panel_w, panel_h, hints);
+                let appkit_rect = top_left_to_appkit_rect(display.bounds.height, placement.frame);
+                msg_send_void_rect_bool(win, sel_set_frame, appkit_rect, true);
             } else {
-                // Restore normal titled window presentation + native shadow cleanly.
-                let saved_mask = saved_hud_style_masks()
+                // Restore the window's saved chrome (or legacy titled defaults for windows that
+                // were never promoted by us, leaving their opacity/background untouched).
+                let saved = saved_hud_chrome()
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove(&(win as usize));
-                let restore_mask =
-                    saved_mask.unwrap_or_else(|| restored_titled_style_mask(is_panel));
-                if msg_send_usize0(win, sel_style_mask) != restore_mask {
-                    msg_send_void_usize(win, sel_set_style_mask, restore_mask);
+                let chrome = saved
+                    .as_ref()
+                    .map_or_else(|| HudWindowChrome::titled_default(is_panel), |s| s.chrome);
+                if msg_send_usize0(win, sel_style_mask) != chrome.style_mask {
+                    msg_send_void_usize(win, sel_set_style_mask, chrome.style_mask);
                 }
-                msg_send_void_bool(win, sel_set_has_shadow, true);
-                msg_send_void_isize(win, sel_set_level, NS_NORMAL_WINDOW_LEVEL);
-                msg_send_void_usize(win, sel_set_behavior, NS_WINDOW_COLLECTION_BEHAVIOR_DEFAULT);
-                msg_send_void_isize(win, sel_set_title_vis, NS_WINDOW_TITLE_VISIBLE);
-                msg_send_void_bool(win, sel_set_titlebar_transparent, false);
-                msg_send_void_bool(win, sel_set_movable_bg, false);
-                msg_send_void_bool(win, sel_set_ignores_mouse, false);
+                msg_send_void_bool(win, sel_set_has_shadow, chrome.has_shadow);
+                msg_send_void_isize(win, sel_set_level, chrome.level);
+                msg_send_void_usize(win, sel_set_behavior, chrome.collection_behavior);
+                msg_send_void_isize(win, sel_set_title_vis, chrome.title_visibility);
+                msg_send_void_bool(
+                    win,
+                    sel_set_titlebar_transparent,
+                    chrome.titlebar_transparent,
+                );
+                msg_send_void_bool(win, sel_set_movable_bg, chrome.movable_by_background);
+                msg_send_void_bool(win, sel_set_ignores_mouse, chrome.ignores_mouse);
+                if let Some(saved) = &saved {
+                    msg_send_void_bool(win, sel_set_opaque, saved.chrome.opaque);
+                    msg_send_void_bool(
+                        win,
+                        sel_set_hides_on_deactivate,
+                        saved.chrome.hides_on_deactivate,
+                    );
+                    let bg = saved
+                        .background_color
+                        .as_ref()
+                        .map_or(std::ptr::null_mut(), |c| c.0);
+                    msg_send_void_id(win, sel_set_background_color, bg);
+                    let content_view = msg_send_id0(win, sel_content_view);
+                    if !content_view.is_null() {
+                        let layer = msg_send_id0(content_view, sel_layer);
+                        if !layer.is_null() {
+                            let layer_bg = saved
+                                .layer_background_color
+                                .as_ref()
+                                .map_or(std::ptr::null(), |c| c.as_ptr());
+                            msg_send_void_id(layer, sel_set_background_color, layer_bg as ObjcId);
+                        }
+                    }
+                }
 
                 for btn_kind in [
                     NS_WINDOW_CLOSE_BUTTON,
@@ -2260,9 +2590,15 @@ fn apply_to_front_app_windows_with_hints(
 
             updated += 1;
         }
+
+        // Prune saved chrome for windows that no longer exist (pointer reuse safety).
+        saved_hud_chrome()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|key, _| alive_windows.contains(key));
     }
 
-    Ok(updated)
+    updated
 }
 
 #[derive(Debug)]
@@ -2343,6 +2679,19 @@ impl MacOsPlatform {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
+    /// Validates finite pointer coordinates and converts them to a Quartz point.
+    fn validated_point(x: f32, y: f32) -> PlatformResult<CGPoint> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(PlatformError::InvalidInput(format!(
+                "non-finite pointer coordinates ({x}, {y})"
+            )));
+        }
+        Ok(CGPoint {
+            x: f64::from(x),
+            y: f64::from(y),
+        })
+    }
+
     fn post_mouse_event(
         event_type: CGEventType,
         point: CGPoint,
@@ -2356,6 +2705,9 @@ impl MacOsPlatform {
                     "CGEventCreateMouseEvent returned null".into(),
                 ));
             }
+            // Synthetic pointer events must not inherit whatever physical modifier keys the user
+            // happens to be holding (e.g. a held Cmd turning a click into Cmd-click).
+            CGEventSetFlags(event, 0);
             if let Some(count) = click_state {
                 CGEventSetIntegerValueField(event, K_CG_MOUSE_EVENT_CLICK_STATE, count);
             }
@@ -2384,13 +2736,100 @@ impl MacOsPlatform {
             ),
         }
     }
+
+    /// Returns the AX focused window for `app`, unlocking browser DOM accessibility once per PID.
+    fn focused_window_for_app(&self, app: &AppInfo) -> Option<CfRef> {
+        let pid = app.pid?;
+        ax_focused_window_for_pid(
+            pid,
+            &app.name,
+            app.bundle_id.as_deref(),
+            &self.unlocked_browser_pids,
+        )
+    }
+
+    /// Resolves the focused window title, falling back to System Events only when AX exposes no
+    /// title for the already-resolved window.
+    fn window_title_for_app(&self, window: Option<&CfRef>) -> PlatformResult<String> {
+        if let Some(win) = window
+            && let Some(title) = ax_attr_string(win.as_ptr(), "AXTitle")
+            && !title.trim().is_empty()
+        {
+            return Ok(title);
+        }
+        let script = r#"
+tell application "System Events"
+    set fp to first application process whose frontmost is true
+    if (count of windows of fp) > 0 then
+        return name of front window of fp
+    else
+        return ""
+    end if
+end tell
+"#;
+        Self::run_osascript(script)
+    }
+
+    /// Resolves the frontmost browser page URL from AX first (zero Automation prompts), then
+    /// falls back to AppleScript only for known scriptable browsers.
+    fn browser_url_for_app(&self, app: &AppInfo, window: Option<&CfRef>) -> Option<String> {
+        if self.has_accessibility_permission()
+            && let Some(win) = window
+        {
+            let mut budget = 256usize;
+            if let Some(url) = find_ax_browser_url_recursive(win.as_ptr(), 0, 12, &mut budget) {
+                return Some(url);
+            }
+        }
+        if let Some(script) = browser_applescript_for_app(&app.name, app.bundle_id.as_deref())
+            && let Ok(raw) = Self::run_osascript(&script)
+            && let Some(url) = normalize_browser_url(&raw)
+        {
+            return Some(url);
+        }
+        None
+    }
+}
+
+/// Removes a capture scratch file on every exit path (command failure, read error, success).
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Computes the actual pixels-per-point scale of a captured PNG from its decoded pixel width,
+/// falling back to the display's nominal scale when either dimension is unavailable.
+fn resolve_capture_scale(display: &DisplayBounds, width: u32, height: u32) -> f32 {
+    let from_width = (width > 0 && display.bounds.width > 0.0)
+        .then_some(width as f32 / display.bounds.width)
+        .filter(|s| s.is_finite() && *s > 0.0);
+    let from_height = (height > 0 && display.bounds.height > 0.0)
+        .then_some(height as f32 / display.bounds.height)
+        .filter(|s| s.is_finite() && *s > 0.0);
+    match (from_width, from_height) {
+        (Some(w), Some(h)) => ((w + h) * 0.5).max(1.0),
+        (Some(s), None) | (None, Some(s)) => s.max(1.0),
+        (None, None) => display.scale_factor.max(1.0),
+    }
 }
 
 impl ScreenCapture for MacOsPlatform {
     fn capture_primary_png(&self) -> PlatformResult<PngFrame> {
+        // Without Screen Recording permission `screencapture` still exits 0 but silently
+        // produces a wallpaper-only/blank image. Surface the real problem instead.
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            return Err(PlatformError::PermissionDenied(
+                "macOS Screen Recording permission is required (System Settings > Privacy & Security > Screen & System Audio Recording)".into(),
+            ));
+        }
+
         let seq = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp_path: PathBuf =
             std::env::temp_dir().join(format!("aere-cue-capture-{}-{seq}.png", std::process::id()));
+        let _guard = TempFileGuard(temp_path.clone());
 
         let output = Command::new("/usr/sbin/screencapture")
             .args(["-x", "-m", "-t", "png"])
@@ -2398,7 +2837,6 @@ impl ScreenCapture for MacOsPlatform {
             .output()?;
 
         if !output.status.success() {
-            let _ = std::fs::remove_file(&temp_path);
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(PlatformError::CommandFailed {
                 command: "screencapture".into(),
@@ -2407,18 +2845,27 @@ impl ScreenCapture for MacOsPlatform {
         }
 
         let png_bytes = std::fs::read(&temp_path)?;
-        let _ = std::fs::remove_file(&temp_path);
+        if png_bytes.is_empty() {
+            return Err(PlatformError::Backend(
+                "screencapture produced an empty PNG file".into(),
+            ));
+        }
 
         let display = self.display_bounds()?;
         let (width, height) = parse_png_dimensions(&png_bytes).unwrap_or((
-            (display.bounds.width * display.scale_factor) as u32,
-            (display.bounds.height * display.scale_factor) as u32,
+            (display.bounds.width * display.scale_factor)
+                .round()
+                .max(1.0) as u32,
+            (display.bounds.height * display.scale_factor)
+                .round()
+                .max(1.0) as u32,
         ));
+        let scale_factor = resolve_capture_scale(&display, width, height);
 
         Ok(PngFrame {
             width,
             height,
-            scale_factor: display.scale_factor,
+            scale_factor,
             png_bytes,
         })
     }
@@ -2428,14 +2875,18 @@ impl ScreenCapture for MacOsPlatform {
             let display_id = CGMainDisplayID();
             let rect = CGDisplayBounds(display_id);
             let pixels_w = CGDisplayPixelsWide(display_id);
-            let _pixels_h = CGDisplayPixelsHigh(display_id);
+            let pixels_h = CGDisplayPixelsHigh(display_id);
 
             let logical_w = rect.size.width as f32;
             let logical_h = rect.size.height as f32;
-            let scale_factor = if logical_w > 0.0 && pixels_w > 0 {
-                (pixels_w as f32 / logical_w).max(1.0)
-            } else {
-                1.0
+            let scale_from_w =
+                (logical_w > 0.0 && pixels_w > 0).then_some(pixels_w as f32 / logical_w);
+            let scale_from_h =
+                (logical_h > 0.0 && pixels_h > 0).then_some(pixels_h as f32 / logical_h);
+            let scale_factor = match (scale_from_w, scale_from_h) {
+                (Some(w), Some(h)) => ((w + h) * 0.5).max(1.0),
+                (Some(s), None) | (None, Some(s)) => s.max(1.0),
+                (None, None) => 1.0,
             };
 
             Ok(DisplayBounds::new(
@@ -2453,6 +2904,11 @@ impl ScreenCapture for MacOsPlatform {
 
 impl AccessibilityProvider for MacOsPlatform {
     fn frontmost_app(&self) -> PlatformResult<AppInfo> {
+        // NSWorkspace answers in microseconds and needs no Automation permission; osascript is
+        // only a fallback for environments where AppKit is unavailable.
+        if let Some(app) = frontmost_app_via_workspace() {
+            return Ok(app);
+        }
         let script = r#"
 tell application "System Events"
     set fp to first application process whose frontmost is true
@@ -2490,72 +2946,33 @@ end tell
 
     fn focused_window_title(&self) -> PlatformResult<String> {
         self.ensure_accessibility()?;
-        if let Ok(app) = self.frontmost_app()
-            && let Some(pid) = app.pid
-            && let Some(win) = ax_focused_window_for_pid(
-                pid,
-                &app.name,
-                app.bundle_id.as_deref(),
-                &self.unlocked_browser_pids,
-            )
-            && let Some(title) = ax_attr_string(win.as_ptr(), "AXTitle")
-            && !title.is_empty()
-        {
-            return Ok(title);
-        }
-
-        let script = r#"
-tell application "System Events"
-    set fp to first application process whose frontmost is true
-    if (count of windows of fp) > 0 then
-        return name of front window of fp
-    else
-        return ""
-    end if
-end tell
-"#;
-        Self::run_osascript(script)
+        let app = self.frontmost_app()?;
+        let window = self.focused_window_for_app(&app);
+        self.window_title_for_app(window.as_ref())
     }
 
     fn focused_browser_url(&self) -> PlatformResult<Option<String>> {
         let app = self.frontmost_app()?;
-
-        // AX-first: inspect AXWebArea (AXURL / AXDocument) and address bar AXTextField directly
-        // via the unlocked accessibility tree — zero AppleScript Automation permission popups!
-        if self.has_accessibility_permission()
-            && let Some(pid) = app.pid
-            && let Some(win) = ax_focused_window_for_pid(
-                pid,
-                &app.name,
-                app.bundle_id.as_deref(),
-                &self.unlocked_browser_pids,
-            )
-        {
-            let mut budget = 256usize;
-            if let Some(url) = find_ax_browser_url_recursive(win.as_ptr(), 0, 12, &mut budget) {
-                return Ok(Some(url));
-            }
-        }
-
-        // Fallback to AppleScript only if native AX did not expose a URL.
-        if let Some(script) = browser_applescript_for_app(&app.name, app.bundle_id.as_deref())
-            && let Ok(raw) = Self::run_osascript(&script)
-            && let Some(url) = normalize_browser_url(&raw)
-        {
-            return Ok(Some(url));
-        }
-
-        Ok(None)
+        let window = self.focused_window_for_app(&app);
+        Ok(self.browser_url_for_app(&app, window.as_ref()))
     }
 
     fn snapshot_tree(&self, max_depth: usize) -> PlatformResult<AxSnapshot> {
         self.ensure_accessibility()?;
+        // Resolve the frontmost app and its focused AX window exactly once and reuse them for the
+        // title, page URL and tree walk (previously each was fetched separately via osascript).
         let app = self.frontmost_app()?;
-        let window_title = self.focused_window_title().unwrap_or_default();
-        let browser_url = self.focused_browser_url().ok().flatten();
+        let window = self.focused_window_for_app(&app);
+        let window_title = self
+            .window_title_for_app(window.as_ref())
+            .unwrap_or_default();
+        let browser_url = self.browser_url_for_app(&app, window.as_ref());
 
         if max_depth == 0 {
-            self.snapshot_elements.lock().unwrap().clear();
+            self.snapshot_elements
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
             return Ok(AxSnapshot {
                 app,
                 window_title,
@@ -2568,14 +2985,7 @@ end tell
         let mut new_cache = HashMap::new();
         let mut nodes = Vec::new();
 
-        if let Some(pid) = app.pid
-            && let Some(root) = ax_focused_window_for_pid(
-                pid,
-                &app.name,
-                app.bundle_id.as_deref(),
-                &self.unlocked_browser_pids,
-            )
-        {
+        if let Some(root) = window {
             let mut ctx = AxWalkContext {
                 max_depth: bounded_depth,
                 remaining_nodes: MAX_AX_NODES,
@@ -2585,7 +2995,10 @@ end tell
             nodes = walk_ax_element(root.as_ptr(), 0, 0, &mut ctx);
         }
 
-        *self.snapshot_elements.lock().unwrap() = new_cache;
+        *self
+            .snapshot_elements
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = new_cache;
 
         Ok(AxSnapshot {
             app,
@@ -2719,47 +3132,175 @@ end tell
     }
 }
 
+/// Splits `text` into UTF-16 chunks of at most `max_units` code units without ever splitting a
+/// surrogate pair (emoji / other non-BMP scalars).
+fn utf16_chunks(text: &str, max_units: usize) -> Vec<Vec<u16>> {
+    let max_units = max_units.max(2);
+    let mut chunks = Vec::new();
+    let mut current: Vec<u16> = Vec::new();
+    for ch in text.chars() {
+        let mut buf = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut buf);
+        if !current.is_empty() && current.len() + encoded.len() > max_units {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.extend_from_slice(encoded);
+        if current.len() >= max_units {
+            chunks.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// US-layout symbol produced by holding Shift + `base`.
+fn shifted_symbol_base(c: char) -> Option<char> {
+    Some(match c {
+        '!' => '1',
+        '@' => '2',
+        '#' => '3',
+        '$' => '4',
+        '%' => '5',
+        '^' => '6',
+        '&' => '7',
+        '*' => '8',
+        '(' => '9',
+        ')' => '0',
+        '_' => '-',
+        '+' => '=',
+        '{' => '[',
+        '}' => ']',
+        '|' => '\\',
+        ':' => ';',
+        '"' => '\'',
+        '<' => ',',
+        '>' => '.',
+        '?' => '/',
+        '~' => '`',
+        _ => return None,
+    })
+}
+
+/// Maps friendly key names (as used in automation plans like `Cmd+Plus`) to a US-layout key and
+/// whether Shift is required.
+fn named_key_token(token_lower: &str) -> Option<(&'static str, bool)> {
+    Some(match token_lower {
+        "plus" => ("=", true),
+        "minus" => ("-", false),
+        "equals" | "equal" => ("=", false),
+        "comma" => (",", false),
+        "period" | "dot" => (".", false),
+        "slash" => ("/", false),
+        "backslash" => ("\\", false),
+        "semicolon" => (";", false),
+        "quote" | "apostrophe" => ("'", false),
+        "grave" | "backtick" => ("`", false),
+        _ => return None,
+    })
+}
+
+/// Rewrites a chord whose final token is a named punctuation key (e.g. `Cmd+Plus` →
+/// `Cmd+Shift+=`) so it can be parsed by [`parse_key_chord`].
+fn rewrite_named_key_chord(chord: &str) -> Option<String> {
+    let parts: Vec<&str> = chord.split('+').map(str::trim).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let (last, rest) = parts.split_last()?;
+    if last.is_empty() {
+        return None;
+    }
+    let lower = last.to_ascii_lowercase();
+    let (symbol, needs_shift) = named_key_token(&lower)?;
+    let mut rebuilt: Vec<String> = rest
+        .iter()
+        .filter(|part| !part.is_empty())
+        .map(|part| (*part).to_string())
+        .collect();
+    if rebuilt.is_empty() {
+        return None;
+    }
+    if needs_shift && !rebuilt.iter().any(|m| m.eq_ignore_ascii_case("shift")) {
+        rebuilt.push("Shift".to_string());
+    }
+    rebuilt.push(symbol.to_string());
+    Some(rebuilt.join("+"))
+}
+
+fn parse_macos_chord(chord: &str) -> PlatformResult<(u16, u64)> {
+    let parsed = parse_key_chord(chord)?;
+    let flags = parsed.macos_event_flags();
+    if let Some(code) = parsed.macos_virtual_keycode() {
+        return Ok((code, flags));
+    }
+    // Shifted punctuation (`?`, `!`, `@`, `+`, …) is typed with the base key plus Shift.
+    if let KeyCode::Char(c) = parsed.key
+        && let Some(base) = shifted_symbol_base(c)
+        && let Some(code) = (KeyChord {
+            modifiers: Vec::new(),
+            key: KeyCode::Char(base),
+        })
+        .macos_virtual_keycode()
+    {
+        return Ok((code, flags | K_CG_EVENT_FLAG_MASK_SHIFT));
+    }
+    Err(PlatformError::InvalidInput(format!(
+        "unsupported macOS key in chord '{chord}'"
+    )))
+}
+
+/// Resolves a human-readable chord into a macOS virtual keycode and `CGEventFlags`.
+fn resolve_macos_key_chord(chord: &str) -> PlatformResult<(u16, u64)> {
+    match parse_macos_chord(chord) {
+        Ok(resolved) => Ok(resolved),
+        Err(first_err) => {
+            if let Some(rewritten) = rewrite_named_key_chord(chord)
+                && let Ok(resolved) = parse_macos_chord(&rewritten)
+            {
+                return Ok(resolved);
+            }
+            Err(first_err)
+        }
+    }
+}
+
 impl InputInjector for MacOsPlatform {
     fn click(&self, x: f32, y: f32, button: MouseButton) -> PlatformResult<()> {
         self.ensure_accessibility()?;
-        let pt = CGPoint {
-            x: x as f64,
-            y: y as f64,
-        };
+        let pt = Self::validated_point(x, y)?;
         let (down_type, up_type, cg_button) = Self::mouse_event_pair(button);
+        // Move first so hover/first-mouse tracking state is warm before the press lands.
+        Self::post_mouse_event(K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT, None)?;
         Self::post_mouse_event(down_type, pt, cg_button, Some(1))?;
-        Self::post_mouse_event(up_type, pt, cg_button, Some(1))?;
-        Ok(())
+        Self::post_mouse_event(up_type, pt, cg_button, Some(1))
     }
 
     fn double_click(&self, x: f32, y: f32, button: MouseButton) -> PlatformResult<()> {
         self.ensure_accessibility()?;
-        let pt = CGPoint {
-            x: x as f64,
-            y: y as f64,
-        };
+        let pt = Self::validated_point(x, y)?;
         let (down_type, up_type, cg_button) = Self::mouse_event_pair(button);
+        Self::post_mouse_event(K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT, None)?;
         Self::post_mouse_event(down_type, pt, cg_button, Some(1))?;
         Self::post_mouse_event(up_type, pt, cg_button, Some(1))?;
+        // A short gap lets AppKit/Chromium advance click-count state before the second click.
+        std::thread::sleep(DOUBLE_CLICK_GAP);
         Self::post_mouse_event(down_type, pt, cg_button, Some(2))?;
-        Self::post_mouse_event(up_type, pt, cg_button, Some(2))?;
-        Ok(())
+        Self::post_mouse_event(up_type, pt, cg_button, Some(2))
     }
 
     fn move_mouse(&self, x: f32, y: f32) -> PlatformResult<()> {
         self.ensure_accessibility()?;
-        let pt = CGPoint {
-            x: x as f64,
-            y: y as f64,
-        };
+        let pt = Self::validated_point(x, y)?;
         Self::post_mouse_event(K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT, None)
     }
 
     fn type_text(&self, text: &str) -> PlatformResult<()> {
         self.ensure_accessibility()?;
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        // Post in small UTF-16 chunks (CGEventKeyboardSetUnicodeString supports up to 20 UniChars).
-        for chunk in utf16.chunks(20) {
+        // Post in UTF-16 chunks (CGEventKeyboardSetUnicodeString supports at most 20 UniChars)
+        // without splitting surrogate pairs.
+        for chunk in utf16_chunks(text, MAX_UNICODE_CHUNK_UNITS) {
             unsafe {
                 let down = CGEventCreateKeyboardEvent(std::ptr::null(), 0, true);
                 let up = CGEventCreateKeyboardEvent(std::ptr::null(), 0, false);
@@ -2774,6 +3315,9 @@ impl InputInjector for MacOsPlatform {
                         "CGEventCreateKeyboardEvent returned null".into(),
                     ));
                 }
+                // Clear any physically held modifier flags so typed text is never read as shortcuts.
+                CGEventSetFlags(down, 0);
+                CGEventSetFlags(up, 0);
                 CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
                 CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
                 CGEventPost(K_CG_HID_EVENT_TAP, down);
@@ -2787,11 +3331,7 @@ impl InputInjector for MacOsPlatform {
 
     fn press_keys(&self, chord: &str) -> PlatformResult<()> {
         self.ensure_accessibility()?;
-        let parsed = parse_key_chord(chord)?;
-        let keycode = parsed.macos_virtual_keycode().ok_or_else(|| {
-            PlatformError::InvalidInput(format!("unsupported macOS key in chord '{chord}'"))
-        })?;
-        let flags = parsed.macos_event_flags();
+        let (keycode, flags) = resolve_macos_key_chord(chord)?;
 
         unsafe {
             let down = CGEventCreateKeyboardEvent(std::ptr::null(), keycode, true);
@@ -2807,10 +3347,9 @@ impl InputInjector for MacOsPlatform {
                     "CGEventCreateKeyboardEvent returned null".into(),
                 ));
             }
-            if flags != 0 {
-                CGEventSetFlags(down, flags);
-                CGEventSetFlags(up, flags);
-            }
+            // Always set flags explicitly (including 0) so physically held modifiers do not leak.
+            CGEventSetFlags(down, flags);
+            CGEventSetFlags(up, flags);
             CGEventPost(K_CG_HID_EVENT_TAP, down);
             CGEventPost(K_CG_HID_EVENT_TAP, up);
             CFRelease(down as *const c_void);
@@ -2821,7 +3360,11 @@ impl InputInjector for MacOsPlatform {
 
     fn scroll(&self, x: f32, y: f32, delta_x: i32, delta_y: i32) -> PlatformResult<()> {
         self.ensure_accessibility()?;
-        self.move_mouse(x, y)?;
+        let pt = Self::validated_point(x, y)?;
+        Self::post_mouse_event(K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT, None)?;
+        if delta_x == 0 && delta_y == 0 {
+            return Ok(());
+        }
         unsafe {
             let event = CGEventCreateScrollWheelEvent2(
                 std::ptr::null(),
@@ -2836,6 +3379,7 @@ impl InputInjector for MacOsPlatform {
                     "CGEventCreateScrollWheelEvent2 returned null".into(),
                 ));
             }
+            CGEventSetFlags(event, 0);
             CGEventPost(K_CG_HID_EVENT_TAP, event);
             CFRelease(event as *const c_void);
         }
@@ -3474,6 +4018,228 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn utf16_chunks_split_on_scalar_boundaries_and_stay_within_limit() {
+        // ASCII strings split at the 20-unit boundary.
+        let ascii = "abcdefghijklmnopqrstuvwxy"; // 25 chars
+        let chunks = utf16_chunks(ascii, MAX_UNICODE_CHUNK_UNITS);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 20);
+        assert_eq!(chunks[1].len(), 5);
+
+        // Empty text posts no events.
+        assert!(utf16_chunks("", MAX_UNICODE_CHUNK_UNITS).is_empty());
+
+        // 10 emoji = 20 UTF-16 units exactly → a single full chunk.
+        let ten_emoji = "😀".repeat(10);
+        let chunks = utf16_chunks(&ten_emoji, MAX_UNICODE_CHUNK_UNITS);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len(), 20);
+
+        // 11 emoji: the 11th emoji must not be split across chunks.
+        let eleven_emoji = "😀".repeat(11);
+        let chunks = utf16_chunks(&eleven_emoji, MAX_UNICODE_CHUNK_UNITS);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 20);
+        assert_eq!(chunks[1].len(), 2);
+
+        // Mixed ASCII, CJK and non-BMP scalars always round-trip to valid UTF-16 chunks.
+        let mixed = "Type 日本語 😀 café 🚀🎉 and more text with emoji 👍🏽 tail";
+        let chunks = utf16_chunks(mixed, MAX_UNICODE_CHUNK_UNITS);
+        let mut reassembled = Vec::new();
+        for chunk in &chunks {
+            assert!(chunk.len() <= MAX_UNICODE_CHUNK_UNITS, "{chunk:?}");
+            assert!(
+                String::from_utf16(chunk).is_ok(),
+                "chunk split a surrogate pair: {chunk:?}"
+            );
+            reassembled.extend_from_slice(chunk);
+        }
+        assert_eq!(reassembled, mixed.encode_utf16().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn shifted_symbols_and_named_keys_resolve_to_macos_keycodes() {
+        const MASK_CMD: u64 = 0x0010_0000;
+        const MASK_ALT: u64 = 0x0008_0000;
+
+        // Plain and modifier chords behave exactly like the shared chord parser.
+        assert_eq!(resolve_macos_key_chord("Return").unwrap(), (0x24, 0));
+        assert_eq!(
+            resolve_macos_key_chord("Shift + Cmd + k").unwrap(),
+            (0x28, K_CG_EVENT_FLAG_MASK_SHIFT | MASK_CMD)
+        );
+
+        // Shifted punctuation resolves to its base physical key + Shift.
+        assert_eq!(
+            resolve_macos_key_chord("Cmd+?").unwrap(),
+            (0x2C, MASK_CMD | K_CG_EVENT_FLAG_MASK_SHIFT)
+        );
+        assert_eq!(
+            resolve_macos_key_chord("Cmd+!").unwrap(),
+            (0x12, MASK_CMD | K_CG_EVENT_FLAG_MASK_SHIFT)
+        );
+        // Explicit Shift is never duplicated / confused.
+        assert_eq!(
+            resolve_macos_key_chord("Cmd+Shift+?").unwrap(),
+            (0x2C, MASK_CMD | K_CG_EVENT_FLAG_MASK_SHIFT)
+        );
+
+        // Friendly names map to US-layout keys (Plus needs Shift, Minus does not).
+        assert_eq!(
+            resolve_macos_key_chord("Cmd+Plus").unwrap(),
+            (0x18, MASK_CMD | K_CG_EVENT_FLAG_MASK_SHIFT)
+        );
+        assert_eq!(
+            resolve_macos_key_chord("Cmd+Minus").unwrap(),
+            (0x1B, MASK_CMD)
+        );
+        assert_eq!(
+            resolve_macos_key_chord("Alt+Period").unwrap(),
+            (0x2F, MASK_ALT)
+        );
+
+        // Unsupported / malformed chords still fail cleanly.
+        assert!(resolve_macos_key_chord("Cmd+NotAKey").is_err());
+        assert!(resolve_macos_key_chord("Cmd+Shift").is_err());
+        assert!(resolve_macos_key_chord("Cmd++").is_err());
+        assert!(resolve_macos_key_chord("").is_err());
+    }
+
+    #[test]
+    fn capture_scale_uses_actual_png_pixels_and_falls_back_gracefully() {
+        let retina = DisplayBounds::new(RectF::new(0.0, 0.0, 1512.0, 982.0), 2.0);
+        // Native 2× Retina capture.
+        let s = resolve_capture_scale(&retina, 3024, 1964);
+        assert!((s - 2.0).abs() < 1e-4, "scale = {s}");
+        // A 1× capture of the same display (e.g. a virtual display / screenshot tool).
+        let s = resolve_capture_scale(&retina, 1512, 982);
+        assert!((s - 1.0).abs() < 1e-4, "scale = {s}");
+        // Scaled "More Space" mode: logical 1728×1117, still 2× backing pixels.
+        let scaled = DisplayBounds::new(RectF::new(0.0, 0.0, 1728.0, 1117.0), 2.0);
+        let s = resolve_capture_scale(&scaled, 3456, 2234);
+        assert!((s - 2.0).abs() < 1e-4, "scale = {s}");
+        // Missing PNG dimensions fall back to the display's declared factor.
+        assert_eq!(resolve_capture_scale(&retina, 0, 0), 2.0);
+        // Zero-sized display never divides by zero.
+        let empty = DisplayBounds::new(RectF::new(0.0, 0.0, 0.0, 0.0), 1.0);
+        assert_eq!(resolve_capture_scale(&empty, 0, 0), 1.0);
+    }
+
+    #[test]
+    fn temp_file_guard_always_removes_scratch_file() {
+        let path = std::env::temp_dir().join(format!(
+            "aere-cue-temp-guard-test-{}-{}.png",
+            std::process::id(),
+            CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, b"scratch").unwrap();
+        assert!(path.exists());
+        {
+            let _guard = TempFileGuard(path.clone());
+            assert!(path.exists());
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn validated_point_rejects_non_finite_coordinates() {
+        let pt = MacOsPlatform::validated_point(12.5, -3.0).unwrap();
+        assert_eq!(pt.x, 12.5);
+        assert_eq!(pt.y, -3.0);
+        assert!(matches!(
+            MacOsPlatform::validated_point(f32::NAN, 10.0),
+            Err(PlatformError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            MacOsPlatform::validated_point(10.0, f32::INFINITY),
+            Err(PlatformError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn mouse_event_pairs_cover_left_right_and_middle() {
+        assert_eq!(
+            MacOsPlatform::mouse_event_pair(MouseButton::Left),
+            (
+                K_CG_EVENT_LEFT_MOUSE_DOWN,
+                K_CG_EVENT_LEFT_MOUSE_UP,
+                K_CG_MOUSE_BUTTON_LEFT
+            )
+        );
+        assert_eq!(
+            MacOsPlatform::mouse_event_pair(MouseButton::Right),
+            (
+                K_CG_EVENT_RIGHT_MOUSE_DOWN,
+                K_CG_EVENT_RIGHT_MOUSE_UP,
+                K_CG_MOUSE_BUTTON_RIGHT
+            )
+        );
+        assert_eq!(
+            MacOsPlatform::mouse_event_pair(MouseButton::Middle),
+            (
+                K_CG_EVENT_OTHER_MOUSE_DOWN,
+                K_CG_EVENT_OTHER_MOUSE_UP,
+                K_CG_MOUSE_BUTTON_CENTER
+            )
+        );
+    }
+
+    #[test]
+    fn ax_attribute_names_are_interned_and_cacheable() {
+        let title_a = ax_attr_name_cf("AXTitle").unwrap();
+        let title_b = ax_attr_name_cf("AXTitle").unwrap();
+        assert_eq!(title_a, title_b, "AX attribute names must be interned");
+        let role = ax_attr_name_cf("AXRole").unwrap();
+        assert_ne!(title_a, role);
+        assert_eq!(cf_string_to_rust(title_a).as_deref(), Some("AXTitle"));
+        assert_eq!(cf_string_to_rust(role).as_deref(), Some("AXRole"));
+    }
+
+    #[test]
+    fn hud_window_chrome_defaults_match_titled_presentation() {
+        let panel = HudWindowChrome::titled_default(true);
+        assert_eq!(panel.style_mask, 0x8081);
+        assert_eq!(panel.level, NS_NORMAL_WINDOW_LEVEL);
+        assert_eq!(
+            panel.collection_behavior,
+            NS_WINDOW_COLLECTION_BEHAVIOR_DEFAULT
+        );
+        assert!(panel.opaque);
+        assert!(panel.has_shadow);
+        assert!(!panel.hides_on_deactivate);
+        assert!(!panel.movable_by_background);
+        assert!(!panel.ignores_mouse);
+        assert_eq!(panel.title_visibility, NS_WINDOW_TITLE_VISIBLE);
+        assert!(!panel.titlebar_transparent);
+
+        let window = HudWindowChrome::titled_default(false);
+        assert_eq!(window.style_mask, 0x0f);
+    }
+
+    #[test]
+    fn workspace_frontmost_app_lookup_is_safe_off_main_thread() {
+        // NSWorkspace is invoked from the accessibility/snapshot worker thread in production.
+        // Headless sessions may report no frontmost app; either way this must not crash.
+        let result = std::thread::spawn(frontmost_app_via_workspace)
+            .join()
+            .expect("frontmost_app_via_workspace must not crash off-main");
+        if let Some(app) = result {
+            assert!(!app.name.trim().is_empty());
+            if let Some(pid) = app.pid {
+                assert!(pid > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn escape_applescript_string_escapes_quotes_and_backslashes() {
+        assert_eq!(
+            escape_applescript_string(r#"Safari "Tech" \ Preview"#),
+            r#"Safari \"Tech\" \\ Preview"#
+        );
     }
 }
 

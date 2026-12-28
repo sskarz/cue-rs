@@ -81,32 +81,53 @@ pub fn strip_wake_word(transcript: &str, wake_words: &[String]) -> (String, bool
         .map(|w| w.trim())
         .filter(|w| !w.is_empty())
         .collect();
-    candidates.sort_by_key(|w| std::cmp::Reverse(w.len()));
+    candidates.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
 
     for candidate in candidates {
         let cand_lower = candidate.to_lowercase();
-        if lower.starts_with(&cand_lower) {
-            let rest_lower = &lower[cand_lower.len()..];
-            // Enforce a word boundary after the wake word (end-of-string or non-alphanumeric char).
-            let valid_boundary = rest_lower
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_alphanumeric());
-
-            if valid_boundary {
-                // Map character count cleanly back to original casing slice.
-                let prefix_chars = candidate.chars().count();
-                let rest: String = trimmed.chars().skip(prefix_chars).collect();
-                let cleaned = rest
-                    .trim_start_matches(|c: char| {
-                        c.is_whitespace()
-                            || matches!(c, ',' | ':' | ';' | '-' | '—' | '!' | '?' | '.')
-                    })
-                    .trim()
-                    .to_string();
-                return (cleaned, true);
-            }
+        if !lower.starts_with(&cand_lower) {
+            continue;
         }
+        let rest_lower = &lower[cand_lower.len()..];
+        // Enforce a word boundary after the wake word: end-of-string, or a non-alphanumeric
+        // character that is not an apostrophe glued to a following word (e.g. "cue's").
+        let mut rest_chars = rest_lower.chars();
+        let next = rest_chars.next();
+        let after_next = rest_chars.next();
+        let valid_boundary = match next {
+            None => true,
+            Some(c) if c.is_alphanumeric() => false,
+            Some('\'') | Some('\u{2019}') => !after_next.is_some_and(|c| c.is_alphanumeric()),
+            Some(_) => true,
+        };
+        if !valid_boundary {
+            continue;
+        }
+
+        // Map the matched lowercased prefix back to a count of original characters so
+        // case-folding expansions (e.g. Turkish `İ`) do not slice the command incorrectly.
+        let mut orig_prefix = String::new();
+        let mut prefix_chars = 0usize;
+        for ch in trimmed.chars() {
+            if orig_prefix.len() >= cand_lower.len() {
+                break;
+            }
+            orig_prefix.extend(ch.to_lowercase());
+            prefix_chars += 1;
+        }
+        if orig_prefix != cand_lower {
+            continue;
+        }
+
+        let rest: String = trimmed.chars().skip(prefix_chars).collect();
+        let cleaned = rest
+            .trim_start_matches(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, ',' | ':' | ';' | '-' | '—' | '–' | '!' | '?' | '.')
+            })
+            .trim()
+            .to_string();
+        return (cleaned, true);
     }
 
     (trimmed.to_string(), false)
@@ -206,35 +227,37 @@ where
             VadEvent::SpeechStart { .. } => Some(Some(VoiceEvent::SpeechStarted)),
             VadEvent::TurnEnded { utterance_pcm, .. } => {
                 let sample_rate = frame.sample_rate;
-                let wav_bytes = match encode_pcm16_to_wav(&utterance_pcm, sample_rate, 1) {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        return Some(Some(VoiceEvent::Error(format!(
-                            "WAV encoding error: {err}"
-                        ))));
-                    }
-                };
+                Some(Some(
+                    self.process_utterance(utterance_pcm, sample_rate).await,
+                ))
+            }
+        }
+    }
 
-                match self.stt.transcribe_wav(&wav_bytes, &self.stt_config).await {
-                    Ok(chunk) => {
-                        let (command_text, wake_word_matched) =
-                            strip_wake_word(&chunk.text, &self.config.wake_words);
+    async fn process_utterance(&mut self, utterance_pcm: Vec<i16>, sample_rate: u32) -> VoiceEvent {
+        let wav_bytes = match encode_pcm16_to_wav(&utterance_pcm, sample_rate, 1) {
+            Ok(bytes) => bytes,
+            Err(err) => return VoiceEvent::Error(format!("WAV encoding error: {err}")),
+        };
 
-                        let should_dispatch = !command_text.is_empty()
-                            && (wake_word_matched || !self.config.require_wake_word_for_dispatch);
+        match self.stt.transcribe_wav(&wav_bytes, &self.stt_config).await {
+            Ok(chunk) => {
+                let (command_text, wake_word_matched) =
+                    strip_wake_word(&chunk.text, &self.config.wake_words);
 
-                        if should_dispatch && let Some(ref handler) = self.command_handler {
-                            handler(&command_text);
-                        }
+                let should_dispatch = !command_text.is_empty()
+                    && (wake_word_matched || !self.config.require_wake_word_for_dispatch);
 
-                        Some(Some(VoiceEvent::TranscriptReady {
-                            text: command_text,
-                            wake_word_matched,
-                        }))
-                    }
-                    Err(err) => Some(Some(VoiceEvent::Error(format!("STT error: {err}")))),
+                if should_dispatch && let Some(ref handler) = self.command_handler {
+                    handler(&command_text);
+                }
+
+                VoiceEvent::TranscriptReady {
+                    text: command_text,
+                    wake_word_matched,
                 }
             }
+            Err(err) => VoiceEvent::Error(format!("STT error: {err}")),
         }
     }
 
@@ -254,8 +277,20 @@ where
 
         while let Some(maybe_event) = self.step().await {
             if let Some(event) = maybe_event {
+                let capture_failure = matches!(
+                    &event,
+                    VoiceEvent::Error(msg) if msg.starts_with("capture error:")
+                );
                 events.push(event);
+                if capture_failure {
+                    break;
+                }
             }
+        }
+
+        if let Some(VadEvent::TurnEnded { utterance_pcm, .. }) = self.vad.flush() {
+            let sample_rate = self.capture.sample_rate();
+            events.push(self.process_utterance(utterance_pcm, sample_rate).await);
         }
 
         let _ = self.stop();
@@ -288,7 +323,14 @@ where
         while !cancel.load(Ordering::Relaxed) {
             match self.step().await {
                 Some(Some(event)) => {
+                    let capture_failure = matches!(
+                        &event,
+                        VoiceEvent::Error(msg) if msg.starts_with("capture error:")
+                    );
                     if tx.send(event).is_err() {
+                        break;
+                    }
+                    if capture_failure {
                         break;
                     }
                 }
@@ -422,29 +464,37 @@ where
                 Some(Ok(None))
             }
             VadEvent::TurnEnded { utterance_pcm, .. } => {
-                let wav_bytes = match encode_pcm16_to_wav(&utterance_pcm, frame.sample_rate, 1) {
-                    Ok(bytes) => bytes,
-                    Err(err) => return Some(Err(format!("WAV encoding error: {err}"))),
-                };
+                self.transcribe_utterance(&utterance_pcm, frame.sample_rate)
+                    .await
+            }
+        }
+    }
 
-                self.stt_invocations = self.stt_invocations.saturating_add(1);
-                match self.stt.transcribe_wav(&wav_bytes, &self.stt_config).await {
-                    Ok(chunk) => {
-                        let full_transcript = chunk.text.trim().to_string();
-                        let (command, matched) =
-                            strip_wake_word(&full_transcript, &self.config.wake_words);
-                        if matched {
-                            Some(Ok(Some(WakeTrigger {
-                                command,
-                                full_transcript,
-                            })))
-                        } else {
-                            Some(Ok(None))
-                        }
-                    }
-                    Err(err) => Some(Err(format!("STT error: {err}"))),
+    async fn transcribe_utterance(
+        &mut self,
+        utterance_pcm: &[i16],
+        sample_rate: u32,
+    ) -> Option<Result<Option<WakeTrigger>, String>> {
+        let wav_bytes = match encode_pcm16_to_wav(utterance_pcm, sample_rate, 1) {
+            Ok(bytes) => bytes,
+            Err(err) => return Some(Err(format!("WAV encoding error: {err}"))),
+        };
+
+        self.stt_invocations = self.stt_invocations.saturating_add(1);
+        match self.stt.transcribe_wav(&wav_bytes, &self.stt_config).await {
+            Ok(chunk) => {
+                let full_transcript = chunk.text.trim().to_string();
+                let (command, matched) = strip_wake_word(&full_transcript, &self.config.wake_words);
+                if matched {
+                    Some(Ok(Some(WakeTrigger {
+                        command,
+                        full_transcript,
+                    })))
+                } else {
+                    Some(Ok(None))
                 }
             }
+            Err(err) => Some(Err(format!("STT error: {err}"))),
         }
     }
 
@@ -462,7 +512,22 @@ where
             match result {
                 Ok(Some(trigger)) => triggers.push(trigger),
                 Ok(None) => {}
-                Err(msg) => warn!("ContinuousWakeListener step error: {msg}"),
+                Err(msg) => {
+                    let capture_failure = msg.starts_with("capture error:");
+                    warn!("ContinuousWakeListener step error: {msg}");
+                    if capture_failure {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(VadEvent::TurnEnded { utterance_pcm, .. }) = self.vad.flush() {
+            let sample_rate = self.capture.sample_rate();
+            match self.transcribe_utterance(&utterance_pcm, sample_rate).await {
+                Some(Ok(Some(trigger))) => triggers.push(trigger),
+                Some(Ok(None)) | None => {}
+                Some(Err(msg)) => warn!("ContinuousWakeListener flush error: {msg}"),
             }
         }
 
@@ -501,6 +566,10 @@ where
                     }
                     Some(Err(msg)) => {
                         warn!("ContinuousWakeListener error: {msg}");
+                        if msg.starts_with("capture error:") {
+                            let _ = self.stop();
+                            return;
+                        }
                         hit_empty = true;
                         break;
                     }
@@ -842,5 +911,152 @@ mod tests {
         cancel.store(true, Ordering::Relaxed);
         let invocations = handle.await.expect("listener task panicked");
         assert_eq!(invocations, 1);
+    }
+
+    #[test]
+    fn strip_wake_word_rejects_possessives_and_handles_unicode_case_folding() {
+        let words = VoicePipelineConfig::default().wake_words;
+        assert_eq!(
+            strip_wake_word("cue's open calendar", &words),
+            ("cue's open calendar".to_string(), false)
+        );
+        assert_eq!(
+            strip_wake_word("Cues are ready", &words),
+            ("Cues are ready".to_string(), false)
+        );
+        assert_eq!(
+            strip_wake_word("Cue – open maps", &words),
+            ("open maps".to_string(), true)
+        );
+
+        // Non-ASCII wake word whose lowercase expands in character count must not slice the
+        // command at the wrong offset.
+        let unicode_words = vec!["İstanbul".to_string()];
+        assert_eq!(
+            strip_wake_word("İstanbul, open maps", &unicode_words),
+            ("open maps".to_string(), true)
+        );
+        assert_eq!(
+            strip_wake_word("İstanbul's harbor", &unicode_words),
+            ("İstanbul's harbor".to_string(), false)
+        );
+    }
+
+    #[tokio::test]
+    async fn voice_pipeline_flushes_final_short_utterance_without_hangover() {
+        let mut frames = Vec::new();
+        let mut ts = 0u64;
+        for _ in 0..3 {
+            frames.push(AudioFrame::silence(16_000, 20, ts));
+            ts += 20;
+        }
+        // Single speech frame (pending, below min_speech_frames) with no trailing silence.
+        frames.push(AudioFrame::sine_wave(16_000, 20, 380.0, 0.35, ts));
+
+        let capture = MockAudioCapture::from_frames(16_000, 1, frames);
+        let stt = MockSttProvider::with_responses(vec![TranscriptChunk {
+            text: "Cue, final".into(),
+            is_final: true,
+            language: None,
+            confidence: None,
+            duration_ms: None,
+        }]);
+        let mut pipeline =
+            VoicePipeline::new(capture, test_vad(), stt, VoicePipelineConfig::default());
+        let events = pipeline.run_until_drained().await;
+        assert_eq!(
+            events,
+            vec![
+                VoiceEvent::Listening,
+                VoiceEvent::TranscriptReady {
+                    text: "final".into(),
+                    wake_word_matched: true,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn continuous_wake_listener_flushes_trailing_short_speech() {
+        let mut frames = Vec::new();
+        let mut ts = 0u64;
+        for _ in 0..3 {
+            frames.push(AudioFrame::silence(16_000, 20, ts));
+            ts += 20;
+        }
+        frames.push(AudioFrame::sine_wave(16_000, 20, 380.0, 0.35, ts));
+
+        let capture = MockAudioCapture::from_frames(16_000, 1, frames);
+        let stt = MockSttProvider::with_responses(vec![TranscriptChunk {
+            text: "Cue, open notes".into(),
+            is_final: true,
+            language: None,
+            confidence: None,
+            duration_ms: None,
+        }]);
+        let mut listener =
+            ContinuousWakeListener::new(capture, test_vad(), stt, WakeListenerConfig::default());
+        let triggers = listener.run_until_drained().await;
+        assert_eq!(
+            triggers,
+            vec![WakeTrigger {
+                command: "open notes".into(),
+                full_transcript: "Cue, open notes".into(),
+            }]
+        );
+    }
+
+    struct BrokenCapture;
+
+    impl AudioCaptureSource for BrokenCapture {
+        fn sample_rate(&self) -> u32 {
+            16_000
+        }
+        fn channels(&self) -> u16 {
+            1
+        }
+        fn start(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        fn is_running(&self) -> bool {
+            false
+        }
+        fn next_frame(&mut self) -> Result<Option<AudioFrame>, CaptureError> {
+            Err(CaptureError::Backend("microphone unplugged".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_pipeline_stops_on_persistent_capture_error() {
+        let stt = MockSttProvider::default();
+        let mut pipeline = VoicePipeline::new(
+            BrokenCapture,
+            test_vad(),
+            stt,
+            VoicePipelineConfig::default(),
+        );
+        let events = tokio::time::timeout(Duration::from_secs(2), pipeline.run_until_drained())
+            .await
+            .expect("pipeline should terminate on capture failure");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], VoiceEvent::Listening);
+        assert!(
+            matches!(events[1], VoiceEvent::Error(ref msg) if msg.contains("microphone unplugged"))
+        );
+
+        let stt = MockSttProvider::default();
+        let mut listener = ContinuousWakeListener::new(
+            BrokenCapture,
+            test_vad(),
+            stt,
+            WakeListenerConfig::default(),
+        );
+        let triggers = tokio::time::timeout(Duration::from_secs(2), listener.run_until_drained())
+            .await
+            .expect("listener should terminate on capture failure");
+        assert!(triggers.is_empty());
     }
 }

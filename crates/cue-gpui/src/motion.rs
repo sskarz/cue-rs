@@ -975,6 +975,17 @@ impl TransitionProgress {
         self.value
     }
 
+    /// Replaces the easing curve and duration of an in-flight transition while keeping its
+    /// target and continuing smoothly from the current interpolated value. Used when Reduce
+    /// Motion is toggled on mid-flight so the remaining movement switches to the short linear
+    /// fade instead of finishing with the full-motion curve.
+    pub fn retime_animation(&mut self, animation: CueAnimation) {
+        if !self.active || animation == self.animation() {
+            return;
+        }
+        self.retarget_force(self.to, animation);
+    }
+
     /// Jumps to the target value immediately (cancels any in-flight animation).
     pub fn finish(&mut self) {
         let target = self.to;
@@ -1061,8 +1072,13 @@ impl TransitionProgress {
     pub fn confirm_card_slide(&self, card_height: f32, opens_above: bool) -> SlideTransform {
         let p = self.value.clamp(0.0, 1.0);
         let remaining = 1.0 - p;
+        let height = if card_height.is_finite() {
+            card_height.max(0.0)
+        } else {
+            0.0
+        };
         SlideTransform {
-            offset_y: remaining * card_height * if opens_above { 1.0 } else { -1.0 },
+            offset_y: remaining * height * if opens_above { 1.0 } else { -1.0 },
             opacity: p,
         }
     }
@@ -1741,6 +1757,54 @@ mod tests {
         let d = TransitionProgress::default();
         assert_eq!(d, TransitionProgress::new(0.0));
         assert_eq!(TransitionProgress::settled(7.0).value(), 7.0);
+    }
+
+    #[test]
+    fn retime_animation_keeps_current_value_and_target_but_swaps_curve_and_duration() {
+        let mut t = TransitionProgress::transition(0.0, 1.0, CueAnimation::fast_start(0.20));
+        for _ in 0..6 {
+            t.advance(FRAME_60FPS_DT);
+        }
+        let before = t.value();
+        assert!(before > 0.5 && before < 1.0);
+
+        t.retime_animation(CueAnimation::reduce_motion_fade());
+        assert_eq!(t.value(), before, "retiming must not jump the value");
+        assert_eq!(t.target(), 1.0);
+        assert_eq!(t.start(), before);
+        assert_eq!(t.raw(), 0.0);
+        assert_eq!(t.animation(), CueAnimation::reduce_motion_fade());
+        assert!(t.is_active());
+
+        // 0.10 s linear from `before` to 1.0 → halfway after 0.05 s.
+        for _ in 0..3 {
+            t.advance(FRAME_60FPS_DT);
+        }
+        let expected = before + (1.0 - before) * 0.5;
+        assert_close(t.value(), expected, 1.0e-3);
+        for _ in 0..3 {
+            t.advance(FRAME_60FPS_DT);
+        }
+        assert!(t.is_settled());
+        assert_eq!(t.value(), 1.0);
+
+        // Settled transitions ignore retime so metadata is not disturbed without motion.
+        let mut settled = TransitionProgress::settled(0.4);
+        settled.retime_animation(CueAnimation::fast_start(0.2));
+        assert!(!settled.is_active());
+        assert_eq!(settled.value(), 0.4);
+        assert_eq!(settled.duration(), 0.0);
+    }
+
+    #[test]
+    fn confirm_card_slide_sanitizes_invalid_heights() {
+        let card = TransitionProgress::settled(0.0);
+        assert_eq!(card.confirm_card_slide(f32::NAN, false).offset_y, 0.0);
+        assert_eq!(card.confirm_card_slide(-30.0, false).offset_y, 0.0);
+        assert_eq!(card.confirm_card_slide(f32::INFINITY, true).offset_y, 0.0);
+        let half = TransitionProgress::settled(0.5);
+        assert_close(half.confirm_card_slide(120.0, false).offset_y, -60.0, 1e-5);
+        assert_close(half.confirm_card_slide(120.0, true).offset_y, 60.0, 1e-5);
     }
 
     #[test]

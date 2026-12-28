@@ -16,9 +16,10 @@
 //!   fill, `inkFaint` hairline 1.1, padding 12×10, top 12, max height 104), buttons (top 16).
 //! - Equal-width Deny (secondary) / Allow (primary) regular buttons (height 36, radius 12,
 //!   shadow +4, H padding 16), then a full-width compact secondary **“Always allow”** (lowercase
-//!   `a`, height 30, radius 10, shadow +3, H padding 12). “Always allow” is disabled (opacity
-//!   0.45) whenever `can_always_allow == false`, the risk is an absolute checkout safeguard, or
-//!   the action is hard-blocked.
+//!   `a`, height 30, radius 10, shadow +3, H padding 12). The “Always allow” row is omitted
+//!   whenever `always_allow_enabled(risk)` is false (not repeatable, absolute checkout safeguard,
+//!   or hard-blocked), matching Swift `onAlwaysAllow == nil`. Hard blocks show only a single
+//!   full-width Dismiss button and never show Allow, Always allow, or spoken guidance.
 //! - `ConfirmCopy` plain-English wording engine ported 1:1 (question mapping + reason
 //!   explanations + code detection).
 //!
@@ -96,6 +97,14 @@ const COUNTDOWN_H: f32 = 20.0;
 const BUTTONS_TOP: f32 = 16.0;
 const BUTTON_GAP: f32 = 10.0;
 const BUTTON_ROW_GAP: f32 = 8.0;
+const GUIDANCE_TOP: f32 = 12.0;
+const GUIDANCE_LINE_H: f32 = 16.0;
+const TITLE_MAX_LINES: usize = 4;
+const MESSAGE_MAX_LINES: usize = 5;
+const DETAIL_MAX_LINES: usize = 12;
+const DETAIL_MIN_H: f32 = 37.5;
+const CONFIRM_GUIDANCE_MESSAGE: &str = "Say “yes”, or tell me what to change.";
+const CONFIRM_GUIDANCE_ACTION: &str = "Say “allow” or “go ahead”, or ask me about it.";
 
 /// Width used for a given risk: the Rust `SafetyRisk` has no ordinary-message flag, so every
 /// confirmation uses the standard 340 pt card (absolute checkout included, matching Swift main).
@@ -165,21 +174,30 @@ pub fn confirm_card_height_for(risk: &SafetyRisk) -> f32 {
     if risk.is_absolute_checkout_safeguard || risk.hard_blocked {
         content += CONFIRM_SHIELD_HEADER_H + CONFIRM_SHIELD_HEADER_GAP;
     }
-    // Conservative chars-per-line estimates guarantee the window never clips wrapped text.
-    content += wrap_line_count(&copy.title, 26, 4) as f32 * TITLE_LINE_H;
+    // Conservative chars-per-line estimates + matching `line_clamp` limits guarantee the window
+    // never clips wrapped text.
+    content += wrap_line_count(&copy.title, 26, TITLE_MAX_LINES) as f32 * TITLE_LINE_H;
     content += UNDERLINE_TOP + UNDERLINE_H;
     if !copy.message.is_empty() {
-        content += MESSAGE_TOP + wrap_line_count(&copy.message, 36, 5) as f32 * MESSAGE_LINE_H;
+        content += MESSAGE_TOP
+            + wrap_line_count(&copy.message, 36, MESSAGE_MAX_LINES) as f32 * MESSAGE_LINE_H;
     }
     if !copy.detail.is_empty() {
-        let lines = wrap_line_count(&copy.detail, 32, 12) as f32;
-        let box_h = (DETAIL_PAD_V * 2.0 + lines * DETAIL_LINE_H).clamp(37.5, CONFIRM_DETAIL_MAX_H);
+        let lines = wrap_line_count(&copy.detail, 32, DETAIL_MAX_LINES) as f32;
+        let box_h =
+            (DETAIL_PAD_V * 2.0 + lines * DETAIL_LINE_H).clamp(DETAIL_MIN_H, CONFIRM_DETAIL_MAX_H);
         content += DETAIL_TOP + box_h;
     }
     if countdown_seconds(risk).is_some() {
         content += COUNTDOWN_TOP + COUNTDOWN_H;
     }
-    content += BUTTONS_TOP + CONFIRM_BUTTON_H + BUTTON_ROW_GAP + CONFIRM_COMPACT_BUTTON_H;
+    content += BUTTONS_TOP + CONFIRM_BUTTON_H;
+    if always_allow_enabled(risk) {
+        content += BUTTON_ROW_GAP + CONFIRM_COMPACT_BUTTON_H;
+    }
+    if !risk.hard_blocked {
+        content += GUIDANCE_TOP + GUIDANCE_LINE_H;
+    }
     let body_h = CONFIRM_CARD_PAD * 2.0 + content;
     (CONFIRM_CARD_TOP_INSET + body_h + CONFIRM_CARD_SHADOW).ceil()
 }
@@ -1372,6 +1390,7 @@ fn render_confirm_card_surface(
     palette: ScribblePalette,
     actions: &AppActions,
     id_prefix: &str,
+    mascot_elapsed: Option<f32>,
 ) -> Div {
     let copy = ConfirmCopy::from_risk(risk);
     let card_w = confirm_card_width(risk);
@@ -1407,6 +1426,8 @@ fn render_confirm_card_surface(
     content = content.child(
         div()
             .w_full()
+            .line_clamp(TITLE_MAX_LINES)
+            .overflow_hidden()
             .text_size(px(17.0))
             .line_height(px(TITLE_LINE_H))
             .font_family("Georgia")
@@ -1434,6 +1455,8 @@ fn render_confirm_card_surface(
             div()
                 .w_full()
                 .mt(px(MESSAGE_TOP))
+                .line_clamp(MESSAGE_MAX_LINES)
+                .overflow_hidden()
                 .text_size(px(13.0))
                 .line_height(px(MESSAGE_LINE_H))
                 .font_weight(FontWeight::NORMAL)
@@ -1612,17 +1635,21 @@ fn render_confirm_card_surface(
     // Spoken-answer guidance under the buttons (`canSay` in Swift ConfirmCard).
     if !is_hard_block {
         let guidance = if copy.is_message {
-            "Say “yes”, or tell me what to change."
+            CONFIRM_GUIDANCE_MESSAGE
         } else {
-            "Say “allow” or “go ahead”, or ask me about it."
+            CONFIRM_GUIDANCE_ACTION
         };
         content = content.child(
             div()
                 .w_full()
-                .pt(px(12.0))
+                .mt(px(GUIDANCE_TOP))
+                .h(px(GUIDANCE_LINE_H))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_align(gpui::TextAlign::Center)
                 .text_size(px(11.5))
-                .line_height(px(16.0))
+                .line_height(px(GUIDANCE_LINE_H))
                 .text_color(palette.muted_ink)
                 .child(guidance),
         );
@@ -1655,10 +1682,11 @@ fn render_confirm_card_surface(
                 .absolute()
                 .top(px(-4.0))
                 .right(px(24.0))
-                .child(render_cue_mark(
+                .child(render_cue_mark_clocked(
                     CuePose::Confirming,
                     palette,
                     CONFIRM_CARD_MARK_SIZE,
+                    mascot_elapsed,
                 )),
         )
         .child(
@@ -1679,6 +1707,13 @@ pub fn render_attached_confirm_card(
     actions: &AppActions,
 ) -> Div {
     let live_dangerously = app.state.settings.live_dangerously;
+    // Drive the peeking mascot from the app's own 60 fps ticker (frozen at phase 0 for Reduce
+    // Motion) so it stays in lockstep with the HUD's mark and card slide animation.
+    let mascot_elapsed = Some(if app.reduce_motion {
+        0.0
+    } else {
+        app.animation.elapsed_secs
+    });
     div()
         .flex()
         .flex_col()
@@ -1690,6 +1725,7 @@ pub fn render_attached_confirm_card(
             palette,
             actions,
             "attached-confirm",
+            mascot_elapsed,
         ))
 }
 
@@ -1697,6 +1733,11 @@ pub fn render_attached_confirm_card(
 pub fn render_confirm_card_view(app: &ScribbleApp, actions: &AppActions) -> Div {
     let palette = ScribblePalette::for_mode(app.state.settings.theme);
     let live_dangerously = app.state.settings.live_dangerously;
+    let mascot_elapsed = Some(if app.reduce_motion {
+        0.0
+    } else {
+        app.animation.elapsed_secs
+    });
 
     div()
         .flex()
@@ -1714,6 +1755,7 @@ pub fn render_confirm_card_view(app: &ScribbleApp, actions: &AppActions) -> Div 
                     palette,
                     actions,
                     "confirm",
+                    mascot_elapsed,
                 )),
             None => render_empty_confirm_state(app, palette),
         })
@@ -2121,5 +2163,310 @@ mod tests {
             Some("How does that look?".to_string())
         );
         assert_eq!(ConfirmCopy::own_question(Some("not a question")), None);
+    }
+
+    fn single_line_risk() -> SafetyRisk {
+        SafetyRisk::new(
+            "Deleting a file or folder.",
+            "Delete file",
+            "/tmp/notes.txt",
+        )
+    }
+
+    #[test]
+    fn card_height_accounts_for_guidance_and_optional_always_row() {
+        let base_risk = single_line_risk();
+        assert!(ConfirmCopy::from_risk(&base_risk).detail.is_empty());
+        let base = confirm_card_height_for(&base_risk);
+        // Exact stacked height for one title line, one message line, buttons, guidance, reset.
+        assert_eq!(base, 209.0);
+        assert_eq!(attached_confirm_card_height(&base_risk), base);
+
+        // The Always allow row adds its own height only when it is actually offered.
+        let mut always = base_risk.clone();
+        always.can_always_allow = true;
+        assert!(always_allow_enabled(&always));
+        assert_eq!(
+            confirm_card_height_for(&always),
+            base + BUTTON_ROW_GAP + CONFIRM_COMPACT_BUTTON_H
+        );
+
+        // Hard blocks show the shield header, drop Allow/Always allow and drop spoken guidance.
+        let mut blocked = base_risk.clone();
+        blocked.hard_blocked = true;
+        blocked.can_always_allow = true;
+        assert!(!always_allow_enabled(&blocked));
+        assert_eq!(
+            confirm_card_height_for(&blocked),
+            base + CONFIRM_SHIELD_HEADER_H + CONFIRM_SHIELD_HEADER_GAP
+                - GUIDANCE_TOP
+                - GUIDANCE_LINE_H
+        );
+
+        // Absolute checkout always reserves the shield header and never the Always allow row,
+        // even if someone hand-corrupts can_always_allow.
+        let checkout = SafetyRisk::absolute_checkout(
+            "Deleting a file or folder.",
+            "Delete file",
+            "/tmp/notes.txt",
+            None,
+        );
+        let checkout_h = confirm_card_height_for(&checkout);
+        assert_eq!(
+            checkout_h,
+            base + CONFIRM_SHIELD_HEADER_H + CONFIRM_SHIELD_HEADER_GAP
+        );
+        let mut corrupted = checkout.clone();
+        corrupted.can_always_allow = true;
+        corrupted.auto_proceed_ms = Some(5_000);
+        assert!(!always_allow_enabled(&corrupted));
+        assert_eq!(countdown_seconds(&corrupted), None);
+        assert_eq!(confirm_card_height_for(&corrupted), checkout_h);
+
+        // Detail box and countdown each grow the card predictably.
+        let with_detail = SafetyRisk::new(
+            "Deleting a file or folder.",
+            "Delete file",
+            "a plain preview that is not code and wraps",
+        );
+        let detail_h = confirm_card_height_for(&with_detail);
+        assert!(detail_h > base);
+        let mut with_countdown = base_risk.clone();
+        with_countdown.auto_proceed_ms = Some(5_000);
+        assert_eq!(countdown_seconds(&with_countdown), Some(5));
+        assert_eq!(
+            confirm_card_height_for(&with_countdown),
+            base + COUNTDOWN_TOP + COUNTDOWN_H
+        );
+    }
+
+    #[test]
+    fn always_allow_is_never_offered_for_checkout_or_hard_blocks() {
+        let routine = single_line_risk();
+        assert!(!always_allow_enabled(&routine));
+        assert!(always_allow_enabled(
+            &routine.clone().with_always_allow(true)
+        ));
+
+        let checkout = SafetyRisk::absolute_checkout("Pay $1", "Pay now", "Pay $1", None);
+        assert!(!always_allow_enabled(&checkout));
+        assert!(!always_allow_enabled(
+            &checkout.clone().with_always_allow(true)
+        ));
+
+        let mut corrupted_checkout = checkout.clone();
+        corrupted_checkout.can_always_allow = true;
+        assert!(!always_allow_enabled(&corrupted_checkout));
+
+        let blocked = SafetyRisk::hard_block("Blocked", "Blocked action", "cmd");
+        assert!(!always_allow_enabled(&blocked));
+        assert!(!always_allow_enabled(
+            &blocked.clone().with_always_allow(true)
+        ));
+    }
+
+    #[test]
+    fn countdown_seconds_rounds_up_and_respects_guard_invariants() {
+        let mut routine = single_line_risk();
+        assert_eq!(countdown_seconds(&routine), None);
+        routine.auto_proceed_ms = Some(0);
+        assert_eq!(countdown_seconds(&routine), None);
+        routine.auto_proceed_ms = Some(1);
+        assert_eq!(countdown_seconds(&routine), Some(1));
+        routine.auto_proceed_ms = Some(1_001);
+        assert_eq!(countdown_seconds(&routine), Some(2));
+
+        let checkout = SafetyRisk::absolute_checkout("r", "s", "p", None);
+        assert_eq!(countdown_seconds(&checkout), None);
+        let blocked = SafetyRisk::hard_block("r", "s", "p");
+        assert_eq!(countdown_seconds(&blocked), None);
+        assert_eq!(
+            routine
+                .clone()
+                .with_auto_proceed_ms(Some(2_500))
+                .auto_proceed_ms,
+            Some(2_500)
+        );
+    }
+
+    #[test]
+    fn spoken_guidance_copy_matches_swift() {
+        assert_eq!(
+            CONFIRM_GUIDANCE_MESSAGE,
+            "Say “yes”, or tell me what to change."
+        );
+        assert_eq!(
+            CONFIRM_GUIDANCE_ACTION,
+            "Say “allow” or “go ahead”, or ask me about it."
+        );
+    }
+
+    #[test]
+    fn wrap_line_count_caps_lines_and_handles_long_words() {
+        assert_eq!(wrap_line_count("", 10, 3), 0);
+        assert_eq!(wrap_line_count("one two three", 7, 5), 2);
+        assert_eq!(wrap_line_count("a\n\nb", 10, 5), 3);
+        assert_eq!(wrap_line_count(&"word ".repeat(40), 20, 4), TITLE_MAX_LINES);
+        assert_eq!(wrap_line_count("abcdefghij", 4, 5), 3);
+        // Zero/unknown width is clamped to 1 char per line, still bounded by max_lines.
+        assert_eq!(wrap_line_count("hello", 0, 2), 2);
+    }
+
+    #[test]
+    fn attachment_geometry_reserves_top_inset_shadow_and_six_point_gap() {
+        assert_eq!(crate::hud::HUD_CARD_GAP, 6.0);
+        assert_eq!(CONFIRM_CARD_W, 340.0);
+        assert_eq!(CONFIRM_CARD_TOP_INSET, 32.0);
+        assert_eq!(CONFIRM_CARD_SHADOW, 4.0);
+        let risk = single_line_risk();
+        let h = attached_confirm_card_height(&risk);
+        // Height is always whole pixels and strictly includes mark overhang + hard shadow.
+        assert_eq!(h.fract(), 0.0);
+        assert!(h > CONFIRM_CARD_TOP_INSET + CONFIRM_CARD_SHADOW);
+        // A very long title/message must clamp (not grow unbounded) and never exceed the clamp.
+        let huge = SafetyRisk::new(
+            "word ".repeat(200).trim(),
+            "word ".repeat(100).trim(),
+            "word ".repeat(400).trim(),
+        );
+        let huge_h = confirm_card_height_for(&huge);
+        assert!(huge_h.is_finite());
+        assert!(huge_h > h);
+        let max_reasonable = CONFIRM_CARD_TOP_INSET
+            + CONFIRM_CARD_PAD * 2.0
+            + CONFIRM_SHIELD_HEADER_H
+            + CONFIRM_SHIELD_HEADER_GAP
+            + TITLE_MAX_LINES as f32 * TITLE_LINE_H
+            + UNDERLINE_TOP
+            + UNDERLINE_H
+            + MESSAGE_TOP
+            + MESSAGE_MAX_LINES as f32 * MESSAGE_LINE_H
+            + DETAIL_TOP
+            + CONFIRM_DETAIL_MAX_H
+            + COUNTDOWN_TOP
+            + COUNTDOWN_H
+            + BUTTONS_TOP
+            + CONFIRM_BUTTON_H
+            + BUTTON_ROW_GAP
+            + CONFIRM_COMPACT_BUTTON_H
+            + GUIDANCE_TOP
+            + GUIDANCE_LINE_H
+            + CONFIRM_CARD_SHADOW;
+        assert!(huge_h <= max_reasonable.ceil() + 1.0);
+    }
+
+    #[test]
+    fn allow_and_always_buttons_resolve_live_channel_exactly_once() {
+        use crate::app_state::CueAppState;
+        use cue_core::{ActionKind, ActionStep};
+
+        for (button, approve) in [("Allow", true), ("Always allow", true), ("Deny", false)] {
+            let mut state = CueAppState::default();
+            let step = ActionStep::new(ActionKind::SendMessage, "Hello");
+            let risk = single_line_risk().with_always_allow(true);
+            state.set_live_pending_guard(42, step, risk);
+            assert!(state.pending_guard.is_some(), "{button} setup");
+
+            // Every button dispatches through the same with_request_id state path that sends
+            // RuntimeCommand::ResolveConfirmation from ScribbleApp.
+            let first = if approve {
+                state.allow_pending_with_request_id()
+            } else {
+                state.deny_pending_with_request_id()
+            };
+            assert_eq!(
+                first,
+                (true, Some(42)),
+                "{button} first click resolves request"
+            );
+            assert!(
+                state.pending_guard.is_none(),
+                "{button} clears pending state"
+            );
+            let second = if approve {
+                state.allow_pending_with_request_id()
+            } else {
+                state.deny_pending_with_request_id()
+            };
+            assert_eq!(
+                second,
+                (false, None),
+                "{button} second click is ignored (never double-fires)"
+            );
+            if approve {
+                assert_eq!(state.settings.pose, CuePose::Acting);
+                assert!(
+                    state
+                        .last_decision_summary
+                        .as_deref()
+                        .is_some_and(|s| s.contains("ALLOWED"))
+                );
+            } else {
+                assert_eq!(state.settings.pose, CuePose::Resting);
+                assert!(
+                    state
+                        .last_decision_summary
+                        .as_deref()
+                        .is_some_and(|s| s.contains("DENIED"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hard_block_card_only_dismiss_resolves_and_allow_is_refused() {
+        use crate::app_state::CueAppState;
+        use cue_core::{
+            ActionKind, ActionStep, AppSettings, SafetyDecision, SafetyGate, SafetyOutboundContext,
+        };
+
+        let mut state = CueAppState::default();
+        let step = ActionStep::new(ActionKind::RunShell, "security dump-keychain");
+        let SafetyDecision::HardBlock(risk) = SafetyGate::evaluate_decision(
+            &step,
+            &SafetyOutboundContext::default(),
+            &AppSettings::default(),
+        ) else {
+            panic!("expected hard block");
+        };
+        assert!(!always_allow_enabled(&risk));
+        state.set_live_pending_guard(7, step, risk);
+
+        // Allow is not offered on the card, and even a forced allow cannot approve a hard block.
+        assert_eq!(state.allow_pending_with_request_id(), (false, None));
+        assert!(state.pending_guard.is_some());
+        // Dismiss (the deny button) resolves the live request exactly once.
+        assert_eq!(state.deny_pending_with_request_id(), (true, Some(7)));
+        assert!(state.pending_guard.is_none());
+        assert_eq!(state.deny_pending_with_request_id(), (false, None));
+    }
+
+    #[test]
+    fn demo_buttons_and_escape_shortcut_clear_pending_state_without_sticking() {
+        use crate::app_state::{CueAppState, DemoAction};
+        use cue_core::SafetyDecision;
+
+        let mut allowed = CueAppState::default();
+        assert!(matches!(
+            allowed.trigger_demo_action(DemoAction::NormalRiskyShell, true),
+            SafetyDecision::RequireConfirmation(_)
+        ));
+        assert_eq!(allowed.allow_pending_with_request_id(), (true, None));
+        assert!(allowed.pending_guard.is_none());
+        assert_eq!(allowed.settings.pose, CuePose::Done);
+        // Idempotent when nothing is pending.
+        assert_eq!(allowed.allow_pending_with_request_id(), (false, None));
+
+        let mut denied = CueAppState::default();
+        assert!(matches!(
+            denied.trigger_demo_action(DemoAction::StripePayButton, true),
+            SafetyDecision::RequireConfirmation(r) if r.is_absolute_checkout_safeguard
+        ));
+        assert!(denied.handle_key_shortcut("escape", false));
+        assert!(denied.pending_guard.is_none());
+        assert_eq!(denied.settings.pose, CuePose::Resting);
+        // Escape again with no pending guard stops cleanly rather than firing a stale deny.
+        assert!(denied.handle_key_shortcut("escape", false));
+        assert!(denied.pending_guard.is_none());
     }
 }

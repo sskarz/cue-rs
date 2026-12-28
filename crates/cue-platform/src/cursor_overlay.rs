@@ -1057,7 +1057,10 @@ impl Model {
             };
         }
         if self.spotlight_target.is_some() {
-            self.spotlight_age += dt;
+            // The spotlight pulse is periodic over `2 × half cycle`; wrapping keeps full f32
+            // precision during a long-lived Pre-Flight prompt instead of drifting as age grows.
+            const PULSE_PERIOD: f32 = SPOTLIGHT_PULSE_HALF_CYCLE * 2.0;
+            self.spotlight_age = (self.spotlight_age + dt).rem_euclid(PULSE_PERIOD);
         }
     }
 
@@ -1138,11 +1141,23 @@ impl std::fmt::Debug for OverlayInner {
 }
 
 impl OverlayInner {
-    fn snapshot(&self) -> CursorOverlaySnapshot {
+    /// Locks the animation model, recovering from a poisoned mutex so one panicking caller can
+    /// never permanently freeze the overlay for everyone else.
+    fn lock_model(&self) -> std::sync::MutexGuard<'_, Model> {
         self.model
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .snapshot()
+    }
+
+    /// Locks the native renderer state, recovering from a poisoned mutex.
+    fn lock_native(&self) -> std::sync::MutexGuard<'_, platform::NativeState> {
+        self.native
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn snapshot(&self) -> CursorOverlaySnapshot {
+        self.lock_model().snapshot()
     }
 }
 
@@ -1189,9 +1204,7 @@ impl AiCursorOverlay {
     /// badge text while the click banner is active (blank → `Cue · Clicking…`).
     pub fn show_click(&self, x: f32, y: f32, label: impl Into<String>) {
         let label = label.into();
-        if let Ok(mut model) = self.inner.model.lock() {
-            model.show_click(x, y, &label);
-        }
+        self.inner.lock_model().show_click(x, y, &label);
         platform::refresh(&self.inner);
     }
 
@@ -1199,9 +1212,7 @@ impl AiCursorOverlay {
     /// `Cue · Typing…` badge (or a custom non-empty `label`).
     pub fn show_type(&self, x: f32, y: f32, label: impl Into<String>) {
         let label = label.into();
-        if let Ok(mut model) = self.inner.model.lock() {
-            model.show_type(x, y, &label);
-        }
+        self.inner.lock_model().show_type(x, y, &label);
         platform::refresh(&self.inner);
     }
 
@@ -1215,50 +1226,38 @@ impl AiCursorOverlay {
     /// Swift `PreFlightSpotlightBoxView(localRect:summary:)` summary).
     pub fn show_spotlight_with_label(&self, rect: RectF, label: impl Into<String>) {
         let label = label.into();
-        if let Ok(mut model) = self.inner.model.lock() {
-            model.show_spotlight(rect, &label);
-        }
+        self.inner.lock_model().show_spotlight(rect, &label);
         platform::refresh(&self.inner);
     }
 
     /// Hides the cursor, spotlight and badge, tearing down the native macOS windows so no
     /// WindowServer backing store stays allocated.
     pub fn hide(&self) {
-        if let Ok(mut model) = self.inner.model.lock() {
-            model.hide();
-        }
+        self.inner.lock_model().hide();
         platform::refresh(&self.inner);
     }
 
     /// Selects the dark (`Chalk on Slate`) or light (`Warm Paper`) Scribble palette.
     pub fn set_dark_mode(&self, dark: bool) {
-        if let Ok(mut model) = self.inner.model.lock() {
-            model.dark = dark;
-        }
+        self.inner.lock_model().dark = dark;
         platform::refresh(&self.inner);
     }
 
     /// Enables the Reduce Motion behaviour: 100 ms linear ripple, no press dip, no spotlight
     /// pulse and no mini-mascot sway (the overlay stops animating as soon as the click banner ends).
     pub fn set_reduce_motion(&self, reduce_motion: bool) {
-        if let Ok(mut model) = self.inner.model.lock() {
-            model.reduce_motion = reduce_motion;
-        }
+        self.inner.lock_model().reduce_motion = reduce_motion;
         platform::refresh(&self.inner);
     }
 
     /// Whether the overlay is currently shown.
     pub fn is_visible(&self) -> bool {
-        self.inner.model.lock().map(|m| m.visible).unwrap_or(false)
+        self.inner.lock_model().visible
     }
 
     /// Whether the overlay needs a 60 fps clock right now.
     pub fn is_animating(&self) -> bool {
-        self.inner
-            .model
-            .lock()
-            .map(|m| m.is_animating())
-            .unwrap_or(false)
+        self.inner.lock_model().is_animating()
     }
 
     /// Whether the native macOS renderer currently owns the animation clock.
@@ -1273,9 +1272,7 @@ impl AiCursorOverlay {
     /// whenever `NSApp` is not running, callers drive the animation with this method.
     pub fn advance(&self, dt: f32) -> CursorOverlaySnapshot {
         if !platform::clock_is_native(&self.inner) {
-            if let Ok(mut model) = self.inner.model.lock() {
-                model.advance_clock(dt);
-            }
+            self.inner.lock_model().advance_clock(dt);
             platform::refresh(&self.inner);
         }
         self.snapshot()
@@ -1501,9 +1498,9 @@ mod platform {
         rect: CGRect,
         a: usize,
         b: usize,
-        c: bool,
+        c: i8,
     ) -> ObjcId {
-        let f: unsafe extern "C" fn(ObjcId, ObjcSel, CGRect, usize, usize, bool) -> ObjcId =
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, CGRect, usize, usize, i8) -> ObjcId =
             unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
         unsafe { f(receiver, sel, rect, a, b, c) }
     }
@@ -1515,9 +1512,9 @@ mod platform {
         b: ObjcId,
         c: ObjcSel,
         d: ObjcId,
-        e: bool,
+        e: i8,
     ) -> ObjcId {
-        let f: unsafe extern "C" fn(ObjcId, ObjcSel, f64, ObjcId, ObjcSel, ObjcId, bool) -> ObjcId =
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, f64, ObjcId, ObjcSel, ObjcId, i8) -> ObjcId =
             unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
         unsafe { f(receiver, sel, a, b, c, d, e) }
     }
@@ -1553,9 +1550,10 @@ mod platform {
     }
 
     unsafe fn msg_send_void_bool(receiver: ObjcId, sel: ObjcSel, arg: bool) {
-        let f: unsafe extern "C" fn(ObjcId, ObjcSel, bool) =
+        // ObjC `BOOL` is a signed char, not Rust `bool`; pass the exact C ABI type.
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, i8) =
             unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-        unsafe { f(receiver, sel, arg) }
+        unsafe { f(receiver, sel, i8::from(arg)) }
     }
 
     unsafe fn msg_send_void_isize(receiver: ObjcId, sel: ObjcSel, arg: isize) {
@@ -1623,8 +1621,12 @@ mod platform {
     struct ScreenWindow {
         window: ObjcId,
         view: ObjcId,
+        /// Screen slice this window was created for, so display reconfigurations only replace
+        /// the windows whose geometry actually changed.
+        screen: ScreenEntry,
     }
 
+    #[derive(Clone, Copy)]
     struct ScreenEntry {
         cg_frame: CGRect,
         appkit_frame: CGRect,
@@ -1634,7 +1636,6 @@ mod platform {
     /// by [`is_appkit_ready`]; access from other threads is marshalled to the main queue.
     pub(super) struct NativeState {
         windows: Vec<ScreenWindow>,
-        screens: Vec<ScreenEntry>,
         timer: ObjcId,
         timer_target: ObjcId,
         last_tick: Option<Instant>,
@@ -1649,7 +1650,6 @@ mod platform {
         fn default() -> Self {
             Self {
                 windows: Vec::new(),
-                screens: Vec::new(),
                 timer: std::ptr::null_mut(),
                 timer_target: std::ptr::null_mut(),
                 last_tick: None,
@@ -1683,32 +1683,35 @@ mod platform {
     }
 
     unsafe extern "C" fn view_draw_rect(this: ObjcId, _cmd: ObjcSel, _dirty: CGRect) {
-        let resolved = {
-            let Ok(registry) = view_registry().lock() else {
+        // Never let a Rust panic unwind across the Objective-C boundary (that aborts the app).
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let resolved = {
+                let registry = view_registry()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                registry
+                    .get(&(this as usize))
+                    .and_then(|info| info.inner.upgrade().map(|inner| (inner, info.screen)))
+            };
+            let Some((inner, screen)) = resolved else {
                 return;
             };
-            registry
-                .get(&(this as usize))
-                .and_then(|info| info.inner.upgrade().map(|inner| (inner, info.screen)))
-        };
-        let Some((inner, screen)) = resolved else {
-            return;
-        };
-        let snapshot = inner.snapshot();
-        unsafe {
-            let current = msg_send_id0(
-                objc_class(c"NSGraphicsContext"),
-                objc_sel(c"currentContext"),
-            );
-            if current.is_null() {
-                return;
+            let snapshot = inner.snapshot();
+            unsafe {
+                let current = msg_send_id0(
+                    objc_class(c"NSGraphicsContext"),
+                    objc_sel(c"currentContext"),
+                );
+                if current.is_null() {
+                    return;
+                }
+                let context = msg_send_id0(current, objc_sel(c"CGContext")) as CGContextRef;
+                if context.is_null() {
+                    return;
+                }
+                render_overlay(context, screen, &snapshot);
             }
-            let context = msg_send_id0(current, objc_sel(c"CGContext")) as CGContextRef;
-            if context.is_null() {
-                return;
-            }
-            render_overlay(context, screen, &snapshot);
-        }
+        }));
     }
 
     fn view_class() -> ObjcClass {
@@ -1742,15 +1745,17 @@ mod platform {
     // ---- 60 fps run-loop timer -----------------------------------------------------------
 
     unsafe extern "C" fn timer_tick_imp(this: ObjcId, _cmd: ObjcSel, _timer: ObjcId) {
-        let inner = {
-            let Ok(map) = timer_targets().lock() else {
-                return;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let inner = {
+                let map = timer_targets()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                map.get(&(this as usize)).and_then(Weak::upgrade)
             };
-            map.get(&(this as usize)).and_then(Weak::upgrade)
-        };
-        if let Some(inner) = inner {
-            tick(&inner);
-        }
+            if let Some(inner) = inner {
+                tick(&inner);
+            }
+        }));
     }
 
     fn timer_class() -> ObjcClass {
@@ -1780,29 +1785,40 @@ mod platform {
     /// repaint every screen window, and stop the timer once nothing is animating.
     fn tick(inner: &Arc<OverlayInner>) {
         let now = Instant::now();
-        let dt = match inner.native.lock() {
-            Ok(mut state) => {
-                let dt = state
-                    .last_tick
-                    .map(|last| now.saturating_duration_since(last).as_secs_f32())
-                    .unwrap_or(1.0 / 60.0)
-                    .clamp(0.0005, 0.25);
-                state.last_tick = Some(now);
-                dt
-            }
-            Err(_) => return,
+        let dt = {
+            let mut state = inner.lock_native();
+            let dt = state
+                .last_tick
+                .map(|last| now.saturating_duration_since(last).as_secs_f32())
+                .unwrap_or(1.0 / 60.0)
+                .clamp(0.0005, 0.25);
+            state.last_tick = Some(now);
+            dt
         };
-        let animating = match inner.model.lock() {
-            Ok(mut model) => {
-                model.advance_clock(dt);
-                model.is_animating()
-            }
-            Err(_) => return,
+        let (visible, animating) = {
+            let mut model = inner.lock_model();
+            model.advance_clock(dt);
+            (model.visible, model.is_animating())
         };
-        redraw_views(inner);
-        if !animating && let Ok(mut state) = inner.native.lock() {
-            stop_timer(&mut state);
+        {
+            let mut state = inner.lock_native();
+            if !visible {
+                teardown_windows(&mut state);
+                return;
+            }
+            // Follow display reconfigurations while the clock runs so windows never stay pinned
+            // to stale screen geometry.
+            let created = ensure_windows(inner, &mut state);
+            unsafe {
+                for window in created {
+                    msg_send_void0(window, objc_sel(c"orderFrontRegardless"));
+                }
+            }
+            if !animating {
+                stop_timer(&mut state);
+            }
         }
+        redraw_views(inner);
     }
 
     fn start_timer(inner: &Arc<OverlayInner>, state: &mut NativeState) {
@@ -1821,9 +1837,10 @@ mod platform {
             if target.is_null() {
                 return;
             }
-            if let Ok(mut map) = timer_targets().lock() {
-                map.insert(target as usize, Arc::downgrade(inner));
-            }
+            timer_targets()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(target as usize, Arc::downgrade(inner));
             state.timer_target = target;
         }
         let timer = unsafe {
@@ -1834,7 +1851,7 @@ mod platform {
                 state.timer_target,
                 objc_sel(c"tick:"),
                 std::ptr::null_mut(),
-                true,
+                1,
             )
         };
         if !timer.is_null() {
@@ -1887,9 +1904,10 @@ mod platform {
     }
 
     fn destroy_screen_window(entry: &ScreenWindow) {
-        if let Ok(mut registry) = view_registry().lock() {
-            registry.remove(&(entry.view as usize));
-        }
+        view_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(entry.view as usize));
         unsafe {
             msg_send_void_id(entry.window, objc_sel(c"orderOut:"), std::ptr::null_mut());
             msg_send_void_id(
@@ -1918,7 +1936,7 @@ mod platform {
                 screen.appkit_frame,
                 NS_NONACTIVATING_PANEL_STYLE_MASK,
                 NS_BACKING_STORE_BUFFERED,
-                false,
+                0,
             );
             if window.is_null() {
                 return None;
@@ -1954,52 +1972,71 @@ mod platform {
                 msg_send_void0(window, objc_sel(c"release"));
                 return None;
             }
-            if let Ok(mut registry) = view_registry().lock() {
-                registry.insert(
+            view_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(
                     view as usize,
                     ViewInfo {
                         inner: Arc::downgrade(inner),
                         screen: screen.cg_frame,
                     },
                 );
-            }
             msg_send_void_id(window, objc_sel(c"setContentView:"), view);
             // `setContentView:` retains the view; drop our +1 `alloc` ownership.
             msg_send_void0(view, objc_sel(c"release"));
-            Some(ScreenWindow { window, view })
+            Some(ScreenWindow {
+                window,
+                view,
+                screen: *screen,
+            })
         }
     }
 
-    fn ensure_windows(inner: &Arc<OverlayInner>, state: &mut NativeState) {
+    fn screen_matches(window: &ScreenWindow, screen: &ScreenEntry) -> bool {
+        window.screen.cg_frame == screen.cg_frame
+            && window.screen.appkit_frame == screen.appkit_frame
+    }
+
+    /// Reconciles the overlay's per-screen panels with the current `NSScreen.screens` list.
+    /// Only windows whose screen geometry disappeared/changed are destroyed, missing screens get
+    /// a fresh panel (retried on later calls if creation failed), and newly created windows are
+    /// returned so the caller can order them front.
+    fn ensure_windows(inner: &Arc<OverlayInner>, state: &mut NativeState) -> Vec<ObjcId> {
         let screens = screen_entries();
-        if screens.is_empty() {
-            return;
+        // Drop windows tied to screens that vanished or changed geometry (including all windows
+        // when no screens are active, e.g. display sleep).
+        let mut kept = Vec::with_capacity(state.windows.len());
+        for window in state.windows.drain(..) {
+            if screens.iter().any(|screen| screen_matches(&window, screen)) {
+                kept.push(window);
+            } else {
+                destroy_screen_window(&window);
+            }
         }
-        let same = state.screens.len() == screens.len()
-            && state
-                .screens
+        state.windows = kept;
+
+        let mut created = Vec::new();
+        for screen in &screens {
+            if state
+                .windows
                 .iter()
-                .zip(screens.iter())
-                .all(|(a, b)| a.cg_frame == b.cg_frame);
-        if !same {
-            for entry in state.windows.drain(..) {
-                destroy_screen_window(&entry);
+                .any(|window| screen_matches(window, screen))
+            {
+                continue;
             }
-            state.screens = screens;
-        }
-        if state.windows.len() != state.screens.len() {
-            for screen in &state.screens {
-                if let Some(window) = create_screen_window(inner, screen) {
-                    state.windows.push(window);
-                }
+            if let Some(window) = create_screen_window(inner, screen) {
+                created.push(window.window);
+                state.windows.push(window);
             }
         }
+        created
     }
 
     fn redraw_views(inner: &Arc<OverlayInner>) {
-        let views: Vec<ObjcId> = match inner.native.lock() {
-            Ok(state) => state.windows.iter().map(|entry| entry.view).collect(),
-            Err(_) => return,
+        let views: Vec<ObjcId> = {
+            let state = inner.lock_native();
+            state.windows.iter().map(|entry| entry.view).collect()
         };
         unsafe {
             for view in views {
@@ -2008,14 +2045,19 @@ mod platform {
         }
     }
 
+    /// Destroys every overlay panel and stops the animation timer (idempotent).
+    fn teardown_windows(state: &mut NativeState) {
+        for entry in state.windows.drain(..) {
+            destroy_screen_window(&entry);
+        }
+        state.shown = false;
+        stop_timer(state);
+    }
+
     // ---- Refresh / shutdown entry points -------------------------------------------------
 
     pub(super) fn clock_is_native(inner: &OverlayInner) -> bool {
-        inner
-            .native
-            .lock()
-            .map(|state| !state.windows.is_empty())
-            .unwrap_or(false)
+        !inner.lock_native().windows.is_empty()
     }
 
     pub(super) fn refresh(inner: &Arc<OverlayInner>) {
@@ -2035,36 +2077,49 @@ mod platform {
     }
 
     unsafe extern "C" fn refresh_trampoline(context: *mut c_void) {
-        let inner = unsafe { Box::from_raw(context.cast::<Arc<OverlayInner>>()) };
-        refresh_on_main(&inner);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let inner = unsafe { Box::from_raw(context.cast::<Arc<OverlayInner>>()) };
+            refresh_on_main(&inner);
+        }));
     }
 
     fn refresh_on_main(inner: &Arc<OverlayInner>) {
+        // Main-thread callers are not guaranteed to sit inside an AppKit autorelease pool
+        // (e.g. GPUI entity updates); wrap the AppKit work so autoreleased objects never leak.
+        let pool = unsafe { objc_autoreleasePoolPush() };
+        refresh_on_main_inner(inner);
+        unsafe { objc_autoreleasePoolPop(pool) };
+    }
+
+    fn refresh_on_main_inner(inner: &Arc<OverlayInner>) {
         if !is_appkit_ready() {
             return;
         }
-        let (visible, animating) = match inner.model.lock() {
-            Ok(model) => (model.visible, model.is_animating()),
-            Err(_) => return,
+        let (visible, animating) = {
+            let model = inner.lock_model();
+            (model.visible, model.is_animating())
         };
-        let Ok(mut state) = inner.native.lock() else {
-            return;
-        };
+        let mut state = inner.lock_native();
         if !visible {
-            for entry in state.windows.drain(..) {
-                destroy_screen_window(&entry);
-            }
-            state.screens.clear();
+            teardown_windows(&mut state);
+            return;
+        }
+        let created = ensure_windows(inner, &mut state);
+        if state.windows.is_empty() {
+            // No active displays (or window creation failed): don't spin a timer over nothing.
             state.shown = false;
             stop_timer(&mut state);
             return;
         }
-        ensure_windows(inner, &mut state);
-        if !state.shown {
+        let to_order_front: Vec<ObjcId> = if !state.shown {
             state.shown = true;
-            let windows: Vec<ObjcId> = state.windows.iter().map(|entry| entry.window).collect();
+            state.windows.iter().map(|entry| entry.window).collect()
+        } else {
+            created
+        };
+        if !to_order_front.is_empty() {
             unsafe {
-                for window in windows {
+                for window in to_order_front {
                     msg_send_void0(window, objc_sel(c"orderFrontRegardless"));
                 }
             }
@@ -2084,13 +2139,20 @@ mod platform {
 
     struct ShutdownPayload {
         windows: Vec<ScreenWindow>,
+        timer: ObjcId,
         target: ObjcId,
     }
 
     // SAFETY: the payload owns raw Objective-C handles that are only released on the main thread.
     unsafe impl Send for ShutdownPayload {}
 
+    /// Runs on the AppKit main thread: invalidates the run-loop timer, tears down the panels and
+    /// releases the timer target.
     fn cleanup_payload(payload: &mut ShutdownPayload) {
+        if !payload.timer.is_null() {
+            unsafe { msg_send_void0(payload.timer, objc_sel(c"invalidate")) };
+            payload.timer = std::ptr::null_mut();
+        }
         for entry in &payload.windows {
             destroy_screen_window(entry);
         }
@@ -2102,29 +2164,43 @@ mod platform {
     }
 
     unsafe extern "C" fn shutdown_trampoline(context: *mut c_void) {
-        let mut payload = unsafe { Box::from_raw(context.cast::<ShutdownPayload>()) };
-        cleanup_payload(&mut payload);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut payload = unsafe { Box::from_raw(context.cast::<ShutdownPayload>()) };
+            cleanup_payload(&mut payload);
+        }));
     }
 
     pub(super) fn shutdown(state: &mut NativeState) {
-        stop_timer(state);
+        // Detach every handle up front. Timer invalidation and AppKit releases are deferred to
+        // the main thread when the last overlay handle is dropped on a worker thread, because
+        // invalidating a run-loop timer from another thread is not thread-safe.
         let windows: Vec<ScreenWindow> = std::mem::take(&mut state.windows);
+        let timer = std::mem::replace(&mut state.timer, std::ptr::null_mut());
         let target = std::mem::replace(&mut state.timer_target, std::ptr::null_mut());
-        state.screens.clear();
-        if !target.is_null()
-            && let Ok(mut map) = timer_targets().lock()
-        {
-            map.remove(&(target as usize));
+        state.last_tick = None;
+        state.shown = false;
+        if !target.is_null() {
+            timer_targets()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&(target as usize));
         }
-        for entry in &windows {
-            if let Ok(mut registry) = view_registry().lock() {
+        if !windows.is_empty() {
+            let mut registry = view_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for entry in &windows {
                 registry.remove(&(entry.view as usize));
             }
         }
-        if windows.is_empty() && target.is_null() {
+        if windows.is_empty() && timer.is_null() && target.is_null() {
             return;
         }
-        let mut payload = ShutdownPayload { windows, target };
+        let mut payload = ShutdownPayload {
+            windows,
+            timer,
+            target,
+        };
         if is_appkit_ready() {
             cleanup_payload(&mut payload);
         } else if unsafe { !NSApp.is_null() } {
@@ -2135,6 +2211,7 @@ mod platform {
         } else {
             // AppKit is already gone: drop handles without messaging deallocated classes.
             payload.windows.clear();
+            payload.timer = std::ptr::null_mut();
             payload.target = std::ptr::null_mut();
         }
     }
@@ -2361,6 +2438,9 @@ mod platform {
     /// Renders one screen's slice of the overlay into a flipped (`isFlipped = YES`) view's
     /// CoreGraphics context. All coordinates are view-local top-left points.
     fn render_overlay(ctx: CGContextRef, screen: CGRect, snapshot: &CursorOverlaySnapshot) {
+        if !snapshot.visible {
+            return;
+        }
         let pool = unsafe { objc_autoreleasePoolPush() };
         // Swift layer order: Pre-Flight spotlight (1.75) underneath the cursor (2.0).
         if let Some(spotlight) = &snapshot.spotlight {
@@ -3479,5 +3559,75 @@ mod tests {
         assert_eq!(snap.badge_label, LABEL_WORKING);
         overlay.hide();
         assert!(!overlay.is_visible());
+    }
+
+    #[test]
+    fn poisoned_model_mutex_recovers_for_all_operations() {
+        let overlay = AiCursorOverlay::new();
+        let handle = overlay.clone();
+        let join = std::thread::spawn(move || {
+            let _guard = handle.inner.model.lock().unwrap();
+            panic!("intentional poison for recovery test");
+        });
+        assert!(
+            join.join().is_err(),
+            "worker should panic while holding the model lock"
+        );
+
+        // Every public operation keeps working after the mutex was poisoned.
+        overlay.set_reduce_motion(true);
+        overlay.show_click(12.0, 34.0, "");
+        let snap = overlay.snapshot();
+        assert!(snap.visible);
+        assert!(snap.reduce_motion);
+        assert_eq!(snap.point, Some((12.0, 34.0)));
+        assert_eq!(snap.click_tick, 1);
+        assert!(overlay.is_visible());
+        assert!(overlay.is_animating());
+
+        overlay.advance(0.6);
+        assert_eq!(overlay.snapshot().badge_label, LABEL_WORKING);
+        overlay.show_type(1.0, 2.0, "Typing");
+        assert_eq!(overlay.snapshot().badge_label, "Typing");
+        overlay.show_spotlight(RectF::new(0.0, 0.0, 40.0, 20.0));
+        assert!(overlay.snapshot().spotlight.is_some());
+        overlay.set_dark_mode(true);
+        assert!(overlay.snapshot().dark);
+        overlay.hide();
+        assert!(!overlay.is_visible());
+        assert!(!overlay.is_animating());
+        assert_eq!(overlay.snapshot().point, None);
+    }
+
+    #[test]
+    fn spotlight_phase_wraps_while_preserving_pulse_shape() {
+        let overlay = AiCursorOverlay::new();
+        overlay.show_spotlight(RectF::new(100.0, 100.0, 80.0, 30.0));
+        overlay.advance(0.125);
+        let half_up = overlay.snapshot().spotlight.unwrap().pulse;
+        assert_close(half_up, soft_start(0.5), 1.0e-4);
+
+        // Half a second later the wrapped phase is at the exact same point in the cycle.
+        overlay.advance(0.5);
+        let wrapped = overlay.snapshot().spotlight.unwrap().pulse;
+        assert_close(wrapped, half_up, 1.0e-4);
+
+        // Long-lived spotlights keep the pulse finite and within [0, 1].
+        for _ in 0..250 {
+            overlay.advance(0.37);
+        }
+        let pulse = overlay.snapshot().spotlight.unwrap().pulse;
+        assert!(pulse.is_finite() && (0.0..=1.0).contains(&pulse));
+    }
+
+    #[test]
+    fn native_state_is_headless_safe_and_reports_no_native_clock() {
+        let overlay = AiCursorOverlay::new();
+        assert!(!overlay.native_clock_active());
+        let mut state = platform::NativeState::default();
+        // Shutdown must be idempotent and safe without an NSApplication.
+        platform::shutdown(&mut state);
+        platform::shutdown(&mut state);
+        assert!(!overlay.native_clock_active());
     }
 }

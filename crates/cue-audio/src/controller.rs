@@ -2,8 +2,12 @@
 use std::time::{Duration, Instant};
 
 use crate::{
-    AudioCaptureSource, SttConfig, SttProvider, VadEvent, VoiceActivityDetector, strip_wake_word,
+    AudioCaptureSource, AudioFrame, SttConfig, SttProvider, VadEvent, VoiceActivityDetector,
+    strip_wake_word,
 };
+
+/// Duration after a bare wake word during which the next spoken turn is treated as a command.
+pub const WAKE_FOLLOW_UP_WINDOW: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControllerEvent {
@@ -77,28 +81,26 @@ impl<C: AudioCaptureSource, S: SttProvider> VoiceController<C, S> {
         {
             Err(e) => Some(ControllerEvent::Error(e.to_string())),
             Ok(chunk) => {
-                let (text, matched) = if mode == ListeningMode::WakeWord {
-                    strip_wake_word(&chunk.text, &["hey cue".into(), "cue".into()])
-                } else {
-                    (chunk.text.trim().to_owned(), false)
-                };
                 if mode == ListeningMode::WakeWord {
+                    let (text, matched) =
+                        strip_wake_word(&chunk.text, &["hey cue".into(), "cue".into()]);
+                    // Every transcription here corresponds to a completed VAD turn, so the
+                    // result is final even if a provider flags its chunk as non-final.
                     return self.handle_wake_transcript(
                         text,
                         matched,
-                        chunk.is_final,
+                        true,
                         started.unwrap_or_else(Instant::now),
                     );
                 }
+                let text = chunk.text.trim().to_owned();
                 if text.is_empty() {
                     None
-                } else if chunk.is_final {
+                } else {
                     Some(ControllerEvent::FinalTranscript {
                         text,
-                        via_wake_word: mode == ListeningMode::WakeWord,
+                        via_wake_word: false,
                     })
-                } else {
-                    Some(ControllerEvent::PartialTranscript(text))
                 }
             }
         }
@@ -110,16 +112,24 @@ impl<C: AudioCaptureSource, S: SttProvider> VoiceController<C, S> {
         is_final: bool,
         now: Instant,
     ) -> Option<ControllerEvent> {
-        let armed = self.wake_deadline.is_some_and(|deadline| now <= deadline);
-        if matched && text.is_empty() {
-            if is_final {
-                self.wake_deadline = Some(Instant::now() + Duration::from_secs(8));
+        let armed = match self.wake_deadline {
+            Some(deadline) if now <= deadline => true,
+            Some(_) => {
+                // Expired follow-up window is disarmed on the next transcript.
+                self.wake_deadline = None;
+                false
+            }
+            None => false,
+        };
+        if text.is_empty() {
+            if matched && is_final {
+                self.wake_deadline = Some(now + WAKE_FOLLOW_UP_WINDOW);
                 return Some(ControllerEvent::Listening);
             }
+            // An empty/noise transcription must not consume an active follow-up window.
             return None;
         }
-        if text.is_empty() || (!matched && !armed) {
-            self.wake_deadline = None;
+        if !matched && !armed {
             return None;
         }
         if is_final {
@@ -132,13 +142,11 @@ impl<C: AudioCaptureSource, S: SttProvider> VoiceController<C, S> {
             Some(ControllerEvent::PartialTranscript(text))
         }
     }
-    pub async fn step(&mut self) -> Option<ControllerEvent> {
-        let mode = self.mode?;
-        let frame = match self.capture.next_frame() {
-            Ok(Some(f)) => f,
-            Ok(None) => return None,
-            Err(e) => return Some(ControllerEvent::Error(e.to_string())),
-        };
+    async fn consume_frame(
+        &mut self,
+        frame: AudioFrame,
+        mode: ListeningMode,
+    ) -> Option<ControllerEvent> {
         if mode == ListeningMode::PushToTalk {
             self.pcm.extend(frame.mono_samples());
         }
@@ -149,11 +157,21 @@ impl<C: AudioCaptureSource, S: SttProvider> VoiceController<C, S> {
                 None
             }
             VadEvent::TurnEnded { utterance_pcm, .. } if mode == ListeningMode::WakeWord => {
+                self.speech = false;
                 let started = self.turn_started.take();
                 self.transcribe(&utterance_pcm, mode, started).await
             }
             _ => None,
         }
+    }
+    pub async fn step(&mut self) -> Option<ControllerEvent> {
+        let mode = self.mode?;
+        let frame = match self.capture.next_frame() {
+            Ok(Some(f)) => f,
+            Ok(None) => return None,
+            Err(e) => return Some(ControllerEvent::Error(e.to_string())),
+        };
+        self.consume_frame(frame, mode).await
     }
     /// Abort without dispatching a transcript.
     pub fn cancel(&mut self) -> Vec<ControllerEvent> {
@@ -165,7 +183,9 @@ impl<C: AudioCaptureSource, S: SttProvider> VoiceController<C, S> {
             events.push(ControllerEvent::Error(e.to_string()));
         }
         self.pcm.clear();
+        self.speech = false;
         self.wake_deadline = None;
+        self.turn_started = None;
         self.vad.reset();
         events.push(ControllerEvent::Stopped);
         events
@@ -176,26 +196,52 @@ impl<C: AudioCaptureSource, S: SttProvider> VoiceController<C, S> {
             return vec![];
         };
         let mut events = Vec::new();
+
+        // Snapshot queued frames first, then stop capture and collect any final frame the
+        // backend flushed during shutdown (e.g. a partial final audio buffer).
+        let mut frames = Vec::new();
         while let Ok(Some(frame)) = self.capture.next_frame() {
-            if mode == ListeningMode::PushToTalk {
-                self.pcm.extend(frame.mono_samples());
-            }
-            if matches!(self.vad.process_frame(&frame), VadEvent::SpeechStart { .. }) {
-                self.speech = true;
-            }
+            frames.push(frame);
         }
         if let Err(e) = self.capture.stop() {
             events.push(ControllerEvent::Error(e.to_string()));
         }
+        while let Ok(Some(frame)) = self.capture.next_frame() {
+            frames.push(frame);
+        }
+
+        for frame in frames {
+            if let Some(event) = self.consume_frame(frame, mode).await {
+                events.push(event);
+            }
+        }
+
+        // End the in-progress VAD turn so short commands shorter than `min_speech_frames`
+        // or still inside the hangover window are not clipped.
+        if let Some(VadEvent::TurnEnded { utterance_pcm, .. }) = self.vad.flush() {
+            if mode == ListeningMode::PushToTalk {
+                self.speech = true;
+            } else {
+                self.speech = false;
+                let started = self.turn_started.take();
+                if let Some(event) = self.transcribe(&utterance_pcm, mode, started).await {
+                    events.push(event);
+                }
+            }
+        }
+
         let pcm = std::mem::take(&mut self.pcm);
         if mode == ListeningMode::PushToTalk
             && self.speech
+            && !pcm.is_empty()
             && let Some(event) = self.transcribe(&pcm, mode, None).await
         {
             events.push(event);
         }
         self.pcm.clear();
+        self.speech = false;
         self.wake_deadline = None;
+        self.turn_started = None;
         self.vad.reset();
         events.push(ControllerEvent::Stopped);
         events
@@ -356,5 +402,167 @@ mod tests {
                 }
             ]
         );
+    }
+
+    fn chunk(text: &str, is_final: bool) -> TranscriptChunk {
+        TranscriptChunk {
+            text: text.into(),
+            is_final,
+            language: None,
+            confidence: None,
+            duration_ms: None,
+        }
+    }
+
+    fn speech_only_controller(
+        text: &str,
+        is_final: bool,
+        speech_frames: usize,
+    ) -> VoiceController<MockAudioCapture, MockSttProvider> {
+        let frames: Vec<_> = (0..speech_frames)
+            .map(|i| AudioFrame::sine_wave(16_000, 20, 380.0, 0.35, i as u64 * 20))
+            .collect();
+        let capture = MockAudioCapture::from_frames(16_000, 1, frames);
+        let stt = MockSttProvider::with_responses(vec![chunk(text, is_final)]);
+        VoiceController::new(
+            capture,
+            VoiceActivityDetector::new(VadConfig {
+                hangover_ms: 100,
+                ..VadConfig::default()
+            }),
+            stt,
+        )
+    }
+
+    #[test]
+    fn empty_transcript_keeps_follow_up_window_armed() {
+        let mut c = controller("unused");
+        let now = Instant::now();
+        assert_eq!(
+            c.handle_wake_transcript(String::new(), true, true, now),
+            Some(ControllerEvent::Listening)
+        );
+        // Silence/noise transcription during the follow-up window must not disarm it.
+        assert_eq!(
+            c.handle_wake_transcript(String::new(), false, true, now + Duration::from_secs(1)),
+            None
+        );
+        assert!(c.wake_deadline.is_some());
+        assert_eq!(
+            c.handle_wake_transcript(
+                "turn off the lights".into(),
+                false,
+                true,
+                now + Duration::from_secs(2)
+            ),
+            Some(ControllerEvent::FinalTranscript {
+                text: "turn off the lights".into(),
+                via_wake_word: true
+            })
+        );
+        assert!(c.wake_deadline.is_none());
+    }
+
+    #[test]
+    fn expired_follow_up_window_is_cleared_and_ignores_commands() {
+        let mut c = controller("unused");
+        let now = Instant::now();
+        assert_eq!(
+            c.handle_wake_transcript(String::new(), true, true, now),
+            Some(ControllerEvent::Listening)
+        );
+        let expired = now + WAKE_FOLLOW_UP_WINDOW + Duration::from_millis(1);
+        assert_eq!(
+            c.handle_wake_transcript("too late".into(), false, true, expired),
+            None
+        );
+        assert!(c.wake_deadline.is_none());
+
+        // A new bare wake word re-arms cleanly after expiry.
+        assert_eq!(
+            c.handle_wake_transcript(String::new(), true, true, expired),
+            Some(ControllerEvent::Listening)
+        );
+        assert!(c.wake_deadline.is_some());
+    }
+
+    #[tokio::test]
+    async fn ptt_short_single_frame_command_is_flushed_on_stop() {
+        let mut c = speech_only_controller("go", true, 1);
+        assert_eq!(
+            c.start(ListeningMode::PushToTalk),
+            ControllerEvent::Listening
+        );
+        // One speech frame stays pending in VAD because min_speech_frames defaults to 2.
+        while c.capture.remaining_frames() > 0 {
+            assert_eq!(c.step().await, None);
+        }
+        assert!(!c.speech);
+        assert_eq!(
+            c.stop().await,
+            vec![
+                ControllerEvent::FinalTranscript {
+                    text: "go".into(),
+                    via_wake_word: false
+                },
+                ControllerEvent::Stopped
+            ]
+        );
+        assert!(!c.is_listening());
+    }
+
+    #[tokio::test]
+    async fn completed_turn_is_final_even_if_provider_marks_chunk_non_final() {
+        let mut c = speech_only_controller("open calendar", false, 4);
+        c.start(ListeningMode::PushToTalk);
+        while c.capture.remaining_frames() > 0 {
+            c.step().await;
+        }
+        assert_eq!(
+            c.stop().await,
+            vec![
+                ControllerEvent::FinalTranscript {
+                    text: "open calendar".into(),
+                    via_wake_word: false
+                },
+                ControllerEvent::Stopped
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn wake_mode_stop_flushes_and_transcribes_mid_turn_speech() {
+        let mut c = speech_only_controller("Cue, open notes", true, 3);
+        c.start(ListeningMode::WakeWord);
+        while c.capture.remaining_frames() > 0 {
+            c.step().await;
+        }
+        assert_eq!(
+            c.stop().await,
+            vec![
+                ControllerEvent::FinalTranscript {
+                    text: "open notes".into(),
+                    via_wake_word: true
+                },
+                ControllerEvent::Stopped
+            ]
+        );
+        assert!(!c.is_listening());
+    }
+
+    #[tokio::test]
+    async fn stop_without_start_returns_no_events_and_cancel_clears_state() {
+        let mut c = controller("unused");
+        assert!(c.stop().await.is_empty());
+        assert!(c.cancel().is_empty());
+
+        c.start(ListeningMode::PushToTalk);
+        while c.capture.remaining_frames() > 0 {
+            c.step().await;
+        }
+        assert_eq!(c.cancel(), vec![ControllerEvent::Stopped]);
+        assert!(!c.is_listening());
+        assert!(!c.speech);
+        assert!(c.pcm.is_empty());
     }
 }

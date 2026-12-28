@@ -208,12 +208,45 @@ fn render_cue_mascot_frame(
     h: f32,
     phase: f32,
 ) -> Div {
+    render_cue_mascot_frame_with_transition(pose, pose, 1.0, palette, w, h, phase)
+}
+
+/// Renders a deterministic frame blending from `from_pose` into `pose` (0.0 = old tilt only,
+/// 1.0 = fully settled on `pose`). Used by the HUD clock while a pose morph is in flight.
+#[allow(dead_code)]
+pub fn render_cue_mascot_at_transition(
+    pose: CuePose,
+    from_pose: CuePose,
+    blend: f32,
+    palette: ScribblePalette,
+    size_px: f32,
+    phase: f32,
+) -> Div {
+    let s = sanitize_size_px(size_px);
+    render_cue_mascot_frame_with_transition(pose, from_pose, blend, palette, s, s, phase)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cue_mascot_frame_with_transition(
+    pose: CuePose,
+    from_pose: CuePose,
+    blend: f32,
+    palette: ScribblePalette,
+    w: f32,
+    h: f32,
+    phase: f32,
+) -> Div {
     let phase = normalize_phase(phase);
+    let blend = if blend.is_finite() {
+        blend.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     div().flex_shrink_0().w(px(w)).h(px(h)).child(
         canvas(
             |_bounds, _window, _cx| {},
             move |bounds, (), window, cx| {
-                paint_cue(bounds, pose, palette, phase, window, cx);
+                paint_cue(bounds, pose, from_pose, blend, palette, phase, window, cx);
             },
         )
         .w(px(w))
@@ -551,6 +584,8 @@ struct Anim {
     z_drift: [V2; 2],
     z_alphas: [f32; 2],
     q_drift_y: f32,
+    /// Fade-in multiplier for the accessories introduced by the current pose (1.0 once settled).
+    accessory_alpha: f32,
 }
 
 impl Anim {
@@ -578,6 +613,7 @@ impl Anim {
             z_drift: [V2::new(0.0, 0.0); 2],
             z_alphas: [1.0; 2],
             q_drift_y: 0.0,
+            accessory_alpha: 1.0,
         }
     }
 
@@ -788,6 +824,30 @@ fn sample_animation(pose: CuePose, phase: f32, layout: &Layout) -> Anim {
         }
     }
 
+    a
+}
+
+/// Samples the target pose and blends the card tilt from `from_pose` plus fades in the new
+/// pose's accessories, mirroring Swift `animatePoseTransition(fromTilt:toTilt:)`
+/// (`Timing.morph = 0.15 s` tilt, `Timing.overlayIn = 0.14 s` accessory fade-in).
+fn sample_animation_transition(
+    from_pose: CuePose,
+    pose: CuePose,
+    blend: f32,
+    phase: f32,
+    layout: &Layout,
+) -> Anim {
+    let mut a = sample_animation(pose, phase, layout);
+    let blend = if blend.is_finite() {
+        blend.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if from_pose != pose {
+        let tilt_delta = base_tilt(from_pose) - base_tilt(pose);
+        a.rot += tilt_delta * (1.0 - blend);
+        a.accessory_alpha = blend;
+    }
     a
 }
 
@@ -1063,9 +1123,12 @@ impl Painter<'_> {
 
 // MARK: - Mascot painting
 
+#[allow(clippy::too_many_arguments)]
 fn paint_cue(
     bounds: Bounds<Pixels>,
     pose: CuePose,
+    from_pose: CuePose,
+    blend: f32,
     palette: ScribblePalette,
     phase: f32,
     window: &mut Window,
@@ -1077,7 +1140,7 @@ fn paint_cue(
         return;
     }
     let layout = Layout::new(w, h, pose);
-    let anim = sample_animation(pose, phase, &layout);
+    let anim = sample_animation_transition(from_pose, pose, blend, phase, &layout);
     let mut painter = Painter {
         origin: bounds.origin,
         window,
@@ -1278,6 +1341,10 @@ fn paint_cheek_check(
     anim: &Anim,
     palette: &ScribblePalette,
 ) {
+    let accessory_alpha = anim.accessory_alpha.clamp(0.0, 1.0);
+    if accessory_alpha <= 0.001 {
+        return;
+    }
     let origin = painter.origin;
     let center = V2::new(layout.w * 0.5, layout.h * 0.5);
     let card = layout.card;
@@ -1306,7 +1373,7 @@ fn paint_cheek_check(
     let identity = |p: V2| p;
     painter.paint_fill(
         stroke_style(width, LineCap::Round, LineJoin::Round),
-        palette.vermilion,
+        palette.vermilion.opacity(accessory_alpha),
         |b| push_polyline(b, origin, &pts, &identity),
     );
 }
@@ -1340,7 +1407,7 @@ fn paint_sound_arcs(
         let width = (layout.stroke_w * (0.64 - fi * 0.06)).max(1.1);
         let color = palette
             .vermilion
-            .opacity(anim.arc_alphas[i].clamp(0.0, 1.0));
+            .opacity((anim.arc_alphas[i] * anim.accessory_alpha).clamp(0.0, 1.0));
         painter.paint_fill(
             stroke_style(width, LineCap::Round, LineJoin::Round),
             color,
@@ -1355,6 +1422,10 @@ fn paint_thought_cloud(
     anim: &Anim,
     palette: &ScribblePalette,
 ) {
+    let accessory_alpha = anim.accessory_alpha.clamp(0.0, 1.0);
+    if accessory_alpha <= 0.001 {
+        return;
+    }
     let origin = painter.origin;
     let card = layout.card;
     let cw = card.w;
@@ -1377,10 +1448,10 @@ fn paint_thought_cloud(
 
     // Rising bubbles: card fill + ink outline.
     for (c, r) in [(b1_c, b1_r), (b2_c, b2_r)] {
-        painter.paint_fill(fill_style(), palette.card, |b| {
+        painter.paint_fill(fill_style(), palette.card.opacity(accessory_alpha), |b| {
             push_ellipse(b, origin, c, r, r, &xf);
         });
-        painter.paint_fill(cloud_style(), palette.ink, |b| {
+        painter.paint_fill(cloud_style(), palette.ink.opacity(accessory_alpha), |b| {
             push_ellipse(b, origin, c, r, r, &xf);
         });
     }
@@ -1391,11 +1462,11 @@ fn paint_thought_cloud(
         0.35,
         scribble_seed("cue.thought"),
     );
-    painter.paint_fill(fill_style(), palette.card, |b| {
+    painter.paint_fill(fill_style(), palette.card.opacity(accessory_alpha), |b| {
         push_segments(b, origin, &segments, &xf);
         b.close();
     });
-    painter.paint_fill(cloud_style(), palette.ink, |b| {
+    painter.paint_fill(cloud_style(), palette.ink.opacity(accessory_alpha), |b| {
         push_segments(b, origin, &segments, &xf);
         b.close();
     });
@@ -1407,7 +1478,9 @@ fn paint_thought_cloud(
             cloud_rect.mid_x() + (i as f32 - 1.0) * dot_r * 3.1,
             cloud_rect.mid_y(),
         );
-        let color = palette.vermilion.opacity(alpha.clamp(0.0, 1.0));
+        let color = palette
+            .vermilion
+            .opacity((alpha * accessory_alpha).clamp(0.0, 1.0));
         painter.paint_fill(fill_style(), color, |b| {
             push_ellipse(b, origin, c, dot_r, dot_r, &xf);
         });
@@ -1420,6 +1493,10 @@ fn paint_action_props(
     anim: &Anim,
     palette: &ScribblePalette,
 ) {
+    let accessory_alpha = anim.accessory_alpha.clamp(0.0, 1.0);
+    if accessory_alpha <= 0.001 {
+        return;
+    }
     let origin = painter.origin;
     let card = layout.card;
     let cw = card.w;
@@ -1428,11 +1505,12 @@ fn paint_action_props(
     let pulse_r = (cw * 0.11).max(2.2);
 
     // Corner red click-pulse expanding on tap.
-    if anim.pulse_alpha > 0.001 {
+    let pulse_alpha = anim.pulse_alpha * accessory_alpha;
+    if pulse_alpha > 0.001 {
         let scale = anim.pulse_scale;
         let xf = |p: V2| scale_about(p, pulse_c, scale);
         let width = (layout.stroke_w * 0.65).max(1.2);
-        let color = palette.vermilion.opacity(anim.pulse_alpha.clamp(0.0, 1.0));
+        let color = palette.vermilion.opacity(pulse_alpha.clamp(0.0, 1.0));
         painter.paint_fill(
             stroke_style(width, LineCap::Round, LineJoin::Round),
             color,
@@ -1441,11 +1519,12 @@ fn paint_action_props(
     }
 
     // Three crisp ink sparks popping outward on tap.
-    if anim.action_spark_alpha > 0.001 {
+    let spark_alpha = anim.action_spark_alpha * accessory_alpha;
+    if spark_alpha > 0.001 {
         let scale = anim.action_spark_scale;
         let xf = |p: V2| scale_about(p, pulse_c, scale);
         let width = (layout.stroke_w * 0.58).max(1.1);
-        let color = palette.ink.opacity(anim.action_spark_alpha.clamp(0.0, 1.0));
+        let color = palette.ink.opacity(spark_alpha.clamp(0.0, 1.0));
         for angle in [-PI * 0.18, PI * 0.16, PI * 0.48] {
             let r0 = pulse_r * 1.15;
             let r1 = pulse_r * 1.95;
@@ -1488,8 +1567,9 @@ fn paint_happy_sparks(
     ];
     let spark_len = (cw * 0.14).max(2.4);
     let width = (layout.stroke_w * 0.60).max(1.1);
+    let accessory_alpha = anim.accessory_alpha.clamp(0.0, 1.0);
     for (i, (o, angle)) in specs.into_iter().enumerate() {
-        let alpha = anim.happy_spark_alphas[i];
+        let alpha = anim.happy_spark_alphas[i] * accessory_alpha;
         if alpha <= 0.001 {
             continue;
         }
@@ -1546,6 +1626,10 @@ fn paint_text(
 }
 
 fn paint_sleep_zs(painter: &mut Painter, layout: &Layout, anim: &Anim, palette: &ScribblePalette) {
+    let accessory_alpha = anim.accessory_alpha.clamp(0.0, 1.0);
+    if accessory_alpha <= 0.001 {
+        return;
+    }
     let card = layout.card;
     let cw = card.w;
     let ch = card.h;
@@ -1562,7 +1646,9 @@ fn paint_sleep_zs(painter: &mut Painter, layout: &Layout, anim: &Anim, palette: 
         z1_font,
         z1_frame,
         anim.z_drift[0],
-        palette.muted_ink.opacity(anim.z_alphas[0].clamp(0.0, 1.0)),
+        palette
+            .muted_ink
+            .opacity((anim.z_alphas[0] * accessory_alpha).clamp(0.0, 1.0)),
     );
     let z2_font = (cw * 0.28).max(7.0);
     let z2_frame = Rect::new(
@@ -1577,7 +1663,9 @@ fn paint_sleep_zs(painter: &mut Painter, layout: &Layout, anim: &Anim, palette: 
         z2_font,
         z2_frame,
         anim.z_drift[1],
-        palette.muted_ink.opacity(anim.z_alphas[1].clamp(0.0, 1.0)),
+        palette
+            .muted_ink
+            .opacity((anim.z_alphas[1] * accessory_alpha).clamp(0.0, 1.0)),
     );
 }
 
@@ -1587,6 +1675,10 @@ fn paint_puzzled_mark(
     anim: &Anim,
     palette: &ScribblePalette,
 ) {
+    let accessory_alpha = anim.accessory_alpha.clamp(0.0, 1.0);
+    if accessory_alpha <= 0.001 {
+        return;
+    }
     let card = layout.card;
     let cw = card.w;
     let ch = card.h;
@@ -1603,7 +1695,7 @@ fn paint_puzzled_mark(
         font_size,
         frame,
         V2::new(0.0, anim.q_drift_y),
-        palette.vermilion,
+        palette.vermilion.opacity(accessory_alpha),
     );
 }
 
@@ -1824,6 +1916,74 @@ mod tests {
     }
 
     #[test]
+    fn pose_transition_blends_tilt_from_previous_pose_and_fades_new_accessories() {
+        let listening_layout = layout_for(CuePose::Listening);
+        let target = sample_animation(CuePose::Listening, 0.25, &listening_layout);
+        let start = sample_animation_transition(
+            CuePose::Resting,
+            CuePose::Listening,
+            0.0,
+            0.25,
+            &listening_layout,
+        );
+        let mid = sample_animation_transition(
+            CuePose::Resting,
+            CuePose::Listening,
+            0.5,
+            0.25,
+            &listening_layout,
+        );
+        let end = sample_animation_transition(
+            CuePose::Resting,
+            CuePose::Listening,
+            1.0,
+            0.25,
+            &listening_layout,
+        );
+        // Resting (-6°) → Listening (-3°): starts fully at the previous tilt and blends to target.
+        assert!((start.rot - base_tilt(CuePose::Resting)).abs() < 1e-5);
+        assert!((mid.rot - (-6.0_f32 + 1.5).to_radians()).abs() < 1e-4);
+        assert!((end.rot - target.rot).abs() < 1e-5);
+        assert_eq!(start.accessory_alpha, 0.0);
+        assert!((mid.accessory_alpha - 0.5).abs() < 1e-5);
+        assert_eq!(end.accessory_alpha, 1.0);
+        // The paint pass multiplies accessory opacities by `accessory_alpha`: hidden at blend=0,
+        // fully on at blend=1.
+        assert_eq!(start.arc_alphas, target.arc_alphas);
+        assert_eq!(end.arc_alphas, target.arc_alphas);
+
+        // Animating the same pose never offsets the tilt or fades its accessories.
+        let same = sample_animation_transition(
+            CuePose::Listening,
+            CuePose::Listening,
+            0.0,
+            0.25,
+            &listening_layout,
+        );
+        assert!((same.rot - target.rot).abs() < 1e-5);
+        assert_eq!(same.accessory_alpha, 1.0);
+
+        // Invalid blend values sanitize to the settled target pose.
+        let nan = sample_animation_transition(
+            CuePose::Resting,
+            CuePose::Listening,
+            f32::NAN,
+            0.25,
+            &listening_layout,
+        );
+        assert_eq!(nan.accessory_alpha, 1.0);
+        assert!((nan.rot - target.rot).abs() < 1e-5);
+
+        // Done's wiggle is preserved on top of the blended base tilt.
+        let done_layout = layout_for(CuePose::Done);
+        let done_target = sample_animation(CuePose::Done, 0.1, &done_layout);
+        let done_start =
+            sample_animation_transition(CuePose::Error, CuePose::Done, 0.0, 0.1, &done_layout);
+        let expected = done_target.rot - base_tilt(CuePose::Done) + base_tilt(CuePose::Error);
+        assert!((done_start.rot - expected).abs() < 1e-5);
+    }
+
+    #[test]
     fn render_entry_points_construct_for_every_pose_and_size() {
         let sizes = [
             MascotSize::Pill,
@@ -1847,6 +2007,14 @@ mod tests {
                 for px_size in [20.0_f32, 24.0, 30.0, 36.0, 48.0, 98.0] {
                     let _ = render_cue_mascot_at(pose, palette, px_size);
                     let _ = render_cue_mascot_at_animated(pose, palette, px_size, 0.4);
+                    let _ = render_cue_mascot_at_transition(
+                        pose,
+                        CuePose::Resting,
+                        0.5,
+                        palette,
+                        px_size,
+                        0.25,
+                    );
                 }
                 let _ = render_cue_mascot_at(pose, palette, f32::NAN);
             }

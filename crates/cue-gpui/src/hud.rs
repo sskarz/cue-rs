@@ -451,13 +451,18 @@ pub fn ambient_surface_height_target(state: &CueAppState) -> f32 {
     }
 }
 
-/// Visible size `(width, height)` of the HUD surface (collapsed resting surface, the 456 × 80
-/// typing / steering bar, or the 456 × 224 expanded reply overlay).
+/// Visible size `(width, height)` of the HUD surface (tucked notch/compact pill when idle
+/// and retracted, collapsed 185 × 72 bar when hovered/working, 456 × 80 typing / steering bar,
+/// or 456 × 224 expanded reply overlay).
 pub fn ambient_surface_size(state: &CueAppState) -> (f32, f32) {
     if ambient_expanded(state) {
         (HUD_EXPANDED_W, ambient_surface_height_target(state))
     } else {
-        (HUD_COLLAPSED_W, HUD_COLLAPSED_H)
+        match resolve_hud_form(state, hud_has_notch_display()) {
+            HudForm::Notch => (HUD_NOTCH_W, HUD_TUCKED_H),
+            HudForm::Compact => (HUD_COMPACT_W, HUD_COMPACT_H),
+            HudForm::Full => (HUD_COLLAPSED_W, HUD_COLLAPSED_H),
+        }
     }
 }
 
@@ -470,8 +475,12 @@ pub fn ambient_window_size(state: &CueAppState) -> (f32, f32) {
         .as_ref()
         .map(|guard| attached_confirm_card_height(&guard.risk));
     let target_bar_w = bar_dimensions(state, &resolve_hud_mode(state)).0;
+    let is_tucked =
+        card_h.is_none() && resolve_hud_form(state, hud_has_notch_display()) != HudForm::Full;
     let visible_w = if card_h.is_some() {
         surface_w.max(HUD_EXPANDED_W)
+    } else if is_tucked {
+        surface_w
     } else {
         surface_w.max(target_bar_w)
     };
@@ -507,34 +516,37 @@ pub fn ambient_surface_size_animated(state: &CueAppState, notch_p: f32) -> (f32,
     (w, h)
 }
 
-/// Animated logical size of the ambient floating HUD window for the current CueMotion transition
-/// progress: tightly wraps the interpolated Seamless Ink Notch surface plus any attached /
-/// sliding-out Confirm Card (full width/height held until the card's exit animation finishes),
-/// framed by the transparent shadow padding. Re-centered flush against the top notch by
-/// `cue_platform::apply_to_front_app_windows(true)` after every resize.
-pub fn ambient_window_size_animated(
+/// Visible drawn surface `(width, height)` of the ambient HUD (excluding transparent shadow
+/// padding) for the current CueMotion animation progress — used both to size the ambient window
+/// and to compute the tight notch hover zone so retracted idle mode never blocks clicks or
+/// triggers hover-peek below the hardware notch.
+pub fn ambient_hover_surface_size(
     state: &CueAppState,
     anim: &crate::app_state::HudAnimationState,
 ) -> (f32, f32) {
     let p = anim.notch_progress();
     let mode = resolve_hud_mode(state);
     let (target_bar_w, target_bar_h) = bar_dimensions(state, &mode);
-    let (bar_w, _) = anim.bar_size(target_bar_w, target_bar_h);
+    let (vis_bar_w, vis_bar_h) = if state.hud_needs_expanded() && anim.retract.target() < 0.5 {
+        anim.bar_size(target_bar_w, target_bar_h)
+    } else {
+        visible_bar_size(state, anim, hud_has_notch_display())
+    };
     let surface_w = if ambient_expanded(state) {
         ambient_surface_size_animated(state, p).0
     } else if anim.notch.is_active() {
-        let base_w = HUD_COLLAPSED_W.max(target_bar_w);
+        let base_w = vis_bar_w.max(target_bar_w);
         base_w + (HUD_EXPANDED_W - base_w) * p
     } else {
-        bar_w.max(HUD_COLLAPSED_W)
+        vis_bar_w
     };
     // The notch transition grows only to the 80 pt typing row; the extra 144 pt reply canvas
     // is added in step with the reply card's own fade so inline typing never holds open a
     // transparent 456 × 224 hit-target below the bar.
     let reply_p = anim.reply.value().clamp(0.0, 1.0);
-    let surface_h = HUD_COLLAPSED_H
-        + (HUD_TYPING_H - HUD_COLLAPSED_H) * p
-        + (HUD_EXPANDED_H - HUD_TYPING_H) * reply_p;
+    let typing_extra = (HUD_TYPING_H - vis_bar_h).max(0.0) * p;
+    let reply_extra = (HUD_EXPANDED_H - (vis_bar_h + typing_extra)).max(0.0) * reply_p;
+    let surface_h = vis_bar_h + typing_extra + reply_extra;
     let card_h = anim.card_height.max(0.0);
     let visible_w = if card_h > 0.0 {
         surface_w.max(HUD_EXPANDED_W)
@@ -547,6 +559,19 @@ pub fn ambient_window_size_animated(
         } else {
             0.0
         };
+    (visible_w, visible_h)
+}
+
+/// Animated logical size of the ambient floating HUD window for the current CueMotion transition
+/// progress: tightly wraps the interpolated Seamless Ink Notch surface plus any attached /
+/// sliding-out Confirm Card (full width/height held until the card's exit animation finishes),
+/// framed by the transparent shadow padding. Re-centered flush against the top notch by
+/// `cue_platform::apply_to_front_app_windows(true)` after every resize.
+pub fn ambient_window_size_animated(
+    state: &CueAppState,
+    anim: &crate::app_state::HudAnimationState,
+) -> (f32, f32) {
+    let (visible_w, visible_h) = ambient_hover_surface_size(state, anim);
     (
         visible_w + HUD_SHADOW_PAD_X * 2.0,
         hud_top_inset() + visible_h + HUD_SHADOW_PAD_BOTTOM,
@@ -2204,8 +2229,15 @@ mod tests {
 
     #[test]
     fn resting_mode_is_ready_and_surface_is_collapsed() {
-        let state = CueAppState::default();
+        let mut state = CueAppState::default();
         assert_eq!(resolve_hud_mode(&state), HudMode::Ready { open_mic: false });
+        let expected_tucked = if hud_has_notch_display() {
+            (HUD_NOTCH_W, HUD_TUCKED_H)
+        } else {
+            (HUD_COMPACT_W, HUD_COMPACT_H)
+        };
+        assert_eq!(ambient_surface_size(&state), expected_tucked);
+        state.hud_retracted = false;
         assert_eq!(
             ambient_surface_size(&state),
             (HUD_COLLAPSED_W, HUD_COLLAPSED_H)
@@ -2386,6 +2418,22 @@ mod tests {
     #[test]
     fn expanded_typing_window_hugs_the_typing_row_and_reply_keeps_drawer_height() {
         let mut state = CueAppState::default();
+        // Idle retracted at launch: window hugs the tucked notch/compact pill so no
+        // transparent click-blocking strip hangs below the hardware notch.
+        let (tucked_w, tucked_h) = ambient_window_size(&state);
+        let (expected_tucked_w, expected_tucked_h) = if hud_has_notch_display() {
+            (HUD_NOTCH_W, HUD_TUCKED_H)
+        } else {
+            (HUD_COMPACT_W, HUD_COMPACT_H)
+        };
+        assert_eq!(tucked_w, expected_tucked_w + HUD_SHADOW_PAD_X * 2.0);
+        assert_eq!(
+            tucked_h,
+            hud_top_inset() + expected_tucked_h + HUD_SHADOW_PAD_BOTTOM
+        );
+
+        // Hover-peeked collapsed bar: 185 × 72.
+        state.hud_retracted = false;
         let (collapsed_w, collapsed_h) = ambient_window_size(&state);
         assert_eq!(collapsed_w, HUD_COLLAPSED_W + HUD_SHADOW_PAD_X * 2.0);
         assert_eq!(
@@ -2606,9 +2654,36 @@ mod tests {
         use crate::app_state::HudAnimationState;
         use crate::motion::FRAME_60FPS_DT;
 
-        // 1. Collapsed resting pill.
+        // 1. Tucked resting pill (default idle state).
         let mut state = CueAppState::default();
         let mut anim = HudAnimationState::default();
+        assert_eq!(
+            ambient_window_size_animated(&state, &anim),
+            ambient_window_size(&state)
+        );
+        let (expected_tucked_w, expected_tucked_h) = if hud_has_notch_display() {
+            (HUD_NOTCH_W, HUD_TUCKED_H)
+        } else {
+            (HUD_COMPACT_W, HUD_COMPACT_H)
+        };
+        assert_eq!(
+            ambient_window_size_animated(&state, &anim),
+            (
+                expected_tucked_w + HUD_SHADOW_PAD_X * 2.0,
+                hud_top_inset() + expected_tucked_h + HUD_SHADOW_PAD_BOTTOM
+            )
+        );
+        assert_eq!(
+            ambient_hover_surface_size(&state, &anim),
+            (expected_tucked_w, expected_tucked_h)
+        );
+
+        // 1b. Hover-peeked collapsed resting pill.
+        state.hud_retracted = false;
+        let _ = anim.sync_retract_from_state(&state, false);
+        for _ in 0..16 {
+            anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
+        }
         assert_eq!(
             ambient_window_size_animated(&state, &anim),
             ambient_window_size(&state)
@@ -2768,9 +2843,16 @@ mod tests {
 
     #[test]
     fn every_hud_state_resolves_expected_mode_and_surface() {
-        // 1. Idle resting pill.
+        // 1. Idle resting pill (tucked by default, collapsed Ready bar on hover-peek).
         let mut state = CueAppState::default();
         assert_eq!(resolve_hud_mode(&state), HudMode::Ready { open_mic: false });
+        let expected_tucked = if hud_has_notch_display() {
+            (HUD_NOTCH_W, HUD_TUCKED_H)
+        } else {
+            (HUD_COMPACT_W, HUD_COMPACT_H)
+        };
+        assert_eq!(ambient_surface_size(&state), expected_tucked);
+        state.hud_retracted = false;
         assert_eq!(
             ambient_surface_size(&state),
             (HUD_COLLAPSED_W, HUD_COLLAPSED_H)

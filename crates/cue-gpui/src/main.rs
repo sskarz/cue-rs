@@ -58,8 +58,9 @@ use crate::app_state::{
 };
 use crate::confirm_card::{attached_confirm_card_height, render_confirm_card_view};
 use crate::hud::{
-    HUD_SHADOW_PAD_BOTTOM, ambient_expanded, ambient_reply_display, ambient_window_size,
-    ambient_window_size_animated, hud_top_inset, render_ambient_hud, render_hud_view,
+    HUD_SHADOW_PAD_BOTTOM, ambient_expanded, ambient_hover_surface_size, ambient_reply_display,
+    ambient_window_size, ambient_window_size_animated, hud_top_inset, render_ambient_hud,
+    render_hud_view,
 };
 use crate::menu_popover::{popover_placement, popover_window_size_for_state, render_menu_popover};
 use crate::onboarding::render_onboarding_view;
@@ -1500,7 +1501,7 @@ impl ScribbleApp {
             ),
             None => RectF::new(0.0, 0.0, 1440.0, 900.0),
         };
-        let (panel_w, panel_h) = ambient_window_size_animated(&self.state, &self.animation);
+        let (panel_w, panel_h) = ambient_hover_surface_size(&self.state, &self.animation);
         let hover_zone = compute_hud_hover_zone(
             display_bounds,
             notch_geometry(),
@@ -3633,7 +3634,12 @@ mod tests {
     fn ambient_window_size_tracks_pill_expanded_and_attached_confirm_card() {
         let mut state = CueAppState::default();
 
-        // Collapsed pill: tightly sized around the pill plus shadow margins.
+        // Tucked resting pill at idle launch: hugs the notch/compact pill.
+        let (tucked_w, tucked_h) = ambient_window_size(&state);
+        assert!(tucked_h < hud_top_inset() + crate::hud::HUD_COLLAPSED_H + HUD_SHADOW_PAD_BOTTOM);
+
+        // Hover-peeked collapsed pill: tightly sized around the pill plus shadow margins.
+        state.hud_retracted = false;
         let (collapsed_w, collapsed_h) = ambient_window_size(&state);
         assert_eq!(
             ambient_surface_size(&state),
@@ -3676,10 +3682,33 @@ mod tests {
                 + HUD_SHADOW_PAD_BOTTOM
         );
 
-        // Denying removes the attached card and shrinks the window back to the collapsed pill.
+        // Denying removes the attached card and returns to the resting window size.
         assert!(state.deny_pending());
         let (after_w, after_h) = ambient_window_size(&state);
         assert_eq!((after_w, after_h), (collapsed_w, collapsed_h));
+        let _ = tucked_w;
+    }
+
+    #[test]
+    fn tucked_hover_zone_stays_flush_with_notch_and_ignores_cursor_below_it() {
+        let state = CueAppState::default();
+        let anim = super::HudAnimationState::default();
+        let (panel_w, panel_h) = super::ambient_hover_surface_size(&state, &anim);
+        let display = super::RectF::new(0.0, 0.0, 1728.0, 1117.0);
+        let notch = Some(super::NotchGeometry {
+            width: 185.0,
+            height: 32.0,
+            menu_bar_height: 32.0,
+        });
+        let zone = super::compute_hud_hover_zone(display, notch, panel_w, panel_h, hud_top_inset());
+        assert!(
+            zone.contains(864.0, 16.0),
+            "cursor inside the hardware notch must trigger hover-peek: {zone:?}"
+        );
+        assert!(
+            !zone.contains(864.0, 65.0),
+            "cursor 30 pt below the tucked notch must not trigger hover-peek: {zone:?}"
+        );
     }
 
     #[test]

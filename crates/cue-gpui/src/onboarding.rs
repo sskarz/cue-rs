@@ -29,11 +29,15 @@ use gpui::{
 use crate::app_state::{InputField, ModelProvider, OnboardingStep, onboarding_marker_path};
 use crate::mascot::render_cue_mascot_at;
 use crate::settings::{
-    Icon, MACOS_ACCESSIBILITY_SETTINGS_URL, MACOS_MICROPHONE_SETTINGS_URL,
-    MACOS_SCREEN_RECORDING_SETTINGS_URL, PermissionSnapshot, TextFieldSpec, TextTarget,
-    blur_text_targets, dot_grid, icon, launch_at_login_enabled, permission_snapshot,
-    scribble_button, scribble_card, serif_title, set_launch_at_login, status_badge, text_field,
-    text_is_active, text_value, title_underline, toggle_box,
+    Icon, PermissionSnapshot, TextFieldSpec, TextTarget, blur_text_targets, dot_grid, icon,
+    launch_at_login_enabled, permission_snapshot, scribble_button, scribble_card, serif_title,
+    set_launch_at_login, status_badge, text_field, text_is_active, text_value, title_underline,
+    toggle_box,
+};
+#[cfg(target_os = "macos")]
+use crate::settings::{
+    MACOS_ACCESSIBILITY_SETTINGS_URL, MACOS_MICROPHONE_SETTINGS_URL,
+    MACOS_SCREEN_RECORDING_SETTINGS_URL,
 };
 use crate::theme::{ScribbleMetrics, ScribblePalette};
 use crate::{AppActions, ScribbleApp};
@@ -599,6 +603,7 @@ fn permissions_primary_title(all_granted: bool) -> &'static str {
 /// What clicking the trailing button on a permission card should do. Mirrors Swift's
 /// `requestMicPermission` / `PermissionQuestion.ask`: ask macOS directly when it can show its
 /// own question, otherwise open the matching Privacy & Security pane.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PermissionGrantPlan {
     AlreadyGranted,
@@ -607,6 +612,7 @@ enum PermissionGrantPlan {
 }
 
 /// `AVAuthorizationStatus`: 0 not determined, 1 restricted, 2 denied, 3 authorized.
+#[cfg(any(target_os = "macos", test))]
 fn microphone_grant_plan(status: i64) -> PermissionGrantPlan {
     match status {
         3 => PermissionGrantPlan::AlreadyGranted,

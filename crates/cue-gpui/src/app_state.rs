@@ -1488,8 +1488,13 @@ impl CueAppState {
 // Live 60 fps animation clock + CueMotion transitions (motion.rs)
 // ---------------------------------------------------------------------------
 
-/// Low-CPU idle poll cadence (ms) for the GPUI runtime / tray / voice / hotkey poll loop.
+/// Low-CPU housekeeping cadence (ms) for the GPUI runtime / tray / voice / hotkey poll loop
+/// while the menu popover or a Settings / Onboarding window is open.
 pub const IDLE_POLL_INTERVAL_MS: u64 = 33;
+/// Safety-net idle wait (ms) when nothing on screen needs housekeeping. Runtime, tray and voice
+/// events wake the poll loop immediately through `UiWake`, so a fully idle, resting HUD sleeps
+/// here with ≈4 wakeups/s instead of spinning at the 30 Hz poll / 60 fps animation cadence.
+pub const IDLE_WAIT_INTERVAL_MS: u64 = 250;
 /// 60 fps animation tick cadence (ms) while a pose, notch, or Confirm Card transition is live.
 pub const ANIMATION_TICK_INTERVAL_MS: u64 = 16;
 /// Largest frame delta (s) fed into the animation clock; longer stalls (sleep/wake) are clamped.
@@ -1990,6 +1995,28 @@ mod animation_tests {
         assert!(!anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false));
         assert_eq!(anim.elapsed_secs, 0.0);
         assert!(!anim.wants_animation_clock(false));
+    }
+
+    #[test]
+    fn repeated_idle_ticks_after_settling_request_no_redraw_and_keep_clock_stopped() {
+        let mut anim = HudAnimationState::default();
+        // Expand then retract the notch until both transitions settle back at rest.
+        anim.tick(0.0, true, None, None, None, false, false);
+        for _ in 0..14 {
+            anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
+        }
+        anim.tick(0.0, false, None, None, None, false, false);
+        for _ in 0..12 {
+            anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
+        }
+        assert!(!anim.wants_animation_clock(false));
+
+        // Every subsequent idle tick is a pure no-op: no redraw, zeroed phase, clock stays off.
+        for _ in 0..120 {
+            assert!(!anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false));
+            assert_eq!(anim.elapsed_secs, 0.0);
+            assert!(!anim.wants_animation_clock(false));
+        }
     }
 
     #[test]

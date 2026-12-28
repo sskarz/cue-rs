@@ -82,21 +82,20 @@ pub fn default_models_dir() -> Option<PathBuf> {
 const DEFAULT_WHISPER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Returns `true` if `path` is a regular file that can be executed on this platform.
+#[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
+    use std::os::unix::fs::PermissionsExt;
+    path.is_file()
+        && path
+            .metadata()
             .map(|meta| meta.permissions().mode() & 0o111 != 0)
             .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+}
+
+/// Returns `true` if `path` is a regular file (Windows has no executable permission bit).
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
 }
 
 /// Candidate executable filenames for a base binary name on the current platform.
@@ -566,7 +565,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stt::{MockSttProvider, encode_pcm16_to_wav};
+    use crate::stt::MockSttProvider;
+    #[cfg(unix)]
+    use crate::stt::encode_pcm16_to_wav;
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

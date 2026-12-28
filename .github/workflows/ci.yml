@@ -53,7 +53,10 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      # Formatting is OS-independent; check it once on Linux so a Windows runner's
+      # CRLF checkout can never produce a spurious rustfmt failure.
       - name: Check formatting
+        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
       - name: Run Clippy

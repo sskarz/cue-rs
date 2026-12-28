@@ -2877,7 +2877,11 @@ mod platform {
     use super::*;
 
     #[derive(Debug, Default)]
-    pub(super) struct NativeState;
+    pub(super) struct NativeState {
+        // Opaque so `NativeState::default()` (and tests shared with macOS) never trips
+        // clippy::default_constructed_unit_structs on Windows / Linux.
+        _private: (),
+    }
 
     pub(super) fn clock_is_native(_inner: &OverlayInner) -> bool {
         false

@@ -540,6 +540,33 @@ mod tests {
     }
 
     #[test]
+    fn ready_skill_compose_stays_microseconds_per_dispatch() {
+        // Regression guard for the zero-LLM fast path: composing a ready skill must stay a
+        // pure in-memory match + SafetyGate pass with no I/O, regex compilation or allocation
+        // spikes that could delay dispatch.
+        let mut model = WorldModel::new();
+        model.register_skill(sample_safe_skill("open-docs", "open docs"));
+        let state = safari_state();
+        let settings = AppSettings::default();
+        let iterations = 2_000u32;
+        let started = std::time::Instant::now();
+        for _ in 0..iterations {
+            let outcome = SkillComposer::compose(&model, "open docs", &state, &settings);
+            assert!(matches!(outcome, ComposerOutcome::Ready { .. }));
+        }
+        let elapsed = started.elapsed();
+        eprintln!(
+            "SWM-Lite compose: {:.2} µs/dispatch ({iterations} dispatches in {elapsed:?})",
+            elapsed.as_secs_f64() * 1e6 / f64::from(iterations)
+        );
+        // Generous CI bound: 1 ms per dispatch is still 1000x slower than expected.
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "{iterations} compose() calls took {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn swm_is_on_by_default() {
         let model = WorldModel::default();
         assert!(model.is_enabled());

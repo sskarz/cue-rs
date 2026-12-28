@@ -765,11 +765,43 @@ fn resolve_llm_credentials(
     }
 }
 
+/// Lightweight "something happened" signal from the background runtime / tray / voice threads
+/// to the GPUI main-thread poll loop. Signaling buffers a single wake token and schedules the
+/// foreground task immediately, so the idle loop can sleep at a low frequency (few wakeups per
+/// second) while still reacting to events with no busy-wait or 30 Hz idle spin.
+#[derive(Clone)]
+pub(crate) struct UiWake(futures::channel::mpsc::UnboundedSender<()>);
+
+impl UiWake {
+    pub(crate) fn signal(&self) {
+        let _ = self.0.unbounded_send(());
+    }
+}
+
+/// Runtime-side event emitter: forwards to the UI queue and wakes the GPUI poll loop so the
+/// event is drained on the next foreground turn instead of at the next idle timer tick.
+#[derive(Clone)]
+struct EventEmitter {
+    tx: mpsc::Sender<RuntimeEvent>,
+    wake: UiWake,
+}
+
+impl EventEmitter {
+    fn send(&self, event: RuntimeEvent) -> Result<(), ()> {
+        let result = self.tx.send(event).map_err(|_| ());
+        if result.is_ok() {
+            self.wake.signal();
+        }
+        result
+    }
+}
+
 /// Event sink scoped to one task generation: events from an aborted or superseded task
 /// are dropped so they can never corrupt the newer task's HUD state.
 #[derive(Clone)]
 struct TaskEventSink {
     tx: mpsc::Sender<RuntimeEvent>,
+    wake: Option<UiWake>,
     generation: Arc<AtomicU64>,
     task_generation: u64,
 }
@@ -779,7 +811,11 @@ impl TaskEventSink {
         if self.generation.load(Ordering::SeqCst) != self.task_generation {
             return Err(());
         }
-        self.tx.send(event).map_err(|_| ())
+        self.tx.send(event).map_err(|_| ())?;
+        if let Some(wake) = &self.wake {
+            wake.signal();
+        }
+        Ok(())
     }
 }
 
@@ -802,6 +838,8 @@ fn deny_pending_confirms(pending: &PendingConfirmMap, reason: &str) -> bool {
 pub struct RuntimeBridge {
     cmd_tx: tokio_mpsc::UnboundedSender<RuntimeCommand>,
     event_rx: mpsc::Receiver<RuntimeEvent>,
+    wake_tx: UiWake,
+    wake_rx: Option<futures::channel::mpsc::UnboundedReceiver<()>>,
 }
 
 impl RuntimeBridge {
@@ -825,6 +863,12 @@ impl RuntimeBridge {
     ) -> Self {
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::channel();
+        let (wake_raw_tx, wake_rx) = futures::channel::mpsc::unbounded();
+        let wake_tx = UiWake(wake_raw_tx);
+        let emitter = EventEmitter {
+            tx: event_tx,
+            wake: wake_tx.clone(),
+        };
 
         std::thread::Builder::new()
             .name("cue-gpui-runtime".to_string())
@@ -835,11 +879,16 @@ impl RuntimeBridge {
                     .build()
                     .expect("failed to build cue-gpui tokio runtime");
 
-                rt.block_on(run_runtime_loop(store, backend, audio, cmd_rx, event_tx));
+                rt.block_on(run_runtime_loop(store, backend, audio, cmd_rx, emitter));
             })
             .expect("failed to spawn cue-gpui runtime thread");
 
-        Self { cmd_tx, event_rx }
+        Self {
+            cmd_tx,
+            event_rx,
+            wake_tx,
+            wake_rx: Some(wake_rx),
+        }
     }
 
     /// Sends a command to the background runtime (non-blocking).
@@ -855,6 +904,18 @@ impl RuntimeBridge {
         }
         events
     }
+
+    /// Cloneable wake handle signaled whenever the runtime emits an event.
+    pub(crate) fn wake_signal(&self) -> UiWake {
+        self.wake_tx.clone()
+    }
+
+    /// Takes the receive end of the wake channel so the GPUI poll loop can await it.
+    pub(crate) fn take_wake_receiver(
+        &mut self,
+    ) -> Option<futures::channel::mpsc::UnboundedReceiver<()>> {
+        self.wake_rx.take()
+    }
 }
 
 type PendingConfirmMap = Arc<Mutex<HashMap<u64, oneshot::Sender<ConfirmationResponse>>>>;
@@ -864,7 +925,7 @@ async fn run_runtime_loop(
     backend: Arc<dyn PlatformBackend>,
     audio: CueAudioPlayer,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<RuntimeCommand>,
-    event_tx: mpsc::Sender<RuntimeEvent>,
+    event_tx: EventEmitter,
 ) {
     // 1. Load persisted settings & UI preferences on startup.
     let settings = store.load_or_default();
@@ -1119,7 +1180,8 @@ async fn run_runtime_loop(
                 let task_backend = Arc::clone(&backend);
                 let task_audio = audio.clone();
                 let task_tx = TaskEventSink {
-                    tx: event_tx.clone(),
+                    tx: event_tx.tx.clone(),
+                    wake: Some(event_tx.wake.clone()),
                     generation: Arc::clone(&task_generation),
                     task_generation: task_id,
                 };
@@ -3065,6 +3127,52 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn runtime_events_signal_the_ui_wake_channel() {
+        let dir = std::env::temp_dir().join(format!(
+            "cue-gpui-wake-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ConfigStore::new(dir.join("settings.json"));
+        let mock = Arc::new(MockPlatform::new());
+        let audio = CueAudioPlayer::with_cache_dir(dir.join("sounds"));
+        audio.set_muted(true);
+
+        let mut bridge =
+            RuntimeBridge::spawn_with(store, Arc::clone(&mock) as Arc<dyn PlatformBackend>, audio);
+        let mut wake_rx = bridge
+            .take_wake_receiver()
+            .expect("wake receiver should be available exactly once");
+        assert!(bridge.take_wake_receiver().is_none());
+
+        // The startup ConfigLoaded event wakes the idle poll loop immediately.
+        let wake = tokio::time::timeout(Duration::from_secs(3), wake_rx.next())
+            .await
+            .expect("startup event did not wake the UI loop");
+        assert_eq!(wake, Some(()));
+
+        // Command-triggered events also wake it.
+        bridge.send(RuntimeCommand::CheckApiKey {
+            provider: ModelProvider::OpenRouter,
+        });
+        let wake = tokio::time::timeout(Duration::from_secs(3), wake_rx.next())
+            .await
+            .expect("command event did not wake the UI loop");
+        assert_eq!(wake, Some(()));
+        assert!(bridge.drain_events().iter().any(|ev| matches!(
+            ev,
+            RuntimeEvent::ApiKeyStatus {
+                provider: ModelProvider::OpenRouter,
+                ..
+            }
+        )));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn runtime_bridge_guides_user_when_api_key_is_missing() {
         let dir = std::env::temp_dir().join(format!(
@@ -3846,6 +3954,7 @@ mod tests {
             audio,
             event_tx: TaskEventSink {
                 tx,
+                wake: None,
                 generation: Arc::new(AtomicU64::new(1)),
                 task_generation: 1,
             },
@@ -4346,6 +4455,7 @@ mod tests {
                 backend,
                 event_tx: TaskEventSink {
                     tx,
+                    wake: None,
                     generation: Arc::new(AtomicU64::new(1)),
                     task_generation: 1,
                 },
@@ -4502,6 +4612,7 @@ mod tests {
         let generation = Arc::new(AtomicU64::new(2));
         let stale = TaskEventSink {
             tx: tx.clone(),
+            wake: None,
             generation: Arc::clone(&generation),
             task_generation: 1,
         };
@@ -4515,6 +4626,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         let current = TaskEventSink {
             tx,
+            wake: None,
             generation,
             task_generation: 2,
         };
@@ -4550,6 +4662,7 @@ mod tests {
             audio,
             event_tx: TaskEventSink {
                 tx,
+                wake: None,
                 generation: Arc::new(AtomicU64::new(1)),
                 task_generation: 1,
             },

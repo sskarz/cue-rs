@@ -36,6 +36,7 @@ use cue_platform::{
     SystemTrayController, TrayCommand, TrayState, apply_to_front_app_windows, default_backend,
     default_system_tray, tray_pose_label,
 };
+use futures::StreamExt;
 use gpui::{
     App, Application, Bounds, Context, DisplayId, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
@@ -47,9 +48,9 @@ use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::app_state::{
     ANIMATION_TICK_INTERVAL_MS, AppView, CueAppState, DemoAction, EffortLevel, HotkeyStatus,
-    HudAnimationState, IDLE_POLL_INTERVAL_MS, InputField, ModelProvider, SettingsDestination,
-    UpdateCheckState, onboarding_completed_on_disk, parse_estimated_model_cost,
-    persist_onboarding_completed,
+    HudAnimationState, IDLE_POLL_INTERVAL_MS, IDLE_WAIT_INTERVAL_MS, InputField, ModelProvider,
+    SettingsDestination, UpdateCheckState, onboarding_completed_on_disk,
+    parse_estimated_model_cost, persist_onboarding_completed,
 };
 use crate::confirm_card::{attached_confirm_card_height, render_confirm_card_view};
 use crate::hud::{
@@ -60,7 +61,7 @@ use crate::menu_popover::{
     popover_placement, popover_shows_stop, popover_window_size_for, render_menu_popover,
 };
 use crate::onboarding::render_onboarding_view;
-use crate::runtime::{RuntimeBridge, RuntimeCommand, RuntimeEvent, UpdateCheckResult};
+use crate::runtime::{RuntimeBridge, RuntimeCommand, RuntimeEvent, UiWake, UpdateCheckResult};
 use crate::settings::render_settings_view;
 use crate::theme::{ScribblePalette, ScribbleType};
 
@@ -167,6 +168,9 @@ fn build_voice_controller() -> Result<LiveVoiceController, String> {
 /// polling and transcription never block the GPUI thread or the global event tap.
 struct VoiceWorker {
     events: mpsc::Sender<VoiceUiEvent>,
+    /// Wakes the GPUI poll loop as soon as an event is queued so voice updates are picked up
+    /// immediately even while the idle loop is sleeping between safety-net timeouts.
+    wake: UiWake,
     wake_enabled: bool,
     mode: Option<ListeningMode>,
     controller: Option<LiveVoiceController>,
@@ -175,6 +179,7 @@ struct VoiceWorker {
 impl VoiceWorker {
     fn send(&self, event: VoiceUiEvent) {
         let _ = self.events.send(event);
+        self.wake.signal();
     }
 
     /// Starts wake-word monitoring when enabled and idle.
@@ -379,10 +384,12 @@ impl VoiceWorker {
 async fn run_voice_worker(
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<VoiceCmd>,
     event_tx: mpsc::Sender<VoiceUiEvent>,
+    wake: UiWake,
     wake_enabled: bool,
 ) {
     let mut worker = VoiceWorker {
         events: event_tx,
+        wake,
         wake_enabled,
         mode: None,
         controller: None,
@@ -418,6 +425,7 @@ async fn run_voice_worker(
 
 fn spawn_voice_worker(
     wake_enabled: bool,
+    wake: UiWake,
 ) -> (
     tokio_mpsc::UnboundedSender<VoiceCmd>,
     mpsc::Receiver<VoiceUiEvent>,
@@ -435,9 +443,10 @@ fn spawn_voice_worker(
                     message: "Could not start the voice worker runtime.".to_string(),
                     context: VoiceErrorContext::WakeMonitor,
                 });
+                wake.signal();
                 return;
             };
-            runtime.block_on(run_voice_worker(cmd_rx, event_tx, wake_enabled));
+            runtime.block_on(run_voice_worker(cmd_rx, event_tx, wake, wake_enabled));
         });
     (cmd_tx, event_rx)
 }
@@ -879,7 +888,9 @@ fn popover_settings_destination(command: PopoverCommand) -> Option<SettingsDesti
 }
 
 /// Whether a global top-left mouse position is within the menu bar status item hit area
-/// around `anchor` (the icon's global bottom-center).
+/// around `anchor` (the icon's global bottom-center). Only macOS resolves the global mouse
+/// position (used for the popover's click-outside guard), but unit tests cover it everywhere.
+#[cfg(any(target_os = "macos", test))]
 fn mouse_near_status_anchor(mouse: (f64, f64), anchor: (f64, f64)) -> bool {
     (mouse.0 - anchor.0).abs() <= 30.0 && mouse.1 >= anchor.1 - 44.0 && mouse.1 <= anchor.1 + 16.0
 }
@@ -899,6 +910,16 @@ fn popover_anchor_points_at_status_item(anchor: (f64, f64)) -> bool {
     false
 }
 
+/// Next wait (ms) between poll-loop passes: the 33 ms housekeeping cadence while the popover or
+/// an auxiliary window is open, otherwise the 250 ms wake-driven idle safety timeout.
+fn poll_wait_ms(fast_housekeeping: bool) -> u64 {
+    if fast_housekeeping {
+        IDLE_POLL_INTERVAL_MS
+    } else {
+        IDLE_WAIT_INTERVAL_MS
+    }
+}
+
 impl ScribbleApp {
     fn new(window: &mut Window, cx: &mut Context<Self>, dev_mode: bool) -> Self {
         let focus_handle = cx.focus_handle();
@@ -911,7 +932,9 @@ impl ScribbleApp {
             HUD_WINDOW_TITLE
         });
 
-        let runtime = RuntimeBridge::spawn_default();
+        let mut runtime = RuntimeBridge::spawn_default();
+        let wake_rx = runtime.take_wake_receiver();
+        let wake = runtime.wake_signal();
         let mut state = CueAppState {
             onboarding_completed: onboarding_completed_on_disk(),
             ..CueAppState::default()
@@ -920,15 +943,17 @@ impl ScribbleApp {
         // Install native OS menu bar / system tray controller on the main UI thread.
         let system_tray = default_system_tray();
         let (tray_tx, tray_rx) = mpsc::channel();
+        let tray_wake = wake.clone();
         let _ = system_tray.start(Box::new(move |cmd| {
             let _ = tray_tx.send(cmd);
+            tray_wake.signal();
         }));
         let _ = system_tray.update_state(tray_state_from_app(&state));
 
         // Voice worker (cue-audio VoiceController) + global hotkeys (Option+Space / double-Esc).
         // Like Swift, Cue starts with listening switched off: the wake-word monitor is only
         // armed once the user turns Cue on (listen hotkey / tray) or completes onboarding.
-        let (voice_tx, voice_rx) = spawn_voice_worker(false);
+        let (voice_tx, voice_rx) = spawn_voice_worker(false, wake.clone());
         let hotkey_listener = default_hotkey_listener();
         state.hotkey_status =
             match start_hotkey_listener(hotkey_listener.as_ref(), voice_tx.clone()) {
@@ -936,15 +961,46 @@ impl ScribbleApp {
                 Err(reason) => HotkeyStatus::Unavailable(reason),
             };
 
-        // Poll RuntimeEvents, TrayCommands, and VoiceUiEvents on a light 33 ms idle cadence;
-        // the dedicated 60 fps animation ticker (`ensure_animation_ticker`) wakes only while a
+        // Event-driven poll loop. Runtime events, tray commands and voice events all signal the
+        // shared `UiWake` channel, which wakes this task immediately (no busy-wait, no latency
+        // penalty). While the popover / an auxiliary window is open or first-run onboarding is
+        // still placed, the loop re-checks its housekeeping at the light 33 ms cadence; once the
+        // app is completely idle it sleeps at `IDLE_WAIT_INTERVAL_MS` as a safety net only.
+        // The dedicated 60 fps animation ticker (`ensure_animation_ticker`) wakes only while a
         // pose / notch / Confirm Card transition is live, so idle CPU stays near zero.
         cx.spawn(async move |this, cx| {
+            let Some(mut wake_rx) = wake_rx else {
+                return;
+            };
+            let mut wake_open = true;
+            let mut wait_ms = IDLE_POLL_INTERVAL_MS;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(IDLE_POLL_INTERVAL_MS))
-                    .await;
-                let keep_going = this
+                // Sleep until a producer signals `wake_rx` or the current cadence timeout elapses.
+                {
+                    let timer = cx
+                        .background_executor()
+                        .timer(Duration::from_millis(wait_ms));
+                    futures::pin_mut!(timer);
+                    if wake_open {
+                        let next = wake_rx.next();
+                        futures::pin_mut!(next);
+                        match futures::future::select(next, timer).await {
+                            futures::future::Either::Left((None, _)) => {
+                                // Every wake sender is gone; fall back to timer-only polling.
+                                wake_open = false;
+                            }
+                            futures::future::Either::Left((Some(()), _)) => {}
+                            futures::future::Either::Right(_) => {}
+                        }
+                    } else {
+                        timer.await;
+                    }
+                }
+                if wake_open {
+                    // Coalesce a burst of signals into this single poll pass.
+                    while wake_rx.try_recv().is_ok() {}
+                }
+                let next = this
                     .update(cx, |app, cx| {
                         let mut changed = false;
                         // Track the user's active app continuously while Cue is running (ignored
@@ -1040,11 +1096,13 @@ impl ScribbleApp {
                         if changed {
                             cx.notify();
                         }
+                        poll_wait_ms(app.poll_housekeeping_needed(cx))
                     })
-                    .is_ok();
-                if !keep_going {
+                    .ok();
+                let Some(next_wait_ms) = next else {
                     break;
-                }
+                };
+                wait_ms = next_wait_ms;
             }
         })
         .detach();
@@ -1204,6 +1262,22 @@ impl ScribbleApp {
     /// `true` while the popover is on screen or its async open task has not resolved yet.
     fn popover_present(&self, cx: &App) -> bool {
         self.popover_opening || self.menu_popover_open(cx)
+    }
+
+    /// Whether the poll loop must keep re-checking its housekeeping at the light 33 ms cadence:
+    /// an open popover, a pending deferred popover action/resize/dismissal, an open auxiliary
+    /// window (Settings / Onboarding), or first-run onboarding placement not yet resolved.
+    /// Everything else is event-driven through `UiWake` and needs no fast polling.
+    fn poll_housekeeping_needed(&self, cx: &App) -> bool {
+        self.popover_present(cx)
+            || self.pending_popover.is_some()
+            || self.pending_popover_dismiss
+            || self.pending_popover_resize
+            || self.pending_close_onboarding
+            || self.aux_was_open
+            || self.aux_window_open(cx)
+            || !self.onboarding_checked
+            || (!self.dev_mode && !self.hud_placed)
     }
 
     pub(crate) fn popover_active_task(&self) -> Option<&str> {
@@ -3147,12 +3221,13 @@ mod tests {
     use cue_core::{CuePose, SafetyDecision, ThemeMode};
 
     use super::{
-        CliMode, PopoverCommand, mouse_near_status_anchor, parse_cli_mode,
+        CliMode, PopoverCommand, mouse_near_status_anchor, parse_cli_mode, poll_wait_ms,
         popover_settings_destination,
     };
     use crate::app_state::{
-        AppView, CueAppState, DemoAction, HotkeyStatus, InputField, ModelProvider, OnboardingStep,
-        SettingsDestination, SettingsTab, onboarding_marker_path,
+        AppView, CueAppState, DemoAction, HotkeyStatus, IDLE_POLL_INTERVAL_MS,
+        IDLE_WAIT_INTERVAL_MS, InputField, ModelProvider, OnboardingStep, SettingsDestination,
+        SettingsTab, onboarding_marker_path,
     };
     use crate::confirm_card::attached_confirm_card_height;
     use crate::hud::{
@@ -3167,6 +3242,22 @@ mod tests {
         assert_eq!(parse_cli_mode(["cue-gpui", "--mcp"]), CliMode::Mcp);
         assert_eq!(parse_cli_mode(["cue-gpui", "--version"]), CliMode::Version);
         assert_eq!(parse_cli_mode(["cue-gpui", "-V"]), CliMode::Version);
+    }
+
+    #[test]
+    fn idle_poll_uses_low_frequency_safety_net_and_keeps_fast_housekeeping_cadence() {
+        // Idle + resting: the wake-driven loop sleeps at the low-frequency safety timeout
+        // (≈4 wakeups/s instead of the 30 Hz housekeeping poll or 60 fps animation cadence).
+        let idle_wait = poll_wait_ms(false);
+        let fast_wait = poll_wait_ms(true);
+        assert_eq!(idle_wait, IDLE_WAIT_INTERVAL_MS);
+        assert!(idle_wait >= 200, "idle safety timeout was {idle_wait} ms");
+        // Popover / auxiliary window / onboarding placement housekeeping stays on 33 ms.
+        assert_eq!(fast_wait, IDLE_POLL_INTERVAL_MS);
+        assert!(
+            fast_wait * 4 < idle_wait,
+            "fast cadence {fast_wait} ms must stay much shorter than idle {idle_wait} ms"
+        );
     }
 
     #[test]

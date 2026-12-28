@@ -63,11 +63,21 @@ fn main() {
             prefs.selected_model = prefs.provider.models()[0].into();
         }
     }
-    let temp = std::env::temp_dir().join(format!("cue-run-task-{}", std::process::id()));
+    let (state_dir, cleanup_state_dir) = match std::env::var_os("CUE_STATE_DIR") {
+        Some(dir) if !dir.is_empty() => {
+            let path = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&path);
+            (path, false)
+        }
+        _ => (
+            std::env::temp_dir().join(format!("cue-run-task-{}", std::process::id())),
+            true,
+        ),
+    };
     let bridge = RuntimeBridge::spawn_with(
-        ConfigStore::new(temp.join("settings.json")),
+        ConfigStore::new(state_dir.join("settings.json")),
         Arc::from(cue_platform::default_backend()),
-        cue_audio::cues::CueAudioPlayer::with_cache_dir(temp.join("audio")),
+        cue_audio::cues::CueAudioPlayer::with_cache_dir(state_dir.join("audio")),
     );
     bridge.send(RuntimeCommand::RunTask {
         prompt,
@@ -98,7 +108,9 @@ fn main() {
                         if ok { "PASS" } else { "FAIL" },
                         started.elapsed().as_secs_f64()
                     );
-                    let _ = std::fs::remove_dir_all(&temp);
+                    if cleanup_state_dir {
+                        let _ = std::fs::remove_dir_all(&state_dir);
+                    }
                     if !ok {
                         std::process::exit(1)
                     }

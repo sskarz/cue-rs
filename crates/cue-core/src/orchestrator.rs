@@ -664,7 +664,18 @@ async fn observe_settled_with_mode<E: StepExecutor>(
             executor.observe().await
         };
     }
-    let deadline = Instant::now() + settle_delay(step);
+    let bound = if step.kind == ActionKind::KeyCombo
+        && is_submit_key_target(&step.target)
+        && before.page_url.is_empty()
+    {
+        // Native non-browser apps (e.g. Calculator, dialogs) rarely change window title or URL
+        // on Return; cap polling at 200 ms instead of burning the full 800 ms browser-navigation
+        // budget while still giving fast UI transitions time to land.
+        Duration::from_millis(200)
+    } else {
+        settle_delay(step)
+    };
+    let deadline = Instant::now() + bound;
     tokio::time::sleep(SETTLE_FIRST_POLL).await;
     loop {
         let observed = if light_poll {

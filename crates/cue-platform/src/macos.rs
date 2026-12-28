@@ -256,6 +256,7 @@ unsafe extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     static kCGWindowOwnerPID: CFTypeRef;
+    static kCGWindowOwnerName: CFTypeRef;
     static kCGWindowLayer: CFTypeRef;
     static kCGWindowBounds: CFTypeRef;
     static kCGWindowAlpha: CFTypeRef;
@@ -1276,6 +1277,136 @@ fn frontmost_app_via_ax() -> Option<AppInfo> {
             bundle_id,
             pid: Some(pid as u32),
         })
+    }
+}
+
+/// Live frontmost-app lookup via `CGWindowListCopyWindowInfo` (front-to-back on-screen windows).
+///
+/// Queries WindowServer directly on every call from any thread in ~1 ms with zero Automation
+/// prompts and no stale AppKit cache (unlike `NSWorkspace.frontmostApplication`, which freezes on
+/// background threads when the main `NSRunLoop` is not pumping).
+fn frontmost_app_via_window_list() -> Option<AppInfo> {
+    let list = unsafe {
+        CfRef::from_owned(CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            K_CG_NULL_WINDOW_ID,
+        ))
+    }?;
+
+    unsafe {
+        if CFGetTypeID(list.as_ptr()) != CFArrayGetTypeID() {
+            return None;
+        }
+        let count = CFArrayGetCount(list.as_ptr()).max(0) as usize;
+        let dict_tid = CFDictionaryGetTypeID();
+        let bool_tid = CFBooleanGetTypeID();
+
+        for i in 0..count {
+            let entry = CFArrayGetValueAtIndex(list.as_ptr(), i as CFIndex);
+            if entry.is_null() || CFGetTypeID(entry) != dict_tid {
+                continue;
+            }
+            let layer_val = CFDictionaryGetValue(entry, kCGWindowLayer);
+            let layer = cf_number_to_i64(layer_val).unwrap_or(-1);
+            if layer != 0 {
+                continue;
+            }
+            let onscreen_val = CFDictionaryGetValue(entry, kCGWindowIsOnscreen);
+            if !onscreen_val.is_null()
+                && CFGetTypeID(onscreen_val) == bool_tid
+                && !CFBooleanGetValue(onscreen_val)
+            {
+                continue;
+            }
+            let alpha_val = CFDictionaryGetValue(entry, kCGWindowAlpha);
+            if let Some(alpha) = cf_number_to_f64(alpha_val)
+                && alpha <= 0.01
+            {
+                continue;
+            }
+            let bounds_val = CFDictionaryGetValue(entry, kCGWindowBounds);
+            if !bounds_val.is_null() && CFGetTypeID(bounds_val) == dict_tid {
+                let mut rect = CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                };
+                if CGRectMakeWithDictionaryRepresentation(bounds_val, &mut rect)
+                    && (rect.size.width < 16.0 || rect.size.height < 16.0)
+                {
+                    continue;
+                }
+            }
+            let pid_val = CFDictionaryGetValue(entry, kCGWindowOwnerPID);
+            let Some(pid_i64) = cf_number_to_i64(pid_val) else {
+                continue;
+            };
+            let Ok(pid_i32) = i32::try_from(pid_i64) else {
+                continue;
+            };
+            if pid_i32 <= 0 {
+                continue;
+            }
+            let owner_name = {
+                let raw = CFDictionaryGetValue(entry, kCGWindowOwnerName);
+                if raw.is_null() {
+                    None
+                } else {
+                    cf_string_to_rust(raw)
+                }
+            }
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
+
+            let pool = objc_autoreleasePoolPush();
+            let (localized_name, bundle_id) = (|| {
+                let cls = objc_class(c"NSRunningApplication");
+                if cls.is_null() {
+                    return (None, None);
+                }
+                let app = msg_send_id_i32(
+                    cls,
+                    objc_sel(c"runningApplicationWithProcessIdentifier:"),
+                    pid_i32,
+                );
+                if app.is_null() {
+                    return (None, None);
+                }
+                let name = {
+                    let raw = msg_send_id0(app, objc_sel(c"localizedName"));
+                    if raw.is_null() {
+                        None
+                    } else {
+                        cf_string_to_rust(raw as CFTypeRef)
+                    }
+                }
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty());
+                let bundle_id = {
+                    let raw = msg_send_id0(app, objc_sel(c"bundleIdentifier"));
+                    if raw.is_null() {
+                        None
+                    } else {
+                        cf_string_to_rust(raw as CFTypeRef)
+                    }
+                }
+                .filter(|b| !b.trim().is_empty());
+                (name, bundle_id)
+            })();
+            objc_autoreleasePoolPop(pool);
+
+            let Some(name) = localized_name.or(owner_name) else {
+                continue;
+            };
+            return Some(AppInfo {
+                name,
+                bundle_id,
+                pid: Some(pid_i32 as u32),
+            });
+        }
+        None
     }
 }
 
@@ -3912,6 +4043,11 @@ impl AccessibilityProvider for MacOsPlatform {
         if let Some(app) = frontmost_app_via_ax() {
             return Ok(app);
         }
+        // When AXFocusedApplication is unavailable (e.g. headless CLI / background worker threads),
+        // WindowServer's front-to-back window list is live, thread-safe, and ~1 ms.
+        if let Some(app) = frontmost_app_via_window_list() {
+            return Ok(app);
+        }
         // NSWorkspace answers in microseconds and needs no Automation permission; osascript is
         // only a fallback for environments where AppKit is unavailable.
         if let Some(app) = frontmost_app_via_workspace() {
@@ -4316,9 +4452,11 @@ impl InputInjector for MacOsPlatform {
 
     fn type_text(&self, text: &str) -> PlatformResult<()> {
         self.ensure_accessibility()?;
-        // Post in UTF-16 chunks (CGEventKeyboardSetUnicodeString supports at most 20 UniChars)
-        // without splitting surrogate pairs.
-        for chunk in utf16_chunks(text, MAX_UNICODE_CHUNK_UNITS) {
+        // Short inputs (<= 64 chars, e.g. Calculator expressions, search queries, form fields)
+        // are posted one character per CGEvent so AppKit apps that handle `keyDown:` per-character
+        // (such as Calculator) receive every keystroke reliably. Longer bulk text uses 20-unit
+        // UTF-16 chunks (`CGEventKeyboardSetUnicodeString` maximum) for throughput.
+        let post_utf16 = |units: &[u16]| -> PlatformResult<()> {
             unsafe {
                 let down = CGEventCreateKeyboardEvent(std::ptr::null(), 0, true);
                 let up = CGEventCreateKeyboardEvent(std::ptr::null(), 0, false);
@@ -4336,12 +4474,26 @@ impl InputInjector for MacOsPlatform {
                 // Clear any physically held modifier flags so typed text is never read as shortcuts.
                 CGEventSetFlags(down, 0);
                 CGEventSetFlags(up, 0);
-                CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
-                CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                CGEventKeyboardSetUnicodeString(down, units.len(), units.as_ptr());
+                CGEventKeyboardSetUnicodeString(up, units.len(), units.as_ptr());
                 CGEventPost(K_CG_HID_EVENT_TAP, down);
                 CGEventPost(K_CG_HID_EVENT_TAP, up);
                 CFRelease(down as *const c_void);
                 CFRelease(up as *const c_void);
+            }
+            Ok(())
+        };
+
+        if text.chars().count() <= 64 {
+            let mut buf = [0u16; 2];
+            for ch in text.chars() {
+                let units = ch.encode_utf16(&mut buf);
+                post_utf16(units)?;
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        } else {
+            for chunk in utf16_chunks(text, MAX_UNICODE_CHUNK_UNITS) {
+                post_utf16(&chunk)?;
             }
         }
         Ok(())

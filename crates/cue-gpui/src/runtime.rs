@@ -2874,9 +2874,14 @@ impl ActionPlanner for LlmActionPlanner {
                 match parse_plan_strict(&accumulated, usage_pair.clone()) {
                     Ok(plan) => {
                         if let Some((_, usage)) = &usage_pair {
+                            let mode = if screenshot.is_some() {
+                                "vision"
+                            } else {
+                                "AX-only"
+                            };
                             let _ = self.event_tx.send(RuntimeEvent::Log {
                                 message: format!(
-                                    "Tokens: {} input, {} output",
+                                    "Tokens: {} input, {} output ({mode})",
                                     usage.input_tokens, usage.output_tokens
                                 ),
                             });

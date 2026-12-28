@@ -74,8 +74,10 @@ Cross-platform release artifacts are built automatically on `v*` tags via [`.git
 You can also package locally using the scripts in `scripts/`:
 
 ```bash
-# macOS (.app bundle + .dmg; supports optional CUE_SIGN_IDENTITY / notarization env vars)
+# macOS (.app bundle + styled Scribble .dmg; supports optional CUE_SIGN_IDENTITY / notarization env vars)
 ./scripts/package_macos.sh
+# Local preview build that leaves existing dist/ releases untouched (add --plain for an unstyled image)
+./scripts/package_macos.sh --skip-build --adhoc --out dist/preview/Cue-preview.dmg
 
 # Linux (cue binary + assets + aere-cue.desktop in .tar.gz)
 ./scripts/package_linux.sh
@@ -85,6 +87,8 @@ You can also package locally using the scripts in `scripts/`:
 # Windows (Cue.exe + assets + LICENSE in .zip)
 ./scripts/package_windows.ps1
 ```
+
+**macOS DMG styling** is deterministic and headless-safe — the packaging script never scripts Finder. The 660×400 pt "Warm Paper Scribble" backdrop (`assets/dmg-bg.png`, 1320×800 px @ 144 DPI, rendered from `scripts/dmg/background.html` via `scripts/dmg/render_background.sh`) and a generated `.DS_Store` (`scripts/dmg/dmg_style.py`: 660×428 pt window, `backgroundType 2` + background alias, 112 pt icons, 13 pt labels, `Cue.app` centred at (185, 225), `Applications` at (475, 225)) are baked into an HFS+ image that is compressed to UDZO and re-verified from a read-only mount. The same code path runs on a desktop and on GitHub Actions; pass `--plain` only when you deliberately want an unstyled DMG.
 
 ---
 

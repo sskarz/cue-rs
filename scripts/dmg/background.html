@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Aere Cue — macOS DMG background (Option A · Warm Paper Scribble)</title>
+<!--
+  Source for assets/dmg-bg.png — 1320 × 800 px = 660 × 400 pt @2x.
+
+  Render with scripts/dmg/render_background.sh (headless Chrome/Chromium at
+  device scale factor 2). Finder draws the 28 pt "Install Cue" title bar and
+  the real Cue.app / Applications icons + labels on top of this canvas, so
+  this file paints ONLY the static backdrop:
+    · Warm Paper (#FAF8F5) + Scribble dot grid
+    · Georgia Bold Italic headline + hand-drawn red underline
+    · twin dashed drop boxes centred on (185, 225) and (475, 225)
+    · curved ink arrow + cursor-red motion ticks, red corner brackets
+    · peeking Cue mascot bottom-left, "Aere Cue · macOS" footer
+
+  Finder icon-view coordinates (Iloc = icon centre on the 660 × 400 canvas):
+    Cue.app        (185, 225)   drop box x 97–273,  y 136–314
+    Applications   (475, 225)   drop box x 387–563, y 136–314
+  Keep those in sync with scripts/package_macos.sh and scripts/dmg/dmg_style.py.
+-->
+<style>
+  :root{
+    --paper:#FAF8F5; --card:#FFFDF8; --ink:#151515; --red:#C92A2A;
+    --dots:#DAD5C9; --zone-line:#C4BEB0; --zone-echo:#CFC9BC;
+    --hint:#6B675E; --footer:#A39D90;
+  }
+  html,body{margin:0;padding:0;width:660px;height:400px;overflow:hidden;background:var(--paper);}
+  *{box-sizing:border-box;}
+  .canvas{
+    position:relative;width:660px;height:400px;overflow:hidden;
+    background-color:var(--paper);
+    background-image:radial-gradient(circle, var(--dots) 1.25px, transparent 1.4px);
+    background-size:18px 18px;background-position:5px 6px;
+    font-family:ui-rounded,"SF Pro Rounded",-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;
+    -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+  }
+
+  /* ---------- art layer: drop boxes, arrow, brackets ---------- */
+  svg.art{position:absolute;inset:0;width:660px;height:400px;z-index:1;overflow:visible;}
+  .zone-echo{fill:none;stroke:var(--zone-echo);stroke-width:1.2;stroke-dasharray:5 9;stroke-linecap:round;opacity:.55;}
+  .zone{fill:rgba(255,253,248,.62);stroke:var(--zone-line);stroke-width:1.7;stroke-dasharray:7 7;stroke-linecap:round;}
+  .bracket{fill:none;stroke-linecap:round;stroke-linejoin:round;}
+  .bracket--cue{stroke:#9C9588;stroke-width:1.8;}
+  .bracket--apps{stroke:var(--red);stroke-width:2.6;}
+  .arrow-dust{fill:var(--ink);opacity:.35;}
+  .arrow-shaft,.arrow-head{fill:none;stroke:var(--ink);stroke-width:3.2;stroke-linecap:round;stroke-linejoin:round;}
+  .arrow-ticks{fill:none;stroke:var(--red);stroke-width:2.6;stroke-linecap:round;}
+
+  /* ---------- headline block ---------- */
+  .title-block{position:absolute;left:0;right:0;top:32px;text-align:center;z-index:6;}
+  .title{
+    font-family:Georgia,"Times New Roman","New York",serif;font-weight:700;font-style:italic;
+    font-size:32px;line-height:38px;letter-spacing:-.3px;color:var(--ink);
+  }
+  .title-underline{display:block;width:300px;height:12px;margin:0 auto;}
+  .title-underline path{fill:none;stroke:var(--red);stroke-width:2.8;stroke-linecap:round;}
+  .title-underline .echo{stroke-width:1.9;opacity:.7;}
+  .hint{
+    margin-top:5px;height:19px;font-size:13.5px;line-height:19px;font-weight:500;
+    letter-spacing:.1px;color:var(--hint);
+  }
+
+  /* ---------- peeking Cue mascot (canonical: mouthless vertical index card, Option 1 eyes) ---------- */
+  .mascot-slot{position:absolute;left:-18px;bottom:-36px;width:110px;z-index:9;}
+  .mascot-slot svg.mascot{display:block;width:100%;height:auto;overflow:visible;}
+  .m-shadow{fill:url(#chk-ink);opacity:.5;}
+
+  /* ---------- footer wordmark ---------- */
+  .footer-brand{
+    position:absolute;right:22px;bottom:9px;z-index:5;
+    font-size:11px;font-weight:600;letter-spacing:.2px;color:var(--footer);
+  }
+</style>
+</head>
+<body>
+<!-- shared Scribble checkerboard tile for the mascot's hard offset shadow -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <pattern id="chk-ink" width="6" height="6" patternUnits="userSpaceOnUse">
+      <rect width="3" height="3" fill="#151515"/><rect x="3" y="3" width="3" height="3" fill="#151515"/>
+    </pattern>
+  </defs>
+</svg>
+
+<div class="canvas">
+  <svg class="art" viewBox="0 0 660 400" aria-hidden="true">
+    <!-- hand-drawn echo pass for the two dashed drop boxes -->
+    <rect class="zone-echo" x="97" y="136" width="176" height="178" rx="28" transform="rotate(-0.7 185 225)"/>
+    <rect class="zone-echo" x="387" y="136" width="176" height="178" rx="28" transform="rotate(0.6 475 225)"/>
+    <!-- drop boxes: centres (185, 225) and (475, 225) -->
+    <rect class="zone" x="97" y="136" width="176" height="178" rx="28"/>
+    <rect class="zone" x="387" y="136" width="176" height="178" rx="28"/>
+    <!-- curved hand-drawn ink arrow + cursor-red ticks -->
+    <g class="arrow">
+      <circle class="arrow-dust" cx="303" cy="226" r="1.7"/><circle class="arrow-dust" cx="355" cy="220" r="1.5"/><circle class="arrow-dust" cx="362" cy="243" r="1.4"/>
+      <path class="arrow-shaft" d="M292 246 C 306 222, 344 214, 370 232"/>
+      <path class="arrow-head" d="M351 229 L371 232 L361 215"/>
+      <path class="arrow-ticks" d="M314 208 L326 202 M338 202 L349 206"/>
+    </g>
+    <!-- corner brackets: muted on Cue's slot, cursor red on Applications -->
+    <path class="bracket bracket--cue" d="M104 172 L104 152 Q104 143 113 143 L124 143 M249 143 L260 143 Q269 143 269 152 L269 172 M269 274 L269 294 Q269 303 260 303 L249 303 M124 303 L113 303 Q104 303 104 294 L104 274"/>
+    <path class="bracket bracket--apps" d="M394 172 L394 152 Q394 143 403 143 L414 143 M539 143 L550 143 Q559 143 559 152 L559 172 M559 274 L559 294 Q559 303 550 303 L539 303 M414 303 L403 303 Q394 303 394 294 L394 274"/>
+  </svg>
+
+  <div class="title-block">
+    <div class="title">Drag Cue to Applications</div>
+    <svg class="title-underline" viewBox="0 0 300 12" aria-hidden="true">
+      <path d="M5 7.4 C 52 3.8, 104 9, 152 6.4 S 248 3.2, 295 7"/>
+      <path class="echo" d="M12 9.6 C 84 7.4, 162 10.6, 234 8"/>
+    </svg>
+    <div class="hint">Drop Cue into Applications to install.</div>
+  </div>
+
+  <div class="mascot-slot" aria-hidden="true">
+    <svg class="mascot" viewBox="-8 -10 124 142" aria-hidden="true" focusable="false">
+      <defs><clipPath id="cueclip-bg"><rect x="10" y="8" width="76" height="106" rx="17"/></clipPath></defs>
+      <g transform="rotate(-5 51 66)">
+        <rect class="m-shadow" x="17" y="15" width="76" height="106" rx="17"/>
+        <rect x="10" y="8" width="76" height="106" rx="17" fill="#FFFDF8" stroke="#151515" stroke-width="5.5"/>
+        <path d="M8 46 L88 37.5" stroke="#C92A2A" stroke-width="8.5" clip-path="url(#cueclip-bg)"/>
+        <g fill="#151515">
+          <ellipse cx="36" cy="71" rx="8.6" ry="11.6"/><circle cx="38.6" cy="66.2" r="3.9" fill="#FFFDF8"/>
+          <ellipse cx="64" cy="68" rx="8.6" ry="11.6"/><circle cx="66.6" cy="63.2" r="3.9" fill="#FFFDF8"/>
+        </g>
+      </g>
+    </svg>
+  </div>
+
+  <div class="footer-brand">Aere Cue · macOS</div>
+</div>
+</body>
+</html>

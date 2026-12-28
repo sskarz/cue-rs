@@ -1,3 +1,7 @@
 /target
 /dist
 
+
+# Python bytecode (scripts/dmg)
+__pycache__/
+*.py[cod]

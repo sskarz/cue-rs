@@ -3,9 +3,25 @@ set -euo pipefail
 
 # Package Aere Cue (cue-gpui) as a macOS .app bundle and styled Scribble .dmg installer.
 #
+# The styled DMG is produced deterministically — no Finder session, no AppleScript:
+#   · assets/dmg-bg.png       Option A “Warm Paper Scribble” backdrop (1320×800 px @144 DPI = 660×400 pt @2x)
+#   · scripts/dmg/dmg_style.py writes the 660×428 pt Finder layout into .DS_Store
+#                             (background alias, 112 pt icons, 13 pt labels, icon centres (185,225)/(475,225))
+#   · the HFS+ read-write image is compressed to UDZO and verified from a read-only mount
+# The same code path runs on a desktop and on headless CI (GitHub Actions).
+#
 # Usage:
 #   scripts/package_macos.sh [--tag v0.6.0-alpha.1] [--target aarch64-apple-darwin] \
-#                            [--lsui-element true|false] [--adhoc] [--require-notarize] [--skip-build]
+#                            [--lsui-element true|false] [--adhoc] [--require-notarize] \
+#                            [--skip-build] [--plain] [--out /path/to/Cue.dmg]
+#
+#   --plain      build an unstyled DMG (no .DS_Store / background) — explicit opt-out only
+#   --out PATH   write the DMG to PATH instead of dist/Cue-<tag>-macos-arm64.dmg (relative
+#                paths are resolved from the current directory; lets preview builds avoid
+#                overwriting an existing release artefact)
+#
+# Requirements for the styled DMG: macOS, python3 (Xcode Command Line Tools), hdiutil, diskutil.
+# No GUI login or Finder automation permission is needed.
 #
 # Optional signing & notarization environment variables:
 #   CUE_SIGN_IDENTITY     Developer ID Application identity (auto-detected if unset, unless --adhoc)
@@ -16,7 +32,6 @@ set -euo pipefail
 #   CUE_SIGN_APPLE_ID     Apple ID email for notarytool
 #   CUE_SIGN_TEAM_ID      Apple Developer Team ID for notarytool
 #   CUE_SIGN_APP_PASSWORD App-specific password for notarytool
-#   CUE_DMG_SKIP_FINDER   Set to 1 to skip Finder AppleScript styling and use plain hdiutil create
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -29,6 +44,8 @@ LSUI_ELEMENT="${CUE_LSUI_ELEMENT:-true}"
 ADHOC=0
 REQUIRE_NOTARIZE=0
 SKIP_BUILD=0
+PLAIN=0
+OUT_PATH=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -56,8 +73,16 @@ while [[ $# -gt 0 ]]; do
       SKIP_BUILD=1
       shift
       ;;
+    --plain)
+      PLAIN=1
+      shift
+      ;;
+    --out)
+      OUT_PATH="$2"
+      shift 2
+      ;;
     -h|--help)
-      sed -n '3,20p' "$0"
+      sed -n '3,31p' "$0"
       exit 0
       ;;
     *)
@@ -74,6 +99,10 @@ case "$LSUI_ELEMENT" in
     exit 1
     ;;
 esac
+
+if [[ -n "$OUT_PATH" && "$OUT_PATH" != /* ]]; then
+  OUT_PATH="$(pwd)/${OUT_PATH}"
+fi
 
 cd "$ROOT_DIR"
 
@@ -119,6 +148,7 @@ MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 ICON_SRC="${ASSETS_DIR}/AppIcon.icns"
 DMG_BG_SRC="${ASSETS_DIR}/dmg-bg.png"
+DMG_STYLE_PY="${SCRIPT_DIR}/dmg/dmg_style.py"
 
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
@@ -209,17 +239,41 @@ if [[ -n "$TAG" ]]; then
 else
   DMG_NAME="Cue-macos-arm64.dmg"
 fi
-DMG_PATH="${DIST_DIR}/${DMG_NAME}"
+if [[ -n "$OUT_PATH" ]]; then
+  DMG_PATH="$OUT_PATH"
+else
+  DMG_PATH="${DIST_DIR}/${DMG_NAME}"
+fi
+DMG_NAME="$(basename "$DMG_PATH")"
+mkdir -p "$(dirname "$DMG_PATH")"
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cue-dmg.XXXXXX")"
+# Canonical temp dir: hdiutil -mountpoint wants a real path (not the /var → /private/var symlink).
+WORK_DIR="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/cue-dmg.XXXXXX")" && pwd -P)"
 MOUNT_DEV=""
 MOUNT_DIR=""
+VERIFY_DEV=""
+VERIFY_DIR=""
+
+detach_image() {
+  local dev="$1"
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if hdiutil detach "$dev" -quiet >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  hdiutil detach "$dev" -force -quiet >/dev/null 2>&1 || true
+}
 
 cleanup() {
+  if [[ -n "${VERIFY_DEV}" ]]; then
+    detach_image "${VERIFY_DEV}"
+    VERIFY_DEV=""
+  fi
   if [[ -n "${MOUNT_DEV}" ]]; then
-    hdiutil detach "${MOUNT_DEV}" -quiet >/dev/null 2>&1 \
-      || hdiutil detach "${MOUNT_DEV}" -force -quiet >/dev/null 2>&1 \
-      || true
+    detach_image "${MOUNT_DEV}"
+    MOUNT_DEV=""
   fi
   rm -rf "${WORK_DIR}"
 }
@@ -241,43 +295,23 @@ create_plain_dmg() {
     "$DMG_PATH"
 }
 
-configure_finder_window() {
-  local vol_name="$1"
-  local mount_dir="$2"
-  osascript <<EOF
-set bgAlias to POSIX file "${mount_dir}/.background/dmg-bg.png" as alias
-tell application "Finder"
-  tell disk "${vol_name}"
-    open
-    set current view of container window to icon view
-    set toolbar visible of container window to false
-    set statusbar visible of container window to false
-    -- 660 x 400 content canvas (+28 pt macOS titlebar)
-    set the bounds of container window to {140, 120, 800, 548}
-    set viewOptions to the icon view options of container window
-    set arrangement of viewOptions to not arranged
-    set icon size of viewOptions to 112
-    set text size of viewOptions to 13
-    set background picture of viewOptions to bgAlias
-    set position of item "${APP_NAME}.app" of container window to {185, 225}
-    set position of item "Applications" of container window to {475, 225}
-    update without registering applications
-    delay 2
-    close
-    open
-    delay 1
-    close
-  end tell
-end tell
-EOF
-}
-
+# Deterministic styled DMG: no Finder automation, no AppleScript, no autosave race.
+#   1. Stage Cue.app, the Applications symlink, .VolumeIcon.icns and .background/dmg-bg.png.
+#   2. Build a read-write HFS+ image and mount it read-write at a private mount point
+#      (so a user's own "/Volumes/Install Cue" can never collide with the build).
+#   3. Write .DS_Store with scripts/dmg/dmg_style.py (background alias created while mounted).
+#   4. Hide helper files, detach, compress to UDZO, then re-mount read-only and verify the
+#      .DS_Store, background picture, Applications symlink and Cue.app bundle.
 create_styled_dmg() {
   local stage_dir="${WORK_DIR}/stage"
   local rw_dmg="${WORK_DIR}/${APP_NAME}-rw.dmg"
+  local mount_dir="${WORK_DIR}/mnt"
+  local verify_dir="${WORK_DIR}/verify"
+  local attach_output
 
-  mkdir -p "${stage_dir}/.background"
-  echo "==> Staging ${APP_NAME}.app, Applications symlink, and Scribble DMG assets..."
+  mkdir -p "${stage_dir}/.background" "${mount_dir}" "${verify_dir}"
+
+  echo "==> Staging ${APP_NAME}.app, Applications symlink, and Warm Paper Scribble backdrop..."
   ditto "$APP_DIR" "${stage_dir}/${APP_NAME}.app"
   ln -s /Applications "${stage_dir}/Applications"
   cp "$DMG_BG_SRC" "${stage_dir}/.background/dmg-bg.png"
@@ -296,14 +330,12 @@ create_styled_dmg() {
     -ov \
     "$rw_dmg" >/dev/null
 
-  echo "==> Mounting temporary disk image..."
-  local attach_output
-  attach_output="$(hdiutil attach -readwrite -noverify -noautoopen "$rw_dmg")"
+  echo "==> Mounting temporary disk image at a private mount point..."
+  attach_output="$(hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$mount_dir" "$rw_dmg")"
   MOUNT_DEV="$(printf '%s\n' "$attach_output" | awk '/^\/dev\// { print $1; exit }')"
-  MOUNT_DIR="$(printf '%s\n' "$attach_output" | awk -F'\t' '/\/Volumes\// { print $NF; exit }')"
-
-  if [[ -z "$MOUNT_DEV" || -z "$MOUNT_DIR" ]]; then
-    echo "Warning: failed to attach ${rw_dmg}; falling back to plain DMG." >&2
+  MOUNT_DIR="$mount_dir"
+  if [[ -z "$MOUNT_DEV" || ! -d "$MOUNT_DIR" ]]; then
+    echo "Warning: failed to attach ${rw_dmg}." >&2
     return 1
   fi
 
@@ -316,33 +348,17 @@ create_styled_dmg() {
     fi
   fi
 
-  echo "==> Configuring Finder window layout..."
-  if ! configure_finder_window "$VOL_NAME" "$MOUNT_DIR"; then
-    echo "Warning: Finder layout AppleScript did not complete (headless or Finder busy); continuing with DMG packaging." >&2
-  fi
-  if [[ -f "${MOUNT_DIR}/.DS_Store" ]] && strings "${MOUNT_DIR}/.DS_Store" 2>/dev/null | grep -q "dmg-bg.png"; then
-    echo "==> Verified Scribble DMG background alias in .DS_Store."
-  else
-    echo "Warning: .DS_Store did not record dmg-bg.png background alias." >&2
-  fi
+  echo "==> Writing deterministic Finder layout (.DS_Store)..."
+  python3 "$DMG_STYLE_PY" write --volume "$MOUNT_DIR"
+  echo "==> Verifying Finder layout metadata before compression..."
+  python3 "$DMG_STYLE_PY" verify --volume "$MOUNT_DIR"
 
   chflags hidden "${MOUNT_DIR}/.background" 2>/dev/null || true
   rm -rf "${MOUNT_DIR}/.fseventsd" "${MOUNT_DIR}/.Trashes" 2>/dev/null || true
   sync
-  sleep 1
 
   echo "==> Detaching temporary disk image..."
-  local detached=0
-  for _ in 1 2 3 4 5; do
-    if hdiutil detach "$MOUNT_DEV" -quiet >/dev/null 2>&1; then
-      detached=1
-      break
-    fi
-    sleep 1
-  done
-  if [[ "$detached" -ne 1 ]]; then
-    hdiutil detach "$MOUNT_DEV" -force -quiet
-  fi
+  detach_image "$MOUNT_DEV"
   MOUNT_DEV=""
   MOUNT_DIR=""
 
@@ -353,30 +369,38 @@ create_styled_dmg() {
     -imagekey zlib-level=9 \
     -ov \
     -o "$DMG_PATH" >/dev/null
+
+  echo "==> Verifying styled DMG from a read-only mount..."
+  attach_output="$(hdiutil attach -readonly -noverify -noautoopen -nobrowse -mountpoint "$verify_dir" "$DMG_PATH")"
+  VERIFY_DEV="$(printf '%s\n' "$attach_output" | awk '/^\/dev\// { print $1; exit }')"
+  VERIFY_DIR="$verify_dir"
+  if [[ -z "$VERIFY_DEV" || ! -d "$VERIFY_DIR" ]]; then
+    echo "Warning: failed to re-mount ${DMG_PATH} for verification." >&2
+    return 1
+  fi
+  python3 "$DMG_STYLE_PY" verify --volume "$VERIFY_DIR"
+  detach_image "$VERIFY_DEV"
+  VERIFY_DEV=""
+  VERIFY_DIR=""
 }
 
-HEADLESS_CI=0
-if [[ "${CUE_DMG_SKIP_FINDER:-0}" == "1" || "${CI:-}" == "true" || -n "${GITHUB_ACTIONS:-}" ]]; then
-  HEADLESS_CI=1
-fi
-
-if [[ "$HEADLESS_CI" -eq 0 && -f "$DMG_BG_SRC" ]] && command -v osascript >/dev/null 2>&1; then
-  if ! create_styled_dmg; then
-    echo "==> Styled DMG build failed; falling back to plain hdiutil create..."
-    if [[ -n "${MOUNT_DEV}" ]]; then
-      hdiutil detach "${MOUNT_DEV}" -force -quiet >/dev/null 2>&1 || true
-      MOUNT_DEV=""
-      MOUNT_DIR=""
-    fi
-    create_plain_dmg
-  fi
-else
-  if [[ "$HEADLESS_CI" -eq 1 ]]; then
-    echo "==> Headless/CI environment detected; using plain hdiutil create."
-  elif [[ ! -f "$DMG_BG_SRC" ]]; then
-    echo "==> ${DMG_BG_SRC} not found; using plain hdiutil create."
-  fi
+if [[ "$PLAIN" -eq 1 ]]; then
+  echo "==> Building plain unstyled DMG (--plain)..."
   create_plain_dmg
+elif [[ ! -f "$DMG_BG_SRC" ]]; then
+  echo "Error: ${DMG_BG_SRC} not found; cannot build the styled DMG (restore the asset or pass --plain)." >&2
+  exit 1
+elif [[ ! -f "$DMG_STYLE_PY" ]]; then
+  echo "Error: ${DMG_STYLE_PY} not found; cannot build the styled DMG (restore it or pass --plain)." >&2
+  exit 1
+elif ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: python3 is required to write the DMG's Finder layout. Install the Xcode Command Line Tools or pass --plain." >&2
+  exit 1
+else
+  if ! create_styled_dmg; then
+    echo "Error: styled DMG creation failed; refusing to silently fall back to a plain image (pass --plain to build one intentionally)." >&2
+    exit 1
+  fi
 fi
 
 echo "==> Verifying DMG integrity..."
@@ -384,7 +408,7 @@ hdiutil verify "$DMG_PATH"
 
 NOTARIZED=0
 if [[ -n "$SIGN_IDENTITY" && "$SIGN_IDENTITY" != "-" ]]; then
-  echo "==> Signing DMG with Developer ID: ${SIGN_IDENTITY}"
+  echo "==> Signing DMG with Developer ID..."
   codesign --force --timestamp --sign "${SIGN_IDENTITY}" "$DMG_PATH"
   codesign --verify --verbose=2 "$DMG_PATH"
 

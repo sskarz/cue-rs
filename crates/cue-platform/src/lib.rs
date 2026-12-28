@@ -17,11 +17,12 @@ pub mod keys;
 pub mod mock;
 pub mod tray;
 
-#[cfg(target_os = "linux")]
+// Windows and Linux backends also build under test so their pure helpers are covered anywhere.
+#[cfg(any(target_os = "linux", test))]
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 pub mod windows;
 
 use cue_core::CuePose;
@@ -35,8 +36,9 @@ pub use geometry::{
 #[cfg(target_os = "macos")]
 pub use hotkeys::MacOsHotkeyListener;
 pub use hotkeys::{
-    DEFAULT_DOUBLE_TAP_WINDOW, DoubleTapDetector, HotkeyCallback, HotkeyEvent, HotkeyListener,
-    LinuxHotkeyListener, MockHotkeyListener, WindowsHotkeyListener, default_hotkey_listener,
+    DEFAULT_DOUBLE_TAP_WINDOW, DoubleTapDetector, HotkeyCallback, HotkeyEvent, HotkeyListener, Key,
+    KeyModifiers, LinuxHotkeyListener, MockHotkeyListener, WindowsHotkeyListener,
+    default_hotkey_listener,
 };
 pub use keys::{KeyChord, KeyCode, Modifier, parse_key_chord};
 #[cfg(target_os = "macos")]
@@ -483,17 +485,30 @@ pub trait WindowOverlay: Send + Sync {
     fn apply_floating_hud_style(&self, enabled: bool) -> PlatformResult<()>;
 }
 
+/// Title of the ambient HUD window. Windows and Linux restyle only this window, so Settings and
+/// Onboarding stay focusable.
+pub const HUD_WINDOW_TITLE: &str = "Aere Cue HUD";
+
 /// Promotes or restores all active windows of the current application for floating non-activating
 /// Dynamic Island / Notch HUD presentation.
 ///
 /// On macOS this applies `NSWindow` level, collection behavior, titlebar chrome hiding, and
-/// top-center notch placement via Objective-C runtime FFI. On Windows and Linux this is a clean no-op.
+/// top-center notch placement via Objective-C runtime FFI. On Windows and Linux only the
+/// [`HUD_WINDOW_TITLE`] window is restyled and re-centered.
 pub fn apply_to_front_app_windows(enabled: bool) -> PlatformResult<()> {
     #[cfg(target_os = "macos")]
     {
         macos::apply_to_front_app_windows(enabled)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::apply_to_front_app_windows(enabled)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::apply_to_front_app_windows(enabled)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = enabled;
         Ok(())

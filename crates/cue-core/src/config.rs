@@ -26,6 +26,17 @@ pub enum ConfigError {
     MissingConfigDir,
 }
 
+/// Resolve the environment override and the optional saved setting.
+pub fn resolve_swm_lite_enabled(env_override: Option<&str>, saved_setting: Option<bool>) -> bool {
+    match env_override {
+        Some(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        None => saved_setting.unwrap_or(true),
+    }
+}
+
 /// Persistent JSON settings store with atomic write-and-rename semantics.
 #[derive(Debug, Clone)]
 pub struct ConfigStore {
@@ -80,6 +91,54 @@ impl ConfigStore {
         &self.path
     }
 
+    /// Reads the optional SWM setting without changing the existing settings schema.
+    pub fn swm_lite_enabled(&self) -> Result<Option<bool>, ConfigError> {
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&self.path)?)?;
+        Ok(value
+            .get("swm_lite_enabled")
+            .and_then(serde_json::Value::as_bool))
+    }
+
+    /// Set or clear the optional SWM preference while preserving all other settings.
+    pub fn set_swm_lite_enabled(&self, enabled: Option<bool>) -> Result<(), ConfigError> {
+        let mut value = if self.path.exists() {
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&self.path)?)?
+        } else {
+            serde_json::to_value(AppSettings::default())?
+        };
+        let object = value.as_object_mut().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "settings must be an object",
+            )
+        })?;
+        if let Some(enabled) = enabled {
+            object.insert("swm_lite_enabled".into(), enabled.into());
+        } else {
+            object.remove("swm_lite_enabled");
+        }
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!(".settings.{}.tmp", Uuid::new_v4()));
+        fs::write(&tmp, serde_json::to_vec_pretty(&value)?)?;
+        #[cfg(target_os = "windows")]
+        if self.path.exists() {
+            fs::remove_file(&self.path)?;
+        }
+        if let Err(err) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
     /// Loads [`AppSettings`] from disk, returning [`AppSettings::default()`] if the file
     /// does not yet exist.
     pub fn load(&self) -> Result<AppSettings, ConfigError> {
@@ -113,7 +172,11 @@ impl ConfigStore {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
 
-        let json = serde_json::to_string_pretty(settings)?;
+        let mut value = serde_json::to_value(settings)?;
+        if let Some(enabled) = self.swm_lite_enabled()? {
+            value["swm_lite_enabled"] = enabled.into();
+        }
+        let json = serde_json::to_string_pretty(&value)?;
         let file_name = self
             .path
             .file_name()
@@ -181,6 +244,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn swm_resolution_and_saved_false_round_trip() {
+        assert!(resolve_swm_lite_enabled(None, None));
+        assert!(!resolve_swm_lite_enabled(None, Some(false)));
+        for v in ["0", "false", "no", "off", " OFF "] {
+            assert!(!resolve_swm_lite_enabled(Some(v), Some(true)));
+        }
+        assert!(resolve_swm_lite_enabled(Some("1"), Some(false)));
+        let dir = TempDirGuard::new("swm-setting");
+        let store = ConfigStore::new(dir.path.join("settings.json"));
+        assert_eq!(store.swm_lite_enabled().unwrap(), None);
+        store.set_swm_lite_enabled(Some(false)).unwrap();
+        store.save(&store.load().unwrap()).unwrap();
+        assert_eq!(store.swm_lite_enabled().unwrap(), Some(false));
     }
 
     #[test]

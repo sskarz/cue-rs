@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Package Aere Cue (cue-gpui) for Linux x64 as a tar.gz archive.
+# Package Aere Cue (cue-gpui) for Linux x64 or arm64 as a tar.gz archive.
 #
 # Usage:
 #   scripts/package_linux.sh [--tag v0.6.0-alpha.1] [--target x86_64-unknown-linux-gnu]
@@ -36,6 +36,13 @@ done
 
 cd "$ROOT_DIR"
 
+ARCH_TARGET="${TARGET:-$(rustc -vV | sed -n 's/^host: //p')}"
+case "$ARCH_TARGET" in
+  x86_64-unknown-linux-gnu) ARCH=x64 ;;
+  aarch64-unknown-linux-gnu) ARCH=arm64 ;;
+  *) echo "Unsupported Linux target: $ARCH_TARGET" >&2; exit 1 ;;
+esac
+
 BUILD_CMD=(cargo build --release -p cue-gpui)
 if [[ -n "$TARGET" ]]; then
   BUILD_CMD+=(--target "$TARGET")
@@ -60,7 +67,7 @@ mkdir -p "$DIST_DIR"
 STAGING_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cue-linux.XXXXXX")"
 trap 'rm -rf "$STAGING_ROOT"' EXIT
 
-PKG_DIR="${STAGING_ROOT}/cue-linux-x64"
+PKG_DIR="${STAGING_ROOT}/cue-linux-${ARCH}"
 mkdir -p "$PKG_DIR"
 
 cp "$BIN_PATH" "${PKG_DIR}/cue"
@@ -87,14 +94,14 @@ StartupWMClass=cue-gpui
 DESKTOP
 
 if [[ -n "$TAG" ]]; then
-  TAR_NAME="Cue-${TAG}-linux-x64.tar.gz"
+  TAR_NAME="Cue-${TAG}-linux-${ARCH}.tar.gz"
 else
-  TAR_NAME="Cue-linux-x64.tar.gz"
+  TAR_NAME="Cue-linux-${ARCH}.tar.gz"
 fi
 TAR_PATH="${DIST_DIR}/${TAR_NAME}"
 
 rm -f "$TAR_PATH"
 echo "==> Creating ${TAR_PATH}..."
-tar -C "$STAGING_ROOT" -czf "$TAR_PATH" "cue-linux-x64"
+tar -C "$STAGING_ROOT" -czf "$TAR_PATH" "cue-linux-${ARCH}"
 
 echo "==> Packaged Linux archive: ${TAR_PATH}"

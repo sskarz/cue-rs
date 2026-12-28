@@ -619,6 +619,7 @@ async fn run_runtime_loop(
                 let task_confirms = Arc::clone(&pending_confirms);
                 let task_confirm_ids = Arc::clone(&next_confirm_id);
                 let task_cursor = cursor.clone();
+                let task_store = store.clone();
 
                 active_task = Some(tokio::spawn(async move {
                     execute_live_task(
@@ -631,6 +632,7 @@ async fn run_runtime_loop(
                         task_confirms,
                         task_confirm_ids,
                         task_cursor,
+                        task_store,
                     )
                     .await;
                 }));
@@ -744,6 +746,7 @@ async fn execute_live_task(
     pending_confirms: PendingConfirmMap,
     next_confirm_id: Arc<AtomicU64>,
     cursor: CursorDriver,
+    store: ConfigStore,
 ) {
     let _hide_cursor_on_exit = CursorHideGuard(cursor.clone());
     let _ = event_tx.send(RuntimeEvent::TaskStarted {
@@ -832,10 +835,35 @@ async fn execute_live_task(
         event_tx: event_tx.clone(),
     };
 
+    let mut world_model = WorldModel::default();
+    let saved = match store.swm_lite_enabled() {
+        Ok(value) => value,
+        Err(err) => {
+            let _ = event_tx.send(RuntimeEvent::Log {
+                message: format!("Unable to load SWM setting: {err}"),
+            });
+            None
+        }
+    };
+    let env_override = std::env::var("CUE_SWM_LITE").ok();
+    world_model.set_enabled(cue_core::config::resolve_swm_lite_enabled(
+        env_override.as_deref(),
+        saved,
+    ));
+    let skills_path = store.path().with_file_name("swm_skills.json");
+    let skills_loaded = match world_model.load_skills(&skills_path) {
+        Ok(()) => true,
+        Err(err) => {
+            let _ = event_tx.send(RuntimeEvent::Log {
+                message: format!("Unable to load SWM skills: {err}"),
+            });
+            false
+        }
+    };
     let mut orchestrator = Orchestrator::new(
         settings,
         spending,
-        WorldModel::default(),
+        world_model,
         executor,
         confirmer,
         planner,
@@ -853,7 +881,13 @@ async fn execute_live_task(
         ),
     });
 
-    match orchestrator.run_goal(&prompt).await {
+    let result = orchestrator.run_goal(&prompt).await;
+    if skills_loaded && let Err(err) = orchestrator.world_model().save_skills(&skills_path) {
+        let _ = event_tx.send(RuntimeEvent::Log {
+            message: format!("Unable to save SWM skills: {err}"),
+        });
+    }
+    match result {
         Ok(result) => {
             let _ = audio.play(TactileCue::Done);
             let _ = backend.set_pose(CuePose::Done);
@@ -934,10 +968,13 @@ impl StepExecutor for PlatformStepExecutor {
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_string))
                 .unwrap_or_default();
-            let visible_controls = backend
+            let snapshot = backend
                 .snapshot_tree(6)
-                .map(|snap| collect_control_titles(&snap.nodes, 100))
                 .map_err(|e| OrchestratorError::ExecutorError(e.to_string()))?;
+            let visible_controls = collect_control_titles(&snapshot.nodes, 100);
+            let focused = find_focused_node(&snapshot.nodes);
+            let focused_role = focused.map(|node| node.role.clone());
+            let focused_value = focused.and_then(|node| node.value.clone());
 
             let _ = event_tx.send(RuntimeEvent::Log {
                 message: format!(
@@ -957,6 +994,8 @@ impl StepExecutor for PlatformStepExecutor {
                 page_url,
                 dialog_text: None,
                 visible_controls,
+                focused_role,
+                focused_value,
             })
         })
     }
@@ -1525,6 +1564,18 @@ fn anchor_point(bounds: &cue_platform::RectF) -> Option<(f32, f32)> {
 }
 
 /// First focused accessibility node with on-screen bounds (the keyboard target for typing).
+fn find_focused_node(nodes: &[AxNode]) -> Option<&AxNode> {
+    for node in nodes {
+        if node.focused {
+            return Some(node);
+        }
+        if let Some(found) = find_focused_node(&node.children) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn find_focused_point(nodes: &[AxNode]) -> Option<(f32, f32)> {
     for node in nodes {
         if node.focused

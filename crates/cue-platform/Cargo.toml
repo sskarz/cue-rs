@@ -3,9 +3,12 @@ name = "cue-platform"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Cross-platform OS abstraction traits and native backend stubs for Aere Cue."
+description = "Cross-platform OS abstraction traits and native backends for Aere Cue."
 
 [dependencies]
 cue-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+serde_json.workspace = true

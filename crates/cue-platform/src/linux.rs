@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cue_core::CuePose;
 
 use crate::{
-    AccessibilityProvider, AppInfo, AxSnapshot, DisplayBounds, InputInjector, MouseButton,
-    OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult, PngFrame,
-    RectF, ScreenCapture, SecretStore, SystemTray, WindowOverlay, compute_overlay_placement,
-    parse_key_chord, parse_png_dimensions,
+    AccessibilityProvider, AppInfo, AxSnapshot, DisplayBounds, HUD_WINDOW_TITLE, InputInjector,
+    MouseButton, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult,
+    PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, WindowOverlay,
+    compute_overlay_placement, normalize_browser_url, parse_key_chord, parse_png_dimensions,
 };
 
 /// Secret Service attribute namespace for Aere Cue on Linux.
@@ -181,9 +181,11 @@ impl AccessibilityProvider for LinuxPlatform {
     }
 
     fn focused_browser_url(&self) -> PlatformResult<Option<String>> {
-        // AT-SPI2 / browser URL inspection requires a live accessibility bus; return None cleanly
-        // when no focused browser address bar is exposed.
-        Ok(None)
+        // Best effort: no AT-SPI client yet, so only a URL the browser puts in its window title
+        // is reported. Domains are never guessed from page titles.
+        let app = self.frontmost_app()?;
+        let title = self.focused_window_title()?;
+        Ok(browser_url_from_title(&app.name, &title))
     }
 
     fn snapshot_tree(&self, _max_depth: usize) -> PlatformResult<AxSnapshot> {
@@ -391,7 +393,14 @@ impl SystemTray for LinuxPlatform {
 
 impl WindowOverlay for LinuxPlatform {
     fn apply_hints(&self, hints: OverlayHints) -> PlatformResult<()> {
-        self.state.lock().unwrap().overlay_hints = hints;
+        let floating = {
+            let mut state = self.state.lock().unwrap();
+            state.overlay_hints = hints;
+            state.floating_hud_enabled
+        };
+        if floating {
+            apply_hud_state(true, &hints, false)?;
+        }
         Ok(())
     }
 
@@ -411,13 +420,150 @@ impl WindowOverlay for LinuxPlatform {
     }
 
     fn apply_floating_hud_style(&self, enabled: bool) -> PlatformResult<()> {
-        self.state.lock().unwrap().floating_hud_enabled = enabled;
-        Ok(())
+        let hints = {
+            let mut state = self.state.lock().unwrap();
+            state.floating_hud_enabled = enabled;
+            state.overlay_hints
+        };
+        apply_hud_state(enabled, &hints, hints.notch_attached)
     }
 }
 
 impl PlatformBackend for LinuxPlatform {
     fn os_name(&self) -> &'static str {
         "linux"
+    }
+}
+
+/// Restyles and re-centers the HUD window; see [`crate::apply_to_front_app_windows`].
+pub fn apply_to_front_app_windows(enabled: bool) -> PlatformResult<()> {
+    let hints = OverlayHints {
+        always_on_top: enabled,
+        non_activating: enabled,
+        notch_attached: enabled,
+        ..OverlayHints::default()
+    };
+    apply_hud_state(enabled, &hints, enabled)
+}
+
+/// Sets EWMH `_NET_WM_STATE_ABOVE` / `_NET_WM_STATE_SKIP_TASKBAR` on the HUD through `wmctrl`.
+///
+/// Without an X server (pure Wayland) this is a no-op: compositors do not let clients do this.
+fn apply_hud_state(enabled: bool, hints: &OverlayHints, place: bool) -> PlatformResult<()> {
+    // Unit tests must never restyle windows on the developer's desktop.
+    if cfg!(test) || std::env::var_os("DISPLAY").is_none() {
+        return Ok(());
+    }
+    let windows = LinuxPlatform::run_cmd("wmctrl", &["-l", "-G"]).map_err(|err| {
+        PlatformError::Backend(format!(
+            "The floating HUD needs `wmctrl` on an X11 window manager: {err}"
+        ))
+    })?;
+    let Some(window) = find_wmctrl_window(&windows, HUD_WINDOW_TITLE) else {
+        return Ok(());
+    };
+    let above = if enabled && hints.always_on_top {
+        "add,above"
+    } else {
+        "remove,above"
+    };
+    let skip = if enabled {
+        "add,skip_taskbar"
+    } else {
+        "remove,skip_taskbar"
+    };
+    for change in [above, skip] {
+        LinuxPlatform::run_cmd("wmctrl", &["-i", "-r", &window.id, "-b", change])?;
+    }
+    if enabled && place {
+        let display = LinuxPlatform::new().display_bounds()?;
+        let frame = compute_overlay_placement(&display, window.width, window.height, hints).frame;
+        let geometry = format!("0,{},{},-1,-1", frame.x.round(), frame.y.round());
+        LinuxPlatform::run_cmd("wmctrl", &["-i", "-r", &window.id, "-e", &geometry])?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+struct WmctrlWindow {
+    id: String,
+    width: f32,
+    height: f32,
+}
+
+/// Finds a window by exact title in `wmctrl -l -G` output: `id desktop x y w h host title`.
+fn find_wmctrl_window(listing: &str, title: &str) -> Option<WmctrlWindow> {
+    listing.lines().find_map(|line| {
+        let mut rest = line.trim_start();
+        let mut fields = [""; 7];
+        for field in &mut fields {
+            let (value, tail) = rest.split_once(char::is_whitespace)?;
+            *field = value;
+            rest = tail.trim_start();
+        }
+        (rest == title).then(|| {
+            Some(WmctrlWindow {
+                id: fields[0].to_string(),
+                width: fields[4].parse().ok()?,
+                height: fields[5].parse().ok()?,
+            })
+        })?
+    })
+}
+
+/// Returns a full URL appearing in a browser's window title.
+fn browser_url_from_title(app_class: &str, title: &str) -> Option<String> {
+    let class = app_class.to_ascii_lowercase();
+    let is_browser = [
+        "firefox",
+        "chrome",
+        "chromium",
+        "brave",
+        "vivaldi",
+        "opera",
+        "edge",
+        "epiphany",
+        "zen",
+        "librewolf",
+        "falkon",
+    ]
+    .iter()
+    .any(|name| class.contains(name));
+    if !is_browser {
+        return None;
+    }
+    title.split_whitespace().find_map(normalize_browser_url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_hud_window_by_exact_title() {
+        let listing = "0x01 0 0 0 800 600 host Aere Cue HUD notes\n\
+                       0x02 -1 10 20 420   88 host Aere Cue HUD";
+        assert_eq!(
+            find_wmctrl_window(listing, "Aere Cue HUD"),
+            Some(WmctrlWindow {
+                id: "0x02".into(),
+                width: 420.0,
+                height: 88.0
+            })
+        );
+        assert_eq!(find_wmctrl_window(listing, "Cue Settings"), None);
+    }
+
+    #[test]
+    fn url_comes_only_from_browser_titles_with_a_full_url() {
+        assert_eq!(
+            browser_url_from_title("Firefox", "https://example.com/cart — Mozilla Firefox"),
+            Some("https://example.com/cart".into())
+        );
+        assert_eq!(
+            browser_url_from_title("firefox", "example.com checkout"),
+            None
+        );
+        assert_eq!(browser_url_from_title("gedit", "https://example.com"), None);
     }
 }

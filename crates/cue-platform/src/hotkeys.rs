@@ -5,6 +5,7 @@
 //! - Double `Option+Space` (within 400ms) -> [`HotkeyEvent::TypeMode`]
 //! - Double `Esc` (within 400ms) -> [`HotkeyEvent::EmergencyStop`]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,26 @@ pub enum HotkeyEvent {
     TypeMode,
     /// Double `Esc` within the tap window: immediately abort active agent execution.
     EmergencyStop,
+}
+
+/// Platform-neutral identity of a pressed key, as far as Cue's shortcuts care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Space,
+    Escape,
+    /// Shift, Control, Alt/Option or Super/Command on its own. Never cancels a double-tap.
+    Modifier,
+    Other,
+}
+
+/// Modifiers held while a [`Key`] goes down. Shift is deliberately ignored by all shortcuts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyModifiers {
+    /// Alt / Option.
+    pub alt: bool,
+    pub ctrl: bool,
+    /// Command / Windows / Super.
+    pub meta: bool,
 }
 
 /// Callback invoked whenever a global hotkey event is detected.
@@ -119,6 +140,28 @@ impl DoubleTapDetector {
         self.reset();
     }
 
+    /// Shared key-down entry point used by the macOS, Windows and Linux listeners.
+    ///
+    /// `Alt+Space` talks (twice: type mode), `Esc Esc` stops, other keys cancel a pending
+    /// double-tap.
+    pub fn on_key_down(
+        &mut self,
+        key: Key,
+        modifiers: KeyModifiers,
+        now: Instant,
+    ) -> Option<HotkeyEvent> {
+        let KeyModifiers { alt, ctrl, meta } = modifiers;
+        match key {
+            Key::Modifier => None,
+            Key::Escape if !alt && !ctrl && !meta => self.on_escape(now),
+            Key::Space if alt && !ctrl && !meta => Some(self.on_option_space(now)),
+            _ => {
+                self.on_other_key();
+                None
+            }
+        }
+    }
+
     /// Translates a raw macOS `CGEvent` key-down (`keycode` + `CGEventFlags`) into a
     /// [`HotkeyEvent`] using this detector.
     pub fn on_macos_key_down(
@@ -133,19 +176,69 @@ impl DoubleTapDetector {
         const MASK_ALTERNATE: u64 = 0x0008_0000;
         const MASK_COMMAND: u64 = 0x0010_0000;
 
-        let has_cmd = (flags & MASK_COMMAND) != 0;
-        let has_ctrl = (flags & MASK_CONTROL) != 0;
-        let has_alt = (flags & MASK_ALTERNATE) != 0;
+        let key = match keycode {
+            KEYCODE_SPACE => Key::Space,
+            KEYCODE_ESCAPE => Key::Escape,
+            _ => Key::Other,
+        };
+        let modifiers = KeyModifiers {
+            alt: (flags & MASK_ALTERNATE) != 0,
+            ctrl: (flags & MASK_CONTROL) != 0,
+            meta: (flags & MASK_COMMAND) != 0,
+        };
+        self.on_key_down(key, modifiers, now)
+    }
+}
 
-        if keycode == KEYCODE_ESCAPE && !has_cmd && !has_ctrl && !has_alt {
-            return self.on_escape(now);
-        }
-        if keycode == KEYCODE_SPACE && has_alt && !has_cmd && !has_ctrl {
-            return Some(self.on_option_space(now));
-        }
+/// Down/up bookkeeping for the Windows and Linux listeners: drops auto-repeat and remembers
+/// whether an `Alt+Space` press belongs to Cue, so it can be kept from the focused app.
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+#[derive(Debug, Default)]
+struct KeyTracker {
+    detector: DoubleTapDetector,
+    /// `Some(consumed)` while Space is held.
+    space: Option<bool>,
+    escape_held: bool,
+}
 
-        self.on_other_key();
-        None
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+impl KeyTracker {
+    /// Returns the detected hotkey and whether this key press should be swallowed.
+    fn key_down(
+        &mut self,
+        key: Key,
+        modifiers: KeyModifiers,
+        now: Instant,
+    ) -> (Option<HotkeyEvent>, bool) {
+        match key {
+            Key::Space => {
+                if let Some(consumed) = self.space {
+                    return (None, consumed);
+                }
+                let ours = modifiers.alt && !modifiers.ctrl && !modifiers.meta;
+                self.space = Some(ours);
+                (self.detector.on_key_down(key, modifiers, now), ours)
+            }
+            Key::Escape => {
+                if std::mem::replace(&mut self.escape_held, true) {
+                    return (None, false);
+                }
+                (self.detector.on_key_down(key, modifiers, now), false)
+            }
+            _ => (self.detector.on_key_down(key, modifiers, now), false),
+        }
+    }
+
+    /// Returns whether this key release should be swallowed.
+    fn key_up(&mut self, key: Key) -> bool {
+        match key {
+            Key::Space => self.space.take().unwrap_or(false),
+            Key::Escape => {
+                self.escape_held = false;
+                false
+            }
+            _ => false,
+        }
     }
 }
 
@@ -277,10 +370,16 @@ impl HotkeyListener for MockHotkeyListener {
     }
 }
 
-/// Windows global hotkey listener stub (planned: `RegisterHotKey` / `WH_KEYBOARD_LL`).
+/// Windows global hotkey listener: a `WH_KEYBOARD_LL` hook on a dedicated message-loop thread.
+///
+/// `Alt+Space` is swallowed so it does not also open the focused window's system menu; `Esc` is
+/// only observed. Keys typed into elevated windows are not delivered to a non-elevated process.
+/// On other operating systems `start` reports [`PlatformError::NotImplemented`].
 #[derive(Debug, Default)]
 pub struct WindowsHotkeyListener {
-    running: std::sync::atomic::AtomicBool,
+    running: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    worker: Mutex<Option<(u32, std::thread::JoinHandle<()>)>>,
 }
 
 impl WindowsHotkeyListener {
@@ -289,6 +388,26 @@ impl WindowsHotkeyListener {
     }
 }
 
+/// Linux global hotkey listener for X11 (`libX11` + `libXi`, loaded at runtime).
+///
+/// `Alt+Space` is grabbed on the root window; keys, including `Esc`, are observed through XInput2
+/// raw events. Under XWayland only keys typed into X11 windows are visible. Without `DISPLAY`
+/// `start` fails with an explanation; on other operating systems it reports
+/// [`PlatformError::NotImplemented`].
+#[derive(Debug, Default)]
+pub struct LinuxHotkeyListener {
+    running: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    worker: Mutex<Option<linux_hotkeys::Worker>>,
+}
+
+impl LinuxHotkeyListener {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
 impl HotkeyListener for WindowsHotkeyListener {
     fn start(&self, _callback: HotkeyCallback) -> PlatformResult<()> {
         Err(PlatformError::NotImplemented {
@@ -298,28 +417,15 @@ impl HotkeyListener for WindowsHotkeyListener {
     }
 
     fn stop(&self) -> PlatformResult<()> {
-        self.running
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
     fn is_running(&self) -> bool {
-        self.running.load(std::sync::atomic::Ordering::SeqCst)
+        self.running.load(Ordering::SeqCst)
     }
 }
 
-/// Linux global hotkey listener stub (planned: X11 `XGrabKey` / Wayland GlobalShortcuts portal).
-#[derive(Debug, Default)]
-pub struct LinuxHotkeyListener {
-    running: std::sync::atomic::AtomicBool,
-}
-
-impl LinuxHotkeyListener {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
+#[cfg(not(target_os = "linux"))]
 impl HotkeyListener for LinuxHotkeyListener {
     fn start(&self, _callback: HotkeyCallback) -> PlatformResult<()> {
         Err(PlatformError::NotImplemented {
@@ -329,13 +435,680 @@ impl HotkeyListener for LinuxHotkeyListener {
     }
 
     fn stop(&self) -> PlatformResult<()> {
-        self.running
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
     fn is_running(&self) -> bool {
-        self.running.load(std::sync::atomic::Ordering::SeqCst)
+        self.running.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_hotkeys {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, mpsc};
+    use std::time::Instant;
+
+    use super::{
+        HotkeyCallback, HotkeyEvent, HotkeyListener, Key, KeyModifiers, KeyTracker,
+        WindowsHotkeyListener,
+    };
+    use crate::{PlatformError, PlatformResult};
+
+    const WH_KEYBOARD_LL: i32 = 13;
+    const WM_QUIT: u32 = 0x0012;
+    const WM_KEYDOWN: usize = 0x0100;
+    const WM_KEYUP: usize = 0x0101;
+    const WM_SYSKEYDOWN: usize = 0x0104;
+    const WM_SYSKEYUP: usize = 0x0105;
+    const VK_SHIFT: u32 = 0x10;
+    const VK_CONTROL: u32 = 0x11;
+    const VK_MENU: u32 = 0x12;
+    const VK_ESCAPE: u32 = 0x1B;
+    const VK_SPACE: u32 = 0x20;
+    const VK_LWIN: u32 = 0x5B;
+    const VK_RWIN: u32 = 0x5C;
+    /// Unassigned virtual key, tapped so that releasing Alt alone does not focus the menu bar.
+    const VK_MENU_MASK: u8 = 0xE8;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    /// `dwExtraInfo` tag on our own synthesized events.
+    const OWN_EVENT: usize = 0x4355_4531;
+
+    #[repr(C)]
+    struct KbdLlHookStruct {
+        vk_code: u32,
+        scan_code: u32,
+        flags: u32,
+        time: u32,
+        extra_info: usize,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: *mut c_void,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        x: i32,
+        y: i32,
+    }
+
+    type HookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowsHookExW(
+            id: i32,
+            proc: HookProc,
+            module: *mut c_void,
+            thread: u32,
+        ) -> *mut c_void;
+        fn UnhookWindowsHookEx(hook: *mut c_void) -> i32;
+        fn CallNextHookEx(hook: *mut c_void, code: i32, wparam: usize, lparam: isize) -> isize;
+        fn GetMessageW(msg: *mut Msg, hwnd: *mut c_void, min: u32, max: u32) -> i32;
+        fn PeekMessageW(msg: *mut Msg, hwnd: *mut c_void, min: u32, max: u32, remove: u32) -> i32;
+        fn PostThreadMessageW(thread: u32, message: u32, wparam: usize, lparam: isize) -> i32;
+        fn GetAsyncKeyState(vk: i32) -> i16;
+        fn keybd_event(vk: u8, scan: u8, flags: u32, extra_info: usize);
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    }
+
+    struct HookState {
+        tracker: KeyTracker,
+        callback: Arc<dyn Fn(HotkeyEvent) + Send + Sync>,
+    }
+
+    thread_local! {
+        // Low-level hooks carry no user pointer but always run on the installing thread.
+        static HOOK_STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
+    }
+
+    fn key_for(vk: u32) -> Key {
+        match vk {
+            VK_SPACE => Key::Space,
+            VK_ESCAPE => Key::Escape,
+            VK_SHIFT | VK_CONTROL | VK_MENU | VK_LWIN | VK_RWIN | 0xA0..=0xA5 => Key::Modifier,
+            _ => Key::Other,
+        }
+    }
+
+    fn is_down(vk: u32) -> bool {
+        unsafe { GetAsyncKeyState(vk as i32) < 0 }
+    }
+
+    /// Handles one key message; returns `true` when it must not reach the focused app.
+    fn handle_key(message: usize, vk: u32) -> bool {
+        let key = key_for(vk);
+        let (event, consume, callback) = HOOK_STATE.with_borrow_mut(|slot| {
+            let Some(state) = slot.as_mut() else {
+                return (None, false, None);
+            };
+            match message {
+                WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    let modifiers = KeyModifiers {
+                        alt: is_down(VK_MENU),
+                        ctrl: is_down(VK_CONTROL),
+                        meta: is_down(VK_LWIN) || is_down(VK_RWIN),
+                    };
+                    let (event, consume) = state.tracker.key_down(key, modifiers, Instant::now());
+                    (event, consume, Some(Arc::clone(&state.callback)))
+                }
+                WM_KEYUP | WM_SYSKEYUP => (None, state.tracker.key_up(key), None),
+                _ => (None, false, None),
+            }
+        });
+        // The borrow is released first: synthesized input can re-enter the hook.
+        if let (Some(event), Some(callback)) = (event, callback) {
+            if event != HotkeyEvent::EmergencyStop {
+                unsafe {
+                    keybd_event(VK_MENU_MASK, 0, 0, OWN_EVENT);
+                    keybd_event(VK_MENU_MASK, 0, KEYEVENTF_KEYUP, OWN_EVENT);
+                }
+            }
+            callback(event);
+        }
+        consume
+    }
+
+    unsafe extern "system" fn hook_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+        if code >= 0 && lparam != 0 {
+            let info = unsafe { &*(lparam as *const KbdLlHookStruct) };
+            if info.extra_info != OWN_EVENT && handle_key(wparam, info.vk_code) {
+                return 1;
+            }
+        }
+        unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+    }
+
+    impl HotkeyListener for WindowsHotkeyListener {
+        fn start(&self, callback: HotkeyCallback) -> PlatformResult<()> {
+            let mut worker = self.worker.lock().unwrap();
+            if worker.is_some() {
+                return Err(PlatformError::InvalidInput(
+                    "Windows hotkey listener is already running".into(),
+                ));
+            }
+            let callback: Arc<dyn Fn(HotkeyEvent) + Send + Sync> = Arc::from(callback);
+            let running = Arc::clone(&self.running);
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let thread = std::thread::Builder::new()
+                .name("cue-windows-hotkeys".into())
+                .spawn(move || unsafe {
+                    let mut msg: Msg = std::mem::zeroed();
+                    // Creates the thread's message queue so `stop` can always post WM_QUIT.
+                    PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 0);
+                    HOOK_STATE.set(Some(HookState {
+                        tracker: KeyTracker::default(),
+                        callback,
+                    }));
+                    let hook = SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        hook_proc,
+                        GetModuleHandleW(std::ptr::null()),
+                        0,
+                    );
+                    if hook.is_null() {
+                        let _ = ready_tx.send(Err(std::io::Error::last_os_error()));
+                        return;
+                    }
+                    running.store(true, Ordering::SeqCst);
+                    let _ = ready_tx.send(Ok(GetCurrentThreadId()));
+                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+                    UnhookWindowsHookEx(hook);
+                    HOOK_STATE.set(None);
+                    running.store(false, Ordering::SeqCst);
+                })?;
+            match ready_rx.recv() {
+                Ok(Ok(thread_id)) => {
+                    *worker = Some((thread_id, thread));
+                    Ok(())
+                }
+                Ok(Err(err)) => {
+                    let _ = thread.join();
+                    Err(PlatformError::Backend(format!(
+                        "Unable to install the Windows keyboard hook: {err}"
+                    )))
+                }
+                Err(_) => Err(PlatformError::Backend(
+                    "Windows hotkey thread exited during startup".into(),
+                )),
+            }
+        }
+
+        fn stop(&self) -> PlatformResult<()> {
+            let worker = self.worker.lock().unwrap().take();
+            if let Some((thread_id, thread)) = worker {
+                unsafe { PostThreadMessageW(thread_id, WM_QUIT, 0, 0) };
+                // A callback may stop its own listener; that thread cannot join itself.
+                if thread.thread().id() != std::thread::current().id() {
+                    let _ = thread.join();
+                }
+            }
+            self.running.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for WindowsHotkeyListener {
+        fn drop(&mut self) {
+            let _ = self.stop();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_hotkeys {
+    use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::JoinHandle;
+    use std::time::Instant;
+
+    use super::{
+        HotkeyCallback, HotkeyEvent, HotkeyListener, Key, KeyModifiers, KeyTracker,
+        LinuxHotkeyListener,
+    };
+    use crate::{PlatformError, PlatformResult};
+
+    type Display = *mut c_void;
+    type Window = c_ulong;
+
+    const GENERIC_EVENT: c_int = 35;
+    const XI_ALL_MASTER_DEVICES: c_int = 1;
+    const XI_RAW_KEY_PRESS: c_int = 13;
+    const XI_RAW_KEY_RELEASE: c_int = 14;
+    const GRAB_MODE_ASYNC: c_int = 1;
+    const LOCK_MASK: c_uint = 1 << 1;
+    const MOD1_MASK: c_uint = 1 << 3;
+    const MOD2_MASK: c_uint = 1 << 4;
+    const POLLIN: i16 = 1;
+    const RTLD_NOW: c_int = 2;
+
+    const XK_SPACE: c_ulong = 0x0020;
+    const XK_ESCAPE: c_ulong = 0xff1b;
+    const XK_SHIFT_L: c_ulong = 0xffe1;
+    const XK_SHIFT_R: c_ulong = 0xffe2;
+    const XK_CONTROL_L: c_ulong = 0xffe3;
+    const XK_CONTROL_R: c_ulong = 0xffe4;
+    const XK_ALT_L: c_ulong = 0xffe9;
+    const XK_ALT_R: c_ulong = 0xffea;
+    const XK_SUPER_L: c_ulong = 0xffeb;
+    const XK_SUPER_R: c_ulong = 0xffec;
+
+    /// Xlib's `XEvent` union is `long pad[24]`.
+    #[repr(C)]
+    union XEvent {
+        kind: c_int,
+        cookie: std::mem::ManuallyDrop<GenericEventCookie>,
+        pad: [c_long; 24],
+    }
+
+    #[repr(C)]
+    struct GenericEventCookie {
+        kind: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: Display,
+        extension: c_int,
+        evtype: c_int,
+        cookie: c_uint,
+        data: *mut c_void,
+    }
+
+    /// Leading fields of `XIRawEvent`.
+    #[repr(C)]
+    struct XiRawEvent {
+        kind: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: Display,
+        extension: c_int,
+        evtype: c_int,
+        time: c_ulong,
+        deviceid: c_int,
+        sourceid: c_int,
+        detail: c_int,
+    }
+
+    #[repr(C)]
+    struct XiEventMask {
+        deviceid: c_int,
+        mask_len: c_int,
+        mask: *mut u8,
+    }
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+
+    type ErrorHandler = Option<unsafe extern "C" fn(Display, *mut c_void) -> c_int>;
+
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) -> c_int;
+    }
+
+    macro_rules! x_library {
+        ($name:ident, $soname:literal, { $($field:ident = $symbol:literal: $ty:ty,)* }) => {
+            struct $name { $($field: $ty,)* }
+
+            impl $name {
+                fn load() -> Result<Self, String> {
+                    unsafe {
+                        let lib = dlopen($soname.as_ptr(), RTLD_NOW);
+                        if lib.is_null() {
+                            return Err(format!(
+                                "Global hotkeys need {}; install it with your package manager",
+                                $soname.to_string_lossy()
+                            ));
+                        }
+                        Ok(Self {
+                            $($field: {
+                                let symbol = dlsym(lib, $symbol.as_ptr());
+                                if symbol.is_null() {
+                                    return Err(format!("{:?} is missing from {:?}", $symbol, $soname));
+                                }
+                                std::mem::transmute::<*mut c_void, $ty>(symbol)
+                            },)*
+                        })
+                    }
+                }
+            }
+        };
+    }
+
+    x_library!(Xlib, c"libX11.so.6", {
+        open_display = c"XOpenDisplay": unsafe extern "C" fn(*const c_char) -> Display,
+        close_display = c"XCloseDisplay": unsafe extern "C" fn(Display) -> c_int,
+        default_root = c"XDefaultRootWindow": unsafe extern "C" fn(Display) -> Window,
+        keycode = c"XKeysymToKeycode": unsafe extern "C" fn(Display, c_ulong) -> u8,
+        grab_key = c"XGrabKey":
+            unsafe extern "C" fn(Display, c_int, c_uint, Window, c_int, c_int, c_int) -> c_int,
+        query_extension = c"XQueryExtension":
+            unsafe extern "C" fn(Display, *const c_char, *mut c_int, *mut c_int, *mut c_int) -> c_int,
+        set_error_handler = c"XSetErrorHandler":
+            unsafe extern "C" fn(ErrorHandler) -> ErrorHandler,
+        sync = c"XSync": unsafe extern "C" fn(Display, c_int) -> c_int,
+        pending = c"XPending": unsafe extern "C" fn(Display) -> c_int,
+        next_event = c"XNextEvent": unsafe extern "C" fn(Display, *mut XEvent) -> c_int,
+        event_data = c"XGetEventData":
+            unsafe extern "C" fn(Display, *mut GenericEventCookie) -> c_int,
+        free_event_data = c"XFreeEventData":
+            unsafe extern "C" fn(Display, *mut GenericEventCookie),
+        connection_fd = c"XConnectionNumber": unsafe extern "C" fn(Display) -> c_int,
+    });
+
+    x_library!(XInput, c"libXi.so.6", {
+        query_version = c"XIQueryVersion":
+            unsafe extern "C" fn(Display, *mut c_int, *mut c_int) -> c_int,
+        select_events = c"XISelectEvents":
+            unsafe extern "C" fn(Display, Window, *mut XiEventMask, c_int) -> c_int,
+    });
+
+    static GRAB_REFUSED: AtomicBool = AtomicBool::new(false);
+    /// Xlib's error handler is process-wide.
+    static GRAB_LOCK: Mutex<()> = Mutex::new(());
+
+    unsafe extern "C" fn record_grab_error(_display: Display, _event: *mut c_void) -> c_int {
+        GRAB_REFUSED.store(true, Ordering::SeqCst);
+        0
+    }
+
+    struct Session {
+        x: Xlib,
+        display: Display,
+        xi_opcode: c_int,
+        space: c_int,
+        escape: c_int,
+        /// Keycodes for Alt, Control, Super and Shift (0 when unmapped).
+        alt: [c_int; 2],
+        ctrl: [c_int; 2],
+        meta: [c_int; 2],
+        shift: [c_int; 2],
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            // Closing the connection also releases the key grabs.
+            unsafe { (self.x.close_display)(self.display) };
+        }
+    }
+
+    impl Session {
+        fn open() -> Result<Self, String> {
+            if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+                return Err("Global hotkeys need an X11 server, but DISPLAY is not set \
+                            (pure Wayland or headless session). Enable XWayland or log in to an \
+                            X11 session."
+                    .into());
+            }
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                eprintln!(
+                    "cue: on Wayland, global hotkeys (including Esc Esc) only see keys typed into \
+                     XWayland windows"
+                );
+            }
+            let x = Xlib::load()?;
+            let xi = XInput::load()?;
+            let display = unsafe { (x.open_display)(std::ptr::null()) };
+            if display.is_null() {
+                return Err("Unable to open the X11 display named by DISPLAY".into());
+            }
+            let code = |keysym| unsafe { c_int::from((x.keycode)(display, keysym)) };
+            let mut session = Session {
+                space: code(XK_SPACE),
+                escape: code(XK_ESCAPE),
+                alt: [code(XK_ALT_L), code(XK_ALT_R)],
+                ctrl: [code(XK_CONTROL_L), code(XK_CONTROL_R)],
+                meta: [code(XK_SUPER_L), code(XK_SUPER_R)],
+                shift: [code(XK_SHIFT_L), code(XK_SHIFT_R)],
+                xi_opcode: 0,
+                display,
+                x,
+            };
+
+            let (mut event, mut error) = (0, 0);
+            let found = unsafe {
+                (session.x.query_extension)(
+                    display,
+                    c"XInputExtension".as_ptr(),
+                    &mut session.xi_opcode,
+                    &mut event,
+                    &mut error,
+                )
+            };
+            let (mut major, mut minor) = (2, 2);
+            if found == 0 || unsafe { (xi.query_version)(display, &mut major, &mut minor) } != 0 {
+                return Err("Global hotkeys need the XInput 2 extension on the X server".into());
+            }
+
+            let root = unsafe { (session.x.default_root)(display) };
+            let mut bits = [0u8; 2];
+            for event in [XI_RAW_KEY_PRESS, XI_RAW_KEY_RELEASE] {
+                bits[(event >> 3) as usize] |= 1 << (event & 7);
+            }
+            let mut mask = XiEventMask {
+                deviceid: XI_ALL_MASTER_DEVICES,
+                mask_len: bits.len() as c_int,
+                mask: bits.as_mut_ptr(),
+            };
+            if unsafe { (xi.select_events)(display, root, &mut mask, 1) } != 0 {
+                return Err("Unable to subscribe to XInput 2 raw key events".into());
+            }
+            session.grab_alt_space(root);
+            Ok(session)
+        }
+
+        /// Keeps `Alt+Space` from the focused app, with and without Caps/Num Lock.
+        fn grab_alt_space(&self, root: Window) {
+            let _guard = GRAB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            GRAB_REFUSED.store(false, Ordering::SeqCst);
+            unsafe {
+                (self.x.sync)(self.display, 0);
+                let previous = (self.x.set_error_handler)(Some(record_grab_error));
+                for locks in [0, LOCK_MASK, MOD2_MASK, LOCK_MASK | MOD2_MASK] {
+                    (self.x.grab_key)(
+                        self.display,
+                        self.space,
+                        MOD1_MASK | locks,
+                        root,
+                        0,
+                        GRAB_MODE_ASYNC,
+                        GRAB_MODE_ASYNC,
+                    );
+                }
+                (self.x.sync)(self.display, 0);
+                (self.x.set_error_handler)(previous);
+            }
+            // Raw events still report the shortcut, so keep running (and keep Esc Esc alive).
+            if GRAB_REFUSED.load(Ordering::SeqCst) {
+                eprintln!(
+                    "cue: Alt+Space is already bound by the desktop or another app; it will \
+                     trigger both. Unbind it in your keyboard settings."
+                );
+            }
+        }
+
+        fn modifiers(&self, held: &[c_int]) -> KeyModifiers {
+            let any = |codes: [c_int; 2]| codes.iter().any(|c| *c != 0 && held.contains(c));
+            KeyModifiers {
+                alt: any(self.alt),
+                ctrl: any(self.ctrl),
+                meta: any(self.meta),
+            }
+        }
+
+        fn key(&self, code: c_int) -> Key {
+            if code == self.space {
+                Key::Space
+            } else if code == self.escape {
+                Key::Escape
+            } else if [self.alt, self.ctrl, self.meta, self.shift]
+                .iter()
+                .any(|pair| pair.contains(&code))
+            {
+                Key::Modifier
+            } else {
+                Key::Other
+            }
+        }
+
+        /// Dispatches events until `stop` becomes readable or the X connection drops.
+        fn run(&self, stop: &UnixStream, callback: &(dyn Fn(HotkeyEvent) + Send + Sync)) {
+            let mut tracker = KeyTracker::default();
+            let mut held_modifiers: Vec<c_int> = Vec::new();
+            let mut fds = [
+                PollFd {
+                    fd: unsafe { (self.x.connection_fd)(self.display) },
+                    events: POLLIN,
+                    revents: 0,
+                },
+                PollFd {
+                    fd: stop.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+            loop {
+                while unsafe { (self.x.pending)(self.display) } > 0 {
+                    let mut event = XEvent { pad: [0; 24] };
+                    unsafe { (self.x.next_event)(self.display, &mut event) };
+                    let Some((evtype, code)) = self.raw_key(&mut event) else {
+                        continue;
+                    };
+                    let key = self.key(code);
+                    if evtype == XI_RAW_KEY_RELEASE {
+                        held_modifiers.retain(|c| *c != code);
+                        tracker.key_up(key);
+                        continue;
+                    }
+                    if key == Key::Modifier && !held_modifiers.contains(&code) {
+                        held_modifiers.push(code);
+                    }
+                    let modifiers = self.modifiers(&held_modifiers);
+                    if let (Some(hotkey), _) = tracker.key_down(key, modifiers, Instant::now()) {
+                        callback(hotkey);
+                    }
+                }
+                if unsafe { poll(fds.as_mut_ptr(), fds.len() as c_ulong, -1) } < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return;
+                }
+                // Anything on the stop socket, or an error on the X socket, ends the loop.
+                if fds[1].revents != 0 || fds[0].revents & !POLLIN != 0 {
+                    return;
+                }
+            }
+        }
+
+        /// Extracts `(evtype, keycode)` from an XInput 2 raw key event.
+        fn raw_key(&self, event: &mut XEvent) -> Option<(c_int, c_int)> {
+            unsafe {
+                if event.kind != GENERIC_EVENT || event.cookie.extension != self.xi_opcode {
+                    return None;
+                }
+                let cookie: &mut GenericEventCookie = &mut event.cookie;
+                if (self.x.event_data)(self.display, cookie) == 0 {
+                    return None;
+                }
+                let key = matches!(cookie.evtype, XI_RAW_KEY_PRESS | XI_RAW_KEY_RELEASE)
+                    .then(|| (cookie.evtype, (*(cookie.data as *const XiRawEvent)).detail));
+                (self.x.free_event_data)(self.display, cookie);
+                key
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Worker {
+        stop: UnixStream,
+        thread: JoinHandle<()>,
+    }
+
+    impl HotkeyListener for LinuxHotkeyListener {
+        fn start(&self, callback: HotkeyCallback) -> PlatformResult<()> {
+            let mut worker = self.worker.lock().unwrap();
+            if worker.is_some() {
+                return Err(PlatformError::InvalidInput(
+                    "Linux hotkey listener is already running".into(),
+                ));
+            }
+            let (stop, stop_rx) = UnixStream::pair()?;
+            let callback: Arc<dyn Fn(HotkeyEvent) + Send + Sync> = Arc::from(callback);
+            let running = Arc::clone(&self.running);
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let thread = std::thread::Builder::new()
+                .name("cue-linux-hotkeys".into())
+                .spawn(move || match Session::open() {
+                    Ok(session) => {
+                        running.store(true, Ordering::SeqCst);
+                        let _ = ready_tx.send(Ok(()));
+                        session.run(&stop_rx, &*callback);
+                        running.store(false, Ordering::SeqCst);
+                    }
+                    Err(reason) => {
+                        let _ = ready_tx.send(Err(reason));
+                    }
+                })?;
+            match ready_rx.recv() {
+                Ok(Ok(())) => {
+                    *worker = Some(Worker { stop, thread });
+                    Ok(())
+                }
+                Ok(Err(reason)) => {
+                    let _ = thread.join();
+                    Err(PlatformError::Backend(reason))
+                }
+                Err(_) => Err(PlatformError::Backend(
+                    "Linux hotkey thread exited during startup".into(),
+                )),
+            }
+        }
+
+        fn stop(&self) -> PlatformResult<()> {
+            let worker = self.worker.lock().unwrap().take();
+            if let Some(Worker { mut stop, thread }) = worker {
+                let _ = stop.write_all(b"q");
+                // A callback may stop its own listener; that thread cannot join itself.
+                if thread.thread().id() != std::thread::current().id() {
+                    let _ = thread.join();
+                }
+            }
+            self.running.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for LinuxHotkeyListener {
+        fn drop(&mut self) {
+            let _ = self.stop();
+        }
     }
 }
 
@@ -898,23 +1671,101 @@ mod tests {
         assert_eq!(listener.emitted_events().len(), 3);
     }
 
+    const ALT: KeyModifiers = KeyModifiers {
+        alt: true,
+        ctrl: false,
+        meta: false,
+    };
+    const NONE: KeyModifiers = KeyModifiers {
+        alt: false,
+        ctrl: false,
+        meta: false,
+    };
+
     #[test]
-    fn windows_and_linux_hotkey_stubs_report_not_implemented() {
-        let win = WindowsHotkeyListener::new();
-        assert!(!win.is_running());
+    fn modifier_keys_do_not_cancel_a_double_tap() {
+        let mut det = DoubleTapDetector::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            det.on_key_down(Key::Space, ALT, t0),
+            Some(HotkeyEvent::ToggleListen)
+        );
+        // Releasing and pressing Alt again between taps arrives as a key-down on Windows/Linux.
+        assert_eq!(det.on_key_down(Key::Modifier, ALT, t0), None);
+        assert_eq!(
+            det.on_key_down(Key::Space, ALT, t0 + Duration::from_millis(100)),
+            Some(HotkeyEvent::TypeMode)
+        );
+    }
+
+    #[test]
+    fn key_tracker_ignores_auto_repeat_and_swallows_only_alt_space() {
+        let mut tracker = KeyTracker::default();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            tracker.key_down(Key::Space, ALT, t0),
+            (Some(HotkeyEvent::ToggleListen), true)
+        );
+        assert_eq!(tracker.key_down(Key::Space, ALT, t0), (None, true));
+        assert!(tracker.key_up(Key::Space));
+        assert_eq!(
+            tracker.key_down(Key::Space, ALT, t0 + Duration::from_millis(100)),
+            (Some(HotkeyEvent::TypeMode), true)
+        );
+        assert!(tracker.key_up(Key::Space));
+
+        assert_eq!(tracker.key_down(Key::Space, NONE, t0), (None, false));
+        assert!(!tracker.key_up(Key::Space));
+
+        assert_eq!(tracker.key_down(Key::Escape, NONE, t0), (None, false));
+        assert_eq!(tracker.key_down(Key::Escape, NONE, t0), (None, false));
+        assert!(!tracker.key_up(Key::Escape));
+        assert_eq!(
+            tracker.key_down(Key::Escape, NONE, t0 + Duration::from_millis(100)),
+            (Some(HotkeyEvent::EmergencyStop), false)
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn windows_listener_is_unavailable_off_windows() {
+        let listener = WindowsHotkeyListener::new();
         assert!(matches!(
-            win.start(Box::new(|_| {})),
+            listener.start(Box::new(|_| {})),
             Err(PlatformError::NotImplemented { os: "windows", .. })
         ));
-        assert!(win.stop().is_ok());
+        assert!(!listener.is_running());
+        assert!(listener.stop().is_ok());
+    }
 
-        let lin = LinuxHotkeyListener::new();
-        assert!(!lin.is_running());
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn linux_listener_is_unavailable_off_linux() {
+        let listener = LinuxHotkeyListener::new();
         assert!(matches!(
-            lin.start(Box::new(|_| {})),
+            listener.start(Box::new(|_| {})),
             Err(PlatformError::NotImplemented { os: "linux", .. })
         ));
-        assert!(lin.stop().is_ok());
+        assert!(!listener.is_running());
+        assert!(listener.stop().is_ok());
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn native_listener_lifecycle() {
+        let listener = default_hotkey_listener();
+        // Headless runners may have no display or desktop to attach to.
+        if listener.start(Box::new(|_| {})).is_err() {
+            assert!(!listener.is_running());
+            assert!(listener.stop().is_ok());
+            return;
+        }
+        assert!(listener.is_running());
+        assert!(listener.start(Box::new(|_| {})).is_err());
+        listener.stop().unwrap();
+        assert!(!listener.is_running());
+        listener.stop().unwrap();
     }
 
     #[cfg(target_os = "macos")]

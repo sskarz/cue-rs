@@ -472,7 +472,17 @@ impl SystemTray for WindowsPlatform {
 
 impl WindowOverlay for WindowsPlatform {
     fn apply_hints(&self, hints: OverlayHints) -> PlatformResult<()> {
-        self.state.lock().unwrap().overlay_hints = hints;
+        let floating = {
+            let mut state = self.state.lock().unwrap();
+            state.overlay_hints = hints;
+            state.floating_hud_enabled
+        };
+        #[cfg(target_os = "windows")]
+        if floating {
+            hud::apply(true, &hints, false)?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = floating;
         Ok(())
     }
 
@@ -492,7 +502,15 @@ impl WindowOverlay for WindowsPlatform {
     }
 
     fn apply_floating_hud_style(&self, enabled: bool) -> PlatformResult<()> {
-        self.state.lock().unwrap().floating_hud_enabled = enabled;
+        let hints = {
+            let mut state = self.state.lock().unwrap();
+            state.floating_hud_enabled = enabled;
+            state.overlay_hints
+        };
+        #[cfg(target_os = "windows")]
+        hud::apply(enabled, &hints, hints.notch_attached)?;
+        #[cfg(not(target_os = "windows"))]
+        let _ = hints;
         Ok(())
     }
 }
@@ -500,5 +518,213 @@ impl WindowOverlay for WindowsPlatform {
 impl PlatformBackend for WindowsPlatform {
     fn os_name(&self) -> &'static str {
         "windows"
+    }
+}
+
+/// Restyles and re-centers the HUD window; see [`crate::apply_to_front_app_windows`].
+#[cfg(target_os = "windows")]
+pub fn apply_to_front_app_windows(enabled: bool) -> PlatformResult<()> {
+    let hints = OverlayHints {
+        always_on_top: enabled,
+        non_activating: enabled,
+        notch_attached: enabled,
+        ..OverlayHints::default()
+    };
+    hud::apply(enabled, &hints, enabled)
+}
+
+const WS_CAPTION: u32 = 0x00C0_0000;
+const WS_THICKFRAME: u32 = 0x0004_0000;
+const WS_SYSMENU: u32 = 0x0008_0000;
+const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_EX_TOPMOST: u32 = 0x0000_0008;
+const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+const WS_EX_LAYERED: u32 = 0x0008_0000;
+const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+
+/// Maps a window's `(style, extended style)` to the borderless floating HUD styles.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn hud_window_styles(style: u32, ex_style: u32, hints: &OverlayHints) -> (u32, u32) {
+    let chrome = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    let style = (style & !chrome) | WS_POPUP;
+    let mut ex = (ex_style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+    for (on, bits) in [
+        (hints.always_on_top, WS_EX_TOPMOST),
+        (hints.non_activating, WS_EX_NOACTIVATE),
+        (hints.click_through, WS_EX_TRANSPARENT | WS_EX_LAYERED),
+    ] {
+        if on {
+            ex |= bits;
+        }
+    }
+    (style, ex)
+}
+
+#[cfg(target_os = "windows")]
+mod hud {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    use super::{WS_EX_LAYERED, hud_window_styles};
+    use crate::{
+        DisplayBounds, HUD_WINDOW_TITLE, OverlayHints, PlatformError, PlatformResult, RectF,
+        compute_overlay_placement,
+    };
+
+    type Hwnd = *mut c_void;
+
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    const LWA_ALPHA: u32 = 0x0002;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(callback: unsafe extern "system" fn(Hwnd, isize) -> i32, data: isize)
+        -> i32;
+        fn GetWindowThreadProcessId(window: Hwnd, process_id: *mut u32) -> u32;
+        fn GetWindowTextW(window: Hwnd, text: *mut u16, max: i32) -> i32;
+        #[cfg_attr(target_pointer_width = "32", link_name = "GetWindowLongW")]
+        fn GetWindowLongPtrW(window: Hwnd, index: i32) -> isize;
+        #[cfg_attr(target_pointer_width = "32", link_name = "SetWindowLongW")]
+        fn SetWindowLongPtrW(window: Hwnd, index: i32, value: isize) -> isize;
+        fn SetWindowPos(
+            window: Hwnd,
+            after: isize,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> i32;
+        fn SetLayeredWindowAttributes(window: Hwnd, key: u32, alpha: u8, flags: u32) -> i32;
+        fn GetWindowRect(window: Hwnd, rect: *mut Rect) -> i32;
+        fn SystemParametersInfoW(action: u32, param: u32, data: *mut Rect, update: u32) -> i32;
+    }
+
+    /// Original `(style, extended style)` per restyled window.
+    static SAVED_STYLES: Mutex<Option<HashMap<usize, (u32, u32)>>> = Mutex::new(None);
+
+    unsafe extern "system" fn collect_hud_window(window: Hwnd, data: isize) -> i32 {
+        unsafe {
+            let mut process_id = 0;
+            GetWindowThreadProcessId(window, &mut process_id);
+            if process_id == std::process::id() {
+                let mut title = [0u16; 64];
+                let len = GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32);
+                if String::from_utf16_lossy(&title[..len.max(0) as usize]) == HUD_WINDOW_TITLE {
+                    (*(data as *mut Vec<Hwnd>)).push(window);
+                }
+            }
+        }
+        1
+    }
+
+    pub(super) fn apply(enabled: bool, hints: &OverlayHints, place: bool) -> PlatformResult<()> {
+        let mut windows: Vec<Hwnd> = Vec::new();
+        unsafe { EnumWindows(collect_hud_window, &mut windows as *mut _ as isize) };
+        for window in windows {
+            // Copy out before calling user32: style changes message the window's thread.
+            let (style, ex_style, after) = {
+                let current = unsafe {
+                    (
+                        GetWindowLongPtrW(window, GWL_STYLE) as u32,
+                        GetWindowLongPtrW(window, GWL_EXSTYLE) as u32,
+                    )
+                };
+                let mut saved = SAVED_STYLES.lock().unwrap();
+                let saved = saved.get_or_insert_default();
+                if enabled {
+                    let original = *saved.entry(window as usize).or_insert(current);
+                    let (style, ex) = hud_window_styles(original.0, original.1, hints);
+                    let after = if hints.always_on_top {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_NOTOPMOST
+                    };
+                    (style, ex, after)
+                } else {
+                    let Some(original) = saved.remove(&(window as usize)) else {
+                        continue;
+                    };
+                    (original.0, original.1, HWND_NOTOPMOST)
+                }
+            };
+            unsafe {
+                SetWindowLongPtrW(window, GWL_STYLE, style as isize);
+                SetWindowLongPtrW(window, GWL_EXSTYLE, ex_style as isize);
+                if enabled && hints.click_through && ex_style & WS_EX_LAYERED != 0 {
+                    SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
+                }
+                let mut flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+                let (mut x, mut y) = (0, 0);
+                let mut frame = Rect::default();
+                let mut work = Rect::default();
+                if enabled
+                    && place
+                    && GetWindowRect(window, &mut frame) != 0
+                    && SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work, 0) != 0
+                {
+                    let display = DisplayBounds::new(
+                        RectF::new(
+                            work.left as f32,
+                            work.top as f32,
+                            (work.right - work.left) as f32,
+                            (work.bottom - work.top) as f32,
+                        ),
+                        1.0,
+                    );
+                    let target = compute_overlay_placement(
+                        &display,
+                        (frame.right - frame.left) as f32,
+                        (frame.bottom - frame.top) as f32,
+                        hints,
+                    )
+                    .frame;
+                    (x, y) = (target.x.round() as i32, target.y.round() as i32);
+                    flags &= !SWP_NOMOVE;
+                }
+                if SetWindowPos(window, after, x, y, 0, 0, flags) == 0 {
+                    return Err(PlatformError::Backend(format!(
+                        "Unable to restyle the Cue HUD window: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_styles_strip_chrome_and_float_without_activating() {
+        let original = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU;
+        let (style, ex) = hud_window_styles(original, WS_EX_APPWINDOW, &OverlayHints::default());
+        assert_eq!(style, WS_POPUP);
+        assert_eq!(ex, WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
     }
 }

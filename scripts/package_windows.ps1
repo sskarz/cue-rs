@@ -1,7 +1,7 @@
 #!/usr/bin/env pwsh
 <#
 .SYNOPSIS
-    Build and package Aere Cue (cue-gpui) for Windows x64.
+    Build and package Aere Cue (cue-gpui) for Windows x64 or arm64.
 .EXAMPLE
     ./scripts/package_windows.ps1
     ./scripts/package_windows.ps1 -Tag v0.6.0-alpha.1 -Target x86_64-pc-windows-msvc
@@ -19,6 +19,12 @@ $DistDir = Join-Path $RootDir "dist"
 
 Push-Location $RootDir
 try {
+    $ArchTarget = if ($Target) { $Target } else { (& rustc -vV | Select-String '^host: ').ToString().Substring(6).Trim() }
+    $Arch = switch ($ArchTarget) {
+        "x86_64-pc-windows-msvc" { "x64" }
+        "aarch64-pc-windows-msvc" { "arm64" }
+        default { throw "Unsupported Windows target: $ArchTarget" }
+    }
     $BuildArgs = @("build", "--release", "-p", "cue-gpui")
     if ($Target -ne "") {
         $BuildArgs += @("--target", $Target)
@@ -43,7 +49,7 @@ try {
 
     New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
-    $StagingDir = Join-Path $DistDir "staging-windows-x64"
+    $StagingDir = Join-Path $DistDir "staging-windows-$Arch"
     if (Test-Path $StagingDir) {
         Remove-Item -Recurse -Force $StagingDir
     }
@@ -61,7 +67,7 @@ try {
         Copy-Item -Path $LicensePath -Destination (Join-Path $StagingDir "LICENSE")
     }
 
-    $ZipName = if ($Tag -ne "") { "Cue-$Tag-windows-x64.zip" } else { "Cue-windows-x64.zip" }
+    $ZipName = if ($Tag -ne "") { "Cue-$Tag-windows-$Arch.zip" } else { "Cue-windows-$Arch.zip" }
     $ZipPath = Join-Path $DistDir $ZipName
 
     if (Test-Path $ZipPath) {

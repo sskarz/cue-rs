@@ -280,7 +280,24 @@ where
                         all_ok = false;
                         break;
                     }
-                    state = self.executor.observe().await?;
+                    let after = self.executor.observe().await?;
+                    if step.kind == ActionKind::KeyCombo
+                        && matches!(
+                            step.target.trim().to_ascii_lowercase().as_str(),
+                            "return" | "enter"
+                        )
+                        && (state.frontmost_app.is_empty()
+                            || after.frontmost_app.is_empty()
+                            || (state.frontmost_app == after.frontmost_app
+                                && state.window_title == after.window_title
+                                && state.page_url == after.page_url
+                                && state.focused_role == after.focused_role
+                                && state.focused_value == after.focused_value))
+                    {
+                        all_ok = false;
+                        break;
+                    }
+                    state = after;
                 }
                 self.world_model.record_skill_outcome(&skill_id, all_ok);
                 if all_ok {
@@ -295,8 +312,11 @@ where
                         pose_transitions,
                     });
                 }
-                // If SWM execution failed partway, fail closed to the LLM planner.
-                self.set_pose(CuePose::Thinking, &mut pose_transitions);
+                // An invoked action may have had side effects even when it reports failure.
+                self.set_pose(CuePose::Error, &mut pose_transitions);
+                return Err(OrchestratorError::ExecutorError(
+                    "skill step failed or has an uncertain outcome; refusing to replay".into(),
+                ));
             }
             ComposerOutcome::Disabled | ComposerOutcome::FallbackToLlm { .. } => {}
         }
@@ -577,6 +597,7 @@ mod tests {
             page_url: "https://example.com".into(),
             dialog_text: None,
             visible_controls: vec!["Search".into()],
+            ..Default::default()
         }
     }
 
@@ -814,5 +835,72 @@ mod tests {
         assert_eq!(res.steps_executed, 1);
         assert_eq!(orch.planner.call_count(), 0);
         assert_eq!(res.final_pose, CuePose::Done);
+    }
+    #[tokio::test]
+    async fn failed_skill_never_routes_to_planner() {
+        struct FailedExecutor;
+        impl StepExecutor for FailedExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                Box::pin(async { Ok(WorldState::default()) })
+            }
+            fn execute_step(
+                &self,
+                _: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                Box::pin(async { Ok(StepOutput::failed("uncertain")) })
+            }
+        }
+        let mut model = WorldModel::new();
+        model.set_enabled(true);
+        model.register_skill(Skill {
+            id: "test".into(),
+            name: "test".into(),
+            intent_patterns: vec!["click search".into()],
+            precondition: StatePredicate::default(),
+            steps: vec![ActionStep::new(ActionKind::Click, "Search")],
+            confidence: 0.98,
+            verified_runs: 1,
+            failed_runs: 0,
+        });
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            model,
+            FailedExecutor,
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![]),
+        );
+        assert!(matches!(
+            orch.run_goal("click search").await,
+            Err(OrchestratorError::ExecutorError(_))
+        ));
+        assert_eq!(orch.planner.call_count(), 0);
+    }
+    #[tokio::test]
+    async fn unchanged_return_is_unverified_and_stops() {
+        let mut model = WorldModel::new();
+        model.register_skill(Skill {
+            id: "return".into(),
+            name: "return".into(),
+            intent_patterns: vec!["submit search".into()],
+            precondition: StatePredicate::default(),
+            steps: vec![ActionStep::new(ActionKind::KeyCombo, "return")],
+            confidence: 0.99,
+            verified_runs: 1,
+            failed_runs: 0,
+        });
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            model,
+            MockExecutor::new(default_world()),
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![]),
+        );
+        assert!(matches!(
+            orch.run_goal("submit search").await,
+            Err(OrchestratorError::ExecutorError(_))
+        ));
+        assert_eq!(orch.planner.call_count(), 0);
     }
 }

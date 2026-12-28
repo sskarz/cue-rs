@@ -1025,6 +1025,7 @@ version = "0.1.0-alpha.5"
 dependencies = [
  "cue-core",
  "serde",
+ "serde_json",
  "thiserror 2.0.24",
 ]
 

@@ -2,7 +2,7 @@
 //!
 //! Provides a deterministic, **strictly fail-closed** fast-path for high-confidence,
 //! verified desktop/browser skills:
-//! - **Off by default** (`WorldModel::default().is_enabled() == false`).
+//! - **On by default** (`WorldModel::default().is_enabled() == false`).
 //! - **Never repeats uncertain or already-attempted actions** in a session.
 //! - **Never bypasses `SafetyGate` or absolute checkout/payment safeguards** — every step
 //!   in a matched skill is checked through [`SafetyGate::evaluate`].
@@ -11,7 +11,9 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::safety::{ActionStep, SafetyDecision, SafetyGate, SafetyOutboundContext, SafetyRisk};
+use crate::safety::{
+    ActionKind, ActionStep, SafetyDecision, SafetyGate, SafetyOutboundContext, SafetyRisk,
+};
 use crate::state::AppSettings;
 
 /// Default fail-closed confidence threshold required before a skill can fast-path.
@@ -33,6 +35,10 @@ pub struct WorldState {
     pub dialog_text: Option<String>,
     #[serde(default)]
     pub visible_controls: Vec<String>,
+    #[serde(default)]
+    pub focused_role: Option<String>,
+    #[serde(default)]
+    pub focused_value: Option<String>,
 }
 
 impl WorldState {
@@ -116,14 +122,107 @@ pub struct Skill {
 impl Skill {
     pub fn matches_goal(&self, goal: &str) -> bool {
         let lower_goal = goal.trim().to_ascii_lowercase();
+        let lower_goal = lower_goal.strip_prefix("please ").unwrap_or(&lower_goal);
         if lower_goal.is_empty() {
             return false;
         }
         self.intent_patterns.iter().any(|p| {
             let pat = p.trim().to_ascii_lowercase();
-            !pat.is_empty() && lower_goal.contains(&pat)
+            !pat.is_empty() && lower_goal == pat
         })
     }
+}
+
+// Built-in search commands accept one app and one single-intent query.
+fn builtin_search(goal: &str) -> Option<Skill> {
+    let goal = goal.trim();
+    let lower = goal.to_ascii_lowercase();
+    let (app, query) = if let Some(low) = lower.strip_prefix("open ") {
+        let rest = &goal[5..];
+        let (at, len) = low
+            .find(" and search for ")
+            .map(|i| (i, 16))
+            .or_else(|| low.find(" and search ").map(|i| (i, 12)))?;
+        (&rest[..at], &rest[at + len..])
+    } else {
+        let low = lower.strip_prefix("search for ")?;
+        let rest = &goal[11..];
+        let at = low.rfind(" in ")?;
+        (&rest[at + 4..], &rest[..at])
+    };
+    let app = app.trim();
+    let query = query.trim();
+    let app_base = app.strip_suffix(".app").unwrap_or(app);
+    let forbidden = [
+        "and", "then", "next", "finally", "please", "also", "after", "before", "in", "on", "of",
+        "for", "with", "from", "at", "by", "open", "launch", "go", "navigate", "click", "press",
+        "type", "save", "close", "quit", "delete", "remove", "move", "copy", "create", "make",
+        "set", "turn", "run", "send", "read", "search", "tell", "show", "write", "edit", "replace",
+        "switch", "select", "scroll", "download", "upload", "buy", "order", "pay", "call",
+        "message", "email", "check", "add", "put", "fill", "enter", "use", "try",
+    ];
+    if app.len() > 64
+        || app_base.is_empty()
+        || app_base.starts_with('-')
+        || !app_base
+            .chars()
+            .all(|c| c.is_alphanumeric() || " -'&+".contains(c))
+    {
+        return None;
+    }
+    let words: Vec<_> = app_base.split_whitespace().collect();
+    if words.is_empty()
+        || words.len() > 6
+        || words.iter().any(|word| {
+            forbidden.contains(
+                &word
+                    .trim_matches(|c| "-'&+".contains(c))
+                    .to_ascii_lowercase()
+                    .as_str(),
+            )
+        })
+    {
+        return None;
+    }
+    if query.is_empty() || query.len() > 200 {
+        return None;
+    }
+    let joiners = [
+        "and", "then", "next", "finally", "but", "so", "also", "please", "plus",
+    ];
+    if query
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|w| joiners.contains(&w.to_ascii_lowercase().as_str()))
+    {
+        return None;
+    }
+    let chars: Vec<char> = query.chars().collect();
+    if chars.iter().enumerate().any(|(i, c)| {
+        if c.is_alphanumeric() || matches!(*c, ' ' | '\'' | '"' | '-' | '+' | '*' | '/') {
+            false
+        } else if *c == '.' {
+            chars.get(i + 1) == Some(&' ')
+        } else {
+            !((*c == '?' || *c == '!') && i + 1 == chars.len())
+        }
+    }) {
+        return None;
+    }
+    Some(Skill {
+        id: "builtin.search".into(),
+        name: "Search in app".into(),
+        intent_patterns: vec![goal.into()],
+        precondition: StatePredicate::default(),
+        steps: vec![
+            ActionStep::new(ActionKind::OpenApp, app),
+            ActionStep::new(ActionKind::KeyCombo, "cmd+f"),
+            ActionStep::new(ActionKind::TypeText, query),
+            ActionStep::new(ActionKind::KeyCombo, "return"),
+        ],
+        confidence: 0.92,
+        verified_runs: 0,
+        failed_runs: 0,
+    })
 }
 
 /// Deterministic action signature used to prevent repeating uncertain actions.
@@ -142,7 +241,7 @@ pub fn action_signature(step: &ActionStep) -> String {
 
 /// Symbolic World Model Lite state container.
 ///
-/// **Off by default** (`enabled == false`) so callers must explicitly opt in.
+/// **On by default** (`enabled == true`) so callers must explicitly opt in.
 #[derive(Debug, Clone)]
 pub struct WorldModel {
     enabled: bool,
@@ -158,10 +257,10 @@ impl Default for WorldModel {
 }
 
 impl WorldModel {
-    /// Creates a new `WorldModel` with SWM-Lite **disabled by default**.
+    /// Creates a new `WorldModel` with SWM-Lite **enabled by default**.
     pub fn new() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             min_confidence: DEFAULT_MIN_CONFIDENCE,
             skills: Vec::new(),
             attempted_signatures: HashSet::new(),
@@ -190,6 +289,39 @@ impl WorldModel {
 
     pub fn register_skill(&mut self, skill: Skill) {
         self.skills.push(skill);
+    }
+
+    /// Load learned skills from a JSON file; a missing file is an empty catalog.
+    pub fn load_skills(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        match std::fs::read(path) {
+            Ok(bytes) => self.skills = serde_json::from_slice(&bytes)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        Ok(())
+    }
+
+    /// Persist learned skills with a sibling temporary file and rename.
+    pub fn save_skills(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!(".swm_skills.{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.skills)?)?;
+        #[cfg(target_os = "windows")]
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
     }
 
     /// Marks an action step as already attempted in the current session so SWM-Lite
@@ -259,9 +391,11 @@ impl SkillComposer {
             return ComposerOutcome::Disabled;
         }
 
+        let builtin = builtin_search(goal);
         let candidates: Vec<&Skill> = model
             .skills
             .iter()
+            .chain(builtin.iter())
             .filter(|skill| {
                 !skill.steps.is_empty()
                     && skill.confidence >= model.min_confidence
@@ -362,20 +496,60 @@ mod tests {
             page_url: "https://example.com/".into(),
             dialog_text: None,
             visible_controls: vec!["Docs".into()],
+            ..Default::default()
         }
     }
 
     #[test]
-    fn swm_is_off_by_default() {
+    fn skill_catalog_persists_across_models() {
+        let path = std::env::temp_dir().join(format!("cue-skills-{}.json", uuid::Uuid::new_v4()));
+        let mut first = WorldModel::new();
+        first.register_skill(sample_safe_skill("docs", "open docs"));
+        first.save_skills(&path).unwrap();
+        let mut second = WorldModel::new();
+        second.load_skills(&path).unwrap();
+        assert_eq!(first.skills(), second.skills());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn builtins_reject_multistep_queries_and_unsafe_apps() {
+        for goal in [
+            "open Safari and search for weather and send email",
+            "open Safari and Chrome and search for weather",
+            "search for cats in /Applications/Safari",
+            "open Safari and search for cats; delete files",
+            "open Safari and search for cats? then mail",
+        ] {
+            assert!(builtin_search(goal).is_none(), "{goal}");
+        }
+        for goal in [
+            "open Safari and search for weather today",
+            "open Safari and search cats",
+            "search for cats in hats in Safari",
+        ] {
+            assert!(builtin_search(goal).is_some(), "{goal}");
+        }
+    }
+
+    #[test]
+    fn matching_does_not_swallow_a_second_intent() {
+        let skill = sample_safe_skill("docs", "open docs");
+        assert!(skill.matches_goal("open docs"));
+        assert!(!skill.matches_goal("open docs and send a message"));
+    }
+
+    #[test]
+    fn swm_is_on_by_default() {
         let model = WorldModel::default();
-        assert!(!model.is_enabled());
+        assert!(model.is_enabled());
         let outcome = SkillComposer::compose(
             &model,
             "open docs",
             &safari_state(),
             &AppSettings::default(),
         );
-        assert_eq!(outcome, ComposerOutcome::Disabled);
+        assert!(matches!(outcome, ComposerOutcome::FallbackToLlm { .. }));
     }
 
     #[test]

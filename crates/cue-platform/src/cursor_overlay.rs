@@ -41,7 +41,9 @@
 //!   `overlay.advance(dt)` (e.g. `1.0 / 60.0`) while [`AiCursorOverlay::is_animating`] is true.
 #![allow(dead_code)]
 
-use std::sync::{Arc, Mutex, Weak};
+#[cfg(target_os = "macos")]
+use std::sync::Weak;
+use std::sync::{Arc, Mutex};
 
 use crate::geometry::RectF;
 
@@ -1176,6 +1178,7 @@ impl AiCursorOverlay {
         Self {
             inner: Arc::new(OverlayInner {
                 model: Mutex::new(Model::default()),
+                #[allow(clippy::default_constructed_unit_structs)] // a unit struct off macOS only
                 native: Mutex::new(platform::NativeState::default()),
             }),
         }

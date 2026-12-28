@@ -105,6 +105,9 @@ jobs:
           echo "CUE_NOTARY_KEY_PATH=${KEY_PATH}" >> "$GITHUB_ENV"
           echo "Notarization: App Store Connect API key ready (key id ${CUE_NOTARY_KEY_ID})."
 
+      - name: Run workspace tests
+        run: cargo test --workspace --target aarch64-apple-darwin
+
       - name: Build and package macOS DMG
         shell: bash
         run: |
@@ -154,9 +157,15 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Package Windows (x64)
+    name: Package Windows (${{ matrix.arch }})
     needs: prepare
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: windows-latest, target: x86_64-pc-windows-msvc }
+          - { arch: arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -164,27 +173,36 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Run workspace tests
+        run: cargo test --workspace --target ${{ matrix.target }}
+
       - name: Build and package Windows ZIP
         shell: pwsh
         run: |
-          ./scripts/package_windows.ps1 -Tag "${{ needs.prepare.outputs.tag }}" -Target "x86_64-pc-windows-msvc"
+          ./scripts/package_windows.ps1 -Tag "${{ needs.prepare.outputs.tag }}" -Target "${{ matrix.target }}"
 
       - name: Upload Windows ZIP artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-windows-x64
-          path: dist/Cue-${{ needs.prepare.outputs.tag }}-windows-x64.zip
+          name: release-windows-${{ matrix.arch }}
+          path: dist/Cue-${{ needs.prepare.outputs.tag }}-windows-${{ matrix.arch }}.zip
           if-no-files-found: error
 
   build-linux:
-    name: Package Linux (x64)
+    name: Package Linux (${{ matrix.arch }})
     needs: prepare
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { arch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -209,22 +227,25 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-gnu
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace --target ${{ matrix.target }}
 
       - name: Build and package Linux tarball
         shell: bash
         run: |
           chmod +x scripts/package_linux.sh
-          scripts/package_linux.sh --tag "${{ needs.prepare.outputs.tag }}" --target x86_64-unknown-linux-gnu
+          scripts/package_linux.sh --tag "${{ needs.prepare.outputs.tag }}" --target "${{ matrix.target }}"
 
       - name: Upload Linux tarball artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-linux-x64
-          path: dist/Cue-${{ needs.prepare.outputs.tag }}-linux-x64.tar.gz
+          name: release-linux-${{ matrix.arch }}
+          path: dist/Cue-${{ needs.prepare.outputs.tag }}-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
   publish:
@@ -239,9 +260,14 @@ jobs:
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         shell: bash
         run: |
           cd release-assets
+          for asset in "Cue-${RELEASE_TAG}-macos-arm64.dmg" "Cue-${RELEASE_TAG}-windows-x64.zip" "Cue-${RELEASE_TAG}-windows-arm64.zip" "Cue-${RELEASE_TAG}-linux-x64.tar.gz" "Cue-${RELEASE_TAG}-linux-arm64.tar.gz"; do
+            test -f "$asset" || { echo "Missing release asset: $asset" >&2; exit 1; }
+          done
           sha256sum Cue-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -263,5 +289,7 @@ jobs:
           files: |
             release-assets/Cue-${{ needs.prepare.outputs.tag }}-macos-arm64.dmg
             release-assets/Cue-${{ needs.prepare.outputs.tag }}-windows-x64.zip
+            release-assets/Cue-${{ needs.prepare.outputs.tag }}-windows-arm64.zip
             release-assets/Cue-${{ needs.prepare.outputs.tag }}-linux-x64.tar.gz
+            release-assets/Cue-${{ needs.prepare.outputs.tag }}-linux-arm64.tar.gz
             release-assets/SHA256SUMS.txt

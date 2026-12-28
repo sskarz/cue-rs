@@ -524,6 +524,7 @@ fn checkout_world() -> WorldState {
         page_url: "https://checkout.stripe.com/c/pay/cs_test_001".into(),
         dialog_text: None,
         visible_controls: vec!["Add to cart".into(), "Place order".into()],
+        ..Default::default()
     }
 }
 
@@ -535,6 +536,7 @@ fn docs_world() -> WorldState {
         page_url: "https://docs.example.com/start".into(),
         dialog_text: None,
         visible_controls: vec!["Search".into(), "Next".into()],
+        ..Default::default()
     }
 }
 
@@ -836,7 +838,7 @@ async fn swm_lite_fail_closed_never_replays_uncertain_action_twice() {
     });
 
     // Executor fails the SWM step; orchestrator must record failure, decay confidence,
-    // mark step attempted, and fall back to LLM without replaying the SWM skill.
+    // mark the step attempted, and stop without routing to the planner.
     let executor = RecordingExecutor::with_outcomes(
         docs_world(),
         vec![StepOutput::failed("Next button moved")],
@@ -855,10 +857,9 @@ async fn swm_lite_fail_closed_never_replays_uncertain_action_twice() {
         planner,
     );
 
-    let res = orch.run_goal("go to next page").await.unwrap();
-    assert!(!res.used_swm_fast_path);
-    assert_eq!(res.steps_executed, 1);
-    assert_eq!(res.final_pose, CuePose::Done);
+    let result = orch.run_goal("next page").await;
+    assert!(matches!(result, Err(OrchestratorError::ExecutorError(_))));
+    assert_eq!(orch.pose(), CuePose::Error);
 
     // Subsequent composition MUST fail closed to LLM (confidence decayed + step attempted).
     let second = SkillComposer::compose(

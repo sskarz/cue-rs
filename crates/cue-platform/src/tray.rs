@@ -5,7 +5,9 @@
 //! - [`TrayState`]: current [`CuePose`], `live_dangerously` badge flag, and tooltip string.
 //! - [`SystemTrayController`]: lifecycle + state update trait with command callback dispatch.
 //! - [`MockSystemTray`]: deterministic in-memory controller for unit/integration tests.
-//! - Native [`MacOsSystemTray`] (on macOS) plus [`WindowsSystemTray`] and [`LinuxSystemTray`] stubs.
+//! - Native [`MacOsSystemTray`] (macOS) and [`WindowsSystemTray`] (`Shell_NotifyIconW`).
+//! - [`LinuxSystemTray`]: a state file for panel widgets plus `notify-send` alerts. It draws no
+//!   clickable tray icon.
 
 use std::sync::{Arc, Mutex};
 
@@ -320,9 +322,12 @@ struct StubTrayInner {
     callback: Option<Arc<dyn Fn(TrayCommand) + Send + Sync + 'static>>,
 }
 
-/// Windows system tray controller stub (keeps Windows CI clippy-clean without native shell crates).
+/// Windows notification-area controller. Left click opens the popover, right click the menu.
+/// Off Windows it only tracks state.
 pub struct WindowsSystemTray {
-    inner: Mutex<StubTrayInner>,
+    inner: Arc<Mutex<StubTrayInner>>,
+    #[cfg(target_os = "windows")]
+    native: Mutex<Option<win32_tray::Icon>>,
 }
 
 impl Default for WindowsSystemTray {
@@ -334,38 +339,61 @@ impl Default for WindowsSystemTray {
 impl WindowsSystemTray {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(StubTrayInner::default()),
+            inner: Arc::default(),
+            #[cfg(target_os = "windows")]
+            native: Mutex::new(None),
         }
     }
 
     /// Dispatches a tray command into the registered callback when running.
     pub fn dispatch_command(&self, command: TrayCommand) {
-        let cb = {
-            let guard = self.inner.lock().unwrap();
-            if guard.running {
-                guard.callback.clone()
-            } else {
-                None
-            }
-        };
-        if let Some(callback) = cb {
-            callback(command);
+        dispatch(&self.inner, command);
+    }
+}
+
+fn dispatch(inner: &Mutex<StubTrayInner>, command: TrayCommand) {
+    let callback = {
+        let guard = inner.lock().unwrap();
+        if guard.running {
+            guard.callback.clone()
+        } else {
+            None
         }
+    };
+    if let Some(callback) = callback {
+        callback(command);
     }
 }
 
 impl SystemTrayController for WindowsSystemTray {
     fn start(&self, callback: TrayCommandCallback) -> PlatformResult<()> {
-        let mut guard = self.inner.lock().unwrap();
-        guard.running = true;
-        guard.callback = Some(Arc::from(callback));
+        {
+            let mut guard = self.inner.lock().unwrap();
+            guard.running = true;
+            guard.callback = Some(Arc::from(callback));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut native = self.native.lock().unwrap();
+            if native.is_none() {
+                *native = Some(win32_tray::Icon::show(Arc::clone(&self.inner))?);
+            }
+        }
         Ok(())
     }
 
     fn stop(&self) -> PlatformResult<()> {
-        let mut guard = self.inner.lock().unwrap();
-        guard.running = false;
-        guard.callback = None;
+        {
+            let mut guard = self.inner.lock().unwrap();
+            guard.running = false;
+            guard.callback = None;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // Released before joining so the tray thread is never waited on while locked.
+            let icon = self.native.lock().unwrap().take();
+            drop(icon);
+        }
         Ok(())
     }
 
@@ -375,6 +403,10 @@ impl SystemTrayController for WindowsSystemTray {
 
     fn update_state(&self, state: TrayState) -> PlatformResult<()> {
         self.inner.lock().unwrap().state = state;
+        #[cfg(target_os = "windows")]
+        if let Some(icon) = self.native.lock().unwrap().as_ref() {
+            icon.refresh();
+        }
         Ok(())
     }
 
@@ -397,7 +429,9 @@ impl SystemTray for WindowsSystemTray {
     }
 }
 
-/// Linux system tray controller stub (StatusNotifierItem / AppIndicator placeholder).
+/// Linux tray bridge. While running, mirrors [`TrayState`] to
+/// `$XDG_RUNTIME_DIR/aere-cue/tray-state.json` and raises a desktop notification when Cue needs
+/// attention. It draws no tray icon, so commands arrive only through `dispatch_command`.
 pub struct LinuxSystemTray {
     inner: Mutex<StubTrayInner>,
 }
@@ -436,6 +470,8 @@ impl SystemTrayController for LinuxSystemTray {
         let mut guard = self.inner.lock().unwrap();
         guard.running = true;
         guard.callback = Some(Arc::from(callback));
+        #[cfg(target_os = "linux")]
+        linux_bridge::publish(&guard.state);
         Ok(())
     }
 
@@ -443,6 +479,8 @@ impl SystemTrayController for LinuxSystemTray {
         let mut guard = self.inner.lock().unwrap();
         guard.running = false;
         guard.callback = None;
+        #[cfg(target_os = "linux")]
+        linux_bridge::remove();
         Ok(())
     }
 
@@ -451,7 +489,15 @@ impl SystemTrayController for LinuxSystemTray {
     }
 
     fn update_state(&self, state: TrayState) -> PlatformResult<()> {
-        self.inner.lock().unwrap().state = state;
+        let mut guard = self.inner.lock().unwrap();
+        #[cfg(target_os = "linux")]
+        if guard.running {
+            linux_bridge::publish(&state);
+            if let Some(body) = linux_tray_notification(&guard.state, &state) {
+                linux_bridge::notify(body);
+            }
+        }
+        guard.state = state;
         Ok(())
     }
 
@@ -471,6 +517,518 @@ impl SystemTray for LinuxSystemTray {
 
     fn current_pose(&self) -> CuePose {
         self.state().pose
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+const TRAY_ICON_SIZE: usize = 32;
+
+/// Draws the Cue index card for the Windows notification area as top-down `0xAARRGGBB` pixels:
+/// open eyes (closed when paused) over a pose-colored stripe, red-bordered in Live Dangerously.
+#[cfg(any(target_os = "windows", test))]
+fn tray_icon_pixels(pose: CuePose, live_dangerously: bool) -> Vec<u32> {
+    const PAPER: u32 = 0xFFFD_F8EC;
+    const INK: u32 = 0xFF26_2420;
+    const DANGER: u32 = 0xFFD9_3025;
+    let stripe = match pose {
+        CuePose::Resting => 0xFF9A_958A,
+        CuePose::Listening => 0xFF2F_80ED,
+        CuePose::Thinking => 0xFF8E_5CD9,
+        CuePose::Acting => 0xFFF2_8C28,
+        CuePose::Confirming => 0xFFF2_C94C,
+        CuePose::Done => 0xFF27_AE60,
+        CuePose::Error => 0xFFEB_5757,
+        CuePose::Paused => 0xFF4F_4A43,
+    };
+    let border = if live_dangerously { DANGER } else { INK };
+    let eye_rows = if pose == CuePose::Paused {
+        13..15
+    } else {
+        10..16
+    };
+    let mut pixels = vec![0; TRAY_ICON_SIZE * TRAY_ICON_SIZE];
+    for y in 4..28 {
+        for x in 1..31 {
+            let edge = !(3..29).contains(&x) || !(6..26).contains(&y);
+            let eye = eye_rows.contains(&y) && ((9..13).contains(&x) || (19..23).contains(&x));
+            pixels[y * TRAY_ICON_SIZE + x] = if edge {
+                border
+            } else if eye {
+                INK
+            } else if y >= 20 {
+                stripe
+            } else {
+                PAPER
+            };
+        }
+    }
+    pixels
+}
+
+/// Notification text for a change worth interrupting the user about.
+#[cfg(any(target_os = "linux", test))]
+fn linux_tray_notification(previous: &TrayState, next: &TrayState) -> Option<&'static str> {
+    if next.live_dangerously && !previous.live_dangerously {
+        return Some("Live Dangerously mode is on");
+    }
+    if next.pose == previous.pose {
+        return None;
+    }
+    match next.pose {
+        CuePose::Confirming => Some("Cue is waiting for your confirmation"),
+        CuePose::Error => Some("Cue hit an error"),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_bridge {
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    use super::{TrayState, format_tray_title, format_tray_tooltip};
+
+    fn state_path() -> Option<PathBuf> {
+        // Unit tests must not touch the developer's session.
+        if cfg!(test) {
+            return None;
+        }
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+        Some(PathBuf::from(runtime).join("aere-cue/tray-state.json"))
+    }
+
+    /// Best effort: a missing runtime directory must not break tray state tracking.
+    pub(super) fn publish(state: &TrayState) {
+        let Some(path) = state_path() else { return };
+        let json = serde_json::json!({
+            "pose": state.pose,
+            "live_dangerously": state.live_dangerously,
+            "title": format_tray_title(state),
+            "tooltip": format_tray_tooltip(state),
+        });
+        let staged = path.with_extension("tmp");
+        if let Some(dir) = path.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+            && std::fs::write(&staged, json.to_string()).is_ok()
+        {
+            let _ = std::fs::rename(staged, path);
+        }
+    }
+
+    pub(super) fn remove() {
+        if let Some(path) = state_path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    pub(super) fn notify(body: &str) {
+        if cfg!(test) {
+            return;
+        }
+        let child = Command::new("notify-send")
+            .args(["--app-name=Aere Cue", "Aere Cue", body])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Ok(mut child) = child {
+            // Reaped off-thread so a slow notification daemon never stalls the UI.
+            std::thread::spawn(move || child.wait());
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win32_tray {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::JoinHandle;
+
+    use super::{
+        StubTrayInner, TRAY_ICON_SIZE, TrayCommand, dispatch, format_tray_tooltip, tray_icon_pixels,
+    };
+    use crate::{PlatformError, PlatformResult};
+
+    type Handle = *mut c_void;
+    type WindowProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
+
+    const WM_NULL: u32 = 0x0000;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_TRAY: u32 = 0x8001;
+    const WM_REFRESH: u32 = 0x8002;
+    const NIM_ADD: u32 = 0;
+    const NIM_MODIFY: u32 = 1;
+    const NIM_DELETE: u32 = 2;
+    const NIF_MESSAGE: u32 = 1;
+    const NIF_ICON: u32 = 2;
+    const NIF_TIP: u32 = 4;
+    const MF_CHECKED: u32 = 0x0008;
+    const TPM_RIGHTBUTTON: u32 = 0x0002;
+    const TPM_RETURNCMD: u32 = 0x0100;
+
+    #[repr(C)]
+    struct NotifyIconData {
+        size: u32,
+        window: Handle,
+        id: u32,
+        flags: u32,
+        callback_message: u32,
+        icon: Handle,
+        tip: [u16; 128],
+        state: u32,
+        state_mask: u32,
+        info: [u16; 256],
+        version: u32,
+        info_title: [u16; 64],
+        info_flags: u32,
+        guid: [u8; 16],
+        balloon_icon: Handle,
+    }
+
+    #[repr(C)]
+    struct WndClass {
+        style: u32,
+        proc: WindowProc,
+        class_extra: i32,
+        window_extra: i32,
+        instance: Handle,
+        icon: Handle,
+        cursor: Handle,
+        background: Handle,
+        menu_name: *const u16,
+        class_name: *const u16,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        window: Handle,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn Shell_NotifyIconW(message: u32, data: *mut NotifyIconData) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassW(class: *const WndClass) -> u16;
+        fn RegisterWindowMessageW(name: *const u16) -> u32;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: Handle,
+            menu: Handle,
+            instance: Handle,
+            param: Handle,
+        ) -> Handle;
+        fn DefWindowProcW(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
+        fn DestroyWindow(window: Handle) -> i32;
+        fn GetMessageW(msg: *mut Msg, window: Handle, min: u32, max: u32) -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> isize;
+        fn PostMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> i32;
+        fn PostQuitMessage(code: i32);
+        fn CreateIcon(
+            instance: Handle,
+            width: i32,
+            height: i32,
+            planes: u8,
+            bits_per_pixel: u8,
+            and_bits: *const u8,
+            xor_bits: *const u8,
+        ) -> Handle;
+        fn DestroyIcon(icon: Handle) -> i32;
+        fn CreatePopupMenu() -> Handle;
+        fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> i32;
+        fn TrackPopupMenu(
+            menu: Handle,
+            flags: u32,
+            x: i32,
+            y: i32,
+            reserved: i32,
+            window: Handle,
+            rect: Handle,
+        ) -> i32;
+        fn DestroyMenu(menu: Handle) -> i32;
+        fn GetCursorPos(point: *mut Point) -> i32;
+        fn SetForegroundWindow(window: Handle) -> i32;
+        fn GetDpiForSystem() -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> Handle;
+    }
+
+    struct TrayWindow {
+        inner: Arc<Mutex<StubTrayInner>>,
+        /// Broadcast by Explorer after it restarts; the icon must then be added again.
+        taskbar_created: u32,
+        icon: Handle,
+    }
+
+    thread_local! {
+        static TRAY: RefCell<Option<TrayWindow>> = const { RefCell::new(None) };
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    fn icon_data(window: Handle) -> NotifyIconData {
+        let mut data: NotifyIconData = unsafe { std::mem::zeroed() };
+        data.size = std::mem::size_of::<NotifyIconData>() as u32;
+        data.window = window;
+        data.id = 1;
+        data
+    }
+
+    /// Adds or refreshes the icon from the shared state.
+    fn draw(window: Handle, message: u32) {
+        // No thread-local borrow is held across the shell call, which can re-enter the proc.
+        let Some(inner) = shared() else { return };
+        let state = inner.lock().unwrap().state.clone();
+        let pixels = tray_icon_pixels(state.pose, state.live_dangerously);
+        let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let and_mask = [0u8; TRAY_ICON_SIZE * TRAY_ICON_SIZE / 8];
+        let size = TRAY_ICON_SIZE as i32;
+        let icon = unsafe {
+            CreateIcon(
+                GetModuleHandleW(std::ptr::null()),
+                size,
+                size,
+                1,
+                32,
+                and_mask.as_ptr(),
+                bytes.as_ptr(),
+            )
+        };
+        let mut data = icon_data(window);
+        data.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.callback_message = WM_TRAY;
+        data.icon = icon;
+        let tip = wide(&format_tray_tooltip(&state));
+        let len = tip.len().min(data.tip.len() - 1);
+        data.tip[..len].copy_from_slice(&tip[..len]);
+        unsafe {
+            // Fails while no shell is running; TaskbarCreated retries.
+            Shell_NotifyIconW(message, &mut data);
+        }
+        let previous = TRAY.with_borrow_mut(|slot| {
+            slot.as_mut()
+                .map(|tray| std::mem::replace(&mut tray.icon, icon))
+        });
+        if let Some(previous) = previous.filter(|icon| !icon.is_null()) {
+            unsafe { DestroyIcon(previous) };
+        }
+    }
+
+    fn shared() -> Option<Arc<Mutex<StubTrayInner>>> {
+        TRAY.with_borrow(|slot| slot.as_ref().map(|tray| Arc::clone(&tray.inner)))
+    }
+
+    fn show_menu(window: Handle, inner: &Mutex<StubTrayInner>) {
+        let live = inner.lock().unwrap().state.live_dangerously;
+        let mut cursor = Point::default();
+        let choice = unsafe {
+            let menu = CreatePopupMenu();
+            for (index, command) in TrayCommand::ALL.iter().enumerate() {
+                let checked = *command == TrayCommand::ToggleLiveDangerously && live;
+                let label = wide(command.menu_label());
+                let flags = if checked { MF_CHECKED } else { 0 };
+                AppendMenuW(menu, flags, index + 1, label.as_ptr());
+            }
+            GetCursorPos(&mut cursor);
+            // Without foreground the menu would not close on an outside click.
+            SetForegroundWindow(window);
+            let choice = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                cursor.x,
+                cursor.y,
+                0,
+                window,
+                std::ptr::null_mut(),
+            );
+            DestroyMenu(menu);
+            PostMessageW(window, WM_NULL, 0, 0);
+            choice
+        };
+        if let Some(command) = usize::try_from(choice)
+            .ok()
+            .and_then(|id| id.checked_sub(1))
+            .and_then(|index| TrayCommand::ALL.get(index))
+        {
+            dispatch(inner, *command);
+        }
+    }
+
+    unsafe extern "system" fn window_proc(
+        window: Handle,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        match message {
+            WM_TRAY => {
+                let Some(inner) = shared() else { return 0 };
+                match lparam as u32 {
+                    WM_LBUTTONUP => {
+                        let mut cursor = Point::default();
+                        let scale = unsafe {
+                            GetCursorPos(&mut cursor);
+                            f64::from(GetDpiForSystem().max(96)) / 96.0
+                        };
+                        dispatch(
+                            &inner,
+                            TrayCommand::TogglePopover {
+                                anchor_x: f64::from(cursor.x) / scale,
+                                anchor_y: f64::from(cursor.y) / scale,
+                            },
+                        );
+                    }
+                    WM_RBUTTONUP => show_menu(window, &inner),
+                    _ => {}
+                }
+                0
+            }
+            WM_REFRESH => {
+                draw(window, NIM_MODIFY);
+                0
+            }
+            WM_CLOSE => {
+                unsafe {
+                    Shell_NotifyIconW(NIM_DELETE, &mut icon_data(window));
+                    DestroyWindow(window);
+                }
+                0
+            }
+            WM_DESTROY => {
+                unsafe { PostQuitMessage(0) };
+                0
+            }
+            _ => {
+                let restarted = TRAY.with_borrow(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|tray| tray.taskbar_created == message)
+                });
+                if restarted {
+                    draw(window, NIM_ADD);
+                }
+                unsafe { DefWindowProcW(window, message, wparam, lparam) }
+            }
+        }
+    }
+
+    /// The hidden window and message loop behind one notification icon.
+    pub(super) struct Icon {
+        window: usize,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Icon {
+        pub(super) fn show(inner: Arc<Mutex<StubTrayInner>>) -> PlatformResult<Self> {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let thread = std::thread::Builder::new()
+                .name("cue-windows-tray".into())
+                .spawn(move || unsafe {
+                    let class_name = wide("AereCueTray");
+                    let instance = GetModuleHandleW(std::ptr::null());
+                    let class = WndClass {
+                        style: 0,
+                        proc: window_proc,
+                        class_extra: 0,
+                        window_extra: 0,
+                        instance,
+                        icon: std::ptr::null_mut(),
+                        cursor: std::ptr::null_mut(),
+                        background: std::ptr::null_mut(),
+                        menu_name: std::ptr::null(),
+                        class_name: class_name.as_ptr(),
+                    };
+                    // Fails harmlessly when an earlier tray already registered the class.
+                    RegisterClassW(&class);
+                    TRAY.set(Some(TrayWindow {
+                        inner,
+                        taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+                        icon: std::ptr::null_mut(),
+                    }));
+                    let window = CreateWindowExW(
+                        0,
+                        class_name.as_ptr(),
+                        class_name.as_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        instance,
+                        std::ptr::null_mut(),
+                    );
+                    if window.is_null() {
+                        return;
+                    }
+                    draw(window, NIM_ADD);
+                    let _ = ready_tx.send(window as usize);
+                    let mut msg: Msg = std::mem::zeroed();
+                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    if let Some(tray) = TRAY.take()
+                        && !tray.icon.is_null()
+                    {
+                        DestroyIcon(tray.icon);
+                    }
+                })?;
+            let window = ready_rx.recv().map_err(|_| {
+                PlatformError::Backend("Unable to create the Windows tray window".into())
+            })?;
+            Ok(Self {
+                window,
+                thread: Some(thread),
+            })
+        }
+
+        pub(super) fn refresh(&self) {
+            unsafe { PostMessageW(self.window as Handle, WM_REFRESH, 0, 0) };
+        }
+    }
+
+    impl Drop for Icon {
+        fn drop(&mut self) {
+            unsafe { PostMessageW(self.window as Handle, WM_CLOSE, 0, 0) };
+            // A tray callback may stop the tray; that thread cannot join itself.
+            if let Some(thread) = self.thread.take()
+                && thread.thread().id() != std::thread::current().id()
+            {
+                let _ = thread.join();
+            }
+        }
     }
 }
 
@@ -743,6 +1301,33 @@ mod tests {
             *seen.lock().unwrap(),
             vec![TrayCommand::ToggleHud, TrayCommand::Quit]
         );
+    }
+
+    #[test]
+    fn tray_icons_differ_per_pose_and_mode() {
+        let mut seen = HashSet::new();
+        for pose in CuePose::ALL {
+            for live in [false, true] {
+                let pixels = tray_icon_pixels(pose, live);
+                assert_eq!(pixels.len(), TRAY_ICON_SIZE * TRAY_ICON_SIZE);
+                assert!(seen.insert(pixels), "duplicate icon for {pose:?} {live}");
+            }
+        }
+    }
+
+    #[test]
+    fn linux_notifies_only_on_new_attention_states() {
+        let resting = TrayState::new(CuePose::Resting);
+        let confirming = TrayState::new(CuePose::Confirming);
+        assert!(linux_tray_notification(&resting, &confirming).is_some());
+        assert!(linux_tray_notification(&confirming, &confirming).is_none());
+        assert!(linux_tray_notification(&confirming, &resting).is_none());
+
+        let live = TrayState {
+            live_dangerously: true,
+            ..resting.clone()
+        };
+        assert!(linux_tray_notification(&resting, &live).is_some());
     }
 
     #[test]

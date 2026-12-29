@@ -23,14 +23,15 @@ use cue_core::{
     AppSettings, BoxFuture, ConfigStore, ConfirmationHandler, ConfirmationResponse, CuePose,
     ImageAttachment, InstallContext, LlmClient, LlmError, LlmMessage, LlmProvider, LlmRequest,
     Orchestrator, OrchestratorConfig, OrchestratorError, PlannerOutput, PreparedUpdate, SafetyRisk,
-    SpendingGuard, StepExecutor, StepOutcome, StepOutput, StepRecord, StreamEvent, TokenUsage,
-    UP_TO_DATE_AUTO_HIDE_SECS, UpdateCenter, UpdateChecker, UpdatePhase, UpdateSnapshot,
-    WorldModel, WorldState, current_install_context, discover_agent, extract_staged_update,
-    friendly_update_error, install_and_relaunch, unix_now, update_staging_dir,
+    SpendingGuard, StepExecutor, StepOutcome, StepOutput, StepRecord, StreamEvent, ThemeMode,
+    TokenUsage, UP_TO_DATE_AUTO_HIDE_SECS, UpdateCenter, UpdateChecker, UpdatePhase,
+    UpdateSnapshot, WorldModel, WorldState, current_install_context, discover_agent,
+    extract_staged_update, friendly_update_error, install_and_relaunch, unix_now,
+    update_staging_dir,
 };
 use cue_platform::cursor_overlay::AiCursorOverlay;
 use cue_platform::{
-    AxNode, AxSnapshot, DisplayBounds, MouseButton, OverlayHints, PlatformBackend, PngFrame,
+    AxNode, AxSnapshot, DisplayBounds, MouseButton, OverlayHints, PlatformBackend, PngFrame, RectF,
 };
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -1406,6 +1407,7 @@ async fn run_runtime_loop(
     // Updater service seeded from persisted preferences (auto-check toggle + last check time).
     let update = UpdateRuntime::new(&prefs, store.path(), event_tx.clone());
 
+    let initial_dark = settings.theme == ThemeMode::ChalkOnSlate;
     let _ = event_tx.send(RuntimeEvent::ConfigLoaded {
         settings,
         prefs,
@@ -1445,12 +1447,14 @@ async fn run_runtime_loop(
     let mut active_task: Option<JoinHandle<()>> = None;
     let task_generation = Arc::new(AtomicU64::new(0));
     let cursor = CursorDriver::new();
+    cursor.set_dark_mode(initial_dark);
 
     // 2. Process incoming commands from GPUI.
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             RuntimeCommand::SaveConfig { settings, prefs } => {
                 audio.set_enabled(prefs.tactile_cues_enabled);
+                cursor.set_dark_mode(settings.theme == ThemeMode::ChalkOnSlate);
                 if let Err(err) = store.save(&settings) {
                     let _ = event_tx.send(RuntimeEvent::Log {
                         message: format!("Settings save warning: {err}"),
@@ -1794,21 +1798,36 @@ const CURSOR_CLICK_HOLD: Duration = Duration::from_millis(180);
 /// How long the Lockstep AI Cursor overlay lingers asynchronously after a typing action before
 /// auto-hiding. Driven purely by a fire-and-forget async timer so it NEVER blocks action execution.
 const CURSOR_TYPE_HOLD: Duration = Duration::from_millis(240);
+/// Hold window for move / hover halo before auto-hiding.
+const CURSOR_MOVE_HOLD: Duration = Duration::from_millis(650);
+/// Hold window for tactile keycap badge before auto-hiding.
+const CURSOR_KEY_COMBO_HOLD: Duration = Duration::from_millis(900);
+/// Hold window for directional scroll chevrons before auto-hiding.
+const CURSOR_SCROLL_HOLD: Duration = Duration::from_millis(700);
+/// Hold window for drag tether & release settle pop before auto-hiding.
+const CURSOR_DRAG_HOLD: Duration = Duration::from_millis(850);
+/// Hold window for radiant app / URL launch pulse before auto-hiding.
+const CURSOR_LAUNCH_HOLD: Duration = Duration::from_millis(950);
 /// Minimal real OS focus settle delay between pointer click and keyboard input in the
 /// click-and-type fallback path (~35 ms).
 const INPUT_FOCUS_SETTLE: Duration = Duration::from_millis(35);
 
 /// Thin per-runtime driver for the Lockstep AI Cursor overlay (`cue_platform::cursor_overlay`).
 ///
-/// Mirrors Swift's `moveAgentCursor` / `hideAgentCursor` pair: each `show_*` call restarts an
-/// auto-hide timer while the overlay's own clock animates the cursor-red click ripple, press dip
-/// and `Cue · Clicking…` / `Cue · Typing…` badge; `hide` cancels the pending timer and tears the
-/// overlay down immediately. Safe to call from the Tokio runtime thread on every platform.
+/// Every `show_*` call is 100% non-blocking / fire-and-forget and restarts an async auto-hide
+/// timer while the overlay's own 60 fps clock animates the curved spring glide, fading vermilion
+/// ink trail, and all 10 computer-action animations; `hide` cancels the pending timer and tears
+/// the overlay down immediately with zero idle CPU. Safe to call from the Tokio runtime thread on
+/// every platform.
 #[derive(Clone)]
 struct CursorDriver {
     overlay: AiCursorOverlay,
     generation: Arc<AtomicU64>,
 }
+
+/// Alias matching the Lockstep AI Cursor driver naming in runtime docs.
+#[allow(dead_code)]
+type LockstepCursorDriver = CursorDriver;
 
 impl CursorDriver {
     fn new() -> Self {
@@ -1818,18 +1837,99 @@ impl CursorDriver {
         }
     }
 
-    /// Shows the hand-drawn pointer at global top-left `(x, y)` and fires the cursor-red click
-    /// ripple + 500 ms `Cue · Clicking…` banner, then auto-hides after [`CURSOR_CLICK_HOLD`].
+    fn set_dark_mode(&self, dark: bool) {
+        self.overlay.set_dark_mode(dark);
+    }
+
+    #[allow(dead_code)]
+    fn set_reduce_motion(&self, reduce_motion: bool) {
+        self.overlay.set_reduce_motion(reduce_motion);
+    }
+
+    fn last_point(&self) -> Option<(f32, f32)> {
+        let snap = self.overlay.snapshot();
+        snap.point.or(snap.render_point)
+    }
+
+    /// Action 1: Click — curved spring glide, 0.84x press dip, double ink ripple, micro brackets.
     fn show_click(&self, x: f32, y: f32) {
         self.overlay.show_click(x, y, "");
         self.schedule_hide(CURSOR_CLICK_HOLD);
     }
 
-    /// Shows the pointer at `(x, y)` in `Cue · Typing…` mode, then auto-hides after
-    /// [`CURSOR_TYPE_HOLD`].
+    /// Action 2: Double Click — snappy double-bounce tap with twin staggered concentric ripples.
+    #[allow(dead_code)]
+    fn show_double_click(&self, x: f32, y: f32) {
+        self.overlay.show_double_click(x, y, "");
+        self.schedule_hide(CURSOR_CLICK_HOLD);
+    }
+
+    /// Action 3: Right Click — subtle outward pulse with radial menu-dot burst.
+    #[allow(dead_code)]
+    fn show_right_click(&self, x: f32, y: f32) {
+        self.overlay.show_right_click(x, y, "");
+        self.schedule_hide(CURSOR_CLICK_HOLD);
+    }
+
+    /// Action 4: Move / Hover — swift curved spring glide with soft target hover halo.
+    #[allow(dead_code)]
+    fn show_move(&self, x: f32, y: f32) {
+        self.overlay.move_to(x, y);
+        self.schedule_hide(CURSOR_MOVE_HOLD);
+    }
+
+    /// Action 5: Type Text — shows the pointer at `(x, y)` in `Cue · Typing…` mode, then
+    /// auto-hides after [`CURSOR_TYPE_HOLD`].
+    #[allow(dead_code)]
     fn show_type(&self, x: f32, y: f32) {
         self.overlay.show_type(x, y, "");
         self.schedule_hide(CURSOR_TYPE_HOLD);
+    }
+
+    /// Action 5 (with live keystroke pill): docks beside `(x, y)` with a floating typing pill,
+    /// live keystroke cadence, and blinking vermilion caret.
+    fn show_type_text(&self, x: f32, y: f32, text: &str) {
+        self.overlay.show_type_text(x, y, text);
+        self.schedule_hide(CURSOR_TYPE_HOLD);
+    }
+
+    /// Action 6: Key Combo — tactile keycap badge (`⌘K`, `⌘C`, `Return`) beside the cursor.
+    fn show_key_combo(&self, x: f32, y: f32, chord: &str) {
+        self.overlay.show_key_combo(x, y, chord);
+        self.schedule_hide(CURSOR_KEY_COMBO_HOLD);
+    }
+
+    /// Action 7: Scroll — directional vermilion chevron wave matching `(dx, dy)`.
+    #[allow(dead_code)]
+    fn show_scroll(&self, x: f32, y: f32, dx: f32, dy: f32) {
+        self.overlay.show_scroll(x, y, dx, dy);
+        self.schedule_hide(CURSOR_SCROLL_HOLD);
+    }
+
+    /// Action 8: Drag — pinch/grip + elastic vermilion dashed tether + release settle pop.
+    #[allow(dead_code)]
+    fn show_drag(&self, from_x: f32, from_y: f32, to_x: f32, to_y: f32) {
+        self.overlay.show_drag(from_x, from_y, to_x, to_y);
+        self.schedule_hide(CURSOR_DRAG_HOLD);
+    }
+
+    /// Action 9a: Open App — radiant ink-card launch pulse with app tag (`Calculator`, `Discord`).
+    fn show_open_app(&self, label: &str) {
+        self.overlay.show_open_app(label);
+        self.schedule_hide(CURSOR_LAUNCH_HOLD);
+    }
+
+    /// Action 9b: Open URL — radiant ink-card launch pulse with domain tag (`github.com`).
+    fn show_open_url(&self, label: &str) {
+        self.overlay.show_open_url(label);
+        self.schedule_hide(CURSOR_LAUNCH_HOLD);
+    }
+
+    /// Action 10: Spotlight — breathing vermilion corner-brackets around a confirmation target.
+    /// Cancels any pending auto-hide so the spotlight stays visible until confirmation resolves.
+    fn show_spotlight(&self, rect: RectF, label: &str) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.overlay.show_spotlight_with_label(rect, label);
     }
 
     /// Hides the cursor, spotlight and badge immediately.
@@ -1877,6 +1977,7 @@ async fn execute_live_task(
     cursor: CursorDriver,
     store: ConfigStore,
 ) {
+    cursor.set_dark_mode(settings.theme == ThemeMode::ChalkOnSlate);
     let _hide_cursor_on_exit = CursorHideGuard(cursor.clone());
     let _ = event_tx.send(RuntimeEvent::TaskStarted {
         prompt: prompt.clone(),
@@ -1951,6 +2052,7 @@ async fn execute_live_task(
         goal: prompt.clone(),
         ..Default::default()
     }));
+    let snapshot_cache = Arc::new(Mutex::new(None));
     let model = effective_task_model(&llm_provider, prefs.provider, &prefs.selected_model);
     let executor = PlatformStepExecutor {
         backend: Arc::clone(&backend),
@@ -1958,7 +2060,7 @@ async fn execute_live_task(
         event_tx: event_tx.clone(),
         cursor: cursor.clone(),
         screen_map: Arc::clone(&screen_map),
-        snapshot_cache: Arc::new(Mutex::new(None)),
+        snapshot_cache: Arc::clone(&snapshot_cache),
         screenshot_cache: Arc::clone(&screenshot_cache),
         vision_state: Arc::clone(&vision_state),
         capture_screenshots: supports_images(&model),
@@ -1967,6 +2069,8 @@ async fn execute_live_task(
         backend: Arc::clone(&backend),
         audio: audio.clone(),
         event_tx: event_tx.clone(),
+        cursor: cursor.clone(),
+        snapshot_cache,
         pending_confirms,
         next_confirm_id,
     };
@@ -2207,14 +2311,28 @@ impl PlatformStepExecutor {
                 self.click_step(step)
             }
             ActionKind::TypeText => self.type_step(step),
-            ActionKind::OpenApp => open_app_step(&step.target).await,
+            ActionKind::OpenApp => {
+                self.cursor.show_open_app(&step.target);
+                open_app_step(&step.target).await
+            }
             ActionKind::KeyCombo => {
+                let (kx, ky) = self.anchor_for_non_pointer_action();
+                self.cursor.show_key_combo(kx, ky, &step.target);
                 press_keys_with_os(&*self.backend, &step.target, TargetOs::current())
                     .map_err(OrchestratorError::ExecutorError)?;
                 Ok(StepOutput::ok(format!("Pressed {}", step.target)))
             }
             ActionKind::SubmitForm | ActionKind::SendMessage => self.submit_step(step),
-            ActionKind::OpenUrl => open_url_step(&*self.backend, &step.target).await,
+            ActionKind::OpenUrl => {
+                let host = extract_url_host(&step.target);
+                let tag = if host.is_empty() {
+                    step.target.as_str()
+                } else {
+                    host.as_str()
+                };
+                self.cursor.show_open_url(tag);
+                open_url_step(&*self.backend, &step.target).await
+            }
             ActionKind::RunShell => {
                 let output = run_shell_command(&step.target)
                     .await
@@ -2226,6 +2344,101 @@ impl PlatformStepExecutor {
                 step.kind
             ))),
         }
+    }
+
+    /// Resolves a fast non-blocking screen anchor for keyboard / scroll actions without forcing
+    /// an extra AX tree walk: prefers cached focused node, then last cursor position, then primary
+    /// display center.
+    fn anchor_for_non_pointer_action(&self) -> (f32, f32) {
+        if let Ok(guard) = self.snapshot_cache.lock()
+            && let Some(cached) = guard.as_ref()
+            && let Some(pt) = find_focused_point(&cached.snapshot.nodes)
+                .or_else(|| find_text_input_point(&cached.snapshot.nodes))
+        {
+            return pt;
+        }
+        if let Some(pt) = self.cursor.last_point() {
+            return pt;
+        }
+        if let Ok(display) = self.backend.display_bounds() {
+            return (
+                display.bounds.x + display.bounds.width * 0.5,
+                display.bounds.y + display.bounds.height * 0.5,
+            );
+        }
+        (480.0, 320.0)
+    }
+
+    /// Non-blocking double-click helper wired to `CursorDriver::show_double_click`.
+    #[allow(dead_code)]
+    fn double_click_at(&self, x: f32, y: f32) -> Result<StepOutput, OrchestratorError> {
+        self.cursor.show_double_click(x, y);
+        self.backend
+            .double_click(x, y, MouseButton::Left)
+            .map_err(|err| {
+                OrchestratorError::ExecutorError(format!(
+                    "Double click at ({x:.0}, {y:.0}) failed: {err}"
+                ))
+            })?;
+        Ok(StepOutput::ok(format!("Double-clicked ({x:.0}, {y:.0})")))
+    }
+
+    /// Non-blocking right-click helper wired to `CursorDriver::show_right_click`.
+    #[allow(dead_code)]
+    fn right_click_at(&self, x: f32, y: f32) -> Result<StepOutput, OrchestratorError> {
+        self.cursor.show_right_click(x, y);
+        self.backend
+            .click(x, y, MouseButton::Right)
+            .map_err(|err| {
+                OrchestratorError::ExecutorError(format!(
+                    "Right click at ({x:.0}, {y:.0}) failed: {err}"
+                ))
+            })?;
+        Ok(StepOutput::ok(format!("Right-clicked ({x:.0}, {y:.0})")))
+    }
+
+    /// Non-blocking pointer move/hover helper wired to `CursorDriver::show_move`.
+    #[allow(dead_code)]
+    fn move_mouse_to(&self, x: f32, y: f32) -> Result<StepOutput, OrchestratorError> {
+        self.cursor.show_move(x, y);
+        self.backend.move_mouse(x, y).map_err(|err| {
+            OrchestratorError::ExecutorError(format!(
+                "Move mouse to ({x:.0}, {y:.0}) failed: {err}"
+            ))
+        })?;
+        Ok(StepOutput::ok(format!("Moved pointer to ({x:.0}, {y:.0})")))
+    }
+
+    /// Non-blocking scroll helper wired to `CursorDriver::show_scroll`.
+    #[allow(dead_code)]
+    fn scroll_at(&self, x: f32, y: f32, dx: f32, dy: f32) -> Result<StepOutput, OrchestratorError> {
+        self.cursor.show_scroll(x, y, dx, dy);
+        self.backend
+            .scroll(x, y, dx.round() as i32, dy.round() as i32)
+            .map_err(|err| OrchestratorError::ExecutorError(format!("Scroll failed: {err}")))?;
+        Ok(StepOutput::ok(format!(
+            "Scrolled ({dx:.0}, {dy:.0}) at ({x:.0}, {y:.0})"
+        )))
+    }
+
+    /// Non-blocking drag helper wired to `CursorDriver::show_drag`.
+    #[allow(dead_code)]
+    fn drag_between(
+        &self,
+        from_x: f32,
+        from_y: f32,
+        to_x: f32,
+        to_y: f32,
+    ) -> Result<StepOutput, OrchestratorError> {
+        self.cursor.show_drag(from_x, from_y, to_x, to_y);
+        self.backend.move_mouse(to_x, to_y).map_err(|err| {
+            OrchestratorError::ExecutorError(format!(
+                "Drag to ({to_x:.0}, {to_y:.0}) failed: {err}"
+            ))
+        })?;
+        Ok(StepOutput::ok(format!(
+            "Dragged ({from_x:.0}, {from_y:.0}) to ({to_x:.0}, {to_y:.0})"
+        )))
     }
 
     fn click_step(&self, step: &ActionStep) -> Result<StepOutput, OrchestratorError> {
@@ -2328,7 +2541,7 @@ impl PlatformStepExecutor {
             if let Some(node) = find_typing_node(&snapshot.nodes, label) {
                 let anchor = anchor_point(&node.bounds);
                 if let Some((tx, ty)) = anchor {
-                    self.cursor.show_type(tx, ty);
+                    self.cursor.show_type_text(tx, ty, &step.target);
                 }
                 match self.backend.set_node_value(node.id, &step.target) {
                     Ok(()) => {
@@ -2371,7 +2584,7 @@ impl PlatformStepExecutor {
             if let Some((tx, ty)) = find_focused_point(&snapshot.nodes)
                 .or_else(|| find_text_input_point(&snapshot.nodes))
             {
-                self.cursor.show_type(tx, ty);
+                self.cursor.show_type_text(tx, ty, &step.target);
             }
             self.backend
                 .type_text(&step.target)
@@ -2385,7 +2598,7 @@ impl PlatformStepExecutor {
             find_focused_point(&snap.nodes).or_else(|| find_text_input_point(&snap.nodes))
         });
         if let Some((tx, ty)) = anchor {
-            self.cursor.show_type(tx, ty);
+            self.cursor.show_type_text(tx, ty, &step.target);
         }
         self.backend
             .type_text(&step.target)
@@ -2394,15 +2607,17 @@ impl PlatformStepExecutor {
     }
 
     fn submit_step(&self, step: &ActionStep) -> Result<StepOutput, OrchestratorError> {
-        if let Ok(snapshot) = self.snapshot_for_action()
-            && let Some((tx, ty)) = find_focused_point(&snapshot.nodes)
-                .or_else(|| find_text_input_point(&snapshot.nodes))
-        {
-            self.cursor.show_type(tx, ty);
+        let anchor = self.snapshot_for_action().ok().and_then(|snapshot| {
+            find_focused_point(&snapshot.nodes).or_else(|| find_text_input_point(&snapshot.nodes))
+        });
+        if let Some((tx, ty)) = anchor {
+            self.cursor.show_type_text(tx, ty, &step.target);
         }
         self.backend.type_text(&step.target).map_err(|err| {
             OrchestratorError::ExecutorError(format!("Could not type text to submit: {err}"))
         })?;
+        let (kx, ky) = anchor.unwrap_or_else(|| self.anchor_for_non_pointer_action());
+        self.cursor.show_key_combo(kx, ky, "Return");
         self.backend.press_keys("Return").map_err(|err| {
             OrchestratorError::ExecutorError(format!("Could not press Return to submit: {err}"))
         })?;
@@ -2680,8 +2895,36 @@ struct ChannelConfirmationHandler {
     backend: Arc<dyn PlatformBackend>,
     audio: CueAudioPlayer,
     event_tx: TaskEventSink,
+    cursor: CursorDriver,
+    snapshot_cache: Arc<Mutex<Option<CachedSnapshot>>>,
     pending_confirms: PendingConfirmMap,
     next_confirm_id: Arc<AtomicU64>,
+}
+
+impl ChannelConfirmationHandler {
+    fn resolve_spotlight_rect(&self, step: &ActionStep) -> Option<RectF> {
+        if let Some((x, y)) = parse_xy(&step.target) {
+            return Some(RectF::new(x - 22.0, y - 22.0, 44.0, 44.0));
+        }
+        let label = step
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| step.target.trim());
+        if label.is_empty() {
+            return None;
+        }
+        if let Ok(guard) = self.snapshot_cache.lock()
+            && let Some(cached) = guard.as_ref()
+            && let Some(node) = find_node(&cached.snapshot.nodes, label)
+            && node.bounds.width > 0.0
+            && node.bounds.height > 0.0
+        {
+            return Some(node.bounds);
+        }
+        None
+    }
 }
 
 impl ConfirmationHandler for ChannelConfirmationHandler {
@@ -2690,6 +2933,10 @@ impl ConfirmationHandler for ChannelConfirmationHandler {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut map) = self.pending_confirms.lock() {
             map.insert(request_id, tx);
+        }
+
+        if let Some(rect) = self.resolve_spotlight_rect(step) {
+            self.cursor.show_spotlight(rect, &risk.summary);
         }
 
         let _ = self.audio.play(TactileCue::Confirm);
@@ -2710,13 +2957,15 @@ impl ConfirmationHandler for ChannelConfirmationHandler {
             risk: risk.clone(),
         });
 
-        // Clean up the pending entry if this future is dropped before it resolves
+        // Clean up the pending entry and hide the spotlight when this future resolves or drops
         // (task stopped, superseded, or aborted) so stale request IDs never accumulate.
         let pending = Arc::clone(&self.pending_confirms);
+        let cursor = self.cursor.clone();
         Box::pin(async move {
             let _cleanup = PendingConfirmCleanup {
                 pending,
                 request_id,
+                cursor,
             };
             rx.await.unwrap_or(ConfirmationResponse::Denied {
                 reason: Some("Confirmation cancelled".to_string()),
@@ -2725,10 +2974,11 @@ impl ConfirmationHandler for ChannelConfirmationHandler {
     }
 }
 
-/// Removes a pending-confirmation sender when its awaiter goes away.
+/// Removes a pending-confirmation sender and hides the preflight spotlight when its awaiter goes away.
 struct PendingConfirmCleanup {
     pending: PendingConfirmMap,
     request_id: u64,
+    cursor: CursorDriver,
 }
 
 impl Drop for PendingConfirmCleanup {
@@ -2736,6 +2986,7 @@ impl Drop for PendingConfirmCleanup {
         if let Ok(mut map) = self.pending.lock() {
             map.remove(&self.request_id);
         }
+        self.cursor.hide();
     }
 }
 
@@ -6273,6 +6524,8 @@ mod tests {
                 generation: Arc::new(AtomicU64::new(1)),
                 task_generation: 1,
             },
+            cursor: CursorDriver::new(),
+            snapshot_cache: Arc::new(Mutex::new(None)),
             pending_confirms: Arc::clone(&pending),
             next_confirm_id: Arc::new(AtomicU64::new(1)),
         };
@@ -6414,6 +6667,127 @@ mod tests {
         // Auto-hide timer still tears the overlay down asynchronously after CURSOR_TYPE_HOLD.
         tokio::time::sleep(CURSOR_TYPE_HOLD + Duration::from_millis(80)).await;
         assert!(!driver.overlay.snapshot().visible);
+    }
+
+    #[tokio::test]
+    async fn cursor_driver_wires_all_10_actions_non_blockingly_with_theme_polarity() {
+        use cue_platform::cursor_overlay::{CursorActivity, LaunchKind};
+
+        let driver: LockstepCursorDriver = CursorDriver::new();
+        driver.set_dark_mode(true);
+        assert!(driver.overlay.snapshot().dark);
+
+        let started = Instant::now();
+        driver.show_click(100.0, 120.0);
+        assert_eq!(driver.overlay.snapshot().activity, CursorActivity::Clicking);
+
+        driver.show_double_click(140.0, 160.0);
+        assert_eq!(
+            driver.overlay.snapshot().activity,
+            CursorActivity::DoubleClicking
+        );
+
+        driver.show_right_click(180.0, 200.0);
+        assert_eq!(
+            driver.overlay.snapshot().activity,
+            CursorActivity::RightClicking
+        );
+
+        driver.show_move(220.0, 240.0);
+        assert_eq!(driver.overlay.snapshot().activity, CursorActivity::Moving);
+
+        driver.show_type_text(260.0, 280.0, "Hello Cue");
+        assert_eq!(driver.overlay.snapshot().activity, CursorActivity::Typing);
+        assert!(driver.overlay.snapshot().typing.is_some());
+
+        driver.show_key_combo(260.0, 280.0, "cmd+k");
+        assert_eq!(driver.overlay.snapshot().activity, CursorActivity::KeyCombo);
+        assert_eq!(
+            driver.overlay.snapshot().keycap.unwrap().keys,
+            vec!["⌘", "K"]
+        );
+
+        driver.show_scroll(300.0, 320.0, 0.0, 120.0);
+        assert_eq!(
+            driver.overlay.snapshot().activity,
+            CursorActivity::Scrolling
+        );
+
+        driver.show_drag(100.0, 100.0, 340.0, 260.0);
+        assert_eq!(driver.overlay.snapshot().activity, CursorActivity::Dragging);
+
+        driver.show_open_app("Calculator");
+        assert_eq!(
+            driver.overlay.snapshot().launch.as_ref().map(|l| l.kind),
+            Some(LaunchKind::App)
+        );
+
+        driver.show_open_url("github.com");
+        assert_eq!(
+            driver.overlay.snapshot().launch.as_ref().map(|l| l.kind),
+            Some(LaunchKind::Url)
+        );
+
+        driver.show_spotlight(RectF::new(50.0, 60.0, 120.0, 36.0), "Confirm Deploy");
+        assert!(driver.overlay.snapshot().spotlight.is_some());
+        assert_eq!(driver.overlay.snapshot().spotlight_label, "Confirm Deploy");
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "all 10 Lockstep cursor triggers must be fire-and-forget, took {elapsed:?}"
+        );
+
+        driver.hide();
+        assert!(!driver.overlay.snapshot().visible);
+        assert!(!driver.overlay.is_animating());
+    }
+
+    #[tokio::test]
+    async fn confirmation_handler_triggers_preflight_spotlight_and_hides_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "cue-gpui-spotlight-confirm-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let audio = CueAudioPlayer::with_cache_dir(dir);
+        audio.set_muted(true);
+        let (tx, _rx) = mpsc::channel();
+        let pending: PendingConfirmMap = Arc::new(Mutex::new(HashMap::new()));
+        let cursor = CursorDriver::new();
+        let handler = ChannelConfirmationHandler {
+            backend: Arc::new(MockPlatform::new()),
+            audio,
+            event_tx: TaskEventSink {
+                tx,
+                wake: None,
+                generation: Arc::new(AtomicU64::new(1)),
+                task_generation: 1,
+            },
+            cursor: cursor.clone(),
+            snapshot_cache: Arc::new(Mutex::new(None)),
+            pending_confirms: Arc::clone(&pending),
+            next_confirm_id: Arc::new(AtomicU64::new(1)),
+        };
+
+        let step = ActionStep::new(ActionKind::Click, "300, 400").with_label("Place order");
+        let risk = SafetyRisk::absolute_checkout("checkout", "Place order", "Place order", None);
+        let mut future = handler.confirm(&step, &risk);
+        assert!(futures::poll!(future.as_mut()).is_pending());
+
+        let snap = cursor.overlay.snapshot();
+        assert!(snap.visible);
+        let spot = snap.spotlight.expect("preflight spotlight should be shown");
+        assert_eq!(spot.target, RectF::new(278.0, 378.0, 44.0, 44.0));
+
+        drop(future);
+        assert!(
+            !cursor.overlay.snapshot().visible,
+            "spotlight must hide cleanly when confirmation resolves or is dropped"
+        );
     }
 
     #[tokio::test]

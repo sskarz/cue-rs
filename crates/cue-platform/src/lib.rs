@@ -29,6 +29,9 @@ use cue_core::CuePose;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use cursor_overlay::{
+    AiCursorOverlay, CursorActivity, CursorOverlaySnapshot, CursorPalette, LaunchKind, TrailPoint,
+};
 pub use geometry::{
     DisplayBounds, NotchGeometry, OverlayAnchor, OverlayHints, OverlayPlacement, RectF,
     compute_overlay_placement,

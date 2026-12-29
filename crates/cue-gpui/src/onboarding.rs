@@ -791,6 +791,10 @@ fn go_to_step(step: usize, this: &mut ScribbleApp, cx: &mut Context<ScribbleApp>
     cx.notify();
 }
 
+fn should_continue_permission_poll(window_open: bool, step: usize) -> bool {
+    window_open && step == STEP_PERMISSIONS
+}
+
 fn start_permission_poll(cx: &mut Context<ScribbleApp>) {
     let already_running = ONBOARDING_UI.with(|u| {
         let mut ui = u.borrow_mut();
@@ -814,6 +818,10 @@ fn start_permission_poll(cx: &mut Context<ScribbleApp>) {
                 break;
             }
             let keep_going = this.update(cx, |this, cx| {
+                let step = ONBOARDING_UI.with(|u| u.borrow().step);
+                if !should_continue_permission_poll(this.onboarding_window_open(cx), step) {
+                    return false;
+                }
                 let perms = permission_snapshot(&this.state);
                 let previous = ONBOARDING_UI.with(|u| u.borrow().last_perms);
                 if previous != Some(perms) {
@@ -832,7 +840,8 @@ fn start_permission_poll(cx: &mut Context<ScribbleApp>) {
                     }
                     cx.notify();
                 }
-                ONBOARDING_UI.with(|u| u.borrow().step == STEP_PERMISSIONS)
+                let step_after = ONBOARDING_UI.with(|u| u.borrow().step);
+                should_continue_permission_poll(this.onboarding_window_open(cx), step_after)
             });
             if !keep_going.unwrap_or(false) {
                 break;
@@ -2469,6 +2478,15 @@ fn spawn_key_save_wait(
                 .timer(Duration::from_millis(100))
                 .await;
             let keep_waiting = this.update(cx, |this, cx| {
+                if !this.onboarding_window_open(cx) {
+                    ONBOARDING_UI.with(|u| {
+                        let mut ui = u.borrow_mut();
+                        if ui.key_save_generation == generation {
+                            ui.saving_key = false;
+                        }
+                    });
+                    return false;
+                }
                 let still_current = ONBOARDING_UI.with(|u| {
                     u.borrow().key_save_generation == generation && u.borrow().saving_key
                 });
@@ -2590,8 +2608,8 @@ fn open_settings_if_no_auth_prompt(url: &'static str, cx: &mut Context<ScribbleA
             return;
         }
         let _ = this.update(cx, |this, cx| {
-            let still_on_permissions = ONBOARDING_UI.with(|u| u.borrow().step == STEP_PERMISSIONS);
-            if still_on_permissions {
+            let step = ONBOARDING_UI.with(|u| u.borrow().step);
+            if should_continue_permission_poll(this.onboarding_window_open(cx), step) {
                 this.open_external_url(url.to_string());
                 cx.notify();
             }
@@ -4561,5 +4579,13 @@ mod tests {
         assert!(write_marker_file(&marker));
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "completed\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_poll_stops_when_onboarding_window_closes() {
+        assert!(should_continue_permission_poll(true, STEP_PERMISSIONS));
+        assert!(!should_continue_permission_poll(false, STEP_PERMISSIONS));
+        assert!(!should_continue_permission_poll(true, STEP_CONNECT));
+        assert!(!should_continue_permission_poll(false, STEP_PLAYGROUND));
     }
 }

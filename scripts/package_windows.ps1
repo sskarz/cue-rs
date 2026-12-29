@@ -13,6 +13,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+if ($Tag -ne "" -and ($Tag -notmatch '^[A-Za-z0-9._-]+$' -or $Tag.Contains('..'))) {
+    throw "Invalid -Tag value: $Tag"
+}
+
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = (Resolve-Path (Join-Path $ScriptDir "..")).Path
 $DistDir = Join-Path $RootDir "dist"

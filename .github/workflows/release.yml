@@ -13,7 +13,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -29,14 +29,20 @@ jobs:
     steps:
       - name: Determine tag and release mode
         id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         shell: bash
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
             IS_TAG="true"
           else
-            TAG="${{ inputs.tag || 'v0.0.0-dryrun' }}"
+            TAG="${INPUT_TAG:-v0.0.0-dryrun}"
             IS_TAG="false"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?$ ]] || [[ "$TAG" == *".."* ]]; then
+            echo "::error::Invalid release tag format: ${TAG}" >&2
+            exit 1
           fi
           if [[ "$TAG" == *-* ]]; then
             IS_PRERELEASE="true"
@@ -78,16 +84,24 @@ jobs:
         if: env.CUE_SIGN_P12_BASE64 != '' && env.CUE_SIGN_IDENTITY != ''
         shell: bash
         run: |
+          umask 077
           KEYCHAIN_PATH="${RUNNER_TEMP}/cue-signing.keychain-db"
           KEYCHAIN_PASS="$(uuidgen)"
           CERT_PATH="${RUNNER_TEMP}/developer_id.p12"
 
-          echo "$CUE_SIGN_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          printf '%s' "$CUE_SIGN_P12_BASE64" | base64 --decode > "$CERT_PATH"
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security import "$CERT_PATH" -P "$CUE_SIGN_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="${kc#"${kc%%[![:space:]]*}"}"
+            kc="${kc%\"}"
+            kc="${kc#\"}"
+            [[ -n "$kc" ]] && EXISTING_KEYCHAINS+=("$kc")
+          done < <(security list-keychains -d user)
+          security list-keychain -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
 
@@ -95,6 +109,7 @@ jobs:
         if: env.CUE_NOTARY_KEY_ID != '' && env.CUE_NOTARY_ISSUER_ID != '' && env.CUE_NOTARY_KEY_P8 != ''
         shell: bash
         run: |
+          umask 077
           KEY_PATH="${RUNNER_TEMP}/AuthKey_${CUE_NOTARY_KEY_ID}.p8"
           if printf '%s' "$CUE_NOTARY_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
             printf '%s\n' "$CUE_NOTARY_KEY_P8" > "$KEY_PATH"
@@ -147,7 +162,7 @@ jobs:
           if [[ -f "$KEYCHAIN_PATH" ]]; then
             security delete-keychain "$KEYCHAIN_PATH" || true
           fi
-          rm -f "${RUNNER_TEMP}"/AuthKey_*.p8 || true
+          rm -f "${RUNNER_TEMP}/developer_id.p12" "${RUNNER_TEMP}"/AuthKey_*.p8 || true
 
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v4
@@ -182,9 +197,12 @@ jobs:
         run: cargo test --workspace --target ${{ matrix.target }}
 
       - name: Build and package Windows ZIP
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          BUILD_TARGET: ${{ matrix.target }}
         shell: pwsh
         run: |
-          ./scripts/package_windows.ps1 -Tag "${{ needs.prepare.outputs.tag }}" -Target "${{ matrix.target }}"
+          ./scripts/package_windows.ps1 -Tag $env:RELEASE_TAG -Target $env:BUILD_TARGET
 
       - name: Upload Windows ZIP artifact
         uses: actions/upload-artifact@v4
@@ -236,10 +254,13 @@ jobs:
         run: cargo test --workspace --target ${{ matrix.target }}
 
       - name: Build and package Linux tarball
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          BUILD_TARGET: ${{ matrix.target }}
         shell: bash
         run: |
           chmod +x scripts/package_linux.sh
-          scripts/package_linux.sh --tag "${{ needs.prepare.outputs.tag }}" --target "${{ matrix.target }}"
+          scripts/package_linux.sh --tag "$RELEASE_TAG" --target "$BUILD_TARGET"
 
       - name: Upload Linux tarball artifact
         uses: actions/upload-artifact@v4
@@ -251,6 +272,8 @@ jobs:
   publish:
     name: Generate checksums & publish release
     needs: [prepare, build-macos, build-windows, build-linux]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Download release artifacts

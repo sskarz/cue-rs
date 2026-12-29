@@ -36,6 +36,11 @@ done
 
 cd "$ROOT_DIR"
 
+if [[ -n "$TAG" ]] && { [[ ! "$TAG" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$TAG" == *".."* ]]; }; then
+  echo "Error: invalid --tag value '$TAG'" >&2
+  exit 1
+fi
+
 ARCH_TARGET="${TARGET:-$(rustc -vV | sed -n 's/^host: //p')}"
 case "$ARCH_TARGET" in
   x86_64-unknown-linux-gnu) ARCH=x64 ;;

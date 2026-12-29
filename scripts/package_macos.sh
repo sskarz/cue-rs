@@ -117,6 +117,14 @@ if [[ -z "$APP_VERSION" ]]; then
   fi
 fi
 APP_VERSION="${APP_VERSION:-0.1.0}"
+if [[ -n "$TAG" ]] && { [[ ! "$TAG" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$TAG" == *".."* ]]; }; then
+  echo "Error: invalid --tag value '$TAG'" >&2
+  exit 1
+fi
+if [[ ! "$APP_VERSION" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$APP_VERSION" == *".."* ]]; then
+  echo "Error: invalid APP_VERSION value '$APP_VERSION'" >&2
+  exit 1
+fi
 
 BUILD_CMD=(cargo build --release -p cue-gpui)
 if [[ -n "$TARGET" ]]; then

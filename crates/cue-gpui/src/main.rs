@@ -101,6 +101,30 @@ fn sync_all_themed_titlebars(mode: ThemeMode) {
     let _ = sync_window_titlebar_themes(THEMED_TITLEBAR_WINDOWS, is_dark, bg_rgb);
 }
 
+/// Validates that an external URL opened from Cue UI uses an allowlisted scheme
+/// (`https://`, `http://`, macOS System Settings `x-apple.systempreferences:`, or Windows
+/// `ms-settings:`) with no control characters, whitespace, or leading-dash flags.
+pub(crate) fn is_safe_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return !host.is_empty() && !host.starts_with('.') && !host.contains('@');
+    }
+    lower.starts_with("x-apple.systempreferences:") || lower.starts_with("ms-settings:")
+}
+
 /// Builds the canonical [`TrayState`] for the OS menu bar / system tray from [`CueAppState`].
 pub fn tray_state_from_app(state: &CueAppState) -> TrayState {
     // Mirror the popover's live mascot pose: listening off or Paused shows the sleeping icon.
@@ -108,7 +132,7 @@ pub fn tray_state_from_app(state: &CueAppState) -> TrayState {
     TrayState {
         pose,
         live_dangerously: state.settings.live_dangerously,
-        tooltip: format!("Aere Cue — {}", tray_pose_label(pose)),
+        tooltip: format!("Aere Cue - {}", tray_pose_label(pose)),
     }
 }
 
@@ -139,7 +163,7 @@ fn update_log_line(previous_phase_id: &str, next: &UpdateSnapshot) -> Option<Str
             update_card::release_display_name(release)
         ),
         UpdatePhase::ReadyToInstall { release, .. } => format!(
-            "Updates: {} is ready — Install & Restart when you're ready.",
+            "Updates: {} is ready. Install & Restart when you're ready.",
             update_card::release_display_name(release)
         ),
         UpdatePhase::Installing => "Updates: Installing and restarting Cue…".to_string(),
@@ -2086,7 +2110,7 @@ impl ScribbleApp {
         self.state.push_log(if visible {
             "Cue HUD shown."
         } else {
-            "Cue HUD hidden — use the menu bar icon to show it again."
+            "Cue HUD hidden. Use the menu bar icon to show it again."
         });
         cx.notify();
     }
@@ -2543,6 +2567,9 @@ impl ScribbleApp {
     }
 
     pub fn open_external_url(&self, url: String) {
+        if !is_safe_external_url(&url) {
+            return;
+        }
         self.runtime.send(RuntimeCommand::OpenUrl(url));
     }
 
@@ -4442,14 +4469,16 @@ mod tests {
         let mut state = CueAppState::default();
         let resting = super::tray_state_from_app(&state);
         assert_eq!(resting.pose, CuePose::Resting);
-        assert_eq!(resting.tooltip, "Aere Cue — Resting");
+        assert_eq!(resting.tooltip, "Aere Cue - Resting");
+        assert!(!resting.tooltip.contains('—'));
         assert!(!resting.live_dangerously);
 
         // Listening off mirrors the popover's sleeping mascot pose on the tray icon/tooltip.
         state.wake_word_enabled = false;
         let sleeping = super::tray_state_from_app(&state);
         assert_eq!(sleeping.pose, CuePose::Paused);
-        assert_eq!(sleeping.tooltip, "Aere Cue — Paused");
+        assert_eq!(sleeping.tooltip, "Aere Cue - Paused");
+        assert!(!sleeping.tooltip.contains('—'));
 
         // Explicit Paused pose also syncs as Paused; live mode adds the ⚡ badge.
         state.wake_word_enabled = true;
@@ -4463,6 +4492,37 @@ mod tests {
         assert!(live.live_dangerously);
         assert_eq!(cue_platform::format_tray_title(&live), "Cue ◔⚡");
         assert!(cue_platform::format_tray_tooltip(&live).contains("[Live Dangerously]"));
+    }
+
+    #[test]
+    fn external_url_validation_allows_safe_schemes_and_blocks_dangerous_ones() {
+        for good in [
+            "https://github.com/sskarz/cue-rs/releases/tag/v0.6.0",
+            "http://localhost:8080/docs",
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            "ms-settings:privacy-microphone",
+        ] {
+            assert!(
+                super::is_safe_external_url(good),
+                "expected allowed URL {good:?}"
+            );
+        }
+        for bad in [
+            "",
+            "file:///System/Applications/Calculator.app",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "smb://attacker.invalid/share",
+            "-a https://example.com",
+            "https://example.com\nfoo",
+            "https://user:secret@example.com",
+            "https://",
+        ] {
+            assert!(
+                !super::is_safe_external_url(bad),
+                "expected blocked URL {bad:?}"
+            );
+        }
     }
 
     #[test]

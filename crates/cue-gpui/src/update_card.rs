@@ -160,6 +160,29 @@ impl UpdateCardCopy {
     }
 }
 
+/// Returns `true` only when `url` is a clean `https://` release page URL safe to hand to
+/// the OS browser launcher (rejects `file://`, `javascript:`, `smb://`, whitespace, and
+/// control characters from untrusted release metadata).
+pub fn is_safe_release_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return false;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+    else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.starts_with('.') && !host.contains('@')
+}
+
 /// "v0.2.0-beta.1" from the release's semantic version.
 pub fn release_display_name(release: &ReleaseInfo) -> String {
     format!("v{}", release.version)
@@ -381,12 +404,16 @@ pub fn update_card_copy(snapshot: &UpdateSnapshot) -> UpdateCardCopy {
             progress: None,
             percent_label: None,
             primary: Some((UpdateCardAction::CheckNow, "Try Again")),
-            secondary: snapshot.last_release.as_ref().map(|release| {
-                (
-                    UpdateCardAction::OpenReleasePage(release.html_url.clone()),
-                    "Release Page",
-                )
-            }),
+            secondary: snapshot
+                .last_release
+                .as_ref()
+                .filter(|release| is_safe_release_url(&release.html_url))
+                .map(|release| {
+                    (
+                        UpdateCardAction::OpenReleasePage(release.html_url.clone()),
+                        "Release Page",
+                    )
+                }),
             close: Some((UpdateCardAction::Dismiss, "Close")),
             working: false,
             celebrates: false,
@@ -889,7 +916,7 @@ pub fn render_update_card(
             phase_id: "idle",
             title: "Updates".to_string(),
             note: format!(
-                "Cue {CURRENT_APP_VERSION} is installed. Check GitHub Releases for a newer version — Cue verifies every download against SHA256SUMS.txt before installing."
+                "Cue {CURRENT_APP_VERSION} is installed. Check GitHub Releases for a newer version. Cue verifies every download against SHA256SUMS.txt before installing."
             ),
             progress: None,
             percent_label: None,
@@ -1499,6 +1526,39 @@ mod tests {
             vec![
                 "check", "download", "install", "dismiss", "cancel", "release"
             ]
+        );
+    }
+
+    #[test]
+    fn unsafe_release_urls_are_rejected_and_hidden_from_error_card() {
+        assert!(is_safe_release_url(
+            "https://github.com/sskarz/cue-rs/releases/tag/v0.6.0"
+        ));
+        for bad in [
+            "",
+            "http://example.test/release",
+            "file:///System/Applications/Calculator.app",
+            "javascript:alert(1)",
+            "smb://evil.example/share",
+            "https://github.com/tag\n--flag",
+            "https://user:pass@github.com/tag",
+            "https://",
+            "-a https://github.com/tag",
+        ] {
+            assert!(!is_safe_release_url(bad), "expected rejection for {bad:?}");
+        }
+
+        let mut bad_release = release("v0.9.0", "Notes");
+        bad_release.html_url = "file:///Applications/Calculator.app".to_string();
+        let snapshot = UpdateSnapshot {
+            phase: UpdatePhase::Error("checksum mismatch".to_string()),
+            last_release: Some(bad_release),
+            ..UpdateSnapshot::default()
+        };
+        let copy = update_card_copy(&snapshot);
+        assert!(
+            copy.secondary.is_none(),
+            "unsafe html_url must not be exposed as Release Page button"
         );
     }
 }

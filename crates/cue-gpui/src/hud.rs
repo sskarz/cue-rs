@@ -2510,7 +2510,7 @@ fn render_pose_pills(current_pose: CuePose, palette: ScribblePalette, actions: &
                 .text_size(px(9.5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(palette.muted_ink)
-                .child("DEV · POSE PREVIEW (1–8)"),
+                .child("DEV · POSE PREVIEW (1-8)"),
         )
         .child(
             div()

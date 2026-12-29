@@ -13,6 +13,7 @@
 //!   530 ms blinking vermilion carets on all text inputs.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1150,6 +1151,9 @@ struct SettingsUi {
     local_key_status_seen: Option<String>,
     keychain_present: [Option<bool>; 9],
     acp_cache: Option<Vec<cue_core::AcpDetectionStatus>>,
+    acp_models: HashMap<cue_core::AcpAgentKind, cue_core::AcpModelCatalog>,
+    acp_models_loading: HashSet<cue_core::AcpAgentKind>,
+    acp_models_error: HashMap<cue_core::AcpAgentKind, String>,
     override_env_key: bool,
     testing_api_provider: Option<ModelProvider>,
     permissions_refresh_running: bool,
@@ -1191,6 +1195,9 @@ impl Default for SettingsUi {
             local_key_status_seen: None,
             keychain_present: [None; 9],
             acp_cache: None,
+            acp_models: HashMap::new(),
+            acp_models_loading: HashSet::new(),
+            acp_models_error: HashMap::new(),
             override_env_key: false,
             testing_api_provider: None,
             permissions_refresh_running: false,
@@ -3556,6 +3563,11 @@ fn select_page(page: SettingsPage, this: &mut ScribbleApp, cx: &mut Context<Scri
     if page == SettingsPage::Safety {
         start_permissions_live_refresh(cx);
     }
+    if page == SettingsPage::AiModels
+        && let Some(agent) = this.state.provider.acp_agent()
+    {
+        start_acp_model_discovery(agent, false, cx);
+    }
     cx.notify();
 }
 
@@ -3810,7 +3822,7 @@ fn provider_placeholder(provider: ModelProvider) -> &'static str {
 
 fn provider_key_detail(provider: ModelProvider) -> String {
     if let Some(agent) = provider.acp_agent() {
-        return format!("{} — no API key required.", agent.subscription_note());
+        return format!("{}. No API key required.", agent.subscription_note());
     }
     format!(
         "Stored in your Keychain ({KEYCHAIN_SERVICE}) and sent only to {}.",
@@ -5079,6 +5091,181 @@ fn describe_action_step(step: &ActionStep) -> String {
 // Tab 2: AI & Models (Subscriptions / API Keys / Local)
 // ---------------------------------------------------------------------------
 
+fn start_acp_model_discovery(
+    agent: cue_core::AcpAgentKind,
+    force: bool,
+    cx: &mut Context<ScribbleApp>,
+) {
+    if !cached_acp_status(agent).installed {
+        return;
+    }
+    if !force
+        && let Some(cached) = cue_core::cached_agent_models(agent)
+        && !cached.models.is_empty()
+    {
+        SETTINGS_UI.with(|s| {
+            let mut ui = s.borrow_mut();
+            ui.acp_models.insert(agent, cached);
+            ui.acp_models_loading.remove(&agent);
+            ui.acp_models_error.remove(&agent);
+        });
+        cx.notify();
+        return;
+    }
+    let already_running = SETTINGS_UI.with(|s| {
+        let mut ui = s.borrow_mut();
+        if ui.acp_models_loading.contains(&agent) {
+            return true;
+        }
+        if !force && ui.acp_models.contains_key(&agent) {
+            return true;
+        }
+        ui.acp_models_loading.insert(agent);
+        ui.acp_models_error.remove(&agent);
+        false
+    });
+    if already_running {
+        return;
+    }
+    cx.notify();
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<cue_core::AcpModelCatalog, String>>();
+    let spawn_result = std::thread::Builder::new()
+        .name(format!("cue-acp-models-{}", agent.id()))
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+                        if force {
+                            cue_core::refresh_agent_models(agent).await
+                        } else {
+                            cue_core::discover_agent_models(agent).await
+                        }
+                    })
+                    .await;
+                    match outcome {
+                        Ok(Ok(catalog)) => Ok(catalog),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(_) => Err("model discovery timed out".to_string()),
+                    }
+                }),
+                Err(err) => Err(format!("could not start discovery runtime: {err}")),
+            };
+            let _ = tx.send(result);
+        });
+    if let Err(err) = spawn_result {
+        SETTINGS_UI.with(|s| {
+            let mut ui = s.borrow_mut();
+            ui.acp_models_loading.remove(&agent);
+            ui.acp_models_error
+                .insert(agent, format!("Could not probe models: {err}"));
+        });
+        cx.notify();
+        return;
+    }
+
+    cx.spawn(async move |this, cx| {
+        let result = rx
+            .await
+            .unwrap_or_else(|_| Err("model discovery stopped".to_string()));
+        let _ = this.update(cx, |_app, cx| {
+            SETTINGS_UI.with(|s| {
+                let mut ui = s.borrow_mut();
+                ui.acp_models_loading.remove(&agent);
+                match result {
+                    Ok(catalog) => {
+                        ui.acp_models.insert(agent, catalog);
+                        ui.acp_models_error.remove(&agent);
+                    }
+                    Err(err) => {
+                        ui.acp_models_error.insert(agent, short_error(&err));
+                    }
+                }
+            });
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// Builds the ordered `(model_id, display_label)` choices shown in Settings for an ACP agent.
+/// Always begins with `"Agent default"` followed by live-discovered models (or up-to-date
+/// fallbacks before discovery finishes), capped so large catalogs like OpenCode stay clean.
+pub(crate) fn curated_acp_model_options(
+    agent: cue_core::AcpAgentKind,
+    catalog: Option<&cue_core::AcpModelCatalog>,
+    selected_model: &str,
+) -> Vec<(String, String)> {
+    const MAX_EXPLICIT_MODELS: usize = 12;
+
+    let mut out = vec![(
+        agent.default_model_id().to_string(),
+        "Agent default".to_string(),
+    )];
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(agent.default_model_id().to_string());
+
+    let selected_trimmed = selected_model.trim();
+    let mut push_model = |id: &str, name: &str| {
+        if out.len() <= MAX_EXPLICIT_MODELS && seen.insert(id.to_string()) {
+            let label = if name.trim().is_empty() {
+                id.to_string()
+            } else {
+                name.trim().to_string()
+            };
+            out.push((id.to_string(), label));
+        }
+    };
+
+    if let Some(cat) = catalog
+        && !cat.models.is_empty()
+    {
+        if !agent.is_default_model_id(selected_trimmed)
+            && let Some(found) = cat.models.iter().find(|m| m.id == selected_trimmed)
+        {
+            push_model(&found.id, &found.name);
+        }
+        if let Some(cur) = cat.current_model_id.as_deref()
+            && let Some(found) = cat.models.iter().find(|m| m.id == cur)
+        {
+            push_model(&found.id, &found.name);
+        }
+        // For OpenCode (which can list 400+ OpenRouter models), prioritize local and
+        // OpenCode subscription models before general OpenRouter catalog entries.
+        if agent == cue_core::AcpAgentKind::OpenCode {
+            for m in &cat.models {
+                if m.id.starts_with("local/")
+                    || m.id.starts_with("opencode-go/")
+                    || m.id.starts_with("opencode/")
+                {
+                    push_model(&m.id, &m.name);
+                }
+            }
+        }
+        for m in &cat.models {
+            push_model(&m.id, &m.name);
+        }
+        return out;
+    }
+
+    if !agent.is_default_model_id(selected_trimmed) {
+        let label = agent
+            .fallback_models()
+            .iter()
+            .find(|(id, _)| *id == selected_trimmed)
+            .map(|(_, name)| *name)
+            .unwrap_or(selected_trimmed);
+        push_model(selected_trimmed, label);
+    }
+    for (id, name) in agent.fallback_models() {
+        push_model(id, name);
+    }
+    out
+}
+
 fn switch_ai_brain_mode(mode: AiBrainMode, this: &mut ScribbleApp, cx: &mut Context<ScribbleApp>) {
     SETTINGS_UI.with(|s| {
         let mut ui = s.borrow_mut();
@@ -5103,6 +5290,9 @@ fn switch_ai_brain_mode(mode: AiBrainMode, this: &mut ScribbleApp, cx: &mut Cont
                 this.state.api_key_status = None;
                 invalidate_keychain_cache();
                 this.select_provider(preferred);
+            }
+            if let Some(agent) = this.state.provider.acp_agent() {
+                start_acp_model_discovery(agent, false, cx);
             }
         }
         AiBrainMode::ApiKeys => {
@@ -5186,6 +5376,9 @@ fn render_acp_agent_card(
                 invalidate_keychain_cache();
                 this.select_provider(provider);
             }
+            if let Some(agent) = provider.acp_agent() {
+                start_acp_model_discovery(agent, false, cx);
+            }
             cx.notify();
         }))
         .when(selected, |card| {
@@ -5263,8 +5456,16 @@ fn render_ai_subscriptions_section(
         "Check again",
         palette,
         actions.click(|this, _window, cx| {
-            SETTINGS_UI.with(|s| s.borrow_mut().acp_cache = None);
+            SETTINGS_UI.with(|s| {
+                let mut ui = s.borrow_mut();
+                ui.acp_cache = None;
+                ui.acp_models.clear();
+                ui.acp_models_error.clear();
+            });
             this.state.refresh_acp_agents();
+            if let Some(agent) = this.state.provider.acp_agent() {
+                start_acp_model_discovery(agent, true, cx);
+            }
             cx.notify();
         }),
     );
@@ -5322,7 +5523,100 @@ fn render_ai_subscriptions_section(
             .collect(),
     );
 
-    let mut reasoning_rows = vec![labeled_row(
+    let mut reasoning_rows = Vec::new();
+
+    if let Some(agent) = provider.acp_agent() {
+        let detected = cached_acp_status(agent);
+        let (catalog, is_loading_models, model_err) = SETTINGS_UI.with(|s| {
+            let ui = s.borrow();
+            let cat = ui
+                .acp_models
+                .get(&agent)
+                .cloned()
+                .or_else(|| cue_core::cached_agent_models(agent));
+            (
+                cat,
+                ui.acp_models_loading.contains(&agent),
+                ui.acp_models_error.get(&agent).cloned(),
+            )
+        });
+        let options = curated_acp_model_options(agent, catalog.as_ref(), &state.selected_model);
+        let model_detail = if !detected.installed {
+            agent.install_hint().to_string()
+        } else if is_loading_models {
+            format!("Loading available models from {}...", agent.display_name())
+        } else if let Some(err) = model_err {
+            format!("Using fallback list ({err}).")
+        } else if let Some(cat) = &catalog {
+            format!(
+                "{} models discovered from {}.",
+                cat.models.len(),
+                agent.display_name()
+            )
+        } else {
+            format!(
+                "Click Refresh to load live models from {}.",
+                agent.display_name()
+            )
+        };
+        let refresh_models_btn = form_button(
+            "settings-acp-models-refresh",
+            if is_loading_models {
+                "Loading..."
+            } else {
+                "Refresh"
+            },
+            palette,
+            false,
+            is_loading_models || !detected.installed,
+            false,
+            actions.click(move |_this, _window, cx| {
+                start_acp_model_discovery(agent, true, cx);
+            }),
+        );
+        let model_chips = segmented_control(
+            options
+                .into_iter()
+                .map(|(model_id, label)| {
+                    let selected = state.selected_model == model_id
+                        || (agent.is_default_model_id(&model_id)
+                            && agent.is_default_model_id(&state.selected_model));
+                    let click_id = model_id.clone();
+                    chip_slot(picker_chip(
+                        SharedString::from(format!("settings-acp-model-{model_id}")),
+                        label,
+                        selected,
+                        false,
+                        palette,
+                        actions.click(move |this, _window, _cx| {
+                            this.select_model(&click_id);
+                        }),
+                    ))
+                })
+                .collect(),
+        );
+        reasoning_rows.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .px(px(16.0))
+                .py(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(setting_label("Model", Some(&model_detail), None, palette))
+                        .child(refresh_models_btn),
+                )
+                .child(model_chips),
+        );
+    }
+
+    reasoning_rows.push(labeled_row(
         setting_label(
             "Reasoning effort",
             Some("Higher effort thinks longer on multi-step tasks."),
@@ -5331,7 +5625,7 @@ fn render_ai_subscriptions_section(
         ),
         vec![effort_seg],
         palette,
-    )];
+    ));
 
     if let Some(agent) = provider.acp_agent() {
         let detected = cached_acp_status(agent);
@@ -5398,7 +5692,12 @@ fn render_ai_subscriptions_section(
                 .child(row1)
                 .child(row2),
         )
-        .child(titled_group("Reasoning", None, palette, reasoning_rows))
+        .child(titled_group(
+            "Model & Reasoning",
+            None,
+            palette,
+            reasoning_rows,
+        ))
 }
 
 fn render_ai_api_keys_section(

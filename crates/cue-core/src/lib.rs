@@ -22,8 +22,10 @@ pub mod updater;
 
 pub use acp::{
     ACP_PROTOCOL_VERSION, AcpAgentKind, AcpCapabilities, AcpClient, AcpDetectionStatus, AcpError,
-    AcpLaunchSpec, AcpPromptInput, AcpPromptOutput, AcpSession, AcpTransportKind, discover_agent,
-    discover_agent_in_dirs, discover_all_agents, resolve_launch_spec,
+    AcpLaunchSpec, AcpModelCatalog, AcpModelInfo, AcpPromptInput, AcpPromptOutput, AcpSession,
+    AcpTransportKind, cached_agent_models, discover_agent, discover_agent_in_dirs,
+    discover_agent_models, discover_all_agents, discover_models_for_spec, refresh_agent_models,
+    resolve_launch_spec,
 };
 pub use browser_bridge::{
     BridgeError, BridgeRequest, BridgeResponse, BrowserCommand, MAX_EXTENSION_TO_HOST_BYTES,

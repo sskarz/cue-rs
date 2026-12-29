@@ -228,6 +228,15 @@ pub fn pricing_for_model(raw_model: &str) -> ModelPricing {
     }
 
     // OpenAI family
+    if model.starts_with("gpt-6") {
+        if model.contains("luna") {
+            return ModelPricing::new(0.25, 2.0, 0.025);
+        }
+        if model.contains("sol") || model.contains("terra") {
+            return ModelPricing::new(1.25, 10.0, 0.125);
+        }
+        return ModelPricing::new(2.50, 15.0, 0.25);
+    }
     if model.starts_with("gpt-5") {
         if model.starts_with("gpt-5-nano") {
             return ModelPricing::new(0.05, 0.40, 0.005);
@@ -276,6 +285,12 @@ pub fn pricing_for_model(raw_model: &str) -> ModelPricing {
 
     // Google Gemini family (commonly accessed via OpenRouter or the OpenAI-compatible endpoint)
     if model.contains("gemini") {
+        if model.contains("gemini-4") || model.contains("gemini-helium") {
+            if model.contains("argon") || model.contains("flash") {
+                return ModelPricing::new(0.30, 2.50, 0.03);
+            }
+            return ModelPricing::new(1.50, 12.0, 0.35);
+        }
         if model.contains("2.5") || model.contains("2-5") {
             if model.contains("flash-lite") {
                 return ModelPricing::new(0.10, 0.40, 0.01);

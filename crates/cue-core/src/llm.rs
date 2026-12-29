@@ -1814,13 +1814,19 @@ impl LlmClient {
     pub async fn stream_chat(&self, req: &LlmRequest) -> Result<LlmEventStream, LlmError> {
         validate_request(&self.provider, req)?;
         if let Some(acp) = &self.acp {
+            let requested_model = acp.agent().resolve_model_override(&req.model);
             debug!(
                 provider = self.provider.label(),
                 model = %req.model.trim(),
+                override_model = ?requested_model,
                 "Dispatching LLM request to ACP subscription agent"
             );
             let output = acp
-                .prompt_messages(&req.messages, self.options.request_timeout)
+                .prompt_messages_with_model(
+                    &req.messages,
+                    requested_model,
+                    self.options.request_timeout,
+                )
                 .await?;
             let mut events = Vec::new();
             if !output.text.is_empty() {

@@ -432,17 +432,35 @@ impl ModelProvider {
         match self {
             Self::OpenRouter => &[
                 "deepseek/deepseek-v4.1-flash-1214",
-                "anthropic/claude-haiku-4.5",
-                "openai/gpt-5-mini",
+                "anthropic/claude-sonnet-5.6",
+                "anthropic/claude-opus-5.6",
+                "openai/gpt-6.3-astra",
+                "google/gemini-4-neon",
             ],
-            Self::Anthropic => &["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-3-5"],
-            Self::OpenAi => &["gpt-4.1", "o4-mini", "gpt-4o"],
-            Self::Google => &["gemini-2.5-pro", "gemini-2.5-flash"],
-            Self::LocalOllama => &["qwen2.5-vl:7b", "llama3.2-vision:11b"],
-            Self::ClaudeCode => &["acp/claude-code"],
-            Self::Codex => &["acp/codex"],
-            Self::Antigravity => &["acp/antigravity"],
-            Self::OpenCode => &["acp/opencode"],
+            Self::Anthropic => &["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5"],
+            Self::OpenAi => &["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
+            Self::Google => &["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"],
+            Self::LocalOllama => &["qwen3.6-vl:8b", "qwen2.5-vl:7b", "llama3.2-vision:11b"],
+            Self::ClaudeCode => &[
+                "acp/claude-code",
+                "claude-opus-5-6",
+                "claude-sonnet-5-6",
+                "claude-haiku-5-5",
+            ],
+            Self::Codex => &["acp/codex", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"],
+            Self::Antigravity => &[
+                "acp/antigravity",
+                "gemini-4-neon-high",
+                "gemini-4-neon-medium",
+                "gemini-4-carbon-medium",
+                "claude-opus-5-5-high",
+            ],
+            Self::OpenCode => &[
+                "acp/opencode",
+                "opencode-go/claude-haiku-5-5",
+                "opencode-go/deepseek-v4.1-flash",
+                "opencode-go/gpt-6-luna",
+            ],
         }
     }
 }
@@ -628,6 +646,9 @@ pub fn format_dollars(usd: f64) -> String {
 /// `"deepseek/deepseek-v4.1-flash-1214"` → `"Deepseek V4.1 Flash 1214"`.
 pub fn display_model_name(raw: &str) -> String {
     let mut id = raw.trim();
+    if id.starts_with("acp/") {
+        return "Agent default".to_string();
+    }
     if let Some(slash) = id.rfind('/') {
         id = &id[slash + 1..];
     }
@@ -3435,7 +3456,7 @@ mod popover_state_tests {
 
         assert_eq!(state.model_title(), "Deepseek V4.1 Flash 1214 · OpenRouter");
         state.select_provider(ModelProvider::Anthropic);
-        assert_eq!(state.model_title(), "Claude Sonnet 4.5 · Anthropic");
+        assert_eq!(state.model_title(), "Claude Sonnet 5.6 · Anthropic");
     }
 }
 

@@ -2347,6 +2347,15 @@ fn effective_task_model(
     selected_model: &str,
 ) -> String {
     let trimmed = selected_model.trim();
+    if let LlmProvider::Acp { agent } = llm_provider {
+        if prefs_provider.acp_agent() != Some(*agent) {
+            return agent.default_model_id().to_string();
+        }
+        if trimmed.is_empty() {
+            return agent.default_model_id().to_string();
+        }
+        return trimmed.to_string();
+    }
     if trimmed.is_empty() {
         return match llm_provider {
             LlmProvider::OpenRouter => ModelProvider::OpenRouter.models()[0].to_string(),
@@ -4467,13 +4476,17 @@ fn should_attach_screenshot(
 fn supports_images(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
     if model.starts_with("acp/") {
-        return matches!(model.as_str(), "acp/opencode" | "acp/antigravity");
+        return matches!(
+            model.as_str(),
+            "acp/opencode" | "acp/antigravity" | "acp/claude-code"
+        );
     }
     [
         "claude",
         "gemini",
         "gpt-4",
         "gpt-5",
+        "gpt-6",
         "o1",
         "o3",
         "o4",
@@ -4482,6 +4495,7 @@ fn supports_images(model: &str) -> bool {
         "qwen2.5vl",
         "qwen-vl",
         "qwen3-vl",
+        "qwen3.6",
         "llava",
         "vision",
         "pixtral",

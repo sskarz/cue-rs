@@ -109,6 +109,49 @@ impl AcpAgentKind {
         }
     }
 
+    /// Returns `true` when `model` is empty or matches this agent's synthetic default ID.
+    pub fn is_default_model_id(self, model: &str) -> bool {
+        let trimmed = model.trim();
+        trimmed.is_empty() || trimmed == self.default_model_id()
+    }
+
+    /// Extracts an explicit model override for this agent, returning `None` for the agent default.
+    pub fn resolve_model_override(self, model: &str) -> Option<&str> {
+        let trimmed = model.trim();
+        if trimmed.is_empty() || trimmed == self.default_model_id() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    /// Up-to-date fallback `(model_id, display_name)` list shown before live discovery completes.
+    pub const fn fallback_models(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::ClaudeCode => &[
+                ("claude-opus-5-6", "Claude Opus 5.6"),
+                ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
+                ("claude-haiku-5-5", "Claude Haiku 5.5"),
+            ],
+            Self::Codex => &[
+                ("gpt-6.3-astra", "GPT-6.3-Astra"),
+                ("gpt-6.2-sol", "GPT-6.2-Sol"),
+                ("gpt-6.2-astra", "GPT-6.2-Astra"),
+            ],
+            Self::Antigravity => &[
+                ("gemini-4-neon-high", "Gemini Neon (High)"),
+                ("gemini-4-neon-medium", "Gemini Neon (Medium)"),
+                ("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
+                ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+            ],
+            Self::OpenCode => &[
+                ("opencode-go/claude-haiku-5-5", "Claude Haiku 5.5"),
+                ("opencode-go/deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
+                ("opencode-go/gpt-6-luna", "GPT-6 Luna"),
+            ],
+        }
+    }
+
     /// User-facing subscription summary (shown instead of an API key prompt).
     pub const fn subscription_note(self) -> &'static str {
         match self {
@@ -168,6 +211,21 @@ pub enum AcpTransportKind {
     ClaudeCliPrint,
 }
 
+/// Metadata for a single model exposed by an ACP subscription agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpModelInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Live-discovered model catalog for an ACP subscription agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpModelCatalog {
+    pub models: Vec<AcpModelInfo>,
+    pub current_model_id: Option<String>,
+}
+
 /// Concrete executable + arguments + protocol used to launch an ACP agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpLaunchSpec {
@@ -175,9 +233,41 @@ pub struct AcpLaunchSpec {
     pub transport: AcpTransportKind,
     pub executable: PathBuf,
     pub arguments: Vec<String>,
+    pub model: Option<String>,
 }
 
 impl AcpLaunchSpec {
+    /// Sets or clears an explicit model override on this launch spec.
+    ///
+    /// For `ClaudeStreamJson` and `ClaudeCliPrint`, also updates the `--model <id>`
+    /// CLI flag idempotently so spawned processes use the chosen model.
+    pub fn with_model(mut self, model: Option<&str>) -> Self {
+        let resolved = model
+            .and_then(|raw| self.agent.resolve_model_override(raw))
+            .map(ToString::to_string);
+        self.model = resolved.clone();
+
+        if matches!(
+            self.transport,
+            AcpTransportKind::ClaudeStreamJson | AcpTransportKind::ClaudeCliPrint
+        ) {
+            let mut cleaned = Vec::with_capacity(self.arguments.len() + 2);
+            let mut iter = self.arguments.into_iter().peekable();
+            while let Some(arg) = iter.next() {
+                if arg == "--model" {
+                    let _ = iter.next();
+                    continue;
+                }
+                cleaned.push(arg);
+            }
+            if let Some(model_id) = resolved {
+                cleaned.push("--model".to_string());
+                cleaned.push(model_id);
+            }
+            self.arguments = cleaned;
+        }
+        self
+    }
     /// Enables or disables Codex Fast mode (`--enable fast_mode -c service_tier="fast"`)
     /// for this launch spec without modifying global Codex configuration.
     pub fn with_codex_fast_mode(mut self, enabled: bool) -> Self {
@@ -244,6 +334,7 @@ impl AcpDetectionStatus {
             transport,
             executable,
             arguments,
+            model: None,
         })
     }
 }
@@ -374,6 +465,8 @@ fn launch_arguments_for(agent: AcpAgentKind, transport: AcpTransportKind) -> Vec
             "--no-session-persistence".to_string(),
             "--tools".to_string(),
             String::new(),
+            "--strict-mcp-config".to_string(),
+            "--disable-slash-commands".to_string(),
         ],
         (AcpAgentKind::ClaudeCode, AcpTransportKind::ClaudeCliPrint) => vec![
             "-p".to_string(),
@@ -382,6 +475,8 @@ fn launch_arguments_for(agent: AcpAgentKind, transport: AcpTransportKind) -> Vec
             "--no-session-persistence".to_string(),
             "--tools".to_string(),
             String::new(),
+            "--strict-mcp-config".to_string(),
+            "--disable-slash-commands".to_string(),
         ],
         _ => Vec::new(),
     }
@@ -802,6 +897,7 @@ pub struct AcpSession {
     cwd: PathBuf,
     capabilities: AcpCapabilities,
     session_id: String,
+    model_catalog: AcpModelCatalog,
     process: Option<LiveProcess>,
     request_timeout: Duration,
 }
@@ -838,6 +934,7 @@ impl AcpSession {
                     accepts_embedded_context: false,
                 },
                 session_id: "claude-cli-print".to_string(),
+                model_catalog: AcpModelCatalog::default(),
                 spec,
                 cwd,
                 process: None,
@@ -854,6 +951,11 @@ impl AcpSession {
     /// Session / thread identifier returned by the agent.
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Models reported by this session during handshake (if any).
+    pub fn model_catalog(&self) -> &AcpModelCatalog {
+        &self.model_catalog
     }
 
     /// Launch spec used by this session.
@@ -1035,14 +1137,129 @@ impl AcpSession {
             })?
             .to_string();
 
+        let (model_catalog, has_models_block, has_config_model) =
+            parse_acp_models_from_session_new(&session_result);
+        if !model_catalog.models.is_empty() {
+            cache_agent_models(spec.agent, model_catalog.clone());
+        }
+
+        // 3. Apply explicit model override when requested.
+        if let Some(requested_model) = spec.model.as_deref()
+            && model_catalog.current_model_id.as_deref() != Some(requested_model)
+        {
+            Self::apply_acp_stdio_model(
+                &mut proc,
+                agent_name,
+                &session_id,
+                requested_model,
+                has_models_block,
+                has_config_model,
+                request_timeout,
+            )
+            .await?;
+        }
+
         Ok(Self {
             spec,
             cwd,
             capabilities,
             session_id,
+            model_catalog,
             process: Some(proc),
             request_timeout,
         })
+    }
+
+    async fn apply_acp_stdio_model(
+        proc: &mut LiveProcess,
+        agent_name: &'static str,
+        session_id: &str,
+        model_id: &str,
+        has_models_block: bool,
+        has_config_model: bool,
+        request_timeout: Duration,
+    ) -> Result<(), AcpError> {
+        let prefer_config_option = !has_models_block && has_config_model;
+        if prefer_config_option {
+            let req_id = proc.alloc_id();
+            proc.write_json(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": session_id,
+                    "configId": "model",
+                    "value": model_id
+                }
+            }))
+            .await?;
+            match Self::wait_for_response(
+                proc,
+                agent_name,
+                req_id,
+                true,
+                request_timeout,
+                "session/set_config_option",
+                |_| {},
+            )
+            .await
+            {
+                Ok(_) => return Ok(()),
+                Err(AcpError::RpcError { code: -32601, .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        let req_id = proc.alloc_id();
+        proc.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/set_model",
+            "params": {
+                "sessionId": session_id,
+                "modelId": model_id
+            }
+        }))
+        .await?;
+        match Self::wait_for_response(
+            proc,
+            agent_name,
+            req_id,
+            true,
+            request_timeout,
+            "session/set_model",
+            |_| {},
+        )
+        .await
+        {
+            Ok(_) => Ok(()),
+            Err(AcpError::RpcError { code: -32601, .. }) if !prefer_config_option => {
+                let fallback_id = proc.alloc_id();
+                proc.write_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": fallback_id,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": session_id,
+                        "configId": "model",
+                        "value": model_id
+                    }
+                }))
+                .await?;
+                Self::wait_for_response(
+                    proc,
+                    agent_name,
+                    fallback_id,
+                    true,
+                    request_timeout,
+                    "session/set_config_option",
+                    |_| {},
+                )
+                .await?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn prompt_acp_stdio<F>(
@@ -1332,15 +1549,21 @@ impl AcpSession {
 
         // 4. thread/start (ephemeral, read-only sandbox, on-request approvals)
         let thread_req_id = proc.alloc_id();
+        let mut thread_params = json!({
+            "approvalPolicy": "on-request",
+            "sandbox": "read-only",
+            "ephemeral": true,
+            "cwd": cwd.to_string_lossy()
+        });
+        if let Some(model) = spec.model.as_deref()
+            && let Some(obj) = thread_params.as_object_mut()
+        {
+            obj.insert("model".to_string(), json!(model));
+        }
         proc.write_json(&json!({
             "id": thread_req_id,
             "method": "thread/start",
-            "params": {
-                "approvalPolicy": "on-request",
-                "sandbox": "read-only",
-                "ephemeral": true,
-                "cwd": cwd.to_string_lossy()
-            }
+            "params": thread_params
         }))
         .await?;
 
@@ -1376,6 +1599,7 @@ impl AcpSession {
                 accepts_embedded_context: false,
             },
             session_id: thread_id,
+            model_catalog: AcpModelCatalog::default(),
             process: Some(proc),
             request_timeout,
         })
@@ -1400,17 +1624,23 @@ impl AcpSession {
         })?;
 
         let req_id = proc.alloc_id();
+        let mut turn_params = json!({
+            "threadId": thread_id,
+            "input": [{
+                "type": "text",
+                "text": input.text,
+                "text_elements": []
+            }]
+        });
+        if let Some(model) = self.spec.model.as_deref()
+            && let Some(obj) = turn_params.as_object_mut()
+        {
+            obj.insert("model".to_string(), json!(model));
+        }
         proc.write_json(&json!({
             "id": req_id,
             "method": "turn/start",
-            "params": {
-                "threadId": thread_id,
-                "input": [{
-                    "type": "text",
-                    "text": input.text,
-                    "text_elements": []
-                }]
-            }
+            "params": turn_params
         }))
         .await?;
 
@@ -1498,6 +1728,7 @@ impl AcpSession {
                 accepts_embedded_context: false,
             },
             session_id: "claude-stream-json".to_string(),
+            model_catalog: AcpModelCatalog::default(),
             spec,
             cwd,
             process: Some(proc),
@@ -1687,9 +1918,11 @@ impl AcpSession {
             proc.kill_now();
             let _ = timeout(Duration::from_secs(1), proc.child.wait()).await;
         }
+        let model = self.spec.model.clone();
         self.spec.transport = AcpTransportKind::ClaudeCliPrint;
         self.spec.arguments =
             launch_arguments_for(AcpAgentKind::ClaudeCode, AcpTransportKind::ClaudeCliPrint);
+        self.spec = self.spec.clone().with_model(model.as_deref());
         self.session_id = "claude-cli-print".to_string();
     }
 
@@ -1925,6 +2158,419 @@ fn finish_codex_turn(
             text: accumulated,
             stop_reason: Some("end_turn".to_string()),
         }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic ACP Model Discovery & Caching
+// ---------------------------------------------------------------------------
+
+static GLOBAL_ACP_MODEL_CACHE: OnceLock<StdMutex<HashMap<AcpAgentKind, AcpModelCatalog>>> =
+    OnceLock::new();
+
+fn model_cache() -> &'static StdMutex<HashMap<AcpAgentKind, AcpModelCatalog>> {
+    GLOBAL_ACP_MODEL_CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn cache_agent_models(agent: AcpAgentKind, catalog: AcpModelCatalog) {
+    if let Ok(mut guard) = model_cache().lock() {
+        guard.insert(agent, catalog);
+    }
+}
+
+/// Returns the cached live-discovered model catalog for `agent`, if already probed.
+/// Non-blocking and safe to call from the UI thread.
+pub fn cached_agent_models(agent: AcpAgentKind) -> Option<AcpModelCatalog> {
+    model_cache().lock().ok()?.get(&agent).cloned()
+}
+
+/// Discovers available models for `agent`, returning the cached catalog when already probed
+/// or probing the live installed CLI when not yet cached.
+pub async fn discover_agent_models(agent: AcpAgentKind) -> Result<AcpModelCatalog, AcpError> {
+    if let Some(cached) = cached_agent_models(agent)
+        && !cached.models.is_empty()
+    {
+        return Ok(cached);
+    }
+    refresh_agent_models(agent).await
+}
+
+/// Forces a fresh live model discovery probe for `agent` and updates the process-wide cache.
+pub async fn refresh_agent_models(agent: AcpAgentKind) -> Result<AcpModelCatalog, AcpError> {
+    let spec = resolve_launch_spec(agent).ok_or_else(|| AcpError::NotInstalled {
+        agent: agent.display_name(),
+        hint: agent.install_hint(),
+    })?;
+    let catalog = discover_models_for_spec(&spec, None).await?;
+    if !catalog.models.is_empty() {
+        cache_agent_models(agent, catalog.clone());
+    }
+    Ok(catalog)
+}
+
+/// Probes available models from a concrete [`AcpLaunchSpec`] (also useful for tests).
+pub async fn discover_models_for_spec(
+    spec: &AcpLaunchSpec,
+    cwd: Option<PathBuf>,
+) -> Result<AcpModelCatalog, AcpError> {
+    let resolved_cwd = cwd.unwrap_or_else(std::env::temp_dir);
+    match spec.transport {
+        AcpTransportKind::AcpStdio => {
+            let mut probe_spec = spec.clone();
+            probe_spec.model = None;
+            let mut session = AcpSession::connect_with_timeouts(
+                probe_spec,
+                Some(resolved_cwd.clone()),
+                DEFAULT_INIT_TIMEOUT,
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .await?;
+            let catalog = session.model_catalog().clone();
+            session.close().await;
+            if !catalog.models.is_empty() {
+                return Ok(catalog);
+            }
+            if spec.agent == AcpAgentKind::OpenCode
+                && let Ok(cli_catalog) =
+                    discover_opencode_models_cli(&spec.executable, &resolved_cwd).await
+                && !cli_catalog.models.is_empty()
+            {
+                return Ok(cli_catalog);
+            }
+            Ok(catalog)
+        }
+        AcpTransportKind::CodexAppServer => {
+            discover_codex_app_server_models(spec, &resolved_cwd).await
+        }
+        AcpTransportKind::ClaudeStreamJson | AcpTransportKind::ClaudeCliPrint => {
+            Ok(discover_claude_cli_models())
+        }
+    }
+}
+
+/// Parses ACP `session/new` models from either `models.availableModels` or
+/// `configOptions[category="model"]` (used by `opencode acp`).
+///
+/// Returns `(catalog, has_models_block, has_config_model)`.
+pub(crate) fn parse_acp_models_from_session_new(
+    session_result: &Value,
+) -> (AcpModelCatalog, bool, bool) {
+    let mut has_models_block = false;
+    let mut has_config_model = false;
+
+    // 1. Standard ACP `models: { availableModels: [...], currentModelId: "..." }`
+    if let Some(models_obj) = session_result.get("models").and_then(Value::as_object) {
+        let current = models_obj
+            .get("currentModelId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let mut models = Vec::new();
+        if let Some(list) = models_obj.get("availableModels").and_then(Value::as_array) {
+            for item in list {
+                let Some(id) = item
+                    .get("modelId")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id)
+                    .to_string();
+                let is_default = current.as_deref() == Some(id);
+                models.push(AcpModelInfo {
+                    id: id.to_string(),
+                    name,
+                    is_default,
+                });
+            }
+        }
+        if !models.is_empty() {
+            has_models_block = true;
+            if let Some(config_opts) = session_result
+                .get("configOptions")
+                .and_then(Value::as_array)
+            {
+                has_config_model = config_opts.iter().any(|opt| {
+                    opt.get("category").and_then(Value::as_str) == Some("model")
+                        || opt.get("id").and_then(Value::as_str) == Some("model")
+                });
+            }
+            return (
+                AcpModelCatalog {
+                    models,
+                    current_model_id: current,
+                },
+                has_models_block,
+                has_config_model,
+            );
+        }
+    }
+
+    // 2. ACP `configOptions` with `category == "model"` or `id == "model"` (e.g. `opencode acp`)
+    if let Some(config_opts) = session_result
+        .get("configOptions")
+        .and_then(Value::as_array)
+        && let Some(model_opt) = config_opts.iter().find(|opt| {
+            opt.get("category").and_then(Value::as_str) == Some("model")
+                || opt.get("id").and_then(Value::as_str) == Some("model")
+        })
+    {
+        has_config_model = true;
+        let current = model_opt
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let mut models = Vec::new();
+        if let Some(options) = model_opt.get("options").and_then(Value::as_array) {
+            for item in options {
+                let Some(id) = item
+                    .get("value")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id)
+                    .to_string();
+                let is_default = current.as_deref() == Some(id);
+                models.push(AcpModelInfo {
+                    id: id.to_string(),
+                    name,
+                    is_default,
+                });
+            }
+        }
+        return (
+            AcpModelCatalog {
+                models,
+                current_model_id: current,
+            },
+            has_models_block,
+            has_config_model,
+        );
+    }
+
+    (
+        AcpModelCatalog::default(),
+        has_models_block,
+        has_config_model,
+    )
+}
+
+async fn discover_codex_app_server_models(
+    spec: &AcpLaunchSpec,
+    cwd: &Path,
+) -> Result<AcpModelCatalog, AcpError> {
+    let agent_name = spec.agent.display_name();
+    let mut proc = LiveProcess::spawn(spec, cwd)?;
+
+    let init_id = proc.alloc_id();
+    proc.write_json(&json!({
+        "id": init_id,
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "aere-cue",
+                "title": "Aere Cue",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "capabilities": {
+                "experimentalApi": false
+            }
+        }
+    }))
+    .await?;
+    AcpSession::wait_for_response(
+        &mut proc,
+        agent_name,
+        init_id,
+        false,
+        DEFAULT_INIT_TIMEOUT,
+        "initialize",
+        |_| {},
+    )
+    .await?;
+    proc.write_json(&json!({ "method": "initialized" })).await?;
+
+    let list_id = proc.alloc_id();
+    proc.write_json(&json!({
+        "id": list_id,
+        "method": "model/list",
+        "params": {}
+    }))
+    .await?;
+    let list_result = AcpSession::wait_for_response(
+        &mut proc,
+        agent_name,
+        list_id,
+        false,
+        DEFAULT_REQUEST_TIMEOUT,
+        "model/list",
+        |_| {},
+    )
+    .await?;
+
+    proc.kill_now();
+    let _ = timeout(Duration::from_secs(1), proc.child.wait()).await;
+
+    Ok(parse_codex_models_from_list(&list_result))
+}
+
+pub(crate) fn parse_codex_models_from_list(result: &Value) -> AcpModelCatalog {
+    let mut models = Vec::new();
+    let mut current_model_id = None;
+    if let Some(items) = result.get("data").and_then(Value::as_array) {
+        for item in items {
+            if item.get("hidden").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("model"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let name = item
+                .get("displayName")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            let is_default = item
+                .get("isDefault")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if is_default && current_model_id.is_none() {
+                current_model_id = Some(id.to_string());
+            }
+            models.push(AcpModelInfo {
+                id: id.to_string(),
+                name,
+                is_default,
+            });
+        }
+    }
+    if current_model_id.is_none()
+        && let Some(first) = models.first()
+    {
+        current_model_id = Some(first.id.clone());
+    }
+    AcpModelCatalog {
+        models,
+        current_model_id,
+    }
+}
+
+async fn discover_opencode_models_cli(
+    executable: &Path,
+    cwd: &Path,
+) -> Result<AcpModelCatalog, AcpError> {
+    let mut cmd = Command::new(executable);
+    cmd.arg("models")
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(path) = merged_path_env() {
+        cmd.env("PATH", path);
+    }
+    let output = timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| AcpError::Timeout {
+            agent: AcpAgentKind::OpenCode.display_name(),
+            stage: "opencode models",
+            timeout_ms: 10_000,
+        })??;
+    if !output.status.success() {
+        return Ok(AcpModelCatalog::default());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut models = Vec::new();
+    for line in stdout.lines() {
+        let id = line.trim();
+        if id.is_empty() || !id.contains('/') || id.contains(' ') {
+            continue;
+        }
+        models.push(AcpModelInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            is_default: models.is_empty(),
+        });
+    }
+    let current_model_id = models.first().map(|m| m.id.clone());
+    Ok(AcpModelCatalog {
+        models,
+        current_model_id,
+    })
+}
+
+fn discover_claude_cli_models() -> AcpModelCatalog {
+    let configured_default = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| std::fs::read_to_string(home.join(".claude").join("settings.json")).ok())
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|val| {
+            val.get("model")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty());
+
+    let mut models: Vec<AcpModelInfo> = AcpAgentKind::ClaudeCode
+        .fallback_models()
+        .iter()
+        .enumerate()
+        .map(|(idx, (id, name))| AcpModelInfo {
+            id: (*id).to_string(),
+            name: (*name).to_string(),
+            is_default: configured_default
+                .as_deref()
+                .map(|c| c == *id)
+                .unwrap_or(idx == 0),
+        })
+        .collect();
+
+    if let Some(ref custom) = configured_default
+        && !models.iter().any(|m| m.id == *custom)
+    {
+        for m in &mut models {
+            m.is_default = false;
+        }
+        models.insert(
+            0,
+            AcpModelInfo {
+                id: custom.clone(),
+                name: custom.clone(),
+                is_default: true,
+            },
+        );
+    }
+
+    let current_model_id = models
+        .iter()
+        .find(|m| m.is_default)
+        .or_else(|| models.first())
+        .map(|m| m.id.clone());
+
+    AcpModelCatalog {
+        models,
+        current_model_id,
     }
 }
 
@@ -2245,6 +2891,12 @@ impl AcpClient {
         self
     }
 
+    /// Sets or clears an explicit model override on this client's launch spec.
+    pub fn with_model(mut self, model: Option<&str>) -> Self {
+        self.spec = self.spec.with_model(model);
+        self
+    }
+
     /// Sets the working directory used when spawning the agent process.
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(cwd.into());
@@ -2280,7 +2932,21 @@ impl AcpClient {
         turn_timeout: Duration,
     ) -> Result<AcpPromptOutput, AcpError> {
         let (out, _metrics) = self
-            .prompt_messages_with_metrics(messages, turn_timeout)
+            .prompt_messages_with_model_and_metrics(messages, None, turn_timeout)
+            .await?;
+        Ok(out)
+    }
+
+    /// Formats `LlmMessage`s into an [`AcpPromptInput`] and runs a turn using an optional
+    /// per-request model override (pass `None` or the synthetic default ID for agent default).
+    pub async fn prompt_messages_with_model(
+        &self,
+        messages: &[LlmMessage],
+        model: Option<&str>,
+        turn_timeout: Duration,
+    ) -> Result<AcpPromptOutput, AcpError> {
+        let (out, _metrics) = self
+            .prompt_messages_with_model_and_metrics(messages, model, turn_timeout)
             .await?;
         Ok(out)
     }
@@ -2291,9 +2957,24 @@ impl AcpClient {
         messages: &[LlmMessage],
         turn_timeout: Duration,
     ) -> Result<(AcpPromptOutput, AcpTurnMetrics), AcpError> {
+        self.prompt_messages_with_model_and_metrics(messages, None, turn_timeout)
+            .await
+    }
+
+    /// Runs a turn on a warm session with an optional model override and returns timing metrics.
+    pub async fn prompt_messages_with_model_and_metrics(
+        &self,
+        messages: &[LlmMessage],
+        model: Option<&str>,
+        turn_timeout: Duration,
+    ) -> Result<(AcpPromptOutput, AcpTurnMetrics), AcpError> {
         let started = Instant::now();
         let input = format_messages_for_acp(messages);
-        let (mut sess, was_warm) = self.pool.acquire(&self.spec, self.cwd.clone()).await?;
+        let effective_spec = match model {
+            Some(m) => self.spec.clone().with_model(Some(m)),
+            None => self.spec.clone(),
+        };
+        let (mut sess, was_warm) = self.pool.acquire(&effective_spec, self.cwd.clone()).await?;
         let acquire_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         match sess.prompt(input, turn_timeout).await {
@@ -2584,6 +3265,7 @@ for line in sys.stdin:
             transport: AcpTransportKind::AcpStdio,
             executable: script,
             arguments: vec!["acp".to_string()],
+            model: None,
         };
         let mut session = AcpSession::connect(spec, Some(dir.path.clone()))
             .await
@@ -2640,6 +3322,7 @@ for line in sys.stdin:
             transport: AcpTransportKind::AcpStdio,
             executable: script,
             arguments: vec!["acp".to_string()],
+            model: None,
         };
         let mut session = AcpSession::connect(spec, Some(dir.path.clone()))
             .await
@@ -2672,6 +3355,7 @@ for line in sys.stdin:
             transport: AcpTransportKind::CodexAppServer,
             executable: script,
             arguments: vec!["codex".to_string()],
+            model: None,
         })
         .with_cwd(dir.path.clone());
 
@@ -2697,6 +3381,7 @@ for line in sys.stdin:
             transport: AcpTransportKind::CodexAppServer,
             executable: PathBuf::from("/usr/local/bin/codex"),
             arguments: vec!["app-server".to_string()],
+            model: None,
         };
         assert!(!base.is_codex_fast_mode());
 
@@ -2780,6 +3465,7 @@ for line in sys.stdin:
             transport: AcpTransportKind::AcpStdio,
             executable: script,
             arguments: vec!["acp".to_string()],
+            model: None,
         };
 
         // Task 1, Turn 1 (cold start)
@@ -2866,6 +3552,7 @@ for line in sys.stdin:
             transport: AcpTransportKind::AcpStdio,
             executable: script,
             arguments: vec!["acp".to_string()],
+            model: None,
         };
 
         assert!(!pool.has_warm_session(AcpAgentKind::OpenCode).await);
@@ -2952,6 +3639,7 @@ for line in sys.stdin:
                 AcpAgentKind::ClaudeCode,
                 AcpTransportKind::ClaudeStreamJson,
             ),
+            model: None,
         })
         .with_cwd(dir.path.clone());
 
@@ -3003,6 +3691,7 @@ sys.stdout.write(json.dumps({"is_error": False, "result": f"fallback-print:{prom
                     AcpAgentKind::ClaudeCode,
                     AcpTransportKind::ClaudeStreamJson,
                 ),
+                model: None,
             },
             Some(dir.path.clone()),
         )
@@ -3125,5 +3814,290 @@ sys.stdout.write(json.dumps({"is_error": False, "result": f"fallback-print:{prom
             }
             pool.close_all().await;
         }
+    }
+
+    #[test]
+    fn parse_acp_models_supports_both_models_block_and_config_options() {
+        let agy_like = json!({
+            "sessionId": "s1",
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    {"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+                    {"modelId": "gemini-4-neon-low", "name": "Gemini Neon (Low)"}
+                ]
+            }
+        });
+        let (cat, has_models, has_cfg) = parse_acp_models_from_session_new(&agy_like);
+        assert!(has_models);
+        assert!(!has_cfg);
+        assert_eq!(cat.current_model_id.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(cat.models.len(), 2);
+        assert!(cat.models[0].is_default);
+        assert!(!cat.models[1].is_default);
+
+        let opencode_like = json!({
+            "sessionId": "s2",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "opencode-go/claude-haiku-5-5",
+                    "options": [
+                        {"value": "opencode-go/claude-haiku-5-5", "name": "OpenCode Go / Claude Haiku 5.5"},
+                        {"value": "opencode-go/gpt-6-luna", "name": "OpenCode Go / GPT-6 Luna"}
+                    ]
+                }
+            ]
+        });
+        let (cat2, has_models2, has_cfg2) = parse_acp_models_from_session_new(&opencode_like);
+        assert!(!has_models2);
+        assert!(has_cfg2);
+        assert_eq!(
+            cat2.current_model_id.as_deref(),
+            Some("opencode-go/claude-haiku-5-5")
+        );
+        assert_eq!(cat2.models.len(), 2);
+        assert!(cat2.models[0].is_default);
+    }
+
+    #[test]
+    fn parse_codex_models_skips_hidden_and_tracks_default() {
+        let payload = json!({
+            "data": [
+                {"id": "gpt-6.3-astra", "displayName": "GPT-6.3-Astra", "hidden": false, "isDefault": true},
+                {"id": "internal-test", "displayName": "Internal", "hidden": true, "isDefault": false},
+                {"id": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol", "hidden": false, "isDefault": false}
+            ]
+        });
+        let cat = parse_codex_models_from_list(&payload);
+        assert_eq!(cat.current_model_id.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(cat.models.len(), 2);
+        assert_eq!(cat.models[0].id, "gpt-6.3-astra");
+        assert_eq!(cat.models[1].id, "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn launch_spec_with_model_updates_claude_flags_idempotently() {
+        let base = AcpLaunchSpec {
+            agent: AcpAgentKind::ClaudeCode,
+            transport: AcpTransportKind::ClaudeStreamJson,
+            executable: PathBuf::from("/usr/local/bin/claude"),
+            arguments: launch_arguments_for(
+                AcpAgentKind::ClaudeCode,
+                AcpTransportKind::ClaudeStreamJson,
+            ),
+            model: None,
+        };
+        let with_sonnet = base.clone().with_model(Some("claude-sonnet-5-6"));
+        assert_eq!(with_sonnet.model.as_deref(), Some("claude-sonnet-5-6"));
+        assert_eq!(
+            with_sonnet
+                .arguments
+                .iter()
+                .filter(|a| *a == "--model")
+                .count(),
+            1
+        );
+        assert!(
+            with_sonnet
+                .arguments
+                .contains(&"claude-sonnet-5-6".to_string())
+        );
+
+        // Switching to another model replaces the previous flag.
+        let with_haiku = with_sonnet.with_model(Some("claude-haiku-5-5"));
+        assert_eq!(with_haiku.model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(
+            with_haiku
+                .arguments
+                .iter()
+                .filter(|a| *a == "--model")
+                .count(),
+            1
+        );
+        assert!(
+            !with_haiku
+                .arguments
+                .contains(&"claude-sonnet-5-6".to_string())
+        );
+
+        // Resetting to synthetic default clears `--model`.
+        let reset = with_haiku.with_model(Some("acp/claude-code"));
+        assert_eq!(reset.model, None);
+        assert!(!reset.arguments.contains(&"--model".to_string()));
+    }
+
+    #[tokio::test]
+    #[ignore = "live end-to-end test against all installed ACP CLI agents"]
+    async fn live_e2e_all_acp_harnesses() {
+        use crate::llm::{
+            LlmClient, LlmProvider, LlmRequest, StreamAccumulator, extract_json_object,
+        };
+        use futures::StreamExt;
+
+        let planner_system = concat!(
+            "You are Aere Cue, a fast, careful desktop & browser assistant. ",
+            "Reply with ONE raw JSON object only (no prose, no markdown fences, no tool or function calls). ",
+            "Shapes:\n",
+            "1) {\"status\":\"done\",\"summary\":\"concise result for the user\"}\n",
+            "2) {\"status\":\"steps\",\"steps\":[{\"op\":\"open_app\",\"target\":\"Calculator\"}]}\n",
+            "Allowed ops: press, type_text, key, open_app, open_url, wait_for, wait_gone."
+        );
+
+        let statuses = discover_all_agents();
+        for status in statuses {
+            let agent = status.agent;
+            if !status.installed {
+                println!("[SKIP] {} not installed", agent.display_name());
+                continue;
+            }
+
+            println!("\n============================================================");
+            println!(
+                "[LIVE E2E] {} ({:?} @ {})",
+                agent.display_name(),
+                status.transport,
+                status.executable_path.as_ref().unwrap().display()
+            );
+
+            // 1. Live model discovery
+            let t0 = Instant::now();
+            let catalog = refresh_agent_models(agent)
+                .await
+                .unwrap_or_else(|e| panic!("{} model discovery failed: {e}", agent.display_name()));
+            let disc_ms = t0.elapsed().as_millis();
+            assert!(
+                !catalog.models.is_empty(),
+                "{} discovered 0 models",
+                agent.display_name()
+            );
+            let preview: Vec<String> = catalog
+                .models
+                .iter()
+                .take(5)
+                .map(|m| m.id.clone())
+                .collect();
+            println!(
+                "  [1/4 DISCOVERY] {}ms | count={} | default={:?} | sample={:?}",
+                disc_ms,
+                catalog.models.len(),
+                catalog.current_model_id,
+                preview
+            );
+
+            let client = LlmClient::new(LlmProvider::Acp { agent }, "")
+                .unwrap_or_else(|e| panic!("{} LlmClient::new failed: {e}", agent.display_name()));
+
+            // Helper to run a request through real LlmClient::stream_chat
+            async fn run_chat(client: &LlmClient, req: &LlmRequest) -> (String, u128) {
+                let start = Instant::now();
+                let mut stream = client.stream_chat(req).await.expect("stream_chat failed");
+                let mut acc = StreamAccumulator::new();
+                while let Some(ev) = stream.next().await {
+                    acc.push(ev.expect("stream event error"));
+                }
+                (acc.text, start.elapsed().as_millis())
+            }
+
+            // 2. Text Q&A turn (using a reliable subscription model for OpenCode if default is local gguf)
+            let qa_model = if agent == AcpAgentKind::OpenCode
+                && catalog
+                    .current_model_id
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("local/"))
+            {
+                "opencode-go/claude-haiku-5-5".to_string()
+            } else {
+                agent.default_model_id().to_string()
+            };
+            let qa_req = LlmRequest::new(
+                qa_model.clone(),
+                vec![LlmMessage::user(
+                    "Reply with only the number: what is 2 + 2?",
+                )],
+            );
+            let (qa_text, qa_ms) = run_chat(&client, &qa_req).await;
+            println!(
+                "  [2/4 Q&A] model={} | {}ms | reply={:?}",
+                qa_model,
+                qa_ms,
+                qa_text.trim()
+            );
+            assert!(
+                qa_text.contains('4'),
+                "{} Q&A did not contain '4': {:?}",
+                agent.display_name(),
+                qa_text
+            );
+
+            // 3. Computer-use tool-call turn
+            let cu_req = LlmRequest::new(
+                qa_model.clone(),
+                vec![
+                    LlmMessage::system(planner_system),
+                    LlmMessage::user(
+                        "Goal: Open Calculator\nFrontmost app: Finder\nWindow: Desktop\nVisible controls: [Menu: Apple, Menu: Finder, Button: Desktop]\nHistory: None\nReply with the next JSON action.",
+                    ),
+                ],
+            );
+            let (cu_text, cu_ms) = run_chat(&client, &cu_req).await;
+            let parsed = extract_json_object(&cu_text).unwrap_or_else(|e| {
+                panic!(
+                    "{} computer-use reply was not valid JSON ({e}): {:?}",
+                    agent.display_name(),
+                    cu_text
+                )
+            });
+            let status_field = parsed.get("status").and_then(Value::as_str).unwrap_or("");
+            let steps = parsed.get("steps").and_then(Value::as_array);
+            println!(
+                "  [3/4 TOOL-CALL] {}ms | status={:?} | json={}",
+                cu_ms, status_field, parsed
+            );
+            assert_eq!(
+                status_field,
+                "steps",
+                "{} expected status='steps', got: {}",
+                agent.display_name(),
+                parsed
+            );
+            assert!(
+                steps.is_some_and(|s| !s.is_empty()),
+                "{} expected non-empty steps array, got: {}",
+                agent.display_name(),
+                parsed
+            );
+
+            // 4. Explicit non-default model selection test
+            let explicit_model = match agent {
+                AcpAgentKind::ClaudeCode => "claude-sonnet-5-6".to_string(),
+                AcpAgentKind::Codex => "gpt-6.2-sol".to_string(),
+                AcpAgentKind::Antigravity => "gemini-4-neon-low".to_string(),
+                AcpAgentKind::OpenCode => "opencode-go/deepseek-v4.1-flash".to_string(),
+            };
+            let sw_req = LlmRequest::new(
+                explicit_model.clone(),
+                vec![LlmMessage::user(
+                    "Reply with only the number: what is 3 + 3?",
+                )],
+            );
+            let (sw_text, sw_ms) = run_chat(&client, &sw_req).await;
+            println!(
+                "  [4/4 MODEL-SWITCH] model={} | {}ms | reply={:?}",
+                explicit_model,
+                sw_ms,
+                sw_text.trim()
+            );
+            assert!(
+                sw_text.contains('6'),
+                "{} explicit model {} reply did not contain '6': {:?}",
+                agent.display_name(),
+                explicit_model,
+                sw_text
+            );
+        }
+
+        AcpSessionPool::global().close_all().await;
     }
 }

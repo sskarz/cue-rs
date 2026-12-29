@@ -39,10 +39,10 @@ mod app_state {
         pub const fn models(self) -> &'static [&'static str] {
             match self {
                 Self::OpenRouter => &["deepseek/deepseek-v4.1-flash-1214"],
-                Self::Anthropic => &["claude-sonnet-4-5"],
-                Self::OpenAi => &["gpt-4.1"],
-                Self::Google => &["gemini-2.5-flash"],
-                Self::LocalOllama => &["qwen2.5-vl:7b"],
+                Self::Anthropic => &["claude-sonnet-5-6"],
+                Self::OpenAi => &["gpt-6.3-astra"],
+                Self::Google => &["gemini-4-neon"],
+                Self::LocalOllama => &["qwen3.6-vl:8b"],
                 Self::ClaudeCode => &["acp/claude-code"],
                 Self::Codex => &["acp/codex"],
                 Self::Antigravity => &["acp/antigravity"],

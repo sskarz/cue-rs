@@ -4290,7 +4290,7 @@ mod tests {
 
         state.select_provider(ModelProvider::Google);
         assert_eq!(state.provider, ModelProvider::Google);
-        assert_eq!(state.selected_model, "gemini-2.5-pro");
+        assert_eq!(state.selected_model, "gemini-4-neon");
 
         state.adjust_daily_limit(10);
         assert_eq!(state.daily_spending_limit_usd, 35);

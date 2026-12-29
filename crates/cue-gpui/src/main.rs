@@ -51,16 +51,15 @@ use gpui::{
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::app_state::{
-    ANIMATION_TICK_INTERVAL_MS, AppView, CueAppState, DemoAction, EffortLevel, HotkeyStatus,
-    HudAnimationState, IDLE_POLL_INTERVAL_MS, IDLE_WAIT_INTERVAL_MS, InputField, ModelProvider,
-    SettingsDestination, onboarding_completed_on_disk, parse_estimated_model_cost,
-    persist_onboarding_completed,
+    AppView, CueAppState, DemoAction, EffortLevel, HotkeyStatus, HudAnimationState,
+    IDLE_POLL_INTERVAL_MS, IDLE_WAIT_INTERVAL_MS, InputField, ModelProvider, SettingsDestination,
+    onboarding_completed_on_disk, parse_estimated_model_cost, persist_onboarding_completed,
 };
 use crate::confirm_card::{attached_confirm_card_height, render_confirm_card_view};
 use crate::hud::{
     HUD_SHADOW_PAD_BOTTOM, ambient_expanded, ambient_hover_surface_size, ambient_reply_display,
-    ambient_window_size, ambient_window_size_animated, hud_top_inset, render_ambient_hud,
-    render_hud_view,
+    ambient_window_size, ambient_window_size_animated, bar_target_size, hud_top_inset,
+    render_ambient_hud, render_hud_view, resolve_ambient_window_size,
 };
 use crate::menu_popover::{popover_placement, popover_window_size_for_state, render_menu_popover};
 use crate::onboarding::render_onboarding_view;
@@ -957,17 +956,19 @@ pub struct ScribbleApp {
     last_wake_enabled_sent: Option<bool>,
     expanded_for_voice: bool,
     pending_prompt_focus: bool,
-    /// Live 60 fps animation clock + CueMotion transitions for the Seamless Ink Notch and
-    /// attached Confirm Card (driven only while a transition or live pose is active).
+    /// Live display-synced animation clock + CueMotion transitions for the Seamless Ink Notch and
+    /// attached Confirm Card (driven natively via `window.request_animation_frame()` at 120Hz
+    /// ProMotion / 60Hz only while a transition or live pose is active).
     pub(crate) animation: HudAnimationState,
-    /// Wall-clock instant of the previous animation tick (frame delta `dt`).
+    /// Wall-clock instant of the previous display-synced animation frame (delta `dt`).
     animation_last_tick: Option<Instant>,
-    /// Whether the dedicated 16 ms animation ticker task is currently running.
-    animation_ticker_running: bool,
     /// OS Reduce Motion preference (queried from GPUI each render).
     pub(crate) reduce_motion: bool,
-    /// `true` between `Window::resize` and the frame where AppKit applied + re-centered it.
-    hud_resize_in_flight: bool,
+    /// `true` once the ambient HUD window has become active (e.g. clicking the notch to type),
+    /// so clicking outside into another app, desktop, or Settings cleanly dismisses the typing bar.
+    hud_window_was_active: bool,
+    /// Window activation observer for the ambient HUD window (click-outside dismissal).
+    _observe_hud_activation: Option<Subscription>,
     /// Global mouse-hover state for Dynamic Island retract/expand (polled even when tucked).
     pub(crate) hud_hover: HudHoverState,
     /// Deferred popover action to run in the poll loop (outside the popover's effect cycle).
@@ -1289,6 +1290,19 @@ impl ScribbleApp {
         })
         .detach();
 
+        let _observe_hud_activation = (!dev_mode).then(|| {
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.hud_window_was_active = true;
+                } else if this.hud_window_was_active {
+                    this.hud_window_was_active = false;
+                    if this.dismiss_hud_on_window_deactivate() {
+                        cx.notify();
+                    }
+                }
+            })
+        });
+
         let wake_pref = state.wake_word_enabled;
         Self {
             state,
@@ -1315,9 +1329,9 @@ impl ScribbleApp {
             pending_prompt_focus: false,
             animation: HudAnimationState::new(),
             animation_last_tick: None,
-            animation_ticker_running: false,
             reduce_motion: false,
-            hud_resize_in_flight: false,
+            hud_window_was_active: false,
+            _observe_hud_activation,
             hud_hover: HudHoverState::default(),
             pending_popover: None,
             pending_popover_dismiss: false,
@@ -2414,6 +2428,20 @@ impl ScribbleApp {
         if !self.dev_mode {
             mac_hud_window::activate_window_by_title(HUD_WINDOW_TITLE);
         }
+        if window.is_window_active() {
+            self.hud_window_was_active = true;
+        }
+    }
+
+    /// Dismisses the ambient HUD typing bar when its window loses activation (clicking outside
+    /// into another app, the desktop, or another Cue window such as Settings). Preserves active
+    /// tasks, live voice capture, and pending Confirm Cards.
+    pub(crate) fn dismiss_hud_on_window_deactivate(&mut self) -> bool {
+        if !self.state.dismiss_hud_prompt_on_deactivate() {
+            return false;
+        }
+        self.hud_hover.expanded_by_hover = false;
+        true
     }
 
     pub fn submit_prompt(&mut self) {
@@ -2728,7 +2756,7 @@ impl ScribbleApp {
     }
 
     // -----------------------------------------------------------------------
-    // 60 fps animation clock + CueMotion transitions
+    // Display-synced 120Hz ProMotion animation clock + CueMotion transitions
     // -----------------------------------------------------------------------
 
     /// Whether a live (non-idle) mascot pose or active interaction surface is on screen right
@@ -2737,17 +2765,22 @@ impl ScribbleApp {
         !self.reduce_motion && self.state.live_animation_active()
     }
 
-    /// Whether the 60 fps animation ticker should keep running: a CueMotion transition is in
-    /// flight or a live pose is showing. `Resting` & settled → `false` (back to 33 ms idle polling).
+    /// Whether the display-synced animation loop should keep requesting frames: a CueMotion
+    /// transition is in flight or a live pose is showing. `Resting` & settled → `false`.
     fn should_animate(&self) -> bool {
         self.animation
             .wants_animation_clock(self.live_pose_active())
     }
 
-    /// Aligns the CueMotion transitions with the current state (notch expand/retract target,
-    /// Confirm Card attach/dismiss target, reply overlay copy). Called from `render` so a state
-    /// change starts its transition on the very first frame.
+    /// Aligns all CueMotion transitions (notch expand/retract, Dynamic Island tuck/retract,
+    /// Confirm Card attach/dismiss, reply overlay copy, and bar mode morph) with the current
+    /// state. Called at the top of `render` so every transition starts on frame 0 before window
+    /// envelope sizing runs.
     fn sync_animation_targets(&mut self) {
+        let _ = self.state.tick_notch_retract(Instant::now());
+        let _ = self
+            .animation
+            .sync_retract_from_state(&self.state, self.reduce_motion);
         let expanded = ambient_expanded(&self.state);
         let card_risk = self.state.pending_guard.as_ref().map(|guard| &guard.risk);
         let card_height = card_risk.map(attached_confirm_card_height);
@@ -2759,9 +2792,12 @@ impl ScribbleApp {
             reply,
             self.reduce_motion,
         );
+        let (bar_w, bar_h) = bar_target_size(&self.state);
+        let _ = self.animation.bar_size(bar_w, bar_h);
     }
 
-    /// Advances the live 60 fps clock + CueMotion transitions by the real elapsed frame delta.
+    /// Advances the live animation clock + CueMotion transitions by the real elapsed frame delta
+    /// (native 120Hz ProMotion / 60Hz CVDisplayLink cadence, zero `hud_resize_in_flight` stalls).
     /// Returns `true` when the HUD must be redrawn.
     fn tick_animation(&mut self) -> bool {
         let now = Instant::now();
@@ -2770,11 +2806,6 @@ impl ScribbleApp {
             .map(|last| now.saturating_duration_since(last).as_secs_f32())
             .unwrap_or(0.0);
         self.animation_last_tick = Some(now);
-        // Hold the CueMotion step while a window resize is still being applied + re-centered, so
-        // every animated frame lands flush under the notch before the next size step starts.
-        if self.hud_resize_in_flight && !self.dev_mode {
-            return false;
-        }
         let expanded = ambient_expanded(&self.state);
         let card_risk = self.state.pending_guard.as_ref().map(|guard| &guard.risk);
         let card_height = card_risk.map(attached_confirm_card_height);
@@ -2791,54 +2822,31 @@ impl ScribbleApp {
         )
     }
 
-    /// Spawns the 16 ms (~60 fps) animation ticker if the HUD currently needs it. The ticker stops
-    /// itself the moment the notch is settled and the mascot is back at `Resting` / `Paused`, so
-    /// idle CPU is just the 33 ms event poll (no animation frames requested from GPUI).
-    fn ensure_animation_ticker(&mut self, cx: &mut Context<Self>) {
-        if self.animation_ticker_running || !self.should_animate() {
-            return;
-        }
-        self.animation_ticker_running = true;
-        self.animation_last_tick = None;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(ANIMATION_TICK_INTERVAL_MS))
-                    .await;
-                let keep_going = this
-                    .update(cx, |app, cx| {
-                        let drew = app.tick_animation();
-                        if drew {
-                            cx.notify();
-                        }
-                        if app.should_animate() {
-                            true
-                        } else {
-                            app.animation_ticker_running = false;
-                            app.animation_last_tick = None;
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Keeps the ambient floating window tightly sized to the animated Seamless Ink Notch surface
-    /// (compact pill ↔ expanded typing/working drawer) and any attached / sliding-out Confirm
-    /// Card, and re-centers it flush under the top notch via `apply_to_front_app_windows(true)`
-    /// after every resize. The GPUI window itself is fully transparent with zero chrome.
+    /// Keeps the ambient floating window sized using envelope-once geometry:
+    /// - While any HUD transition is animating (`self.animation.is_animating()`), sizes the
+    ///   transparent `NSWindow` ONCE at transition start to `max(current, settled_target)` so
+    ///   the Metal swapchain is never reallocated mid-animation (true 120Hz ProMotion!).
+    /// - Only ONCE the animation has fully settled (`!self.animation.is_animating()`), shrinks
+    ///   the transparent `NSWindow` ONCE down to the exact settled `ambient_window_size`, leaving
+    ///   zero invisible click-blocking strip below the tucked notch (`225×58`).
     fn sync_ambient_window_geometry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dev_mode {
             return;
         }
-        let (width, height) = ambient_window_size_animated(&self.state, &self.animation);
-        let key = (width.round() as i32, height.round() as i32);
         let viewport = window.viewport_size();
+        let current_size = self
+            .requested_hud_size
+            .map(|(w, h)| (w as f32, h as f32))
+            .or_else(|| Some((viewport.width.as_f32(), viewport.height.as_f32())));
+        let settled_target = ambient_window_size(&self.state);
+        let animated_size = ambient_window_size_animated(&self.state, &self.animation);
+        let (width, height) = resolve_ambient_window_size(
+            current_size,
+            settled_target,
+            animated_size,
+            self.animation.is_animating(),
+        );
+        let key = (width.round() as i32, height.round() as i32);
         let size_matches = |(req_w, req_h): (i32, i32)| {
             (viewport.width.as_f32() - req_w as f32).abs() <= 1.5
                 && (viewport.height.as_f32() - req_h as f32).abs() <= 1.5
@@ -2848,7 +2856,6 @@ impl ScribbleApp {
             self.requested_hud_size = Some(key);
             if !size_matches(key) {
                 window.resize(size(px(width), px(height)));
-                self.hud_resize_in_flight = true;
                 self.pending_hud_placement = true;
                 self.hud_size_retries = 0;
                 // GPUI applies `setContentSize:` on the foreground executor. Queue a follow-up
@@ -2869,22 +2876,12 @@ impl ScribbleApp {
         let Some(requested) = self.requested_hud_size else {
             return;
         };
-        if size_matches(requested) {
-            self.hud_resize_in_flight = false;
-        } else {
-            if self.hud_size_retries < 24 {
-                self.hud_size_retries += 1;
-                // AppKit applies `setContentSize:` asynchronously; nudge another frame shortly.
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(ANIMATION_TICK_INTERVAL_MS))
-                        .await;
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                })
-                .detach();
-                return;
-            }
-            self.hud_resize_in_flight = false;
+        if !size_matches(requested) && self.hud_size_retries < 24 {
+            self.hud_size_retries += 1;
+            // AppKit applies `setContentSize:` asynchronously; confirm placement on the next
+            // display frame without stalling CueMotion.
+            window.request_animation_frame();
+            return;
         }
 
         if !(self.pending_hud_placement || !self.hud_placed) {
@@ -3099,13 +3096,25 @@ impl Render for ScribbleApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.reduce_motion = cx.reduce_motion();
         self.sync_animation_targets();
-        self.ensure_animation_ticker(cx);
+        if self.should_animate() {
+            let _ = self.tick_animation();
+        } else {
+            self.animation_last_tick = None;
+        }
         self.sync_ambient_window_geometry(window, cx);
-        if self.dev_mode {
+        let element = if self.dev_mode {
             self.render_dev_harness(window, cx)
         } else {
             self.render_ambient(window, cx)
+        };
+        // Drive animations via GPUI's native display-synced CVDisplayLink callback (120Hz on
+        // ProMotion Macs, 60Hz on 60Hz displays) rather than a 16 ms sleep timer.
+        if self.should_animate() {
+            window.request_animation_frame();
+        } else {
+            self.animation_last_tick = None;
         }
+        element
     }
 }
 

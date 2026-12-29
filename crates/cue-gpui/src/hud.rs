@@ -31,14 +31,14 @@
 //! Developer harness (`cue-gpui --dev`): the same 1:1 HUD surface previewed on paper, followed by
 //! compact pose-preview and SafetyGate demo controls. Logs live only in Settings → Activity.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use cue_core::{CuePose, ThemeMode};
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, Div, ElementId, FontWeight, Hsla,
-    InteractiveElement, IntoElement, LineCap, LineJoin, ParentElement, PathStyle, Pixels, Point,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, StrokeOptions, Styled,
-    Window, canvas, div, point, prelude::FluentBuilder, px, rgb,
+    AnyElement, App, Bounds, Div, FontWeight, Hsla, InteractiveElement, IntoElement, LineCap,
+    LineJoin, ParentElement, PathStyle, Pixels, Point, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, StrokeOptions, Styled, Window, canvas, div, point,
+    prelude::FluentBuilder, px, rgb,
 };
 
 use crate::app_state::{CueAppState, DemoAction, InputField};
@@ -824,8 +824,7 @@ pub fn ambient_hover_surface_size(
 /// Animated logical size of the ambient floating HUD window for the current CueMotion transition
 /// progress: tightly wraps the interpolated Seamless Ink Notch surface plus any attached /
 /// sliding-out Confirm Card (full width/height held until the card's exit animation finishes),
-/// framed by the transparent shadow padding. Re-centered flush against the top notch by
-/// `cue_platform::apply_to_front_app_windows(true)` after every resize.
+/// framed by the transparent shadow padding.
 pub fn ambient_window_size_animated(
     state: &CueAppState,
     anim: &crate::app_state::HudAnimationState,
@@ -835,6 +834,40 @@ pub fn ambient_window_size_animated(
         visible_w + HUD_SHADOW_PAD_X * 2.0,
         hud_top_inset() + visible_h + HUD_SHADOW_PAD_BOTTOM,
     )
+}
+
+/// Computes the envelope size `max(current, settled_target)` so the transparent HUD `NSWindow`
+/// expands ONCE at transition start without ever calling `window.resize` mid-animation.
+pub fn window_envelope_size(current: (f32, f32), settled_target: (f32, f32)) -> (f32, f32) {
+    (
+        current.0.max(settled_target.0),
+        current.1.max(settled_target.1),
+    )
+}
+
+/// Decides the ambient HUD window size `(width, height)` for the current frame:
+/// - While `is_animating` is `true`, holds the envelope `max(current, settled_target, animated)`
+///   so the Metal swapchain is never reallocated mid-transition (zero mid-animation resizes).
+/// - Once `is_animating` is `false`, shrinks/resizes ONCE to the exact `settled_target`
+///   (`ambient_window_size`), leaving zero invisible click-blocking strip when tucked (`225×58`).
+pub fn resolve_ambient_window_size(
+    current_window_size: Option<(f32, f32)>,
+    settled_target: (f32, f32),
+    animated_size: (f32, f32),
+    is_animating: bool,
+) -> (f32, f32) {
+    if is_animating {
+        let base = current_window_size.unwrap_or(settled_target);
+        window_envelope_size(window_envelope_size(base, settled_target), animated_size)
+    } else {
+        settled_target
+    }
+}
+
+/// Target bar `(width, height)` for the current HUD mode (used to start bar morph transitions
+/// before window geometry sizing runs).
+pub fn bar_target_size(state: &CueAppState) -> (f32, f32) {
+    bar_dimensions(state, &resolve_hud_mode(state))
 }
 
 /// Bar `(width, height)` for a given mode — Swift `fullBarWidth` plus the notch-docked
@@ -1045,7 +1078,7 @@ pub fn render_ambient_hud(
     let shell_palette = hud_shell_palette();
     let reduce_motion = app.reduce_motion;
     let state = &app.state;
-    let bar = render_hud_bar(
+    let bar: AnyElement = render_hud_bar(
         state,
         shell_palette,
         actions,
@@ -1056,28 +1089,8 @@ pub fn render_ambient_hud(
         live_elapsed,
         bar_mark,
         &app.prompt_scroll_handle,
-    );
-    let bar: AnyElement = if app.animation.bar_is_animating() || app.animation.retract.is_active() {
-        // A lightweight GPUI animation element only wakes the render loop (our own clock above
-        // drives the interpolated width/height), covering row changes that do not toggle `hud_expanded`.
-        let duration = if app.animation.retract.is_active() {
-            app.animation.retract.animation().duration.max(0.001)
-        } else {
-            app.animation.bar_animation().duration.max(0.001)
-        };
-        let id = ElementId::Name(SharedString::from(format!(
-            "hud-bar-glide-{}",
-            app.animation.bar_generation()
-        )));
-        bar.with_animation(
-            id,
-            Animation::new(Duration::from_secs_f32(duration)),
-            |this, _| this,
-        )
-        .into_any_element()
-    } else {
-        bar.into_any_element()
-    };
+    )
+    .into_any_element();
     div()
         // Span the full ambient window width so an attached 340 pt Confirm Card (and the reply
         // canvas) are laid out inside the 456 pt visible surface instead of being clipped to the
@@ -3693,5 +3706,136 @@ mod tests {
             split_at_char_index(&mid.lines[1].text, mid.caret_col),
             ("wor", "ld")
         );
+    }
+
+    #[test]
+    fn envelope_window_sizing_emits_zero_mid_animation_resizes_and_shrinks_when_settled() {
+        use crate::app_state::HudAnimationState;
+        use crate::motion::FRAME_120FPS_DT;
+
+        // Start tucked at idle rest.
+        let mut state = CueAppState::default();
+        let mut anim = HudAnimationState::new();
+        let tucked_size = ambient_window_size(&state);
+        if hud_has_notch_display() {
+            assert_eq!(tucked_size, (225.0, 58.0));
+        }
+
+        // Expand into typing mode (496x102 on macOS).
+        state.prepare_type_mode();
+        let typing_size = ambient_window_size(&state);
+        assert_eq!(typing_size.0, HUD_TYPING_W + HUD_SHADOW_PAD_X * 2.0);
+        assert_eq!(
+            typing_size.1,
+            hud_top_inset() + HUD_TYPING_H + HUD_SHADOW_PAD_BOTTOM
+        );
+
+        let _ = anim.sync_retract_from_state(&state, false);
+        let _ = anim.sync_targets(ambient_expanded(&state), None, None, None, false);
+        let (bw, bh) = bar_target_size(&state);
+        let _ = anim.bar_size(bw, bh);
+        assert!(anim.is_animating());
+
+        // Frame 0 grows ONCE to the envelope max(tucked, typing) == typing_size.
+        let mut requested = tucked_size;
+        let frame0 = resolve_ambient_window_size(
+            Some(requested),
+            typing_size,
+            ambient_window_size_animated(&state, &anim),
+            anim.is_animating(),
+        );
+        assert_eq!(frame0, window_envelope_size(tucked_size, typing_size));
+        assert_eq!(frame0, typing_size);
+        requested = frame0;
+
+        // Step every 120Hz frame during the 200ms expand: ZERO mid-animation resizes!
+        let mut mid_expand_resizes = 0usize;
+        for _ in 0..40 {
+            let _ = anim.tick(
+                FRAME_120FPS_DT,
+                ambient_expanded(&state),
+                None,
+                None,
+                None,
+                false,
+                false,
+            );
+            let next = resolve_ambient_window_size(
+                Some(requested),
+                typing_size,
+                ambient_window_size_animated(&state, &anim),
+                anim.is_animating(),
+            );
+            if anim.is_animating() && next != requested {
+                mid_expand_resizes += 1;
+            }
+            requested = next;
+            if !anim.is_animating() {
+                break;
+            }
+        }
+        assert!(
+            !anim.is_animating(),
+            "expand must settle within 40 120Hz frames"
+        );
+        assert_eq!(
+            mid_expand_resizes, 0,
+            "expand must emit 0 mid-animation resizes"
+        );
+        assert_eq!(requested, typing_size);
+
+        // Now dismiss typing bar (click outside) → smooth retract back to tucked_size.
+        assert!(state.dismiss_hud_prompt_on_deactivate());
+        let _ = anim.sync_retract_from_state(&state, false);
+        let _ = anim.sync_targets(ambient_expanded(&state), None, None, None, false);
+        let (bw, bh) = bar_target_size(&state);
+        let _ = anim.bar_size(bw, bh);
+        assert!(anim.is_animating());
+
+        // Step every 120Hz frame during the 150ms retract: ZERO resizes while animating, then
+        // ONE shrink to exact tucked_size once settled.
+        let mut mid_retract_resizes = 0usize;
+        let mut settled_shrinks = 0usize;
+        for _ in 0..40 {
+            let _ = anim.tick(
+                FRAME_120FPS_DT,
+                ambient_expanded(&state),
+                None,
+                None,
+                None,
+                false,
+                false,
+            );
+            let next = resolve_ambient_window_size(
+                Some(requested),
+                ambient_window_size(&state),
+                ambient_window_size_animated(&state, &anim),
+                anim.is_animating(),
+            );
+            if anim.is_animating() {
+                if next != requested {
+                    mid_retract_resizes += 1;
+                }
+            } else if next != requested {
+                settled_shrinks += 1;
+            }
+            requested = next;
+            if !anim.is_animating() {
+                break;
+            }
+        }
+        assert!(
+            !anim.is_animating(),
+            "retract must settle within 40 120Hz frames"
+        );
+        assert_eq!(
+            mid_retract_resizes, 0,
+            "retract must emit 0 mid-animation resizes"
+        );
+        assert_eq!(
+            settled_shrinks, 1,
+            "retract must shrink ONCE to exact tucked size upon settling"
+        );
+        assert_eq!(requested, tucked_size);
     }
 }

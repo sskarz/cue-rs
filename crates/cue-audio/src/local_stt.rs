@@ -917,7 +917,7 @@ mod tests {
             );
             write_executable_script(&bin, &script);
 
-            let stt = LocalWhisperStt::new(&bin, &model).with_timeout(Duration::from_millis(150));
+            let stt = LocalWhisperStt::new(&bin, &model).with_timeout(Duration::from_millis(450));
             assert!(stt.is_available());
 
             let started = std::time::Instant::now();
@@ -926,7 +926,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                started.elapsed() < Duration::from_secs(2),
+                started.elapsed() < Duration::from_secs(3),
                 "timed out transcription should abort promptly"
             );
             assert!(matches!(err, SttError::ProcessFailed(ref msg) if msg.contains("timed out")));

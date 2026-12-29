@@ -2578,4 +2578,53 @@ mod tests {
         assert_eq!(reduced_mid.bottom_radius, 14.0);
         assert_eq!(reduced_mid.offset_y, 0.0);
     }
+
+    #[test]
+    fn spring_and_transition_advance_identically_in_wall_clock_time_at_60hz_and_120hz() {
+        let mut s60 = SpringState::critically_damped_to(0.0, 1.0);
+        let mut s120 = SpringState::critically_damped_to(0.0, 1.0);
+        let mut s240 = SpringState::critically_damped_to(0.0, 1.0);
+        let frame_240_dt = 1.0 / 240.0;
+
+        // Every 60Hz frame (16.67ms) == two 120Hz frames (8.33ms) == four 240Hz frames (4.17ms).
+        for step in 1..=15 {
+            s60.advance(FRAME_60FPS_DT);
+            s120.advance(FRAME_120FPS_DT);
+            s120.advance(FRAME_120FPS_DT);
+            for _ in 0..4 {
+                s240.advance(frame_240_dt);
+            }
+            assert_close(s120.value, s60.value, 1.0e-5);
+            assert_close(s120.velocity, s60.velocity, 1.0e-4);
+            assert_close(s240.value, s60.value, 0.05);
+            let _ = step;
+        }
+        // All three refresh rates settle within the 250ms budget (15 * 16.67ms = 250ms).
+        assert!(s60.is_settled());
+        assert!(s120.is_settled());
+        assert!(s240.is_settled());
+        assert_eq!(s60.value, 1.0);
+        assert_eq!(s120.value, 1.0);
+        assert_eq!(s240.value, 1.0);
+
+        // TransitionProgress (notch expand 200ms) also matches identically across 60Hz/120Hz/240Hz.
+        let mut t60 = TransitionProgress::transition(0.0, 1.0, CueAnimation::notch_expand(false));
+        let mut t120 = TransitionProgress::transition(0.0, 1.0, CueAnimation::notch_expand(false));
+        let mut t240 = TransitionProgress::transition(0.0, 1.0, CueAnimation::notch_expand(false));
+        for _ in 1..=12 {
+            t60.advance(FRAME_60FPS_DT);
+            t120.advance(FRAME_120FPS_DT);
+            t120.advance(FRAME_120FPS_DT);
+            for _ in 0..4 {
+                t240.advance(frame_240_dt);
+            }
+            assert_close(t120.value(), t60.value(), 1.0e-5);
+            assert_close(t240.value(), t60.value(), 1.0e-5);
+        }
+        assert!(!t60.is_active());
+        assert!(!t120.is_active());
+        // 48 * (1/240 f32) can land 1e-7 below 0.20; one more tiny step settles it cleanly.
+        t240.advance(frame_240_dt);
+        assert!(!t240.is_active());
+    }
 }

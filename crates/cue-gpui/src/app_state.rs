@@ -1583,6 +1583,29 @@ impl CueAppState {
         }
     }
 
+    /// Dismisses the ambient HUD typing bar when its window loses activation (user clicked into
+    /// another app, the desktop, or another Cue window such as Settings).
+    ///
+    /// Preserves active tasks, live push-to-talk capture, and pending Confirm Cards. Returns
+    /// `true` when HUD focus/expansion/retract state changed.
+    pub fn dismiss_hud_prompt_on_deactivate(&mut self) -> bool {
+        if self.focused_input != Some(InputField::HudPrompt) {
+            return false;
+        }
+        if self.task_running || self.pending_guard.is_some() || self.voice_ptt_active {
+            return false;
+        }
+        self.set_focused_input(None);
+        self.collapse_hud_if_idle();
+        if !self.hud_needs_expanded() && !self.notch_hovered {
+            self.hud_retracted = true;
+            self.was_hud_active_expanded = false;
+            self.notch_hover_entered_at = None;
+            self.notch_collapse_scheduled_at = None;
+        }
+        true
+    }
+
     /// Opens typed command mode: expands the HUD and focuses the prompt bar.
     pub fn prepare_type_mode(&mut self) {
         // Typing always takes over from push-to-talk; leaving the capture flag set would keep the
@@ -2049,7 +2072,9 @@ pub const IDLE_POLL_INTERVAL_MS: u64 = 33;
 /// events wake the poll loop immediately through `UiWake`, so a fully idle, resting HUD sleeps
 /// here with ≈4 wakeups/s instead of spinning at the 30 Hz poll / 60 fps animation cadence.
 pub const IDLE_WAIT_INTERVAL_MS: u64 = 250;
-/// 60 fps animation tick cadence (ms) while a pose, notch, or Confirm Card transition is live.
+/// Legacy 60 fps animation tick cadence (ms). Live HUD rendering now uses GPUI's display-synced
+/// `window.request_animation_frame()` (120Hz on ProMotion Macs, 60Hz on 60Hz displays).
+#[allow(dead_code)]
 pub const ANIMATION_TICK_INTERVAL_MS: u64 = 16;
 /// Hover dwell before a tucked notch expands on pointer entry (Swift `hoverDwellNanos = 80ms`).
 pub const HUD_HOVER_DWELL_MS: u64 = 80;
@@ -2201,30 +2226,37 @@ impl HudAnimationState {
         }
     }
 
-    /// Whether the 60 fps clock should be ticking right now: a transition is in flight or settled
-    /// mid-change, the clock was running on the previous frame, or a live pose is on screen.
-    pub fn wants_animation_clock(&self, live_pose: bool) -> bool {
-        self.running
-            || live_pose
-            || self.notch.is_active()
+    /// Whether any HUD geometry/visibility transition is actively animating (notch expand/retract,
+    /// Dynamic Island tuck/retract, Confirm Card slide, reply fade, or bar mode morph).
+    pub fn is_animating(&self) -> bool {
+        self.notch.is_active()
             || self.retract.is_active()
             || self.card.is_active()
             || self.reply.is_active()
-            || self.pose_blend.is_active()
             || self.bar.get().is_active()
     }
 
+    /// Whether the display-synced animation loop should keep requesting frames: a transition is in
+    /// flight or settled mid-change, the clock was running on the previous frame, or a live pose
+    /// is on screen.
+    pub fn wants_animation_clock(&self, live_pose: bool) -> bool {
+        self.running || live_pose || self.is_animating() || self.pose_blend.is_active()
+    }
+
     /// Current bar render generation (bumped whenever the pill retargets its size).
+    #[allow(dead_code)]
     pub fn bar_generation(&self) -> u64 {
         self.bar.get().generation
     }
 
     /// Whether the pill is currently interpolating between two row sizes.
+    #[allow(dead_code)]
     pub fn bar_is_animating(&self) -> bool {
         self.bar.get().is_active()
     }
 
     /// Animation (curve + duration) of the active pill resize, if any.
+    #[allow(dead_code)]
     pub fn bar_animation(&self) -> CueAnimation {
         self.bar.get().progress.animation()
     }
@@ -3655,5 +3687,62 @@ mod hud_state_tests {
         assert_eq!(legacy, ModelProvider::OpenRouter);
         assert!(!legacy.is_acp());
         assert!(legacy.requires_api_key());
+    }
+
+    #[test]
+    fn hud_window_deactivation_dismisses_idle_prompt_and_preserves_active_work() {
+        // 1. Idle typing bar with cursor outside notch: clicking outside clears HudPrompt,
+        //    collapses hud_expanded, and triggers clean retract into the notch.
+        let mut state = CueAppState::default();
+        state.prepare_type_mode();
+        assert_eq!(state.focused_input, Some(InputField::HudPrompt));
+        assert!(state.hud_expanded);
+        assert!(!state.hud_retracted);
+
+        assert!(state.dismiss_hud_prompt_on_deactivate());
+        assert_eq!(state.focused_input, None);
+        assert!(!state.hud_expanded);
+        assert!(state.hud_retracted);
+
+        // Second deactivation while already dismissed is a no-op.
+        assert!(!state.dismiss_hud_prompt_on_deactivate());
+
+        // 2. Idle typing bar while cursor is hovering the notch: collapses typing bar to Ready
+        //    without retracting while hovered.
+        let mut hovered = CueAppState::default();
+        hovered.prepare_type_mode();
+        hovered.notch_hovered = true;
+        assert!(hovered.dismiss_hud_prompt_on_deactivate());
+        assert_eq!(hovered.focused_input, None);
+        assert!(!hovered.hud_expanded);
+        assert!(!hovered.hud_retracted);
+
+        // 3. Active task (steering): deactivation preserves the running task & HUD state.
+        let mut running = CueAppState {
+            task_running: true,
+            ..CueAppState::default()
+        };
+        running.prepare_type_mode();
+        assert!(!running.dismiss_hud_prompt_on_deactivate());
+        assert_eq!(running.focused_input, Some(InputField::HudPrompt));
+        assert!(running.hud_expanded);
+        assert!(running.task_running);
+
+        // 4. Pending Confirm Card: deactivation preserves the Confirm Card.
+        let mut confirming = CueAppState::default();
+        confirming.trigger_demo_action(DemoAction::NormalRiskyShell, false);
+        confirming.focused_input = Some(InputField::HudPrompt);
+        confirming.hud_expanded = true;
+        assert!(!confirming.dismiss_hud_prompt_on_deactivate());
+        assert!(confirming.pending_guard.is_some());
+        assert!(confirming.hud_expanded);
+
+        // 5. Active push-to-talk capture: deactivation preserves voice capture.
+        let mut voice = CueAppState::default();
+        voice.begin_voice_listen();
+        voice.focused_input = Some(InputField::HudPrompt);
+        assert!(!voice.dismiss_hud_prompt_on_deactivate());
+        assert!(voice.voice_ptt_active);
+        assert!(voice.hud_expanded);
     }
 }

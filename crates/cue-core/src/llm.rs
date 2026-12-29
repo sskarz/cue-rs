@@ -3462,8 +3462,7 @@ mod tests {
                     let Ok((stream, _)) = listener.accept() else {
                         break;
                     };
-                    let req = handle_connection(stream, response);
-                    requests_clone.lock().unwrap().push(req);
+                    handle_connection(stream, response, &requests_clone);
                 }
             });
             Self {
@@ -3488,7 +3487,11 @@ mod tests {
         }
     }
 
-    fn handle_connection(mut stream: TcpStream, response: MockResponse) -> CapturedRequest {
+    fn handle_connection(
+        mut stream: TcpStream,
+        response: MockResponse,
+        requests: &Mutex<Vec<CapturedRequest>>,
+    ) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut raw = Vec::new();
         let mut temp = [0u8; 4096];
@@ -3543,6 +3546,10 @@ mod tests {
             headers,
             body,
         };
+        // Record the captured request before writing the HTTP response so tests
+        // inspecting `server.requests()` immediately after receiving the response
+        // cannot race with the server thread.
+        requests.lock().unwrap().push(captured);
 
         if !response.delay_before_headers.is_zero() {
             std::thread::sleep(response.delay_before_headers);
@@ -3573,7 +3580,6 @@ mod tests {
             }
             let _ = stream.flush();
         }
-        captured
     }
 
     fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

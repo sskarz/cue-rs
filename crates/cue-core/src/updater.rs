@@ -2551,14 +2551,17 @@ fn find_file_named(root: &Path, names: &[&str], max_depth: usize) -> Option<Path
     for entry in entries.flatten() {
         let path = entry.path();
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_file()
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_file()
             && names
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case(&file_name))
         {
             return Some(path);
         }
-        if path.is_dir() {
+        if file_type.is_dir() {
             directories.push(path);
         }
     }
@@ -2886,6 +2889,27 @@ mod linux_install {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn update_search_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("cue-update-links-{}", uuid::Uuid::new_v4()));
+        let outside = root.join("outside");
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(outside.join("cue"), b"outside").unwrap();
+        symlink(outside.join("cue"), stage.join("cue")).unwrap();
+        symlink(&outside, stage.join("nested")).unwrap();
+        assert!(super::find_file_named(&stage, &["cue"], 3).is_none());
+        std::fs::write(stage.join("cue-real"), b"inside").unwrap();
+        assert_eq!(
+            super::find_file_named(&stage, &["cue-real"], 3),
+            Some(stage.join("cue-real"))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     use super::*;
     use serde_json::json;
     use std::io::{Read as _, Write as _};

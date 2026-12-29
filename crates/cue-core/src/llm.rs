@@ -1709,7 +1709,7 @@ fn shared_default_http_client() -> Result<reqwest::Client, reqwest::Error> {
 }
 
 /// Async streaming LLM client supporting OpenRouter, Anthropic, OpenAI, and custom endpoints.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LlmClient {
     http: reqwest::Client,
     provider: LlmProvider,
@@ -1717,6 +1717,17 @@ pub struct LlmClient {
     endpoint_url: String,
     options: LlmClientOptions,
     acp: Option<AcpClient>,
+}
+
+impl std::fmt::Debug for LlmClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmClient")
+            .field("provider", &self.provider)
+            .field("api_key", &"[REDACTED]")
+            .field("endpoint_url", &"[REDACTED]")
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LlmClient {
@@ -2563,6 +2574,14 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
+
+    #[test]
+    fn client_debug_redacts_credentials() {
+        let client = LlmClient::new(LlmProvider::OpenAi, "secret-key-for-debug-test").unwrap();
+        let output = format!("{client:?}");
+        assert!(!output.contains("secret-key-for-debug-test"));
+        assert!(output.contains("[REDACTED]"));
+    }
 
     #[test]
     fn parses_openai_sse_across_arbitrary_chunk_boundaries() {

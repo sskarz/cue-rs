@@ -164,11 +164,20 @@ pub trait SttProvider: Send + Sync {
 }
 
 /// HTTP client implementation of [`SttProvider`] targeting OpenAI Whisper-compatible endpoints.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WhisperApiStt {
     endpoint: String,
     api_key: String,
     client: reqwest::Client,
+}
+
+impl std::fmt::Debug for WhisperApiStt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WhisperApiStt")
+            .field("endpoint", &"[REDACTED]")
+            .field("api_key", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -373,6 +382,18 @@ impl SttProvider for MockSttProvider {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn whisper_debug_redacts_credentials() {
+        let client = super::WhisperApiStt::with_endpoint(
+            "https://example.test/?token=endpoint-secret",
+            "whisper-secret-key",
+        );
+        let output = format!("{client:?}");
+        assert!(!output.contains("whisper-secret-key"));
+        assert!(!output.contains("endpoint-secret"));
+        assert!(output.contains("[REDACTED]"));
+    }
+
     use super::*;
     use crate::cues::parse_wav_header;
 

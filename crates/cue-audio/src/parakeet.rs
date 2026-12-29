@@ -796,6 +796,9 @@ pub enum VoicePackError {
     #[error("voice pack manifest contains no artifacts")]
     EmptyManifest,
 
+    #[error("invalid voice pack path component")]
+    InvalidPath,
+
     #[error("download already in progress")]
     AlreadyDownloading,
 
@@ -827,6 +830,10 @@ pub struct VoicePackManager {
     downloading: AtomicBool,
     cancel_flag: Arc<AtomicBool>,
     state: Mutex<VoicePackDownloadState>,
+}
+
+fn safe_pack_component(value: &str) -> bool {
+    !value.is_empty() && value != "." && value != ".." && !value.contains(['/', '\\', ':', '\0'])
 }
 
 impl Default for VoicePackManager {
@@ -866,6 +873,9 @@ impl VoicePackManager {
     }
 
     pub fn install_dir_for(&self, pack_id: &str) -> Result<PathBuf, VoicePackError> {
+        if !safe_pack_component(pack_id) {
+            return Err(VoicePackError::InvalidPath);
+        }
         self.models_root
             .as_ref()
             .map(|root| root.join("parakeet").join(pack_id))
@@ -883,6 +893,14 @@ impl VoicePackManager {
     {
         if manifest.artifacts.is_empty() {
             return Err(VoicePackError::EmptyManifest);
+        }
+        if !safe_pack_component(&manifest.id)
+            || manifest
+                .artifacts
+                .iter()
+                .any(|a| !safe_pack_component(&a.filename))
+        {
+            return Err(VoicePackError::InvalidPath);
         }
         if self
             .downloading
@@ -1950,6 +1968,37 @@ impl<F: SttProvider> SttProvider for ParakeetHybridStt<F> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn voice_pack_rejects_path_traversal_before_io() {
+        let root = temp_dir("unsafe-pack");
+        let manager = VoicePackManager::with_models_root(Some(root.clone()));
+        let mut manifest = VoicePackManifest {
+            id: "../escape".into(),
+            display_name: "test".into(),
+            choice: None,
+            artifacts: vec![VoicePackArtifact {
+                filename: "model.onnx".into(),
+                url: "http://127.0.0.1:1/model".into(),
+                expected_sha256: None,
+                approx_bytes: 0,
+            }],
+        };
+        assert!(matches!(
+            manager.download_pack(&manifest, |_| {}).await,
+            Err(VoicePackError::InvalidPath)
+        ));
+        manifest.id = "safe".into();
+        for filename in ["../escape", "/absolute", "..\\escape", "C:\\escape"] {
+            manifest.artifacts[0].filename = filename.into();
+            assert!(matches!(
+                manager.download_pack(&manifest, |_| {}).await,
+                Err(VoicePackError::InvalidPath)
+            ));
+        }
+        assert!(!root.join("parakeet").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     use super::*;
     use crate::local_stt::HybridSttProvider;
     use crate::stt::{MockSttProvider, encode_pcm16_to_wav};

@@ -6453,7 +6453,7 @@ mod tests {
 
         let platform = Arc::new(SlowParallelPlatform {
             inner: NoAxPlatform::new(),
-            delay: Duration::from_millis(80),
+            delay: Duration::from_millis(150),
             capture_calls: AtomicU64::new(0),
         });
         let mut executor = test_executor(platform.clone(), None);
@@ -6466,9 +6466,9 @@ mod tests {
 
         assert_eq!(state.frontmost_app, "Aere Browser");
         assert_eq!(platform.capture_calls.load(Ordering::SeqCst), 1);
-        // Sequential would be >= 160ms; parallel std::thread::scope runs both in ~80ms.
+        // Sequential would be >= 300ms; parallel std::thread::scope runs both in ~150ms.
         assert!(
-            elapsed < Duration::from_millis(150),
+            elapsed < Duration::from_millis(280),
             "parallel observe should overlap snapshot_tree and capture_primary_png, took {elapsed:?}"
         );
         // Screenshot is cached with JPEG bytes ready for LlmActionPlanner without a second capture.

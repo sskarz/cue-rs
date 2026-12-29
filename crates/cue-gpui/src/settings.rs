@@ -1,18 +1,16 @@
-//! 1:1 Swift-to-GPUI port of the Aere Cue **Settings** window (`SettingsRootView.swift`).
+//! Aere Cue **Settings** window (a29 v2 Editorial Redesign in GPUI).
 //!
-//! Layout mirrors the Swift Scribble Settings window:
-//! - Warm Paper / Chalk on Slate dot-grid canvas, **224 pt** sidebar, **1.1 pt** `inkFaint` divider,
-//!   page area `minWidth 480`.
-//! - Sidebar rows in Swift order — General, Voice, Permissions, Privacy & Safety → hairline
-//!   separator → MCP & Shortcuts, About — each with a paper icon tile, selected row using the
-//!   `card` fill + cursor-red hairline border + red marker underline.
-//! - Grouped Scribble cards (`CueScribbleCard`: radius 12, border 1.75, hard +3 shadow, padding 14)
-//!   with hairline row dividers, `SettingLabel` (13 medium title / 11.5 regular secondary detail),
-//!   `CueScribbleToggleStyle` 16×16 wobbly checkbox in a 24×24 hit target, `SettingsStatusBadge`,
-//!   `SettingsIconTile`, and the cursor-red `CueTitleUnderline` under every 22 pt New York Bold
-//!   Italic page title.
-//! - Exact Swift copy for every row, toggle detail, footer and warning, including
-//!   **“I like to live dangerously”** with the clear cursor-red absolute-checkout-safeguard notice.
+//! Layout follows the approved 5-tab top-icon Aere editorial design:
+//! - Warm Paper / Chalk on Slate dot-grid canvas (`672 × 620`), centered 5-tab top icon strip
+//!   (**General**, **AI & Models**, **Voice & Keys**, **Safety**, **About**), and an independently
+//!   scrollable page viewport (`ScrollHandle` + `overflow_y_scroll()`, reset to top on tab switch).
+//! - Calm 1 px hairline grouped surfaces (`card` fill + `card_hairline` border, zero heavy
+//!   borders or hard drop-shadows), airy uppercase section eyebrows, crisp 36×20 pill toggle
+//!   switches, recessed segmented controls, and soft-tinted status pills.
+//! - Preserves every real capability: live Seamless Ink Notch preview, `cue_core::acp` agent
+//!   discovery/selection, Keychain & `~/.zshenv` API key management, local models, SWM-Lite +
+//!   learned skills, live macOS permissions, auto-updater, MCP config copy, diagnostics, and
+//!   530 ms blinking vermilion carets on all text inputs.
 
 use std::cell::RefCell;
 use std::fs;
@@ -32,18 +30,18 @@ use gpui::{
     ElementId, Entity, FillOptions, FocusHandle, FontWeight, Hsla, InteractiveElement,
     KeyDownEvent, LineCap, LineJoin, ParentElement, PathBuilder, PathStyle, Pixels, Point,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, StrokeOptions, Styled,
-    TextAlign, Window, canvas, div, point, prelude::FluentBuilder, px,
+    Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::{
-    CueAppState, InputField, ModelProvider, SettingsDestination, SettingsTab,
+    CueAppState, EffortLevel, InputField, ModelProvider, SettingsDestination, SettingsTab,
     current_utc_day_index, format_dollars,
 };
 use crate::confirm_card::checker_shadow_canvas;
 use crate::mascot::render_cue_mascot_at;
 use crate::theme::{ScribbleMetrics, ScribblePalette, scribble_pen, scribble_seed};
-use crate::update_card::{render_update_card, render_update_settings_row};
+use crate::update_card::render_update_card;
 use crate::{AppActions, ScribbleApp};
 
 // ---------------------------------------------------------------------------
@@ -89,139 +87,186 @@ const MCP_CONFIG_JSON: &str = "{\n  \"mcpServers\": {\n    \"cue\": {\n      \"c
 
 /// Exact Swift copy for the “I like to live dangerously” toggle detail. It carries the
 /// absolute checkout safeguard guarantee directly in the subtitle (no separate alert banner),
-/// keeping the `Show advanced` disclosure visible on first paint just like Swift.
+/// keeping the advanced disclosure cleanly below on first paint.
 const LIVE_DANGEROUSLY_DETAIL: &str = "Removes routine safeguards and confirmations, including after web content. Checkout, payment, purchase, and financial transactions always remain an absolute safeguard.";
 
-/// Swift `GeneralSettingsPage` shortcut rows: `(title, detail, standard combo glyphs)`.
-const GENERAL_SHORTCUTS: [(&str, &str, &str); 3] = [
-    (
-        "Turn Cue on or off",
-        "On, it listens at once and until you turn it off. Off, everything stops and the microphone is off, for its name too.",
-        "⌥B",
-    ),
-    (
-        "Mute the microphone",
-        "While Cue is on. What it is doing goes on, and you can type.",
-        "⌥M",
-    ),
-    (
-        "Talk to Cue",
-        "Press to talk and again to stop. Press twice quickly to type instead.",
-        "⌥Space",
-    ),
-];
-
-const ALWAYS_SHOW_COMMAND_BAR_DETAIL: &str = "Keeps the compact type and voice bar at the top of the screen while Cue is idle, not while it is off. Click it to type. Drag it to move it; right-click it to put it back.";
-
 // ---------------------------------------------------------------------------
-// Sidebar pages (Swift `SettingsPage` subset that maps to real GPUI capabilities)
+// Top-icon pages (a29 v2: 5 clean tabs replacing the legacy 9-tab sidebar)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-enum SettingsSidebarPage {
+enum SettingsPage {
     General,
-    Voice,
-    Skills,
-    ModelKeys,
-    Permissions,
-    Privacy,
-    LocalModels,
-    Activity,
-    Mcp,
+    AiModels,
+    VoiceKeys,
+    Safety,
     About,
 }
 
-impl SettingsSidebarPage {
-    /// Sidebar order, matching Swift `SettingsRootView` (seven main pages → separator →
-    /// Activity and About).
-    const MAIN: [Self; 7] = [
+impl SettingsPage {
+    /// Canonical 5-tab top-icon strip order (a29 v2).
+    const ALL: [Self; 5] = [
         Self::General,
-        Self::Voice,
-        Self::Skills,
-        Self::ModelKeys,
-        Self::Permissions,
-        Self::Privacy,
-        Self::LocalModels,
+        Self::AiModels,
+        Self::VoiceKeys,
+        Self::Safety,
+        Self::About,
     ];
-    const BOTTOM: [Self; 2] = [Self::Activity, Self::About];
 
     const fn key(self) -> &'static str {
         match self {
             Self::General => "general",
-            Self::Voice => "voice",
-            Self::Skills => "skills",
-            Self::ModelKeys => "model-keys",
-            Self::Permissions => "permissions",
-            Self::Privacy => "privacy",
-            Self::LocalModels => "local-models",
-            Self::Activity => "activity",
-            Self::Mcp => "mcp",
+            Self::AiModels => "ai-models",
+            Self::VoiceKeys => "voice-keys",
+            Self::Safety => "safety",
             Self::About => "about",
         }
     }
 
-    const fn title(self) -> &'static str {
+    /// Short label shown below the icon in the top tab strip.
+    const fn tab_label(self) -> &'static str {
         match self {
             Self::General => "General",
-            Self::Voice => "Voice",
-            Self::Skills => "Skills",
-            Self::ModelKeys => "Model & Keys",
-            Self::Permissions => "Permissions",
-            Self::Privacy => "Privacy & Safety",
-            Self::LocalModels => "Local Models",
-            Self::Activity => "Activity",
-            Self::Mcp => "MCP & Shortcuts",
+            Self::AiModels => "AI & Models",
+            Self::VoiceKeys => "Voice & Keys",
+            Self::Safety => "Safety",
             Self::About => "About",
+        }
+    }
+
+    /// Editorial serif page heading inside the viewport.
+    const fn page_title(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::AiModels => "AI & Models",
+            Self::VoiceKeys => "Voice & Shortcuts",
+            Self::Safety => "Safety & Privacy",
+            Self::About => "About & Updates",
         }
     }
 
     const fn summary(self) -> &'static str {
         match self {
-            Self::General => "Startup, shortcuts, updates and memory.",
-            Self::Voice => "How Cue hears you and how it answers.",
-            Self::Skills => "Saved routines Cue can follow for you.",
-            Self::ModelKeys => "The model Cue thinks with and the keys it uses.",
-            Self::Permissions => "What macOS lets Cue do, and the browser extension.",
-            Self::Privacy => "What Cue can see, and when it asks first.",
-            Self::LocalModels => "Run Cue's models on this Mac.",
-            Self::Activity => "What Cue has done recently, and what it spent.",
-            Self::Mcp => "Let Claude Code, Cursor or Codex drive Cue safely.",
-            Self::About => "Version, links, credits and licences.",
+            Self::General => "Startup, command bar & appearance",
+            Self::AiModels => "Subscriptions, API keys & local models",
+            Self::VoiceKeys => "How you summon, talk to & stop Cue",
+            Self::Safety => "Risky actions, redaction & macOS permissions",
+            Self::About => "Updates, diagnostics & developer tools",
         }
     }
 
     const fn icon(self) -> Icon {
-        // 1:1 with Swift `SettingsPage.symbol` (SF Symbols):
-        // gearshape.fill, waveform, square.stack.3d.up.fill, key.fill, hand.raised.fill,
-        // lock.shield.fill, internaldrive.fill, chart.bar.fill, info.circle.fill.
         match self {
             Self::General => Icon::Gear,
-            Self::Voice => Icon::Waveform,
-            Self::Skills => Icon::Layers,
-            Self::ModelKeys => Icon::Key,
-            Self::Permissions => Icon::HandRaised,
-            Self::Privacy => Icon::ShieldLock,
-            Self::LocalModels => Icon::Drive,
-            Self::Activity => Icon::ChartBar,
-            Self::Mcp => Icon::Command,
-            Self::About => Icon::Info,
+            Self::AiModels => Icon::Sparkle,
+            Self::VoiceKeys => Icon::Waveform,
+            Self::Safety => Icon::ShieldLock,
+            Self::About => Icon::MascotCard,
         }
-    }
-
-    fn matches_search(self, query: &str) -> bool {
-        let q = query.trim().to_lowercase();
-        q.is_empty()
-            || self.title().to_lowercase().contains(&q)
-            || self.summary().to_lowercase().contains(&q)
     }
 }
 
-fn sidebar_pages() -> Vec<SettingsSidebarPage> {
-    SettingsSidebarPage::MAIN
-        .into_iter()
-        .chain(SettingsSidebarPage::BOTTOM)
-        .collect()
+/// 3-way brain mode switcher in the **AI & Models** tab (a29 v2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AiBrainMode {
+    Subscriptions,
+    ApiKeys,
+    Local,
+}
+
+impl AiBrainMode {
+    const ALL: [Self; 3] = [Self::Subscriptions, Self::ApiKeys, Self::Local];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Subscriptions => "Subscriptions",
+            Self::ApiKeys => "API Keys",
+            Self::Local => "Local",
+        }
+    }
+
+    const fn from_provider(provider: ModelProvider) -> Self {
+        if provider.is_acp() {
+            Self::Subscriptions
+        } else if matches!(provider, ModelProvider::LocalOllama) {
+            Self::Local
+        } else {
+            Self::ApiKeys
+        }
+    }
+}
+
+/// Local runtime presets shown in AI & Models → Local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalRuntimePreset {
+    Ollama,
+    LmStudio,
+    Mlx,
+}
+
+impl LocalRuntimePreset {
+    const ALL: [Self; 3] = [Self::Ollama, Self::LmStudio, Self::Mlx];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Ollama => "Ollama",
+            Self::LmStudio => "LM Studio",
+            Self::Mlx => "MLX",
+        }
+    }
+
+    const fn endpoint(self) -> &'static str {
+        match self {
+            Self::Ollama => "http://localhost:11434/v1",
+            Self::LmStudio => "http://localhost:1234/v1",
+            Self::Mlx => "http://localhost:8080/v1",
+        }
+    }
+
+    const fn default_model(self) -> &'static str {
+        match self {
+            Self::Ollama => "qwen2.5-vl:7b",
+            Self::LmStudio => "qwen2.5-vl-7b",
+            Self::Mlx => "mlx-vlm/Qwen2.5-VL",
+        }
+    }
+}
+
+/// Interactive shortcut tile preview selection in Voice & Keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceShortcutPreview {
+    TalkType,
+    ToggleCue,
+    MuteMic,
+    EmergencyStop,
+}
+
+impl VoiceShortcutPreview {
+    const fn pose(self) -> CuePose {
+        match self {
+            Self::TalkType => CuePose::Listening,
+            Self::ToggleCue => CuePose::Resting,
+            Self::MuteMic => CuePose::Paused,
+            Self::EmergencyStop => CuePose::Error,
+        }
+    }
+
+    fn caption(self, ptt_shortcut: &str) -> String {
+        match self {
+            Self::TalkType => {
+                format!("Hold {ptt_shortcut} to speak — double-tap to type instead.")
+            }
+            Self::ToggleCue => {
+                "Toggles Cue on or off completely, including the microphone.".to_string()
+            }
+            Self::MuteMic => {
+                "Mutes the mic while letting active tasks finish. You can keep typing.".to_string()
+            }
+            Self::EmergencyStop => {
+                "Press Esc twice anytime to immediately halt whatever Cue is doing.".to_string()
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1059,7 +1104,6 @@ impl Default for SettingsUiPrefs {
 struct SettingsSnapshot {
     launch_at_login: bool,
     launch_at_login_error: Option<String>,
-    show_advanced_general: bool,
     show_advanced_privacy: bool,
     stealth_on_screen_share: bool,
     remembers_conversation: bool,
@@ -1077,8 +1121,8 @@ struct SettingsSnapshot {
 }
 
 struct SettingsUi {
-    /// Page chosen within the `SettingsTab::McpAndShortcuts` group (Permissions / MCP / About).
-    bottom_page: SettingsSidebarPage,
+    /// Page chosen within the `SettingsTab::McpAndShortcuts` group (`AiModels` or `About`).
+    bottom_page: SettingsPage,
     /// True once `settings_ui.json` and `settings.json`'s SWM-Lite flag have been read.
     loaded: bool,
     launch_at_login: bool,
@@ -1108,15 +1152,20 @@ struct SettingsUi {
     permissions_refresh_running: bool,
     skills_message: Option<String>,
     api_key_deeplink_page: bool,
-    sidebar_scroll: ScrollHandle,
+    notch_preview_expanded: bool,
+    skills_drawer_open: bool,
+    mcp_drawer_open: bool,
+    ai_brain_mode: Option<AiBrainMode>,
+    local_runtime_preset: LocalRuntimePreset,
+    voice_shortcut_preview: VoiceShortcutPreview,
     detail_scroll: ScrollHandle,
-    last_rendered_page: Option<SettingsSidebarPage>,
+    last_rendered_page: Option<SettingsPage>,
 }
 
 impl Default for SettingsUi {
     fn default() -> Self {
         Self {
-            bottom_page: SettingsSidebarPage::Permissions,
+            bottom_page: SettingsPage::AiModels,
             loaded: false,
             launch_at_login: false,
             launch_at_login_error: None,
@@ -1144,7 +1193,12 @@ impl Default for SettingsUi {
             permissions_refresh_running: false,
             skills_message: None,
             api_key_deeplink_page: false,
-            sidebar_scroll: ScrollHandle::new(),
+            notch_preview_expanded: false,
+            skills_drawer_open: false,
+            mcp_drawer_open: false,
+            ai_brain_mode: None,
+            local_runtime_preset: LocalRuntimePreset::Ollama,
+            voice_shortcut_preview: VoiceShortcutPreview::TalkType,
             detail_scroll: ScrollHandle::new(),
             last_rendered_page: None,
         }
@@ -1157,7 +1211,6 @@ impl SettingsUi {
         SettingsSnapshot {
             launch_at_login: self.launch_at_login,
             launch_at_login_error: self.launch_at_login_error.clone(),
-            show_advanced_general: self.show_advanced_general,
             show_advanced_privacy: self.show_advanced_privacy,
             stealth_on_screen_share: self.stealth_on_screen_share,
             remembers_conversation: self.remembers_conversation,
@@ -1707,6 +1760,7 @@ fn microphone_action_title(granted: bool, denied: bool) -> &'static str {
 /// Monochrome vector icons painted with `PathBuilder` in a 24×24 design grid, so
 /// every tile, row icon and tip glyph is crisp ink with no emoji or SF Symbol dependency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum Icon {
     Gear,
     Waveform,
@@ -1735,6 +1789,8 @@ pub(crate) enum Icon {
     Repeat,
     ChevronDown,
     ChevronRight,
+    Sparkle,
+    MascotCard,
 }
 
 pub(crate) fn icon(kind: Icon, size: f32, color: Hsla) -> Div {
@@ -2133,6 +2189,35 @@ fn paint_icon(kind: Icon, bounds: Bounds<Pixels>, color: Hsla, window: &mut Wind
                 push_poly(b, &[(9.2, 5.2), (16.0, 12.0), (9.2, 18.8)], m);
             });
         }
+        Icon::Sparkle => {
+            icon_paint(bounds, color, Some(1.75), window, |b, m| {
+                push_poly(
+                    b,
+                    &[
+                        (12.0, 3.0),
+                        (14.1, 8.9),
+                        (20.0, 11.0),
+                        (14.1, 13.1),
+                        (12.0, 19.0),
+                        (9.9, 13.1),
+                        (4.0, 11.0),
+                        (9.9, 8.9),
+                    ],
+                    m,
+                );
+                b.close();
+            });
+        }
+        Icon::MascotCard => {
+            icon_paint(bounds, color, Some(1.75), window, |b, m| {
+                push_round_rect(b, 6.0, 4.0, 18.0, 20.0, 2.5, m);
+                push_poly(b, &[(6.0, 8.6), (18.0, 8.6)], m);
+            });
+            icon_paint(bounds, color, None, window, |b, m| {
+                push_circle(b, 10.0, 13.5, 1.1, m);
+                push_circle(b, 14.0, 13.5, 1.1, m);
+            });
+        }
     }
 }
 
@@ -2444,39 +2529,6 @@ pub(crate) fn scribble_card(
         palette.ink,
     ));
     outer
-}
-
-pub(crate) fn icon_tile(kind: Icon, size: f32, tint: Hsla, palette: ScribblePalette) -> Div {
-    div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(size))
-        .h(px(size))
-        .rounded(px(size * 0.27))
-        .bg(palette.paper)
-        .border(px(ScribbleMetrics::HAIRLINE))
-        .border_color(if tint == palette.ink {
-            palette.ink
-        } else {
-            tint
-        })
-        .child(icon(kind, size * 0.52, tint))
-}
-
-/// `SettingsRowIcon`: 28×28 rounded-7 tile filled with `tint @ 0.13`, 13 pt glyph.
-fn row_icon(kind: Icon, size: f32, tint: Hsla) -> Div {
-    div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(size))
-        .h(px(size))
-        .rounded(px(size * 0.25))
-        .bg(tint.opacity(0.13))
-        .child(icon(kind, size * 0.5, tint))
 }
 
 /// `SettingsStatusBadge`: mono 10.5 semibold, `paper` fill, rounded 6, 1.1 pt tint stroke.
@@ -2872,46 +2924,308 @@ pub(crate) fn text_field(
 }
 
 // ---------------------------------------------------------------------------
-// Settings building blocks
+// Aere Editorial v2 Settings building blocks (calm 1px hairlines & pill switches)
 // ---------------------------------------------------------------------------
 
-fn page_header(page: SettingsSidebarPage, palette: ScribblePalette) -> Div {
+/// Crisp 36×20 pill toggle switch matching `a29 (v2)` `.switch`.
+///
+/// Off: `dots` track with left-aligned 16 px circular thumb.
+/// On: `ink` track with right-aligned `on_ink` thumb (or `vermilion` track with warm-white
+/// thumb when `danger` is true, used for "I like to live dangerously").
+fn pill_switch(
+    id: impl Into<SharedString>,
+    on: bool,
+    danger: bool,
+    palette: ScribblePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let track_bg = if on {
+        if danger {
+            palette.vermilion
+        } else {
+            palette.ink
+        }
+    } else if palette.is_dark {
+        gpui::rgb(0x33322E).into()
+    } else {
+        gpui::rgb(0xDDD9CE).into()
+    };
+    let thumb_bg = if on {
+        if danger {
+            gpui::rgb(0xFFFDF8).into()
+        } else {
+            palette.on_ink
+        }
+    } else if palette.is_dark {
+        gpui::rgb(0xF0EEE6).into()
+    } else {
+        palette.card
+    };
     div()
+        .id(id.into())
+        .cursor_pointer()
+        .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(13.0))
+        .w(px(36.0))
+        .h(px(20.0))
+        .p(px(2.0))
+        .rounded(px(999.0))
+        .bg(track_bg)
+        .on_click(on_click)
+        .child(
+            div()
+                .w(px(16.0))
+                .h(px(16.0))
+                .rounded(px(999.0))
+                .bg(thumb_bg)
+                .when(on, |thumb| thumb.ml(px(16.0))),
+        )
+}
+
+/// Editorial page header: 24 pt italic serif title + 48 px vermilion rule on the left,
+/// muted subtitle or custom trailing control on the right (sits directly on paper canvas).
+fn editorial_page_header(
+    page: SettingsPage,
+    trailing: Option<Div>,
+    palette: ScribblePalette,
+) -> Div {
+    let right = trailing.unwrap_or_else(|| {
+        div()
+            .pb(px(3.0))
+            .text_size(px(12.0))
+            .text_color(palette.muted_ink)
+            .child(page.summary())
+    });
+    div()
+        .flex()
+        .flex_row()
+        .items_end()
+        .justify_between()
+        .gap(px(12.0))
         .w_full()
-        .p(px(14.0))
-        .rounded(px(12.0))
-        .bg(palette.card)
-        .border(px(ScribbleMetrics::HAIRLINE))
-        .border_color(palette.card_hairline)
-        .child(icon_tile(page.icon(), 38.0, palette.vermilion, palette))
+        .pb(px(4.0))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .items_start()
                 .gap(px(3.0))
-                .flex_1()
-                .min_w_0()
-                .child(serif_title(page.title(), 22.0, palette.ink))
+                .child(serif_title(page.page_title(), 24.0, palette.ink))
                 .child(title_underline(
                     palette,
-                    150.0,
-                    5.0,
+                    48.0,
+                    4.0,
                     &format!("settings.header.{}", page.key()),
-                ))
-                .child(
-                    div()
-                        .pt(px(1.0))
-                        .text_size(px(12.5))
-                        .line_height(px(17.0))
-                        .text_color(palette.muted_ink)
-                        .child(page.summary()),
-                ),
+                )),
         )
+        .child(right)
+}
+
+/// Airy uppercase section eyebrow sitting cleanly above a 1 px hairline group.
+fn section_eyebrow(label: &str, trailing: Option<Div>, palette: ScribblePalette) -> Div {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(2.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.muted_ink)
+                .child(label.to_uppercase()),
+        );
+    if let Some(trailing) = trailing {
+        row = row.child(trailing);
+    }
+    row
+}
+
+/// Calm 1 px hairline grouped surface (`card` fill, `card_hairline` border & row dividers).
+fn hairline_group(palette: ScribblePalette, rows: Vec<Div>) -> Div {
+    let mut list = div().flex().flex_col();
+    for (index, row) in rows.into_iter().enumerate() {
+        if index > 0 {
+            list = list.child(
+                div()
+                    .flex_shrink_0()
+                    .h(px(1.0))
+                    .w_full()
+                    .bg(palette.card_hairline),
+            );
+        }
+        list = list.child(row);
+    }
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .bg(palette.card)
+        .rounded(px(12.0))
+        .border(px(1.0))
+        .border_color(palette.card_hairline)
+        .overflow_hidden()
+        .child(list)
+}
+
+/// Eyebrow + 1 px hairline grouped card.
+fn titled_group(
+    eyebrow: &str,
+    eyebrow_trailing: Option<Div>,
+    palette: ScribblePalette,
+    rows: Vec<Div>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .w_full()
+        .when(!eyebrow.is_empty(), |section| {
+            section.child(section_eyebrow(eyebrow, eyebrow_trailing, palette))
+        })
+        .child(hairline_group(palette, rows))
+}
+
+/// Recessed segmented control track (`paper` inset + 1 px `card_hairline` border).
+fn segmented_bar(palette: ScribblePalette, buttons: Vec<Div>) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(8.0))
+        .bg(palette.paper)
+        .border(px(1.0))
+        .border_color(palette.card_hairline)
+        .children(buttons)
+}
+
+/// Single option inside [`segmented_bar`].
+fn segmented_btn(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    active: bool,
+    palette: ScribblePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div().flex_shrink_0().child(
+        div()
+            .id(id.into())
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(10.0))
+            .py(px(4.5))
+            .rounded(px(6.0))
+            .bg(if active {
+                palette.card
+            } else {
+                palette.card.opacity(0.0)
+            })
+            .when(active, |btn| {
+                btn.border(px(1.0)).border_color(palette.card_hairline)
+            })
+            .text_size(px(11.5))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if active {
+                palette.ink
+            } else {
+                palette.muted_ink
+            })
+            .hover(move |style| style.text_color(palette.ink))
+            .on_click(on_click)
+            .child(label.into()),
+    )
+}
+
+/// Soft-tinted quiet status pill with optional 6 px circular status dot.
+fn status_pill(
+    text: impl Into<SharedString>,
+    fg: Hsla,
+    bg: Hsla,
+    with_dot: bool,
+    mono: bool,
+) -> Div {
+    let mut pill = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded(px(999.0))
+        .bg(bg)
+        .text_size(px(if mono { 10.5 } else { 11.0 }))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg);
+    if mono {
+        pill = pill.font_family("Menlo");
+    }
+    if with_dot {
+        pill = pill.child(div().w(px(6.0)).h(px(6.0)).rounded(px(999.0)).bg(fg));
+    }
+    pill.child(text.into())
+}
+
+/// Quiet transparent text button (used for eyebrow actions like `Check again` / `Refresh`).
+fn quiet_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    palette: ScribblePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div().flex_shrink_0().child(
+        div()
+            .id(id.into())
+            .cursor_pointer()
+            .px(px(8.0))
+            .py(px(3.5))
+            .rounded(px(6.0))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.muted_ink)
+            .hover(move |style| style.bg(palette.card).text_color(palette.ink))
+            .on_click(on_click)
+            .child(label.into()),
+    )
+}
+
+/// Calm inline disclosure toggle (`▸` / `▾`).
+fn disclosure_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    expanded: bool,
+    palette: ScribblePalette,
+    actions: &AppActions,
+    on_click: impl Fn(&mut ScribbleApp, &mut Window, &mut Context<ScribbleApp>) + 'static,
+) -> Stateful<Div> {
+    let arrow = if expanded { "▾ " } else { "▸ " };
+    let text = format!("{arrow}{}", label.into());
+    div()
+        .id(id.into())
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .px(px(2.0))
+        .py(px(6.0))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.muted_ink)
+        .hover(move |style| style.text_color(palette.ink))
+        .on_click(actions.click(on_click))
+        .child(text)
 }
 
 fn setting_label(
@@ -2920,20 +3234,40 @@ fn setting_label(
     detail_tint: Option<Hsla>,
     palette: ScribblePalette,
 ) -> Div {
+    setting_label_with_badge(title, None, detail, detail_tint, palette)
+}
+
+fn setting_label_with_badge(
+    title: impl Into<SharedString>,
+    badge: Option<Div>,
+    detail: Option<&str>,
+    detail_tint: Option<Hsla>,
+    palette: ScribblePalette,
+) -> Div {
+    let mut title_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .line_height(px(17.5))
+                .text_color(palette.ink)
+                .child(title.into()),
+        );
+    if let Some(badge) = badge {
+        title_row = title_row.child(badge);
+    }
     let mut label = div()
         .flex()
         .flex_col()
         .gap(px(2.0))
         .flex_1()
         .min_w_0()
-        .child(
-            div()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .line_height(px(17.0))
-                .text_color(palette.ink)
-                .child(title.into()),
-        );
+        .child(title_row);
     if let Some(detail) = detail.filter(|d| !d.is_empty()) {
         label = label.child(
             div()
@@ -2946,15 +3280,38 @@ fn setting_label(
     label
 }
 
-/// A standard LabeledContent row: label column left, trailing control(s) right.
+/// Airy setting row (`13 px` vertical, `16 px` horizontal padding).
 fn labeled_row(label: Div, trailing: Vec<Div>, _palette: ScribblePalette) -> Div {
     div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(14.0))
-        .px(px(14.0))
+        .gap(px(16.0))
+        .px(px(16.0))
+        .py(px(13.0))
+        .child(label)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .flex_shrink_0()
+                .children(trailing),
+        )
+}
+
+/// Compact row for inline permissions (`10 px` vertical padding).
+fn compact_row(label: Div, trailing: Vec<Div>) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .px(px(16.0))
         .py(px(10.0))
         .child(label)
         .child(
@@ -2969,76 +3326,16 @@ fn labeled_row(label: Div, trailing: Vec<Div>, _palette: ScribblePalette) -> Div
         )
 }
 
-/// Groups rows in a `CueScribbleCard` with hairline row dividers, a section header above
-/// and an optional secondary footer below (macOS grouped Form geometry).
-fn section_card(
-    header: &str,
-    footer: Option<&str>,
-    palette: ScribblePalette,
-    rows: Vec<Div>,
-) -> Div {
-    let mut list = div().flex().flex_col();
-    for (index, row) in rows.into_iter().enumerate() {
-        if index > 0 {
-            list = list.child(
-                div()
-                    .flex_shrink_0()
-                    .h(px(1.0))
-                    .mx(px(14.0))
-                    .bg(palette.ink_faint)
-                    .opacity(0.45),
-            );
-        }
-        list = list.child(row);
-    }
-    let mut section = div().flex().flex_col().gap(px(6.0)).w_full();
-    if !header.is_empty() {
-        section = section.child(
-            div()
-                .px(px(4.0))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::BOLD)
-                .line_height(px(17.0))
-                .text_color(palette.ink)
-                .child(header.to_string()),
-        );
-    }
-    // Swift `Form(.grouped)` card: soft card fill with an ultra-faint `#E5E1D8` hairline
-    // outline (no hand-drawn checker shadow, no heavy ink marker border).
-    section = section.child(
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .bg(palette.card)
-            .rounded(px(12.0))
-            .border(px(ScribbleMetrics::HAIRLINE))
-            .border_color(palette.card_hairline)
-            .child(list),
-    );
-    if let Some(footer) = footer.filter(|f| !f.is_empty()) {
-        section = section.child(
-            div()
-                .w_full()
-                .px(px(6.0))
-                .text_size(px(12.0))
-                .line_height(px(16.0))
-                .text_align(TextAlign::Right)
-                .text_color(palette.muted_ink)
-                .child(footer.to_string()),
-        );
-    }
-    section
-}
-
 #[allow(clippy::too_many_arguments)]
-fn toggle_row(
+fn pill_toggle_row(
     palette: ScribblePalette,
     id: impl Into<SharedString>,
     title: impl Into<SharedString>,
+    badge: Option<Div>,
     detail: Option<&str>,
     detail_tint: Option<Hsla>,
     on: bool,
+    danger: bool,
     accessory: Option<Div>,
     actions: &AppActions,
     on_toggle: impl Fn(&mut ScribbleApp, &mut Window, &mut Context<ScribbleApp>) + 'static,
@@ -3049,9 +3346,15 @@ fn toggle_row(
     if let Some(accessory) = accessory {
         trailing.push(accessory);
     }
-    trailing.push(div().child(toggle_box(toggle_id, on, palette, actions.click(on_toggle))));
+    trailing.push(div().child(pill_switch(
+        toggle_id,
+        on,
+        danger,
+        palette,
+        actions.click(on_toggle),
+    )));
     labeled_row(
-        setting_label(title, detail, detail_tint, palette),
+        setting_label_with_badge(title, badge, detail, detail_tint, palette),
         trailing,
         palette,
     )
@@ -3070,8 +3373,8 @@ fn note_row(
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .px(px(14.0))
-        .py(px(9.0));
+        .px(px(16.0))
+        .py(px(10.0));
     if let Some(kind) = icon_kind {
         row = row.child(icon(kind, 12.0, color));
     }
@@ -3086,49 +3389,6 @@ fn note_row(
     )
 }
 
-/// `SettingsAdvancedToggle`: plain full-width “Show advanced” / “Hide advanced” row.
-fn advanced_toggle(
-    palette: ScribblePalette,
-    expanded: bool,
-    actions: &AppActions,
-    on_click: impl Fn(&mut ScribbleApp, &mut Window, &mut Context<ScribbleApp>) + 'static,
-) -> Stateful<Div> {
-    let chevron = icon(
-        if expanded {
-            Icon::ChevronDown
-        } else {
-            Icon::ChevronRight
-        },
-        10.0,
-        palette.muted_ink,
-    );
-    div()
-        .id("settings-advanced-toggle")
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .w_full()
-        .px(px(10.0))
-        .py(px(8.0))
-        .rounded(px(8.0))
-        .hover(move |style| style.bg(palette.card.opacity(0.65)))
-        .on_click(actions.click(on_click))
-        .child(
-            div()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.muted_ink)
-                .child(if expanded {
-                    "Hide advanced"
-                } else {
-                    "Show advanced"
-                }),
-        )
-        .child(chevron)
-}
-
 fn page_fade(id: String, content: Div) -> Div {
     let element_id = ElementId::Name(id.into());
     div().w_full().child(content.with_animation(
@@ -3139,30 +3399,36 @@ fn page_fade(id: String, content: Div) -> Div {
 }
 
 // ---------------------------------------------------------------------------
-// Entry point
+// Entry point & 5-tab top navigation
 // ---------------------------------------------------------------------------
 
-fn resolve_active_page(tab: SettingsTab) -> SettingsSidebarPage {
+fn resolve_active_page(tab: SettingsTab) -> SettingsPage {
     match tab {
-        SettingsTab::General => SettingsSidebarPage::General,
-        SettingsTab::VoiceAndAudio => SettingsSidebarPage::Voice,
-        SettingsTab::PrivacyAndSafety => SettingsSidebarPage::Privacy,
-        SettingsTab::McpAndShortcuts => SETTINGS_UI.with(|s| {
-            let page = s.borrow().bottom_page;
-            match page {
-                SettingsSidebarPage::General
-                | SettingsSidebarPage::Voice
-                | SettingsSidebarPage::Privacy => page,
-                SettingsSidebarPage::Skills
-                | SettingsSidebarPage::ModelKeys
-                | SettingsSidebarPage::Permissions
-                | SettingsSidebarPage::LocalModels
-                | SettingsSidebarPage::Activity
-                | SettingsSidebarPage::Mcp
-                | SettingsSidebarPage::About => page,
-            }
+        SettingsTab::General => SettingsPage::General,
+        SettingsTab::VoiceAndAudio => SettingsPage::VoiceKeys,
+        SettingsTab::PrivacyAndSafety => SettingsPage::Safety,
+        SettingsTab::McpAndShortcuts => SETTINGS_UI.with(|s| match s.borrow().bottom_page {
+            SettingsPage::About => SettingsPage::About,
+            _ => SettingsPage::AiModels,
         }),
     }
+}
+
+fn page_to_tab(page: SettingsPage) -> SettingsTab {
+    match page {
+        SettingsPage::General => SettingsTab::General,
+        SettingsPage::VoiceKeys => SettingsTab::VoiceAndAudio,
+        SettingsPage::Safety => SettingsTab::PrivacyAndSafety,
+        SettingsPage::AiModels | SettingsPage::About => SettingsTab::McpAndShortcuts,
+    }
+}
+
+fn resolve_ai_brain_mode(provider: ModelProvider) -> AiBrainMode {
+    SETTINGS_UI.with(|s| {
+        s.borrow()
+            .ai_brain_mode
+            .unwrap_or_else(|| AiBrainMode::from_provider(provider))
+    })
 }
 
 fn invalidate_keychain_cache() {
@@ -3219,7 +3485,7 @@ fn reduced_motion_active(app: &ScribbleApp) -> bool {
     app.reduce_motion || SETTINGS_UI.with(|s| s.borrow().reduce_motion)
 }
 
-/// Polls native permission state once a second while the Permissions page is open, so grants
+/// Polls native permission state once a second while the Safety tab is open, so grants
 /// made in System Settings show up without reopening the window.
 fn start_permissions_live_refresh(cx: &mut Context<ScribbleApp>) {
     let already_running = SETTINGS_UI.with(|s| {
@@ -3246,7 +3512,7 @@ fn start_permissions_live_refresh(cx: &mut Context<ScribbleApp>) {
                     .windows()
                     .iter()
                     .any(|handle| handle.downcast::<crate::SettingsWindow>().is_some());
-                if page != SettingsSidebarPage::Permissions || !settings_open {
+                if page != SettingsPage::Safety || !settings_open {
                     return false;
                 }
                 let snapshot = permission_snapshot(&app.state);
@@ -3267,19 +3533,8 @@ fn start_permissions_live_refresh(cx: &mut Context<ScribbleApp>) {
     .detach();
 }
 
-fn select_page(page: SettingsSidebarPage, this: &mut ScribbleApp, cx: &mut Context<ScribbleApp>) {
-    let tab = match page {
-        SettingsSidebarPage::General => SettingsTab::General,
-        SettingsSidebarPage::Voice => SettingsTab::VoiceAndAudio,
-        SettingsSidebarPage::Privacy => SettingsTab::PrivacyAndSafety,
-        SettingsSidebarPage::Skills
-        | SettingsSidebarPage::ModelKeys
-        | SettingsSidebarPage::Permissions
-        | SettingsSidebarPage::LocalModels
-        | SettingsSidebarPage::Activity
-        | SettingsSidebarPage::Mcp
-        | SettingsSidebarPage::About => SettingsTab::McpAndShortcuts,
-    };
+fn select_page(page: SettingsPage, this: &mut ScribbleApp, cx: &mut Context<ScribbleApp>) {
+    let tab = page_to_tab(page);
     this.state.set_settings_tab(tab);
     this.state.set_focused_input(None);
     SETTINGS_UI.with(|s| {
@@ -3295,7 +3550,7 @@ fn select_page(page: SettingsSidebarPage, this: &mut ScribbleApp, cx: &mut Conte
         ui.clear(TextTarget::Search);
     });
     apply_saved_reduce_motion(cx);
-    if page == SettingsSidebarPage::Permissions {
+    if page == SettingsPage::Safety {
         start_permissions_live_refresh(cx);
     }
     cx.notify();
@@ -3305,27 +3560,16 @@ fn select_page(page: SettingsSidebarPage, this: &mut ScribbleApp, cx: &mut Conte
 /// menu bar popover's model row / `Activity…` row). Updates both `state.settings_tab` and the
 /// local `SETTINGS_UI.bottom_page` so the next `render_settings_view` shows the requested page.
 pub fn open_settings_destination(state: &mut CueAppState, destination: SettingsDestination) {
-    let page = match destination {
-        SettingsDestination::General => SettingsSidebarPage::General,
-        SettingsDestination::ModelKeys => SettingsSidebarPage::ModelKeys,
-        SettingsDestination::Activity => SettingsSidebarPage::Activity,
+    let (page, brain_mode) = match destination {
+        SettingsDestination::General => (SettingsPage::General, None),
+        SettingsDestination::ModelKeys => (SettingsPage::AiModels, None),
+        SettingsDestination::Activity => (SettingsPage::AiModels, Some(AiBrainMode::ApiKeys)),
     };
-    let tab = match page {
-        SettingsSidebarPage::General => SettingsTab::General,
-        SettingsSidebarPage::Voice => SettingsTab::VoiceAndAudio,
-        SettingsSidebarPage::Privacy => SettingsTab::PrivacyAndSafety,
-        SettingsSidebarPage::Skills
-        | SettingsSidebarPage::ModelKeys
-        | SettingsSidebarPage::Permissions
-        | SettingsSidebarPage::LocalModels
-        | SettingsSidebarPage::Activity
-        | SettingsSidebarPage::Mcp
-        | SettingsSidebarPage::About => SettingsTab::McpAndShortcuts,
-    };
-    state.set_settings_tab(tab);
+    state.set_settings_tab(page_to_tab(page));
     SETTINGS_UI.with(|s| {
         let mut ui = s.borrow_mut();
         ui.bottom_page = page;
+        ui.ai_brain_mode = brain_mode;
         ui.api_key_deeplink_page = false;
         ui.override_env_key = false;
         ui.detail_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -3337,24 +3581,27 @@ pub fn open_settings_destination(state: &mut CueAppState, destination: SettingsD
     });
 }
 
-/// Renders the 1:1 Scribble Settings window: 224 pt sidebar, 1.1 pt `inkFaint` divider and
-/// the active page over the Warm Paper / Chalk on Slate dot-grid canvas.
+/// Renders the Aere Cue Settings window (a29 v2): centered 5-tab top icon strip over the
+/// Warm Paper / Chalk on Slate dot-grid canvas and a smoothly scrollable page viewport.
 pub fn render_settings_view(app: &ScribbleApp, actions: &AppActions) -> Div {
     ensure_settings_loaded();
     sync_api_key_status_cache(app.state.api_key_status.as_deref());
     let palette = ScribblePalette::for_mode(app.state.settings.theme);
     // Onboarding's "Add API key" deep link focuses the API field on the General tab; land on
-    // Model & Keys, which is where the field actually lives, and stay there after saving until
-    // the user chooses another page.
+    // AI & Models → API Keys and stay there until the user chooses another tab.
     let api_key_deeplink = app.state.settings_tab == SettingsTab::General
         && app.state.focused_input == Some(InputField::SettingsApiKey);
     if api_key_deeplink {
-        SETTINGS_UI.with(|s| s.borrow_mut().api_key_deeplink_page = true);
+        SETTINGS_UI.with(|s| {
+            let mut ui = s.borrow_mut();
+            ui.api_key_deeplink_page = true;
+            ui.ai_brain_mode = Some(AiBrainMode::ApiKeys);
+        });
     }
     let active = if SETTINGS_UI.with(|s| s.borrow().api_key_deeplink_page)
         && app.state.settings_tab == SettingsTab::General
     {
-        SettingsSidebarPage::ModelKeys
+        SettingsPage::AiModels
     } else {
         resolve_active_page(app.state.settings_tab)
     };
@@ -3369,16 +3616,11 @@ pub fn render_settings_view(app: &ScribbleApp, actions: &AppActions) -> Div {
     });
 
     let page = match active {
-        SettingsSidebarPage::General => render_general_page(app, palette, actions),
-        SettingsSidebarPage::Voice => render_voice_page(app, palette, actions),
-        SettingsSidebarPage::Skills => render_skills_page(palette, actions),
-        SettingsSidebarPage::ModelKeys => render_model_keys_page(app, palette, actions),
-        SettingsSidebarPage::Permissions => render_permissions_page(app, palette, actions),
-        SettingsSidebarPage::Privacy => render_privacy_page(app, palette, actions),
-        SettingsSidebarPage::LocalModels => render_local_models_page(app, palette, actions),
-        SettingsSidebarPage::Activity => render_activity_page(app, palette, actions),
-        SettingsSidebarPage::Mcp => render_mcp_page(palette, actions),
-        SettingsSidebarPage::About => render_about_page(app, palette, actions),
+        SettingsPage::General => render_general_page(app, palette, actions),
+        SettingsPage::AiModels => render_ai_models_page(app, palette, actions),
+        SettingsPage::VoiceKeys => render_voice_keys_page(app, palette, actions),
+        SettingsPage::Safety => render_safety_page(app, palette, actions),
+        SettingsPage::About => render_about_page(app, palette, actions),
     };
     let page = if reduced_motion_active(app) {
         div().w_full().child(page)
@@ -3389,32 +3631,23 @@ pub fn render_settings_view(app: &ScribbleApp, actions: &AppActions) -> Div {
     div()
         .relative()
         .flex()
-        .flex_row()
+        .flex_col()
         .w_full()
         .h_full()
         .min_h(px(0.0))
         .overflow_hidden()
         .bg(palette.paper)
         .child(dot_grid(palette))
-        // Sidebar (224 pt, independently scrollable page list)
-        .child(render_sidebar(active, palette, actions))
-        // 1.1 pt inkFaint vertical divider
-        .child(
-            div()
-                .flex_shrink_0()
-                .w(px(ScribbleMetrics::HAIRLINE))
-                .h_full()
-                .bg(palette.ink_faint),
-        )
-        // Detail page (min width 480, independently scrollable with ScrollHandle)
+        // Centered 5-tab top icon-over-label strip
+        .child(render_top_tab_strip(active, palette, actions))
+        // Independently scrollable editorial page viewport
         .child(
             div()
                 .id("settings-detail-scroll")
                 .flex()
                 .flex_col()
                 .flex_1()
-                .min_w(px(480.0))
-                .h_full()
+                .w_full()
                 .min_h(px(0.0))
                 .overflow_y_scroll()
                 .track_scroll(&detail_scroll)
@@ -3424,293 +3657,112 @@ pub fn render_settings_view(app: &ScribbleApp, actions: &AppActions) -> Div {
                         .flex_col()
                         .flex_shrink_0()
                         .w_full()
-                        .px(px(26.0))
-                        .pt(px(20.0))
-                        .pb(px(26.0))
+                        .px(px(32.0))
+                        .pt(px(24.0))
+                        .pb(px(32.0))
                         .child(page),
                 ),
         )
 }
 
 // ---------------------------------------------------------------------------
-// Sidebar
+// Top Icon-over-Label Tab Strip (5 tabs)
 // ---------------------------------------------------------------------------
 
-fn render_sidebar(
-    active: SettingsSidebarPage,
+fn render_top_tab_strip(
+    active: SettingsPage,
     palette: ScribblePalette,
     actions: &AppActions,
 ) -> Div {
-    let query = text_value(TextTarget::Search);
-    let is_searching = !query.trim().is_empty();
-    let search_focused = text_is_active(TextTarget::Search);
-
-    let mut list = div()
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .px(px(10.0))
-        .pb(px(16.0));
-    if is_searching {
-        let matches: Vec<SettingsSidebarPage> = sidebar_pages()
-            .into_iter()
-            .filter(|page| page.matches_search(&query))
-            .collect();
-        if matches.is_empty() {
-            list = list.child(
-                div()
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .text_size(px(12.0))
-                    .line_height(px(16.0))
-                    .text_color(palette.muted_ink)
-                    .child(format!("No results for \u{201C}{}\u{201D}", query.trim())),
-            );
-        } else {
-            list = list.child(
-                div()
-                    .px(px(8.0))
-                    .pt(px(4.0))
-                    .pb(px(2.0))
-                    .font_family("Menlo")
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(9.5))
-                    .text_color(palette.muted_ink)
-                    .child("PAGES"),
-            );
-            for page in matches {
-                list = list.child(sidebar_page_row(page, page == active, palette, actions));
-            }
-        }
-    } else {
-        for page in SettingsSidebarPage::MAIN {
-            list = list.child(sidebar_page_row(page, page == active, palette, actions));
-        }
-        list = list.child(
-            div()
-                .mx(px(14.0))
-                .my(px(6.0))
-                .h(px(1.0))
-                .bg(palette.ink_faint),
-        );
-        for page in SettingsSidebarPage::BOTTOM {
-            list = list.child(sidebar_page_row(page, page == active, palette, actions));
-        }
-    }
-
-    let sidebar_scroll = SETTINGS_UI.with(|s| s.borrow().sidebar_scroll.clone());
-    div()
+    let mut strip = div()
         .flex_shrink_0()
-        .w(px(224.0))
-        .h_full()
-        .min_h(px(0.0))
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .pt(px(10.0))
-        // Brand row: CueMark 32 resting, “Cue” serif 18, “Settings” mono 10
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(9.0))
-                .px(px(14.0))
-                .child(render_cue_mascot_at(CuePose::Resting, palette, 32.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(0.0))
-                        .child(serif_title("Cue", 18.0, palette.ink))
-                        .child(
-                            div()
-                                .font_family("Menlo")
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
-                                .text_color(palette.muted_ink)
-                                .child("Settings"),
-                        ),
-                ),
-        )
-        // Search field: 30 pt tall, card fill, wobbly radius 8, 1.1 ink stroke
-        .child(div().flex_shrink_0().child(render_sidebar_search(
-            &query,
-            search_focused,
-            palette,
-            actions,
-        )))
-        // Independently scrollable page list
-        .child(
-            div()
-                .id("settings-sidebar-scroll")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .overflow_y_scroll()
-                .track_scroll(&sidebar_scroll)
-                .child(div().flex().flex_col().flex_shrink_0().child(list)),
-        )
-}
-
-fn render_sidebar_search(
-    query: &str,
-    search_focused: bool,
-    palette: ScribblePalette,
-    actions: &AppActions,
-) -> Div {
-    let (cursor_state, focus_handle) = TEXT_UI.with(|t| {
-        let ui = t.borrow();
-        (
-            ui.cursor_state(TextTarget::Search),
-            ui.focus_handles[TextTarget::Search.index()].clone(),
-        )
-    });
-    let mut field = div()
-        .id("settings-search-field")
-        .cursor_text()
         .flex()
         .flex_row()
         .items_center()
+        .justify_center()
         .gap(px(6.0))
-        .px(px(9.0))
-        .h(px(30.0))
-        .rounded(px(8.0))
-        .bg(palette.card)
-        .border(px(if search_focused {
-            1.5
-        } else {
-            ScribbleMetrics::HAIRLINE
-        }))
-        .border_color(if search_focused {
-            palette.vermilion
-        } else {
-            palette.ink
-        })
-        .on_click(actions.click(|this, window, cx| {
-            this.state.set_focused_input(None);
-            focus_text_target(TextTarget::Search, window, cx);
-        }))
-        .child(icon(Icon::Search, 12.0, palette.muted_ink))
-        .child(
-            render_editable_text(query, "Search", search_focused, cursor_state, 12.5, palette)
-                .text_size(px(12.5))
-                .line_height(px(16.0)),
-        );
-    if !query.is_empty() {
-        field = field.child(
-            div()
-                .id("settings-search-clear")
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(16.0))
-                .h(px(16.0))
-                .rounded(px(8.0))
-                .hover(move |style| style.opacity(0.7))
-                .on_click(actions.click(|_this, window, cx| {
-                    TEXT_UI.with(|t| t.borrow_mut().clear(TextTarget::Search));
-                    focus_text_target(TextTarget::Search, window, cx);
-                    cx.notify();
-                }))
-                .child(icon(Icon::X, 10.0, palette.muted_ink)),
-        );
-    }
-    let field = if let Some(handle) = focus_handle {
-        field.track_focus(&handle).on_key_down(|event, window, cx| {
-            handle_text_key_down(TextTarget::Search, event, window, cx)
-        })
-    } else {
-        field
-    };
-    div().mx(px(12.0)).child(field)
-}
+        .w_full()
+        .px(px(20.0))
+        .pt(px(10.0))
+        .pb(px(12.0))
+        .border_b(px(1.0))
+        .border_color(palette.card_hairline);
 
-fn sidebar_page_row(
-    page: SettingsSidebarPage,
-    selected: bool,
-    palette: ScribblePalette,
-    actions: &AppActions,
-) -> Div {
-    let row = div()
-        .id(SharedString::from(format!("settings-nav-{}", page.key())))
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(9.0))
-        .px(px(8.0))
-        .py(px(6.0))
-        .rounded(px(8.0))
-        .bg(if selected {
-            palette.card
-        } else {
-            palette.card.opacity(0.0)
-        })
-        .border(px(ScribbleMetrics::HAIRLINE))
-        .border_color(if selected {
-            palette.vermilion
-        } else {
-            palette.vermilion.opacity(0.0)
-        })
-        .hover(move |style| {
-            style.bg(if selected {
+    for page in SettingsPage::ALL {
+        let selected = page == active;
+        let tab = div()
+            .id(SharedString::from(format!("settings-nav-{}", page.key())))
+            .relative()
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .w(px(108.0))
+            .h(px(58.0))
+            .rounded(px(10.0))
+            .bg(if selected {
                 palette.card
             } else {
-                palette.card.opacity(0.65)
+                palette.card.opacity(0.0)
             })
-        })
-        .on_click(actions.click(move |this, _window, cx| {
-            select_page(page, this, cx);
-        }))
-        .child(icon_tile(
-            page.icon(),
-            22.0,
-            if selected {
-                palette.vermilion
+            .border(px(1.0))
+            .border_color(if selected {
+                palette.subtle_border
             } else {
-                palette.ink
-            },
-            palette,
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap(px(1.0))
-                .flex_1()
-                .min_w_0()
-                .child(
+                palette.subtle_border.opacity(0.0)
+            })
+            .hover(move |style| {
+                if selected {
+                    style
+                } else {
+                    style.bg(palette.ink.opacity(0.04)).text_color(palette.ink)
+                }
+            })
+            .on_click(actions.click(move |this, _window, cx| {
+                select_page(page, this, cx);
+            }))
+            .child(icon(
+                page.icon(),
+                20.0,
+                if selected {
+                    palette.ink
+                } else {
+                    palette.muted_ink
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .line_height(px(13.0))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if selected {
+                        palette.ink
+                    } else {
+                        palette.muted_ink
+                    })
+                    .child(page.tab_label()),
+            )
+            .when(selected, |tab| {
+                tab.child(
                     div()
-                        .text_size(px(13.0))
-                        .line_height(px(17.0))
-                        .font_weight(if selected {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if selected {
-                            palette.ink
-                        } else {
-                            palette.muted_ink
-                        })
-                        .child(page.title()),
+                        .absolute()
+                        .bottom(px(4.0))
+                        .w(px(16.0))
+                        .h(px(2.0))
+                        .rounded(px(2.0))
+                        .bg(palette.vermilion),
                 )
-                .when(selected, |d| {
-                    d.child(title_underline(
-                        palette,
-                        92.0,
-                        3.5,
-                        &format!("settings.nav.ul.{}", page.key()),
-                    ))
-                }),
-        );
-    div().w_full().child(row)
+            });
+        strip = strip.child(tab);
+    }
+
+    strip
 }
 
 // ---------------------------------------------------------------------------
@@ -3805,177 +3857,6 @@ fn segmented_control(children: Vec<Div>) -> Div {
 
 fn chip_slot(chip: Stateful<Div>) -> Div {
     div().child(chip)
-}
-
-fn theme_rows(theme: ThemeMode, palette: ScribblePalette, actions: &AppActions) -> Vec<Div> {
-    let theme_chips = segmented_control(vec![
-        chip_slot(picker_chip(
-            "settings-theme-warm",
-            "Warm Paper",
-            theme == ThemeMode::WarmPaper,
-            false,
-            palette,
-            actions.click(|this, _window, _cx| {
-                this.set_theme(ThemeMode::WarmPaper);
-            }),
-        )),
-        chip_slot(picker_chip(
-            "settings-theme-slate",
-            "Chalk on Slate",
-            theme == ThemeMode::ChalkOnSlate,
-            false,
-            palette,
-            actions.click(|this, _window, _cx| {
-                this.set_theme(ThemeMode::ChalkOnSlate);
-            }),
-        )),
-    ]);
-    vec![labeled_row(
-        setting_label(
-            "Theme",
-            Some("Warm Paper or Chalk on Slate. Warm Paper is the default."),
-            None,
-            palette,
-        ),
-        vec![theme_chips],
-        palette,
-    )]
-}
-
-fn provider_model_rows(
-    state: &CueAppState,
-    palette: ScribblePalette,
-    actions: &AppActions,
-) -> Vec<Div> {
-    let provider = state.provider;
-    let provider_chips = segmented_control(
-        ModelProvider::ALL
-            .into_iter()
-            .map(|item| {
-                chip_slot(picker_chip(
-                    SharedString::from(format!("settings-provider-{}", item.label())),
-                    provider_short_label(item),
-                    item == provider,
-                    false,
-                    palette,
-                    actions.click(move |this, _window, _cx| {
-                        if this.state.provider != item {
-                            blur_text_targets();
-                            this.state.set_focused_input(None);
-                            this.state.api_key_input.clear();
-                            this.state.show_api_key = false;
-                            this.state.api_key_status = None;
-                            invalidate_keychain_cache();
-                            this.select_provider(item);
-                        }
-                    }),
-                ))
-            })
-            .collect(),
-    );
-    let acp_chips = segmented_control(
-        ModelProvider::ACP_PROVIDERS
-            .into_iter()
-            .map(|item| {
-                let installed = item
-                    .acp_agent()
-                    .is_some_and(|agent| cached_acp_status(agent).installed);
-                let chip_label = if installed {
-                    format!("{} ✓", provider_short_label(item))
-                } else {
-                    provider_short_label(item).to_string()
-                };
-                chip_slot(picker_chip(
-                    SharedString::from(format!("settings-provider-{}", item.label())),
-                    chip_label,
-                    item == provider,
-                    false,
-                    palette,
-                    actions.click(move |this, _window, _cx| {
-                        if this.state.provider != item {
-                            blur_text_targets();
-                            this.state.set_focused_input(None);
-                            this.state.api_key_input.clear();
-                            this.state.show_api_key = false;
-                            this.state.api_key_status = None;
-                            invalidate_keychain_cache();
-                            this.select_provider(item);
-                        }
-                    }),
-                ))
-            })
-            .collect(),
-    );
-    let mut rows = vec![
-        labeled_row(
-            setting_label(
-                "Provider",
-                Some("Cue is tuned best for Claude Haiku 5.5."),
-                None,
-                palette,
-            ),
-            vec![provider_chips],
-            palette,
-        ),
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .px(px(14.0))
-            .py(px(10.0))
-            .child(setting_label(
-                "Agent Subscriptions (ACP)",
-                Some("Run Cue with your existing CLI subscription — no API key required."),
-                None,
-                palette,
-            ))
-            .child(acp_chips),
-    ];
-    if !provider.is_acp() {
-        let model_chips = segmented_control(
-            provider
-                .models()
-                .iter()
-                .map(|model| {
-                    let model = *model;
-                    chip_slot(picker_chip(
-                        SharedString::from(format!("settings-model-{model}")),
-                        model,
-                        model == state.selected_model,
-                        true,
-                        palette,
-                        actions.click(move |this, _window, _cx| {
-                            this.select_model(model);
-                        }),
-                    ))
-                })
-                .collect(),
-        );
-        rows.push(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .px(px(14.0))
-                .py(px(10.0))
-                .child(setting_label(
-                    "Model",
-                    Some(provider_model_detail(provider)),
-                    None,
-                    palette,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(model_chips),
-                ),
-        );
-    }
-    rows
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4515,331 +4396,555 @@ fn api_key_rows(state: &CueAppState, palette: ScribblePalette, actions: &AppActi
     rows
 }
 
-fn spending_rows(state: &CueAppState, palette: ScribblePalette, actions: &AppActions) -> Vec<Div> {
-    let spending_chips = segmented_control(
-        SPENDING_LIMITS
-            .into_iter()
-            .map(|limit| {
-                chip_slot(picker_chip(
-                    SharedString::from(format!("settings-spending-{limit}")),
-                    format!("${limit}"),
-                    state.daily_spending_limit_usd == limit,
-                    true,
-                    palette,
-                    actions.click(move |this, _window, _cx| {
-                        this.state.daily_spending_limit_usd = limit;
-                        this.persist_config();
-                    }),
-                ))
-            })
-            .collect(),
-    );
-    vec![labeled_row(
-        setting_label(
-            "Daily spending limit",
-            Some("Cue asks before it spends more than this in a day."),
-            None,
-            palette,
-        ),
-        vec![spending_chips],
-        palette,
-    )]
+fn step_spending_limit(current: u32, delta: i32) -> u32 {
+    let idx = SPENDING_LIMITS
+        .iter()
+        .position(|&v| v == current)
+        .unwrap_or_else(|| {
+            SPENDING_LIMITS
+                .iter()
+                .position(|&v| v >= current)
+                .unwrap_or(0)
+        }) as i32;
+    let next = (idx + delta).clamp(0, SPENDING_LIMITS.len() as i32 - 1) as usize;
+    SPENDING_LIMITS[next]
 }
 
-fn shortcut_combo(palette: ScribblePalette, glyphs: &str) -> Div {
-    div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .min_w(px(96.0))
-        .h(px(24.0))
-        .px(px(9.0))
-        .rounded(px(7.0))
-        .bg(palette.card)
-        .border(px(ScribbleMetrics::HAIRLINE))
-        .border_color(palette.ink_faint.opacity(0.7))
-        .text_size(px(12.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(palette.ink)
-        .child(glyphs.to_string())
-}
-
-fn shortcut_remove_glyph(palette: ScribblePalette) -> Div {
-    div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(18.0))
-        .h(px(18.0))
-        .rounded(px(9.0))
-        .bg(palette.ink_faint.opacity(0.6))
-        .child(icon(Icon::X, 9.5, palette.paper))
-}
-
-fn menu_picker_button(
-    id: &'static str,
-    value: String,
+fn render_notch_preview_card(
+    app: &ScribbleApp,
     palette: ScribblePalette,
     actions: &AppActions,
-    on_click: impl Fn(&mut ScribbleApp, &mut Window, &mut Context<ScribbleApp>) + 'static,
 ) -> Div {
-    div().child(
+    let expanded = SETTINGS_UI.with(|s| s.borrow().notch_preview_expanded);
+    let bar_mode = app.state.always_on_top_hud;
+    let notch_bg: Hsla = if palette.is_dark {
+        gpui::rgb(0x080807).into()
+    } else {
+        gpui::rgb(0x121211).into()
+    };
+    let notch_ink: Hsla = if palette.is_dark {
+        gpui::rgb(0xF0EEE6).into()
+    } else {
+        gpui::rgb(0xF2F0E8).into()
+    };
+    let (pill_w, pill_h) = if expanded {
+        (384.0, 52.0)
+    } else if bar_mode {
+        (236.0, 29.0)
+    } else {
+        (118.0, 21.0)
+    };
+    let toggle_notch = actions.click(|_this, _window, cx| {
+        let now_expanded = SETTINGS_UI.with(|s| {
+            let mut ui = s.borrow_mut();
+            ui.notch_preview_expanded = !ui.notch_preview_expanded;
+            ui.notch_preview_expanded
+        });
+        if now_expanded {
+            reset_caret_blink();
+            ensure_caret_blink_timer(cx);
+        }
+        cx.notify();
+    });
+
+    let pill_content = if expanded {
         div()
-            .id(id)
-            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .w_full()
+            .px(px(14.0))
+            .child(render_cue_mascot_at(CuePose::Listening, palette, 28.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .text_size(px(12.0))
+                    .text_color(notch_ink)
+                    .child("Summarize my unread emails")
+                    .child(blinking_caret_bar(12.0, palette)),
+            )
+    } else if bar_mode {
+        div()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
-            .min_w(px(96.0))
-            .h(px(24.0))
-            .px(px(9.0))
-            .rounded(px(7.0))
-            .bg(palette.card)
-            .border(px(ScribbleMetrics::HAIRLINE))
-            .border_color(palette.ink_faint.opacity(0.7))
-            .hover(move |style| style.opacity(0.85))
-            .on_click(actions.click(on_click))
+            .w_full()
+            .px(px(12.0))
             .child(
                 div()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.ink)
-                    .child(value),
+                    .w(px(26.0))
+                    .h(px(2.0))
+                    .rounded(px(2.0))
+                    .bg(palette.vermilion),
             )
-            .child(icon(Icon::ChevronDown, 10.0, palette.muted_ink)),
-    )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(notch_ink.opacity(0.85))
+                    .child(format!("Type or hold {}…", app.state.push_to_talk_shortcut)),
+            )
+    } else {
+        div().flex().items_center().justify_center().child(
+            div()
+                .w(px(26.0))
+                .h(px(2.0))
+                .rounded(px(2.0))
+                .bg(palette.vermilion.opacity(0.85)),
+        )
+    };
+
+    let caption = if expanded {
+        "Glides open from the notch — type or speak directly, then press Return."
+    } else if bar_mode {
+        "Compact command bar stays visible at the top of your screen while Cue is idle."
+    } else {
+        "Rests quietly in your notch. Hover or press ⌥ Space to glide open."
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .w_full()
+        .px(px(16.0))
+        .pt(px(14.0))
+        .pb(px(16.0))
+        .rounded(px(12.0))
+        .bg(palette.card)
+        .border(px(1.0))
+        .border_color(palette.card_hairline)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.muted_ink)
+                        .child("NOTCH PREVIEW"),
+                )
+                .child(form_button(
+                    "settings-notch-preview-btn",
+                    if expanded {
+                        "Collapse"
+                    } else {
+                        "Try Peek & Type"
+                    },
+                    palette,
+                    false,
+                    false,
+                    false,
+                    actions.click(|_this, _window, cx| {
+                        let now_expanded = SETTINGS_UI.with(|s| {
+                            let mut ui = s.borrow_mut();
+                            ui.notch_preview_expanded = !ui.notch_preview_expanded;
+                            ui.notch_preview_expanded
+                        });
+                        if now_expanded {
+                            reset_caret_blink();
+                            ensure_caret_blink_timer(cx);
+                        }
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .items_center()
+                .w_full()
+                .h(px(106.0))
+                .rounded(px(9.0))
+                .bg(palette.paper)
+                .border(px(1.0))
+                .border_color(palette.card_hairline)
+                .overflow_hidden()
+                // Miniature macOS menubar
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .h(px(20.0))
+                        .px(px(12.0))
+                        .bg(palette.ink.opacity(0.04))
+                        .border_b(px(1.0))
+                        .border_color(palette.card_hairline)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.muted_ink)
+                        .child("Aere Cue")
+                        .child("22:15"),
+                )
+                // Seamless Ink Notch pill
+                .child(
+                    div()
+                        .id("settings-notch-pill")
+                        .cursor_pointer()
+                        .absolute()
+                        .top_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .w(px(pill_w))
+                        .h(px(pill_h))
+                        .rounded_b(px(11.0))
+                        .bg(notch_bg)
+                        .on_click(toggle_notch)
+                        .child(pill_content),
+                )
+                // Caption
+                .child(
+                    div()
+                        .mt_auto()
+                        .mb(px(9.0))
+                        .text_size(px(11.0))
+                        .text_color(palette.muted_ink)
+                        .child(caption),
+                ),
+        )
 }
 
 fn render_general_page(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions) -> Div {
     let state = &app.state;
     let theme = state.settings.theme;
     let snapshot = SETTINGS_UI.with(|s| s.borrow().snapshot());
+    let skills_open = SETTINGS_UI.with(|s| s.borrow().skills_drawer_open);
+    let skills_message = SETTINGS_UI.with(|s| s.borrow().skills_message.clone());
 
-    // ---- Startup (Swift `GeneralSettingsPage`: Launch at login)
+    let skills_path = effective_settings_path().map(|path| swm_skills_path(&path));
+    let (skills, skills_load_error) = match skills_path.as_deref() {
+        Some(path) => match load_skills_from_path(path) {
+            Ok(list) => (list, None),
+            Err(err) => (Vec::new(), Some(err)),
+        },
+        None => (Vec::new(), None),
+    };
+    let skill_count = skills.len();
+    let skills_badge_label = if skill_count == 1 {
+        "1 skill".to_string()
+    } else {
+        format!("{skill_count} skills")
+    };
+
+    // ---- Behavior & Appearance
     let launch_detail = snapshot
         .launch_at_login_error
         .clone()
-        .unwrap_or_else(|| "Start Cue when you sign in to your Mac.".to_string());
+        .unwrap_or_else(|| "Start Cue automatically when you sign in.".to_string());
     let launch_detail_tint = snapshot
         .launch_at_login_error
         .as_ref()
         .map(|_| palette.amber);
-    let startup_rows = vec![toggle_row(
-        palette,
-        "settings-launch-at-login",
-        "Launch at login",
-        Some(launch_detail.as_str()),
-        launch_detail_tint,
-        snapshot.launch_at_login,
-        None,
-        actions,
-        |_this, _window, _cx| {
-            let next = !launch_at_login_enabled();
-            set_launch_at_login(next);
-        },
-    )];
 
-    // ---- Shortcuts (Swift `GeneralSettingsPage`: three ShortcutRows + two toggles/pickers)
-    let mut shortcut_rows: Vec<Div> = GENERAL_SHORTCUTS
-        .into_iter()
-        .map(|(title, detail, combo)| {
-            labeled_row(
-                setting_label(title, Some(detail), None, palette),
-                vec![
-                    shortcut_combo(palette, combo),
-                    shortcut_remove_glyph(palette),
-                ],
-                palette,
-            )
-        })
-        .collect();
-    shortcut_rows.push(toggle_row(
+    let appearance_seg = segmented_bar(
         palette,
-        "settings-always-show-command-bar",
-        "Always show command bar",
-        Some(ALWAYS_SHOW_COMMAND_BAR_DETAIL),
-        None,
-        state.always_on_top_hud,
-        None,
-        actions,
-        |this, _window, _cx| {
-            this.toggle_always_on_top();
-        },
-    ));
-    shortcut_rows.push(labeled_row(
-        setting_label(
-            "Push to talk",
-            Some("Hold this key to speak without the wake phrase."),
+        vec![
+            segmented_btn(
+                "settings-theme-warm",
+                "Light",
+                theme == ThemeMode::WarmPaper,
+                palette,
+                actions.click(|this, _window, _cx| {
+                    this.set_theme(ThemeMode::WarmPaper);
+                }),
+            ),
+            segmented_btn(
+                "settings-theme-slate",
+                "Dark",
+                theme == ThemeMode::ChalkOnSlate,
+                palette,
+                actions.click(|this, _window, _cx| {
+                    this.set_theme(ThemeMode::ChalkOnSlate);
+                }),
+            ),
+        ],
+    );
+
+    let behavior_rows = vec![
+        pill_toggle_row(
+            palette,
+            "settings-launch-at-login",
+            "Launch at login",
             None,
+            Some(launch_detail.as_str()),
+            launch_detail_tint,
+            snapshot.launch_at_login,
+            false,
+            None,
+            actions,
+            |_this, _window, _cx| {
+                let next = !launch_at_login_enabled();
+                set_launch_at_login(next);
+            },
+        ),
+        pill_toggle_row(
+            palette,
+            "settings-always-show-command-bar",
+            "Always show command bar",
+            None,
+            Some("Keep a compact bar visible while idle."),
+            None,
+            state.always_on_top_hud,
+            false,
+            None,
+            actions,
+            |this, _window, _cx| {
+                this.toggle_always_on_top();
+            },
+        ),
+        labeled_row(
+            setting_label(
+                "Appearance",
+                Some("Warm Paper or Chalk on Slate."),
+                None,
+                palette,
+            ),
+            vec![appearance_seg],
             palette,
         ),
-        vec![menu_picker_button(
-            "settings-push-to-talk",
-            state.push_to_talk_shortcut.clone(),
+        pill_toggle_row(
             palette,
-            actions,
-            |this, _window, _cx| {
-                this.cycle_push_to_talk_shortcut();
-            },
-        )],
-        palette,
-    ));
-
-    // ---- Updates (status row with live progress + persisted auto-check toggle)
-    let update_rows = vec![
-        render_update_settings_row(&state.update, palette, actions),
-        toggle_row(
-            palette,
-            "settings-update-auto",
-            "Check for updates automatically",
-            Some(
-                "Cue checks GitHub Releases shortly after launch and about once an hour after that. It only downloads when you ask, and verifies every download against SHA256SUMS.txt before installing.",
-            ),
+            "settings-reduce-motion",
+            "Reduce motion",
             None,
-            state.update.auto_check_updates,
+            Some("Use short fades instead of spring glides."),
+            None,
+            snapshot.reduce_motion,
+            false,
             None,
             actions,
-            |this, _window, _cx| {
-                this.toggle_auto_check_updates();
+            |_this, _window, cx| {
+                toggle_reduce_motion(cx);
             },
         ),
     ];
 
-    // ---- World model (SWM-Lite: wired to settings.json's `swm_lite_enabled` via ConfigStore)
-    let mut swm_rows = vec![toggle_row(
-        palette,
-        "settings-swm-lite",
-        "SWM-Lite (Symbolic World Model)",
-        Some(
-            "Remembers verified steps between runs so repeated tasks need fewer turns. On by default; applies to the next task.",
-        ),
-        None,
-        snapshot.swm_lite_enabled,
-        None,
-        actions,
-        |_this, _window, _cx| {
-            toggle_swm_lite_enabled();
+    // ---- World Model & Routines
+    let skills_pill = status_pill(
+        skills_badge_label,
+        if snapshot.swm_lite_enabled && skill_count > 0 {
+            palette.emerald
+        } else {
+            palette.muted_ink
         },
-    )];
-    if let Some(error) = snapshot.swm_lite_error.as_deref() {
-        swm_rows.push(note_row(
-            palette,
-            Some(Icon::Info),
-            Some(palette.amber),
-            error,
-        ));
-    }
-
-    // ---- Appearance (theme + Reduce Motion)
-    let mut appearance_rows = theme_rows(theme, palette, actions);
-    appearance_rows.push(toggle_row(
-        palette,
-        "settings-reduce-motion",
-        "Reduce Motion",
-        Some(
-            "Uses short fades instead of sliding and scaling animations. Also follows your Mac's Reduce Motion setting.",
-        ),
-        None,
-        snapshot.reduce_motion,
-        None,
-        actions,
-        |_this, _window, cx| {
-            toggle_reduce_motion(cx);
+        if snapshot.swm_lite_enabled && skill_count > 0 {
+            palette.emerald_soft
+        } else {
+            palette.paper
         },
-    ));
-
-    // Show advanced (General): Stop shortcut + Integrations → MCP server (Swift layout)
-    let mut page = div()
-        .flex()
-        .flex_col()
-        .gap(px(18.0))
-        .w_full()
-        .child(page_header(SettingsSidebarPage::General, palette))
-        .child(section_card("Startup", None, palette, startup_rows))
-        .child(section_card("Shortcuts", None, palette, shortcut_rows))
-        .child(section_card(
-            "Updates",
-            Some("Cue verifies every download against the release's SHA256SUMS.txt before anything is staged, and installs only when you click Install & Restart."),
+        false,
+        false,
+    );
+    let mut world_rows = vec![
+        pill_toggle_row(
             palette,
-            update_rows,
-        ))
-        .child(section_card(
-            "World model",
-            Some("SWM-Lite is stored as swm_lite_enabled in settings.json."),
-            palette,
-            swm_rows,
-        ))
-        .child(section_card(
-            "Appearance",
+            "settings-swm-lite",
+            "Symbolic World Model",
+            Some(skills_pill),
+            Some("Reuses verified steps on repeated tasks."),
             None,
-            palette,
-            appearance_rows,
-        ))
-        .child(advanced_toggle(
-            palette,
-            snapshot.show_advanced_general,
+            snapshot.swm_lite_enabled,
+            false,
+            None,
             actions,
             |_this, _window, _cx| {
-                SETTINGS_UI.with(|s| {
-                    let mut ui = s.borrow_mut();
-                    ui.show_advanced_general = !ui.show_advanced_general;
-                });
-                persist_current_ui_prefs();
+                toggle_swm_lite_enabled();
             },
-        ));
-    if snapshot.show_advanced_general {
-        let stop_rows = vec![labeled_row(
+        ),
+        labeled_row(
             setting_label(
-                "Stop shortcut",
-                Some("Halts whatever Cue is doing. Esc twice and the Stop button always work too."),
-                None,
-                palette,
-            ),
-            vec![keycap("Esc", palette), keycap("Esc", palette)],
-            palette,
-        )];
-        let integration_rows = vec![labeled_row(
-            setting_label(
-                "MCP server",
-                Some("Lets Claude Code, Cursor or Codex drive Cue safely (Cue --mcp)."),
+                "Saved routines",
+                Some("Stored locally on this Mac (swm_skills.json)."),
                 None,
                 palette,
             ),
             vec![form_button(
-                "settings-general-copy-mcp",
-                if snapshot.copied_mcp {
-                    "Copied!"
+                "settings-skills-manage-toggle",
+                if skills_open {
+                    "Hide ▴"
                 } else {
-                    "Copy Config"
+                    "Manage ▾"
                 },
                 palette,
                 false,
                 false,
                 false,
                 actions.click(|_this, _window, cx| {
-                    copy_feedback(MCP_CONFIG_JSON, CopyWhich::McpConfig, cx);
+                    SETTINGS_UI.with(|s| {
+                        let mut ui = s.borrow_mut();
+                        ui.skills_drawer_open = !ui.skills_drawer_open;
+                    });
+                    cx.notify();
                 }),
             )],
             palette,
-        )];
-        page = page
-            .child(section_card("Stop", None, palette, stop_rows))
-            .child(section_card(
-                "Integrations",
-                None,
-                palette,
-                integration_rows,
-            ));
+        ),
+    ];
+    if let Some(error) = snapshot.swm_lite_error.as_deref() {
+        world_rows.push(note_row(
+            palette,
+            Some(Icon::Info),
+            Some(palette.amber),
+            error,
+        ));
     }
-    page
+    if skills_open {
+        let mut drawer = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(12.0));
+        if let Some(err) = skills_load_error.as_deref() {
+            drawer = drawer.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(palette.amber)
+                    .child(format!("Could not read saved skills: {err}")),
+            );
+        }
+        if let Some(msg) = skills_message.as_deref() {
+            drawer = drawer.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(palette.muted_ink)
+                    .child(msg.to_string()),
+            );
+        }
+        if skills.is_empty() {
+            drawer = drawer.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(palette.muted_ink)
+                            .child("No saved routines yet. Ask Cue to remember a workflow."),
+                    )
+                    .child(quiet_button(
+                        "settings-skills-refresh",
+                        "Refresh",
+                        palette,
+                        actions.click(|_this, _window, cx| {
+                            SETTINGS_UI.with(|s| s.borrow_mut().skills_message = None);
+                            cx.notify();
+                        }),
+                    )),
+            );
+        } else {
+            let mut flow = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0));
+            for skill in &skills {
+                let skill_id = skill.id.clone();
+                let skill_name = if skill.name.trim().is_empty() {
+                    skill.id.clone()
+                } else {
+                    skill.name.clone()
+                };
+                let remove_name = skill_name.clone();
+                let chip = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .pl(px(9.0))
+                    .pr(px(5.0))
+                    .py(px(3.5))
+                    .rounded(px(999.0))
+                    .bg(palette.paper)
+                    .border(px(1.0))
+                    .border_color(palette.card_hairline)
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.ink)
+                            .child(skill_name),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "settings-skill-delete-{skill_id}"
+                            )))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded(px(7.0))
+                            .hover(|style| style.opacity(0.65))
+                            .on_click(actions.click(move |_this, _window, cx| {
+                                let result = effective_settings_path()
+                                    .map(|path| {
+                                        delete_skill_from_path(&swm_skills_path(&path), &skill_id)
+                                    })
+                                    .unwrap_or_else(|| Ok(false));
+                                let message = match result {
+                                    Ok(true) => {
+                                        format!("Removed routine \u{201C}{remove_name}\u{201D}.")
+                                    }
+                                    Ok(false) => format!(
+                                        "Routine \u{201C}{remove_name}\u{201D} was already removed."
+                                    ),
+                                    Err(err) => format!("Could not remove routine: {err}"),
+                                };
+                                SETTINGS_UI.with(|s| s.borrow_mut().skills_message = Some(message));
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::X, 8.5, palette.muted_ink)),
+                    );
+                flow = flow.child(chip);
+            }
+            drawer = drawer.child(flow);
+        }
+        world_rows.push(drawer);
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(20.0))
+        .w_full()
+        .child(editorial_page_header(SettingsPage::General, None, palette))
+        .child(render_notch_preview_card(app, palette, actions))
+        .child(titled_group(
+            "Behavior & Appearance",
+            None,
+            palette,
+            behavior_rows,
+        ))
+        .child(titled_group(
+            "World Model & Routines",
+            None,
+            palette,
+            world_rows,
+        ))
 }
 
-/// `SettingsKeyRow` input: paper wobbly field, mono 12, masked unless `show_api_key`,
-/// with a crisp blinking caret and full cursor/selection editing.
+/// `SettingsKeyRow` input: paper field, mono 12, masked unless `show_api_key`,
+/// with a crisp 530 ms blinking vermilion caret and full cursor/selection editing.
 fn api_key_field(
     state: &CueAppState,
     palette: ScribblePalette,
@@ -4871,18 +4976,14 @@ fn api_key_field(
         .flex_shrink_0()
         .w(px(width))
         .h(px(height))
-        .px(px(9.0))
+        .px(px(10.0))
         .rounded(px(8.0))
         .bg(palette.paper)
-        .border(px(if is_focused {
-            1.5
-        } else {
-            ScribbleMetrics::HAIRLINE
-        }))
+        .border(px(if is_focused { 1.5 } else { 1.0 }))
         .border_color(if is_focused {
             palette.vermilion
         } else {
-            palette.ink_faint.opacity(0.75)
+            palette.card_hairline
         })
         .overflow_hidden()
         .font_family("Menlo")
@@ -4911,33 +5012,8 @@ fn api_key_field(
 }
 
 // ---------------------------------------------------------------------------
-// Skills, Model & Keys, Local Models and Activity pages
+// Skills helpers (used by General → Saved routines & unit tests)
 // ---------------------------------------------------------------------------
-
-fn simple_settings_page(page_kind: SettingsSidebarPage, palette: ScribblePalette) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(18.0))
-        .w_full()
-        .child(page_header(page_kind, palette))
-}
-
-fn pill_badge(text: &str, tint: Hsla, palette: ScribblePalette) -> Div {
-    div()
-        .flex_shrink_0()
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(6.0))
-        .border(px(ScribbleMetrics::HAIRLINE))
-        .border_color(tint)
-        .font_family("Menlo")
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_size(px(10.5))
-        .text_color(tint)
-        .child(text.to_string())
-        .bg(palette.paper)
-}
 
 fn swm_skills_path(settings_path: &Path) -> PathBuf {
     settings_path.with_file_name(SWM_SKILLS_FILE_NAME)
@@ -4968,6 +5044,7 @@ fn delete_skill_from_path(path: &Path, id: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+#[allow(dead_code)]
 fn describe_action_step(step: &ActionStep) -> String {
     let kind = match step.kind {
         ActionKind::Click => "Click",
@@ -4995,313 +5072,668 @@ fn describe_action_step(step: &ActionStep) -> String {
     }
 }
 
-fn skill_rows(skills: &[Skill], palette: ScribblePalette, actions: &AppActions) -> Vec<Div> {
-    let mut rows = Vec::new();
-    for skill in skills {
-        let steps = skill.steps.len();
-        let mut detail = format!(
-            "{steps} {}, {:.0}% confidence, {} verified / {} failed",
-            if steps == 1 { "step" } else { "steps" },
-            skill.confidence.clamp(0.0, 1.0) * 100.0,
-            skill.verified_runs,
-            skill.failed_runs
-        );
-        if !skill.intent_patterns.is_empty() {
-            detail.push_str(&format!(" · says: {}", skill.intent_patterns.join(", ")));
+// ---------------------------------------------------------------------------
+// Tab 2: AI & Models (Subscriptions / API Keys / Local)
+// ---------------------------------------------------------------------------
+
+fn switch_ai_brain_mode(mode: AiBrainMode, this: &mut ScribbleApp, cx: &mut Context<ScribbleApp>) {
+    SETTINGS_UI.with(|s| {
+        let mut ui = s.borrow_mut();
+        ui.ai_brain_mode = Some(mode);
+        ui.override_env_key = false;
+    });
+    blur_text_targets();
+    this.state.set_focused_input(None);
+    // Keep provider aligned with the chosen brain mode if it isn't already in that mode.
+    match mode {
+        AiBrainMode::Subscriptions => {
+            if !this.state.provider.is_acp() {
+                let preferred = ModelProvider::ACP_PROVIDERS
+                    .into_iter()
+                    .find(|p| {
+                        p.acp_agent()
+                            .is_some_and(|a| cached_acp_status(a).installed)
+                    })
+                    .unwrap_or(ModelProvider::ClaudeCode);
+                this.state.api_key_input.clear();
+                this.state.show_api_key = false;
+                this.state.api_key_status = None;
+                invalidate_keychain_cache();
+                this.select_provider(preferred);
+            }
         }
-        let skill_id = skill.id.clone();
-        let skill_name = skill.name.clone();
-        let skill_title = if skill.name.trim().is_empty() {
-            skill.id.clone()
-        } else {
-            skill.name.clone()
-        };
-        let mut row = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .px(px(14.0))
-            .py(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(setting_label(skill_title, Some(&detail), None, palette))
-                    .child(form_button(
-                        SharedString::from(format!("settings-skill-delete-{skill_id}")),
-                        "Remove",
-                        palette,
-                        false,
-                        false,
-                        false,
-                        actions.click(move |_this, _window, cx| {
-                            let result = effective_settings_path()
-                                .map(|path| {
-                                    delete_skill_from_path(&swm_skills_path(&path), &skill_id)
-                                })
-                                .unwrap_or_else(|| Ok(false));
-                            let message = match result {
-                                Ok(true) => format!("Removed skill \u{201C}{skill_name}\u{201D}."),
-                                Ok(false) => format!(
-                                    "Skill \u{201C}{skill_name}\u{201D} was already removed."
-                                ),
-                                Err(err) => format!("Could not remove skill: {err}"),
-                            };
-                            SETTINGS_UI.with(|s| s.borrow_mut().skills_message = Some(message));
-                            cx.notify();
-                        }),
-                    )),
-            );
-        for (index, step) in skill.steps.iter().enumerate() {
-            row = row.child(
-                div()
-                    .text_size(px(11.5))
-                    .line_height(px(16.0))
-                    .text_color(palette.muted_ink)
-                    .child(format!("{}. {}", index + 1, describe_action_step(step))),
-            );
+        AiBrainMode::ApiKeys => {
+            if this.state.provider.is_acp() || this.state.provider == ModelProvider::LocalOllama {
+                this.state.api_key_input.clear();
+                this.state.show_api_key = false;
+                this.state.api_key_status = None;
+                invalidate_keychain_cache();
+                this.select_provider(ModelProvider::OpenRouter);
+            }
         }
-        rows.push(row);
+        AiBrainMode::Local => {
+            if this.state.provider != ModelProvider::LocalOllama {
+                this.state.api_key_input.clear();
+                this.state.show_api_key = false;
+                this.state.api_key_status = None;
+                invalidate_keychain_cache();
+                this.select_provider(ModelProvider::LocalOllama);
+            }
+        }
     }
-    rows
+    cx.notify();
 }
 
-fn render_skills_page(palette: ScribblePalette, actions: &AppActions) -> Div {
-    ensure_settings_loaded();
-    let swm_on = swm_lite_enabled();
-    let message = SETTINGS_UI.with(|s| s.borrow().skills_message.clone());
-    let skills_path = effective_settings_path().map(|path| swm_skills_path(&path));
-    let (skills, load_error) = match skills_path.as_deref() {
-        Some(path) => match load_skills_from_path(path) {
-            Ok(skills) => (skills, None),
-            Err(err) => (Vec::new(), Some(err)),
-        },
-        None => (Vec::new(), None),
+fn render_acp_agent_card(
+    provider: ModelProvider,
+    selected: bool,
+    palette: ScribblePalette,
+    actions: &AppActions,
+) -> Stateful<Div> {
+    let agent = provider.acp_agent().expect("ACP provider");
+    let detected = cached_acp_status(agent);
+    let badge = if detected.installed {
+        status_pill("Ready", palette.emerald, palette.emerald_soft, true, false)
+    } else {
+        status_pill("Not found", palette.muted_ink, palette.paper, false, false)
+    };
+    let meta = if let Some(path) = &detected.executable_path {
+        path.display().to_string()
+    } else {
+        detected.install_hint.to_string()
     };
 
-    let mut rows: Vec<Div> = vec![labeled_row(
+    div()
+        .id(SharedString::from(format!(
+            "settings-acp-card-{}",
+            provider.label()
+        )))
+        .relative()
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(6.0))
+        .px(px(14.0))
+        .py(px(13.0))
+        .rounded(px(11.0))
+        .bg(palette.card)
+        .border(px(1.0))
+        .border_color(if selected {
+            palette.ink
+        } else {
+            palette.card_hairline
+        })
+        .hover(move |style| {
+            if selected {
+                style
+            } else {
+                style.border_color(palette.subtle_border)
+            }
+        })
+        .on_click(actions.click(move |this, _window, cx| {
+            SETTINGS_UI.with(|s| s.borrow_mut().ai_brain_mode = Some(AiBrainMode::Subscriptions));
+            if this.state.provider != provider {
+                blur_text_targets();
+                this.state.set_focused_input(None);
+                this.state.api_key_input.clear();
+                this.state.show_api_key = false;
+                this.state.api_key_status = None;
+                invalidate_keychain_cache();
+                this.select_provider(provider);
+            }
+            cx.notify();
+        }))
+        .when(selected, |card| {
+            card.child(
+                div()
+                    .absolute()
+                    .top(px(-1.0))
+                    .left(px(14.0))
+                    .w(px(24.0))
+                    .h(px(2.5))
+                    .rounded_b(px(2.0))
+                    .bg(palette.vermilion),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.ink)
+                        .child(provider_short_label(provider)),
+                )
+                .child(badge),
+        )
+        .child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(10.5))
+                .text_color(palette.muted_ink)
+                .overflow_hidden()
+                .child(meta),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .pt(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(palette.muted_ink)
+                        .child(agent.subscription_note()),
+                )
+                .when(selected, |foot| {
+                    foot.child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.vermilion)
+                            .child("Active"),
+                    )
+                }),
+        )
+}
+
+fn render_ai_subscriptions_section(
+    state: &CueAppState,
+    palette: ScribblePalette,
+    actions: &AppActions,
+) -> Div {
+    let provider = state.provider;
+    let is_testing = SETTINGS_UI.with(|s| s.borrow().testing_api_provider == Some(provider));
+
+    let rescan_btn = quiet_button(
+        "settings-acp-rescan",
+        "Check again",
+        palette,
+        actions.click(|this, _window, cx| {
+            SETTINGS_UI.with(|s| s.borrow_mut().acp_cache = None);
+            this.state.refresh_acp_agents();
+            cx.notify();
+        }),
+    );
+
+    let row1 = div()
+        .flex()
+        .flex_row()
+        .gap(px(10.0))
+        .w_full()
+        .child(render_acp_agent_card(
+            ModelProvider::ClaudeCode,
+            provider == ModelProvider::ClaudeCode,
+            palette,
+            actions,
+        ))
+        .child(render_acp_agent_card(
+            ModelProvider::Codex,
+            provider == ModelProvider::Codex,
+            palette,
+            actions,
+        ));
+    let row2 = div()
+        .flex()
+        .flex_row()
+        .gap(px(10.0))
+        .w_full()
+        .child(render_acp_agent_card(
+            ModelProvider::Antigravity,
+            provider == ModelProvider::Antigravity,
+            palette,
+            actions,
+        ))
+        .child(render_acp_agent_card(
+            ModelProvider::OpenCode,
+            provider == ModelProvider::OpenCode,
+            palette,
+            actions,
+        ));
+
+    let effort_seg = segmented_bar(
+        palette,
+        EffortLevel::ALL
+            .into_iter()
+            .map(|level| {
+                segmented_btn(
+                    SharedString::from(format!("settings-effort-{}", level.label())),
+                    level.label(),
+                    state.effort == level,
+                    palette,
+                    actions.click(move |this, _window, _cx| {
+                        this.state.set_effort(level);
+                    }),
+                )
+            })
+            .collect(),
+    );
+
+    let mut reasoning_rows = vec![labeled_row(
         setting_label(
-            "Saved skills",
-            Some(
-                "Read from swm_skills.json next to settings.json. Skills stay on this Mac and only run when you ask for them.",
-            ),
+            "Reasoning effort",
+            Some("Higher effort thinks longer on multi-step tasks."),
             None,
             palette,
         ),
-        vec![form_button(
-            "settings-skills-refresh",
-            "Refresh",
-            palette,
-            false,
-            false,
-            false,
-            actions.click(|_this, _window, cx| {
-                SETTINGS_UI.with(|s| s.borrow_mut().skills_message = None);
-                cx.notify();
-            }),
-        )],
+        vec![effort_seg],
         palette,
     )];
 
-    if let Some(error) = load_error.as_deref() {
-        rows.push(note_row(
-            palette,
-            Some(Icon::Info),
-            Some(palette.amber),
-            format!("Could not read saved skills: {error}"),
-        ));
-    }
-    if let Some(message) = message.as_deref() {
-        rows.push(note_row(
-            palette,
-            Some(Icon::Info),
-            None,
-            message.to_string(),
-        ));
-    }
-    if !swm_on {
-        rows.push(labeled_row(
+    if let Some(agent) = provider.acp_agent() {
+        let detected = cached_acp_status(agent);
+        reasoning_rows.push(labeled_row(
             setting_label(
-                "SWM-Lite is off",
-                Some(
-                    "Saved skills are kept, but they are paused until SWM-Lite is turned back on.",
-                ),
-                Some(palette.amber),
+                format!("Test {} connection", agent.display_name()),
+                Some(if detected.installed {
+                    "Verifies ACP handshake with your local CLI."
+                } else {
+                    agent.install_hint()
+                }),
+                None,
                 palette,
             ),
             vec![form_button(
-                "settings-skills-open-general",
-                "Open General",
-                palette,
-                false,
-                false,
-                false,
-                actions.click(|this, _window, cx| {
-                    select_page(SettingsSidebarPage::General, this, cx);
-                }),
-            )],
-            palette,
-        ));
-    }
-    if skills.is_empty() {
-        rows.push(labeled_row(
-            setting_label(
-                "No skills yet",
-                Some(
-                    "Ask Cue to remember a routine, or add a skill file under swm_skills.json. Saved skills show up here for you to review.",
-                ),
-                None,
-                palette,
-            ),
-            vec![],
-            palette,
-        ));
-    } else {
-        rows.extend(skill_rows(&skills, palette, actions));
-    }
-
-    simple_settings_page(SettingsSidebarPage::Skills, palette).child(section_card(
-        "Skills",
-        Some("Skills stay on this Mac and only run when you ask for them."),
-        palette,
-        rows,
-    ))
-}
-
-fn render_model_keys_page(
-    app: &ScribbleApp,
-    palette: ScribblePalette,
-    actions: &AppActions,
-) -> Div {
-    let state = &app.state;
-    simple_settings_page(SettingsSidebarPage::ModelKeys, palette)
-        .child(section_card(
-            "Provider",
-            None,
-            palette,
-            provider_model_rows(state, palette, actions),
-        ))
-        .child(section_card(
-            "API key",
-            Some(&format!(
-                "Stored in the macOS Keychain under {KEYCHAIN_SERVICE}. Never written to settings.json."
-            )),
-            palette,
-            api_key_rows(state, palette, actions),
-        ))
-        .child(section_card(
-            "Spending",
-            None,
-            palette,
-            spending_rows(state, palette, actions),
-        ))
-}
-
-fn render_local_models_page(
-    app: &ScribbleApp,
-    palette: ScribblePalette,
-    actions: &AppActions,
-) -> Div {
-    let using_local = app.state.provider == ModelProvider::LocalOllama;
-    let badge = if using_local {
-        pill_badge("✓ In use", palette.emerald, palette)
-    } else {
-        pill_badge("Optional", palette.muted_ink, palette)
-    };
-    let mut rows = Vec::new();
-    if using_local {
-        rows.push(labeled_row(
-            setting_label(
-                "Selected local model",
-                Some("Served through http://localhost:11434/v1 with the Ollama provider."),
-                None,
-                palette,
-            ),
-            vec![status_badge(
-                app.state.selected_model.clone(),
-                Some(Icon::Drive),
-                palette.emerald,
-                palette,
-            )],
-            palette,
-        ));
-    }
-    rows.push(labeled_row(
-        setting_label(
-            if using_local {
-                "Local model selected"
-            } else {
-                "Run a model on this Mac"
-            },
-            Some(
-                "Ollama, LM Studio and MLX work through an OpenAI-compatible endpoint, usually http://localhost:11434/v1. Local models are experimental.",
-            ),
-            None,
-            palette,
-        ),
-        vec![
-            badge,
-            form_button(
-                "settings-local-setup",
-                if using_local {
-                    "Open Model & Keys"
+                "settings-acp-test",
+                if is_testing {
+                    "Testing…"
                 } else {
-                    "Set Up Local Model"
+                    "Test Connection"
                 },
                 palette,
                 false,
+                is_testing || !detected.installed,
                 false,
-                false,
-                actions.click(|this, _window, cx| {
-                    if this.state.provider != ModelProvider::LocalOllama {
-                        blur_text_targets();
-                        this.state.set_focused_input(None);
-                        this.state.api_key_input.clear();
-                        this.state.show_api_key = false;
-                        this.select_provider(ModelProvider::LocalOllama);
-                    }
-                    select_page(SettingsSidebarPage::ModelKeys, this, cx);
+                actions.click(move |this, _window, cx| {
+                    let model = this.state.selected_model.clone();
+                    start_api_key_test(this, provider, String::new(), model, cx);
                 }),
-            ),
-        ],
-        palette,
-    ));
-    simple_settings_page(SettingsSidebarPage::LocalModels, palette).child(section_card(
-        "Local models",
-        Some("Nothing leaves this Mac when you use a local model."),
-        palette,
-        rows,
-    ))
-}
+            )],
+            palette,
+        ));
+        if let Some(raw_status) = state.api_key_status.as_deref().filter(|s| !s.is_empty()) {
+            let (kind_icon, tint) = match api_key_status_kind(raw_status) {
+                ApiKeyStatusKind::Success => (Icon::Check, Some(palette.emerald)),
+                ApiKeyStatusKind::Warning => (Icon::Info, Some(palette.amber)),
+                ApiKeyStatusKind::Info => (Icon::Info, None),
+            };
+            reasoning_rows.push(note_row(
+                palette,
+                Some(kind_icon),
+                tint,
+                raw_status.to_string(),
+            ));
+        }
+    }
 
-fn code_lines_box(palette: ScribblePalette, lines: &[String]) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(0.0))
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(px(8.0))
-        .bg(palette.paper)
-        .border(px(ScribbleMetrics::HAIRLINE))
-        .border_color(palette.ink_faint)
-        .font_family("Menlo")
-        .text_size(px(10.5))
-        .line_height(px(16.0))
-        .text_color(palette.muted_ink)
-        .children(lines.iter().map(|line| {
-            div().child(if line.is_empty() {
-                " ".to_string()
-            } else {
-                line.clone()
-            })
-        }))
+        .gap(px(20.0))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .w_full()
+                .child(section_eyebrow(
+                    "Installed Agents (ACP)",
+                    Some(rescan_btn),
+                    palette,
+                ))
+                .child(row1)
+                .child(row2),
+        )
+        .child(titled_group("Reasoning", None, palette, reasoning_rows))
 }
 
-/// Plain-text diagnostics report copied from the Activity page. Never includes API keys,
+fn render_ai_api_keys_section(
+    state: &CueAppState,
+    palette: ScribblePalette,
+    actions: &AppActions,
+) -> Div {
+    let api_providers = [
+        ModelProvider::OpenRouter,
+        ModelProvider::Anthropic,
+        ModelProvider::OpenAi,
+        ModelProvider::Google,
+    ];
+    let provider = if api_providers.contains(&state.provider) {
+        state.provider
+    } else {
+        ModelProvider::OpenRouter
+    };
+    let provider_seg = segmented_bar(
+        palette,
+        api_providers
+            .into_iter()
+            .map(|item| {
+                segmented_btn(
+                    SharedString::from(format!("settings-api-provider-{}", item.label())),
+                    provider_short_label(item),
+                    item == provider,
+                    palette,
+                    actions.click(move |this, _window, _cx| {
+                        SETTINGS_UI
+                            .with(|s| s.borrow_mut().ai_brain_mode = Some(AiBrainMode::ApiKeys));
+                        if this.state.provider != item {
+                            blur_text_targets();
+                            this.state.set_focused_input(None);
+                            this.state.api_key_input.clear();
+                            this.state.show_api_key = false;
+                            this.state.api_key_status = None;
+                            invalidate_keychain_cache();
+                            this.select_provider(item);
+                        }
+                    }),
+                )
+            })
+            .collect(),
+    );
+
+    let model_chips = segmented_control(
+        provider
+            .models()
+            .iter()
+            .map(|model| {
+                let model = *model;
+                chip_slot(picker_chip(
+                    SharedString::from(format!("settings-model-{model}")),
+                    model,
+                    model == state.selected_model,
+                    true,
+                    palette,
+                    actions.click(move |this, _window, _cx| {
+                        this.select_model(model);
+                    }),
+                ))
+            })
+            .collect(),
+    );
+
+    let today_spend = state
+        .usage_ledger
+        .aggregate_last_days(current_utc_day_index(), 1)
+        .0;
+    let today_pill = status_pill(
+        format!("Today {}", format_dollars(today_spend)),
+        palette.muted_ink,
+        palette.paper,
+        false,
+        false,
+    );
+    let current_limit = state.daily_spending_limit_usd;
+    let spending_stepper = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(form_button(
+            "settings-budget-dec",
+            "−",
+            palette,
+            false,
+            current_limit <= SPENDING_LIMITS[0],
+            false,
+            actions.click(move |this, _window, _cx| {
+                this.state.daily_spending_limit_usd =
+                    step_spending_limit(this.state.daily_spending_limit_usd, -1);
+                this.persist_config();
+            }),
+        ))
+        .child(keycap(format!("${current_limit}"), palette))
+        .child(form_button(
+            "settings-budget-inc",
+            "+",
+            palette,
+            false,
+            current_limit >= SPENDING_LIMITS[SPENDING_LIMITS.len() - 1],
+            false,
+            actions.click(move |this, _window, _cx| {
+                this.state.daily_spending_limit_usd =
+                    step_spending_limit(this.state.daily_spending_limit_usd, 1);
+                this.persist_config();
+            }),
+        ));
+
+    let mut rows = vec![
+        labeled_row(
+            setting_label(
+                "Provider",
+                Some("Stored securely in macOS Keychain or read from ~/.zshenv."),
+                None,
+                palette,
+            ),
+            vec![provider_seg],
+            palette,
+        ),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(12.0))
+            .child(setting_label(
+                "Model",
+                Some(provider_model_detail(provider)),
+                None,
+                palette,
+            ))
+            .child(model_chips),
+    ];
+    rows.extend(api_key_rows(state, palette, actions));
+    rows.push(labeled_row(
+        setting_label_with_badge(
+            "Daily spending cap",
+            Some(today_pill),
+            Some("Asks before a command exceeds your limit."),
+            None,
+            palette,
+        ),
+        vec![spending_stepper],
+        palette,
+    ));
+
+    titled_group("Provider & Keychain", None, palette, rows)
+}
+
+fn render_ai_local_section(
+    state: &CueAppState,
+    palette: ScribblePalette,
+    actions: &AppActions,
+) -> Div {
+    let preset = SETTINGS_UI.with(|s| s.borrow().local_runtime_preset);
+    let is_testing =
+        SETTINGS_UI.with(|s| s.borrow().testing_api_provider == Some(ModelProvider::LocalOllama));
+
+    let runtime_seg = segmented_bar(
+        palette,
+        LocalRuntimePreset::ALL
+            .into_iter()
+            .map(|item| {
+                segmented_btn(
+                    SharedString::from(format!("settings-local-runtime-{}", item.label())),
+                    item.label(),
+                    item == preset,
+                    palette,
+                    actions.click(move |this, _window, cx| {
+                        SETTINGS_UI.with(|s| {
+                            let mut ui = s.borrow_mut();
+                            ui.local_runtime_preset = item;
+                            ui.ai_brain_mode = Some(AiBrainMode::Local);
+                        });
+                        if this.state.provider != ModelProvider::LocalOllama {
+                            this.select_provider(ModelProvider::LocalOllama);
+                        }
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect(),
+    );
+
+    let on_device_pill = status_pill(
+        "On-Device",
+        palette.emerald,
+        palette.emerald_soft,
+        true,
+        false,
+    );
+    let local_model_chips = segmented_control(
+        ModelProvider::LocalOllama
+            .models()
+            .iter()
+            .map(|model| {
+                let model = *model;
+                chip_slot(picker_chip(
+                    SharedString::from(format!("settings-local-model-{model}")),
+                    model,
+                    state.provider == ModelProvider::LocalOllama && state.selected_model == model,
+                    true,
+                    palette,
+                    actions.click(move |this, _window, _cx| {
+                        if this.state.provider != ModelProvider::LocalOllama {
+                            this.select_provider(ModelProvider::LocalOllama);
+                        }
+                        this.select_model(model);
+                    }),
+                ))
+            })
+            .collect(),
+    );
+
+    let mut rows = vec![
+        labeled_row(
+            setting_label_with_badge(
+                "Runtime",
+                Some(on_device_pill),
+                Some("Nothing leaves this Mac."),
+                None,
+                palette,
+            ),
+            vec![runtime_seg],
+            palette,
+        ),
+        labeled_row(
+            setting_label(
+                "OpenAI-compatible endpoint",
+                Some(&format!("Default model: {}", preset.default_model())),
+                None,
+                palette,
+            ),
+            vec![
+                status_pill(preset.endpoint(), palette.ink, palette.paper, false, true),
+                form_button(
+                    "settings-local-test",
+                    if is_testing { "Testing…" } else { "Test" },
+                    palette,
+                    false,
+                    is_testing,
+                    false,
+                    actions.click(|this, _window, cx| {
+                        if this.state.provider != ModelProvider::LocalOllama {
+                            this.select_provider(ModelProvider::LocalOllama);
+                        }
+                        let model = this.state.selected_model.clone();
+                        start_api_key_test(
+                            this,
+                            ModelProvider::LocalOllama,
+                            String::new(),
+                            model,
+                            cx,
+                        );
+                    }),
+                ),
+            ],
+            palette,
+        ),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(12.0))
+            .child(setting_label(
+                "Local model",
+                Some("Pick a local vision/chat model served by your runtime."),
+                None,
+                palette,
+            ))
+            .child(local_model_chips),
+    ];
+
+    if state.provider == ModelProvider::LocalOllama
+        && let Some(raw_status) = state.api_key_status.as_deref().filter(|s| !s.is_empty())
+    {
+        let (kind_icon, tint) = match api_key_status_kind(raw_status) {
+            ApiKeyStatusKind::Success => (Icon::Check, Some(palette.emerald)),
+            ApiKeyStatusKind::Warning => (Icon::Info, Some(palette.amber)),
+            ApiKeyStatusKind::Info => (Icon::Info, None),
+        };
+        rows.push(note_row(
+            palette,
+            Some(kind_icon),
+            tint,
+            raw_status.to_string(),
+        ));
+    }
+
+    titled_group("On-Device Endpoint", None, palette, rows)
+}
+
+fn render_ai_models_page(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions) -> Div {
+    let state = &app.state;
+    let mode = resolve_ai_brain_mode(state.provider);
+
+    let mode_seg = segmented_bar(
+        palette,
+        AiBrainMode::ALL
+            .into_iter()
+            .map(|item| {
+                segmented_btn(
+                    SharedString::from(format!("settings-brain-mode-{}", item.label())),
+                    item.label(),
+                    item == mode,
+                    palette,
+                    actions.click(move |this, _window, cx| {
+                        switch_ai_brain_mode(item, this, cx);
+                    }),
+                )
+            })
+            .collect(),
+    );
+
+    let body = match mode {
+        AiBrainMode::Subscriptions => render_ai_subscriptions_section(state, palette, actions),
+        AiBrainMode::ApiKeys => render_ai_api_keys_section(state, palette, actions),
+        AiBrainMode::Local => render_ai_local_section(state, palette, actions),
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(20.0))
+        .w_full()
+        .child(editorial_page_header(
+            SettingsPage::AiModels,
+            Some(mode_seg),
+            palette,
+        ))
+        .child(body)
+}
+
+/// Plain-text diagnostics report copied from the About page. Never includes API keys,
 /// prompts or transcripts — only configuration, spending totals and the recent event log.
 fn diagnostics_report(state: &CueAppState, swm_lite_on: bool) -> String {
     let today = state
@@ -5368,161 +5800,12 @@ fn diagnostics_report(state: &CueAppState, swm_lite_on: bool) -> String {
     report
 }
 
-fn render_activity_page(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions) -> Div {
-    let state = &app.state;
-    let snapshot = SETTINGS_UI.with(|s| s.borrow().snapshot());
-    let today = state
-        .usage_ledger
-        .aggregate_last_days(current_utc_day_index(), 1)
-        .0;
-    let month = state.monthly_spend_usd_now();
-
-    let mut spending = vec![
-        labeled_row(
-            setting_label(
-                "This session",
-                Some("Since the current session began."),
-                None,
-                palette,
-            ),
-            vec![status_badge(
-                format_dollars(state.session_spend_usd),
-                None,
-                palette.ink,
-                palette,
-            )],
-            palette,
-        ),
-        labeled_row(
-            setting_label(
-                "Today",
-                Some("Estimated from token counts. Models on this Mac are free."),
-                None,
-                palette,
-            ),
-            vec![status_badge(
-                format_dollars(today),
-                None,
-                palette.ink,
-                palette,
-            )],
-            palette,
-        ),
-        labeled_row(
-            setting_label(
-                "Last 30 days",
-                Some("Rolling daily totals kept on this Mac. Never prompts or transcripts."),
-                None,
-                palette,
-            ),
-            vec![status_badge(
-                format_dollars(month),
-                None,
-                palette.ink,
-                palette,
-            )],
-            palette,
-        ),
-        labeled_row(
-            setting_label(
-                "Conversation",
-                Some("Turns completed in the current session."),
-                None,
-                palette,
-            ),
-            vec![status_badge(
-                state.session_state_label(),
-                None,
-                palette.muted_ink,
-                palette,
-            )],
-            palette,
-        ),
-    ];
-    spending.extend(spending_rows(state, palette, actions));
-
-    let log_lines: Vec<String> = {
-        let start = state.live_log.len().saturating_sub(40);
-        state.live_log[start..].to_vec()
-    };
-    let mut log_rows = vec![labeled_row(
-        setting_label(
-            "Activity log",
-            Some(
-                "The most recent events, newest at the bottom. Clearing only affects this in-memory log.",
-            ),
-            None,
-            palette,
-        ),
-        vec![form_button(
-            "settings-activity-clear-log",
-            "Clear Log",
-            palette,
-            false,
-            log_lines.is_empty(),
-            false,
-            actions.click(|this, _window, _cx| {
-                this.state.live_log.clear();
-            }),
-        )],
-        palette,
-    )];
-    if log_lines.is_empty() {
-        log_rows.push(note_row(palette, None, None, "Nothing yet."));
-    } else {
-        log_rows.push(
-            div()
-                .px(px(14.0))
-                .py(px(10.0))
-                .child(code_lines_box(palette, &log_lines)),
-        );
-    }
-
-    let diagnostics_rows = vec![labeled_row(
-        setting_label(
-            "Copy diagnostics",
-            Some(
-                "Settings, spending totals, session state and the recent log. No API keys; prompt lines are omitted.",
-            ),
-            None,
-            palette,
-        ),
-        vec![form_button(
-            "settings-activity-diagnostics",
-            if snapshot.copied_diagnostics {
-                "Copied!"
-            } else {
-                "Copy Diagnostics"
-            },
-            palette,
-            false,
-            false,
-            false,
-            actions.click(|this, _window, cx| {
-                let report = diagnostics_report(&this.state, swm_lite_enabled());
-                copy_feedback(&report, CopyWhich::Diagnostics, cx);
-            }),
-        )],
-        palette,
-    )];
-
-    simple_settings_page(SettingsSidebarPage::Activity, palette)
-        .child(section_card(
-            "Spending",
-            Some("Estimated from token counts; a single command that passes the daily limit asks first."),
-            palette,
-            spending,
-        ))
-        .child(section_card("Recent activity", None, palette, log_rows))
-        .child(section_card("Diagnostics", None, palette, diagnostics_rows))
-}
-
 // ---------------------------------------------------------------------------
-// Voice page
+// Tab 3: Voice & Keys (compact visual shortcut cheat-sheet + voice & speech)
 // ---------------------------------------------------------------------------
 
 fn voice_wake_choices() -> [&'static str; 2] {
-    ["Cue", "Hey Cue"]
+    ["Hey Cue", "Cue"]
 }
 
 fn stt_badge(stt: &crate::runtime::LocalSttStatus) -> (&'static str, bool) {
@@ -5533,38 +5816,279 @@ fn stt_badge(stt: &crate::runtime::LocalSttStatus) -> (&'static str, bool) {
     }
 }
 
-fn render_voice_page(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions) -> Div {
-    let state = &app.state;
+#[allow(clippy::too_many_arguments)]
+fn shortcut_cheat_tile(
+    id: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    keycaps: Vec<Div>,
+    preview: VoiceShortcutPreview,
+    active: bool,
+    palette: ScribblePalette,
+    actions: &AppActions,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_1()
+        .min_w_0()
+        .gap(px(10.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(10.0))
+        .bg(palette.card)
+        .border(px(1.0))
+        .border_color(if active {
+            palette.ink
+        } else {
+            palette.card_hairline
+        })
+        .hover(move |style| {
+            if active {
+                style
+            } else {
+                style.border_color(palette.subtle_border)
+            }
+        })
+        .on_click(actions.click(move |_this, _window, cx| {
+            SETTINGS_UI.with(|s| s.borrow_mut().voice_shortcut_preview = preview);
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(1.5))
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.ink)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(palette.muted_ink)
+                        .child(subtitle),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .children(keycaps),
+        )
+}
 
-    // ---- Wake word
-    let wake_chips = segmented_control(
+fn render_voice_keys_page(
+    app: &ScribbleApp,
+    palette: ScribblePalette,
+    actions: &AppActions,
+) -> Div {
+    let state = &app.state;
+    let active_preview = SETTINGS_UI.with(|s| s.borrow().voice_shortcut_preview);
+
+    let tile_row_1 = div()
+        .flex()
+        .flex_row()
+        .gap(px(8.0))
+        .w_full()
+        .child(shortcut_cheat_tile(
+            "settings-cheat-talk",
+            "Talk / Type",
+            "Hold to speak · 2× to type",
+            vec![keycap(state.push_to_talk_shortcut.clone(), palette)],
+            VoiceShortcutPreview::TalkType,
+            active_preview == VoiceShortcutPreview::TalkType,
+            palette,
+            actions,
+        ))
+        .child(shortcut_cheat_tile(
+            "settings-cheat-toggle",
+            "Turn Cue On / Off",
+            "Stops listening when off",
+            vec![keycap("⌥ B", palette)],
+            VoiceShortcutPreview::ToggleCue,
+            active_preview == VoiceShortcutPreview::ToggleCue,
+            palette,
+            actions,
+        ));
+    let tile_row_2 = div()
+        .flex()
+        .flex_row()
+        .gap(px(8.0))
+        .w_full()
+        .child(shortcut_cheat_tile(
+            "settings-cheat-mute",
+            "Mute Microphone",
+            "Keep typing while muted",
+            vec![keycap("⌥ M", palette)],
+            VoiceShortcutPreview::MuteMic,
+            active_preview == VoiceShortcutPreview::MuteMic,
+            palette,
+            actions,
+        ))
+        .child(shortcut_cheat_tile(
+            "settings-cheat-stop",
+            "Emergency Stop",
+            "Halts any active task",
+            vec![keycap("Esc", palette), keycap("Esc", palette)],
+            VoiceShortcutPreview::EmergencyStop,
+            active_preview == VoiceShortcutPreview::EmergencyStop,
+            palette,
+            actions,
+        ));
+
+    let preview_bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(14.0))
+        .w_full()
+        .px(px(14.0))
+        .py(px(11.0))
+        .rounded(px(10.0))
+        .bg(palette.paper)
+        .border(px(1.0))
+        .border_color(palette.card_hairline)
+        .child(render_cue_mascot_at(active_preview.pose(), palette, 38.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.0))
+                .line_height(px(16.5))
+                .text_color(palette.muted_ink)
+                .child(active_preview.caption(&state.push_to_talk_shortcut)),
+        );
+
+    let mut shortcuts_section = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .w_full()
+        .child(section_eyebrow(
+            "Shortcuts",
+            Some(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(palette.muted_ink)
+                    .child("Click any tile to preview"),
+            ),
+            palette,
+        ))
+        .child(tile_row_1)
+        .child(tile_row_2)
+        .child(preview_bar);
+
+    if let Some(reason) = state.hotkey_status.unavailable_reason() {
+        shortcuts_section = shortcuts_section.child(hairline_group(
+            palette,
+            vec![labeled_row(
+                setting_label(
+                    "Global shortcuts unavailable",
+                    Some(&format!(
+                        "{reason}. Allow Input Monitoring or Accessibility in System Settings."
+                    )),
+                    Some(palette.amber),
+                    palette,
+                ),
+                vec![form_button(
+                    "settings-shortcuts-open",
+                    "Open Settings…",
+                    palette,
+                    false,
+                    false,
+                    false,
+                    actions.click(|this, _window, _cx| {
+                        this.open_external_url(MACOS_ACCESSIBILITY_SETTINGS_URL.to_string());
+                    }),
+                )],
+                palette,
+            )],
+        ));
+    }
+
+    // ---- Voice & Speech group
+    let wake_seg = segmented_bar(
+        palette,
         voice_wake_choices()
             .into_iter()
             .map(|choice| {
-                chip_slot(picker_chip(
+                segmented_btn(
                     SharedString::from(format!("settings-wake-{choice}")),
                     choice,
                     state.wake_word == choice,
-                    false,
                     palette,
                     actions.click(move |this, _window, _cx| {
                         this.state.wake_word = choice.to_string();
                         this.persist_config();
                     }),
-                ))
+                )
             })
             .collect(),
     );
-    let wake_rows = vec![
-        toggle_row(
+
+    let preview_button = form_button(
+        "settings-chime-preview",
+        "Preview",
+        palette,
+        false,
+        false,
+        false,
+        actions.click(|this, _window, _cx| {
+            this.play_tactile_cue(TactileCue::Done);
+        }),
+    );
+
+    let stt = &state.stt_status;
+    let (badge_text, is_local) = stt_badge(stt);
+    let stt_detail = if let Some(model_path) = stt.model_path.as_deref() {
+        let model_name = Path::new(model_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(model_path);
+        format!("On-device Whisper ({model_name}) · free & private.")
+    } else if is_local {
+        "On-device Whisper · free & private.".to_string()
+    } else {
+        "No local Whisper model found yet. Click Re-scan after installing.".to_string()
+    };
+    let stt_pill = status_pill(
+        badge_text,
+        if is_local {
+            palette.emerald
+        } else {
+            palette.amber
+        },
+        if is_local {
+            palette.emerald_soft
+        } else {
+            palette.amber_soft
+        },
+        true,
+        false,
+    );
+
+    let voice_rows = vec![
+        pill_toggle_row(
             palette,
             "settings-wake-enabled",
             "Wake word",
-            Some(
-                "On, Cue listens for its name at once and until you turn it off. Off, everything stops and the microphone is off, for its name too.",
-            ),
+            None,
+            Some("Listen hands-free; pauses when Mac locks."),
             None,
             state.wake_word_enabled,
+            false,
             None,
             actions,
             |this, _window, _cx| {
@@ -5574,37 +6098,17 @@ fn render_voice_page(app: &ScribbleApp, palette: ScribblePalette, actions: &AppA
         labeled_row(
             setting_label(
                 "Wake phrase",
-                Some(
-                    "\u{201C}Hey Cue\u{201D} is harder to trigger by accident than the name alone.",
-                ),
+                Some("\u{201C}Hey Cue\u{201D} avoids accidental triggers."),
                 None,
                 palette,
             ),
-            vec![wake_chips],
+            vec![wake_seg],
             palette,
         ),
-    ];
-
-    // ---- Push-to-talk & Double-Esc stop
-    let hotkey_badge = status_badge(
-        state.hotkey_status.badge_label(),
-        None,
-        if state.hotkey_status.is_active() {
-            palette.emerald
-        } else if state.hotkey_status.unavailable_reason().is_some() {
-            palette.amber
-        } else {
-            palette.muted_ink
-        },
-        palette,
-    );
-    let mut shortcut_rows = vec![
         labeled_row(
             setting_label(
-                "Push to talk",
-                Some(
-                    "Hold this key to speak without the wake phrase. Press twice quickly to type instead.",
-                ),
+                "Push-to-talk key",
+                Some("Hold to speak without saying the wake phrase."),
                 None,
                 palette,
             ),
@@ -5624,152 +6128,54 @@ fn render_voice_page(app: &ScribbleApp, palette: ScribblePalette, actions: &AppA
             ],
             palette,
         ),
+        pill_toggle_row(
+            palette,
+            "settings-tactile-cues",
+            "Tactile sounds",
+            None,
+            Some("Subtle chimes on wake, confirm & done."),
+            None,
+            state.tactile_cues_enabled,
+            false,
+            Some(preview_button),
+            actions,
+            |this, _window, _cx| {
+                this.toggle_tactile_cues();
+            },
+        ),
         labeled_row(
-            setting_label(
-                "Double-Esc stop",
-                Some(
-                    "Press Esc twice to halt whatever Cue is doing. The Stop button on the pill always works too.",
+            setting_label("Speech recognition", Some(&stt_detail), None, palette),
+            vec![
+                stt_pill,
+                quiet_button(
+                    "settings-stt-rescan",
+                    "Re-scan",
+                    palette,
+                    actions.click(|this, _window, _cx| {
+                        this.refresh_stt_status();
+                    }),
                 ),
-                None,
-                palette,
-            ),
-            vec![keycap("Esc", palette), keycap("Esc", palette), hotkey_badge],
+            ],
             palette,
         ),
     ];
-    if let Some(reason) = state.hotkey_status.unavailable_reason() {
-        shortcut_rows.push(note_row(
-            palette,
-            Some(Icon::Info),
-            Some(palette.amber),
-            format!("Global shortcuts unavailable: {reason}. Allow Accessibility, then try again."),
-        ));
-        shortcut_rows.push(labeled_row(
-            setting_label(
-                "Keyboard shortcuts",
-                Some("Esc twice and push to talk need Input Monitoring (or Accessibility). The Stop button still works."),
-                Some(palette.amber),
-                palette,
-            ),
-            vec![form_button(
-                "settings-shortcuts-open",
-                "Open Settings…",
-                palette,
-                false,
-                false,
-                false,
-                actions.click(|this, _window, _cx| {
-                    this.open_external_url(MACOS_ACCESSIBILITY_SETTINGS_URL.to_string());
-                }),
-            )],
-            palette,
-        ));
-    }
-
-    // ---- Sound
-    let preview_button = form_button(
-        "settings-chime-preview",
-        "Preview",
-        palette,
-        false,
-        false,
-        false,
-        actions.click(|this, _window, _cx| {
-            this.play_tactile_cue(TactileCue::Done);
-        }),
-    );
-    let sound_rows = vec![toggle_row(
-        palette,
-        "settings-tactile-cues",
-        "Tactile Cue sounds",
-        Some("Subtle sounds when Cue wakes, finishes a task or needs you to confirm."),
-        None,
-        state.tactile_cues_enabled,
-        Some(preview_button),
-        actions,
-        |this, _window, _cx| {
-            this.toggle_tactile_cues();
-        },
-    )];
-
-    // ---- Speech recognition
-    let stt = &state.stt_status;
-    let (badge_text, is_local) = stt_badge(stt);
-    let stt_detail = if is_local {
-        "Speech is recognized on this Mac with on-device Whisper. Free and private.".to_string()
-    } else {
-        "Speech is recognized in the cloud with Whisper API. Add an OpenAI key for cloud speech, or install a local Whisper model.".to_string()
-    };
-    let mut speech_rows = vec![labeled_row(
-        setting_label("Speech recognition", Some(&stt_detail), None, palette),
-        vec![
-            status_badge(
-                badge_text,
-                Some(if is_local { Icon::Check } else { Icon::Globe }),
-                if is_local {
-                    palette.emerald
-                } else {
-                    palette.amber
-                },
-                palette,
-            ),
-            form_button(
-                "settings-stt-rescan",
-                "Re-scan",
-                palette,
-                false,
-                false,
-                false,
-                actions.click(|this, _window, _cx| {
-                    this.refresh_stt_status();
-                }),
-            ),
-        ],
-        palette,
-    )];
-    if let Some(model_path) = stt.model_path.as_deref() {
-        let model_name = std::path::Path::new(model_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(model_path);
-        speech_rows.push(note_row(
-            palette,
-            Some(Icon::Info),
-            None,
-            format!("On-device model: {model_name}"),
-        ));
-    } else {
-        let dir_hint = stt
-            .models_dir
-            .as_deref()
-            .unwrap_or("~/Library/Application Support/Aere Cue/models");
-        speech_rows.push(note_row(
-            palette,
-            Some(Icon::Info),
-            None,
-            format!("No local Whisper model found. Looked in {dir_hint}."),
-        ));
-    }
 
     div()
         .flex()
         .flex_col()
-        .gap(px(18.0))
+        .gap(px(20.0))
         .w_full()
-        .child(page_header(SettingsSidebarPage::Voice, palette))
-        .child(section_card("Wake word", None, palette, wake_rows))
-        .child(section_card("Push-to-talk and stop", None, palette, shortcut_rows))
-        .child(section_card("Sound", None, palette, sound_rows))
-        .child(section_card(
-            "Speech recognition",
-            Some("Cue ignores talk meant for someone else, needs the wake phrase while media plays, and stops listening while the Mac is locked."),
+        .child(editorial_page_header(
+            SettingsPage::VoiceKeys,
+            None,
             palette,
-            speech_rows,
         ))
+        .child(shortcuts_section)
+        .child(titled_group("Voice & Speech", None, palette, voice_rows))
 }
 
 // ---------------------------------------------------------------------------
-// Privacy & Safety page
+// Tab 4: Safety & Privacy (NO redundant SafetyGate card, compact 4-row Permissions)
 // ---------------------------------------------------------------------------
 
 fn hidden_apps_chips(apps: &[String], palette: ScribblePalette, actions: &AppActions) -> Div {
@@ -5793,14 +6199,14 @@ fn hidden_apps_chips(apps: &[String], palette: ScribblePalette, actions: &AppAct
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(5.0))
             .pl(px(9.0))
             .pr(px(5.0))
-            .py(px(4.0))
+            .py(px(3.5))
             .rounded(px(999.0))
-            .bg(palette.ink.opacity(0.07))
-            .border(px(0.5))
-            .border_color(palette.ink.opacity(0.08))
+            .bg(palette.paper)
+            .border(px(1.0))
+            .border_color(palette.card_hairline)
             .when(is_site, |d| {
                 d.child(icon(Icon::Globe, 10.0, palette.muted_ink))
             })
@@ -5832,30 +6238,105 @@ fn hidden_apps_chips(apps: &[String], palette: ScribblePalette, actions: &AppAct
     flow
 }
 
-fn render_privacy_page(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions) -> Div {
+struct PermissionRowSpec<'a> {
+    title: &'a str,
+    detail: &'a str,
+    granted: bool,
+    action_title: &'a str,
+    pane_url: &'a str,
+}
+
+fn inline_permission_row(
+    spec: PermissionRowSpec<'_>,
+    palette: ScribblePalette,
+    actions: &AppActions,
+) -> Div {
+    let pane_url = spec.pane_url.to_string();
+    let trailing = if spec.granted {
+        vec![status_pill(
+            "Allowed",
+            palette.emerald,
+            palette.emerald_soft,
+            true,
+            false,
+        )]
+    } else {
+        vec![form_button(
+            SharedString::from(format!("perm-allow-{}", spec.title)),
+            spec.action_title,
+            palette,
+            true,
+            false,
+            false,
+            actions.click(move |this, _window, _cx| {
+                this.open_external_url(pane_url.clone());
+            }),
+        )]
+    };
+    compact_row(
+        setting_label(spec.title, Some(spec.detail), None, palette),
+        trailing,
+    )
+}
+
+fn render_safety_page(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions) -> Div {
     let state = &app.state;
     let settings = &state.settings;
     let snapshot = SETTINGS_UI.with(|s| s.borrow().snapshot());
+    let perms = permission_snapshot(state);
 
-    // ---- Privacy
-    let mut hidden_detail = "Left out of every screenshot, and Cue never acts in them. A site counts in any browser tab. Bank and password manager sites are always hidden.".to_string();
+    // ---- Risky Actions (2 concise rows, zero redundant SafetyGate Status card)
+    let risky_rows = vec![
+        pill_toggle_row(
+            palette,
+            "settings-confirm-risky",
+            "Confirm before risky actions",
+            None,
+            Some("Asks before deleting, sending, or running commands."),
+            None,
+            settings.confirm_risky_actions,
+            false,
+            None,
+            actions,
+            |this, _window, _cx| {
+                this.toggle_confirm_risky_actions();
+            },
+        ),
+        pill_toggle_row(
+            palette,
+            "settings-live-dangerously",
+            "I like to live dangerously",
+            None,
+            Some(LIVE_DANGEROUSLY_DETAIL),
+            Some(palette.vermilion),
+            settings.live_dangerously,
+            true,
+            None,
+            actions,
+            |this, _window, _cx| {
+                this.toggle_live_dangerously();
+            },
+        ),
+    ];
+
+    // ---- Privacy & Redaction
+    let mut hidden_detail =
+        "Masked from screenshots. Banks & password managers are always hidden.".to_string();
     if snapshot.last_redaction_count > 0 {
         hidden_detail.push_str(&format!(
             " Last screenshot: {} item(s) masked.",
             snapshot.last_redaction_count
         ));
     }
-
-    let hidden_input_placeholder = "Hide another app or site (for example WhatsApp or mybank.com)";
     let hide_disabled = text_value(TextTarget::HiddenApp).trim().is_empty();
     let hidden_block = div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        .px(px(14.0))
-        .py(px(11.0))
+        .gap(px(10.0))
+        .px(px(16.0))
+        .py(px(13.0))
         .child(setting_label(
-            "Hidden apps and sites",
+            "Hidden apps & sites",
             Some(&hidden_detail),
             None,
             palette,
@@ -5870,12 +6351,12 @@ fn render_privacy_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
                 .child(text_field(
                     "hidden-app",
                     TextTarget::HiddenApp,
-                    hidden_input_placeholder,
+                    "Add app or domain (e.g. Signal or mybank.com)",
                     actions,
                     palette,
                     TextFieldSpec {
                         height: 30.0,
-                        px: 9.0,
+                        px: 10.0,
                         font_size: 12.0,
                         mono: false,
                         width: None,
@@ -5901,13 +6382,15 @@ fn render_privacy_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
 
     let privacy_rows = vec![
         hidden_block,
-        toggle_row(
+        pill_toggle_row(
             palette,
             "settings-stealth-share",
-            "Hide Cue when sharing your screen",
-            Some("Keeps the top bar and drawings out of Zoom, Meet and Discord shares."),
+            "Hide Cue during screen shares",
+            None,
+            Some("Invisible in Zoom, Meet, and Discord."),
             None,
             snapshot.stealth_on_screen_share,
+            false,
             None,
             actions,
             |_this, _window, _cx| {
@@ -5918,15 +6401,15 @@ fn render_privacy_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
                 persist_current_ui_prefs();
             },
         ),
-        toggle_row(
+        pill_toggle_row(
             palette,
             "settings-remember-conversation",
-            "Remember conversations after a restart",
-            Some(
-                "Your last 200 requests and Cue's answers, kept only on this Mac. New session in the menu clears them.",
-            ),
+            "Remember conversations",
+            None,
+            Some("Keeps last 200 turns locally on this Mac."),
             None,
             snapshot.remembers_conversation,
+            false,
             None,
             actions,
             |_this, _window, _cx| {
@@ -5939,84 +6422,109 @@ fn render_privacy_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
         ),
     ];
 
-    // ---- Safety
-    let safety_rows = vec![
-        toggle_row(
-            palette,
-            "settings-confirm-risky",
-            "Confirm before risky actions",
-            Some(
-                "Asks you to allow it (click or say \u{201C}allow\u{201D}) before deleting, sending or running commands.",
-            ),
-            None,
-            settings.confirm_risky_actions,
-            None,
-            actions,
-            |this, _window, _cx| {
-                this.toggle_confirm_risky_actions();
+    // ---- Compact 4-row inline macOS Permissions with 1-click Grant + Refresh
+    let perm_refresh_btn = quiet_button(
+        "settings-permissions-refresh",
+        "Refresh",
+        palette,
+        actions.click(|this, _window, cx| {
+            this.retry_hotkeys();
+            start_permissions_live_refresh(cx);
+            cx.notify();
+        }),
+    );
+    let perm_rows = vec![
+        inline_permission_row(
+            PermissionRowSpec {
+                title: "Microphone",
+                detail: "Hears your wake phrase and voice commands.",
+                granted: perms.microphone,
+                action_title: microphone_action_title(perms.microphone, perms.microphone_denied),
+                pane_url: MACOS_MICROPHONE_SETTINGS_URL,
             },
-        ),
-        toggle_row(
             palette,
-            "settings-live-dangerously",
-            "I like to live dangerously",
-            Some(LIVE_DANGEROUSLY_DETAIL),
-            None,
-            settings.live_dangerously,
-            None,
             actions,
-            |this, _window, _cx| {
-                this.toggle_live_dangerously();
-            },
         ),
-        // The absolute checkout safeguard guarantee lives directly inside the toggle's
-        // subtitle (LIVE_DANGEROUSLY_DETAIL), exactly like Swift — no extra banner box, so
-        // `Show advanced` stays visible on first paint.
+        inline_permission_row(
+            PermissionRowSpec {
+                title: "Accessibility",
+                detail: "Clicks, types, scrolls, and reads labels.",
+                granted: perms.accessibility,
+                action_title: permission_action_title(perms.accessibility),
+                pane_url: MACOS_ACCESSIBILITY_SETTINGS_URL,
+            },
+            palette,
+            actions,
+        ),
+        inline_permission_row(
+            PermissionRowSpec {
+                title: "Screen Recording",
+                detail: "Sees your screen only when a task needs it.",
+                granted: perms.screen_recording,
+                action_title: permission_action_title(perms.screen_recording),
+                pane_url: MACOS_SCREEN_RECORDING_SETTINGS_URL,
+            },
+            palette,
+            actions,
+        ),
+        inline_permission_row(
+            PermissionRowSpec {
+                title: "Input Monitoring",
+                detail: "Enables push-to-talk and double-Esc stop.",
+                granted: perms.input_monitoring,
+                action_title: "Grant…",
+                pane_url: MACOS_INPUT_MONITORING_SETTINGS_URL,
+            },
+            palette,
+            actions,
+        ),
     ];
 
     let mut page = div()
         .flex()
         .flex_col()
-        .gap(px(18.0))
+        .gap(px(20.0))
         .w_full()
-        .child(page_header(SettingsSidebarPage::Privacy, palette))
-        .child(section_card(
-            "Privacy",
-            Some("Keys, card numbers and password fields are masked on this Mac before a screenshot is sent."),
+        .child(editorial_page_header(SettingsPage::Safety, None, palette))
+        .child(titled_group("Risky Actions", None, palette, risky_rows))
+        .child(titled_group(
+            "Privacy & Redaction",
+            None,
             palette,
             privacy_rows,
         ))
-        .child(section_card(
-            "Safety",
-            Some("After reading web or message content, Cue always asks first, also before opening a site you did not name."),
+        .child(titled_group(
+            "macOS Permissions",
+            Some(perm_refresh_btn),
             palette,
-            safety_rows,
+            perm_rows,
+        ))
+        .child(disclosure_button(
+            "settings-advanced-toggle",
+            "Advanced automation (Shell, Background, CDP)",
+            snapshot.show_advanced_privacy,
+            palette,
+            actions,
+            |_this, _window, _cx| {
+                SETTINGS_UI.with(|s| {
+                    let mut ui = s.borrow_mut();
+                    ui.show_advanced_privacy = !ui.show_advanced_privacy;
+                });
+                persist_current_ui_prefs();
+            },
         ));
 
-    // ---- Show advanced → Automation
-    page = page.child(advanced_toggle(
-        palette,
-        snapshot.show_advanced_privacy,
-        actions,
-        |_this, _window, _cx| {
-            SETTINGS_UI.with(|s| {
-                let mut ui = s.borrow_mut();
-                ui.show_advanced_privacy = !ui.show_advanced_privacy;
-            });
-            persist_current_ui_prefs();
-        },
-    ));
     if snapshot.show_advanced_privacy {
         let automation_rows = vec![
-            toggle_row(
+            pill_toggle_row(
                 palette,
                 "settings-shell-commands",
-                "Terminal and AppleScript commands",
-                Some(
-                    "Lets Cue run shell and AppleScript steps. Each one still asks first. Cue's own app and tab shortcuts work either way.",
-                ),
+                "Terminal & AppleScript",
+                None,
+                Some("Each command still asks before running."),
                 None,
                 snapshot.allow_shell_commands,
+                false,
                 None,
                 actions,
                 |_this, _window, _cx| {
@@ -6027,15 +6535,15 @@ fn render_privacy_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
                     persist_current_ui_prefs();
                 },
             ),
-            toggle_row(
+            pill_toggle_row(
                 palette,
                 "settings-background-mode",
                 "Background mode",
-                Some(
-                    "Prefers background Accessibility actions and scripts, and puts your pointer back after a click.",
-                ),
+                None,
+                Some("Uses Accessibility actions & restores your cursor."),
                 None,
                 snapshot.background_mode,
+                false,
                 None,
                 actions,
                 |_this, _window, _cx| {
@@ -6046,15 +6554,15 @@ fn render_privacy_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
                     persist_current_ui_prefs();
                 },
             ),
-            toggle_row(
+            pill_toggle_row(
                 palette,
                 "settings-browser-cdp",
-                "Background browser control (CDP)",
-                Some(
-                    "Optional. Reads pages and opens links through the debugging port of Brave, Chrome or Arc, found on its own (port 9222 now). Clicks and typing still use the front window.",
-                ),
+                "Browser CDP (port 9222)",
+                None,
+                Some("Optional background page reads in Chrome, Brave, or Arc."),
                 None,
                 snapshot.browser_cdp,
+                false,
                 None,
                 actions,
                 |_this, _window, _cx| {
@@ -6066,234 +6574,14 @@ fn render_privacy_page(app: &ScribbleApp, palette: ScribblePalette, actions: &Ap
                 },
             ),
         ];
-        page = page.child(section_card("Automation", None, palette, automation_rows));
+        page = page.child(hairline_group(palette, automation_rows));
     }
+
     page
 }
 
 // ---------------------------------------------------------------------------
-// Permissions page
-// ---------------------------------------------------------------------------
-
-struct PermissionRowSpec<'a> {
-    title: &'a str,
-    detail: &'a str,
-    detail_tint: Option<Hsla>,
-    icon: Icon,
-    granted: bool,
-    action_title: &'a str,
-    pane_url: &'a str,
-}
-
-fn permission_row(
-    spec: PermissionRowSpec<'_>,
-    palette: ScribblePalette,
-    actions: &AppActions,
-) -> Div {
-    let tint = if spec.granted {
-        palette.emerald
-    } else {
-        palette.amber
-    };
-    let pane_url = spec.pane_url.to_string();
-    let trailing = if spec.granted {
-        let pane_url = pane_url.clone();
-        vec![
-            status_badge("Allowed", Some(Icon::Check), palette.emerald, palette),
-            div().child(
-                div()
-                    .id(SharedString::from(format!("perm-open-{}", spec.title)))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .rounded(px(6.0))
-                    .hover(move |style| style.bg(palette.card.opacity(0.7)))
-                    .on_click(actions.click(move |this, _window, _cx| {
-                        this.open_external_url(pane_url.clone());
-                    }))
-                    .child(icon(Icon::External, 14.0, palette.muted_ink)),
-            ),
-        ]
-    } else {
-        vec![form_button(
-            SharedString::from(format!("perm-allow-{}", spec.title)),
-            spec.action_title,
-            palette,
-            true,
-            false,
-            false,
-            actions.click(move |this, _window, _cx| {
-                this.open_external_url(pane_url.clone());
-            }),
-        )]
-    };
-    labeled_row(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .flex_1()
-            .min_w_0()
-            .child(row_icon(spec.icon, 28.0, tint))
-            .child(setting_label(
-                spec.title,
-                Some(spec.detail),
-                spec.detail_tint,
-                palette,
-            )),
-        trailing,
-        palette,
-    )
-}
-
-fn render_permissions_page(
-    app: &ScribbleApp,
-    palette: ScribblePalette,
-    actions: &AppActions,
-) -> Div {
-    let state = &app.state;
-    let perms = permission_snapshot(state);
-
-    let needed_rows = vec![
-        labeled_row(
-            setting_label(
-                "Permission status",
-                Some(
-                    "Updates on its own while this page is open after you change a permission in System Settings. Refresh also retries the global shortcut listener.",
-                ),
-                None,
-                palette,
-            ),
-            vec![form_button(
-                "settings-permissions-refresh",
-                "Refresh Now",
-                palette,
-                false,
-                false,
-                false,
-                actions.click(|this, _window, cx| {
-                    this.retry_hotkeys();
-                    start_permissions_live_refresh(cx);
-                    cx.notify();
-                }),
-            )],
-            palette,
-        ),
-        permission_row(
-            PermissionRowSpec {
-                title: "Microphone",
-                detail: "Hears your wake phrase and commands on this Mac.",
-                detail_tint: None,
-                icon: Icon::Mic,
-                granted: perms.microphone,
-                action_title: microphone_action_title(perms.microphone, perms.microphone_denied),
-                pane_url: MACOS_MICROPHONE_SETTINGS_URL,
-            },
-            palette,
-            actions,
-        ),
-        permission_row(
-            PermissionRowSpec {
-                title: "Accessibility",
-                detail: "Clicks, types, scrolls and reads labels for you.",
-                detail_tint: None,
-                icon: Icon::Hand,
-                granted: perms.accessibility,
-                action_title: permission_action_title(perms.accessibility),
-                pane_url: MACOS_ACCESSIBILITY_SETTINGS_URL,
-            },
-            palette,
-            actions,
-        ),
-        permission_row(
-            PermissionRowSpec {
-                title: "Screen Recording",
-                detail: "Sees your screen, only when a task needs it.",
-                detail_tint: None,
-                icon: Icon::Screen,
-                granted: perms.screen_recording,
-                action_title: permission_action_title(perms.screen_recording),
-                pane_url: MACOS_SCREEN_RECORDING_SETTINGS_URL,
-            },
-            palette,
-            actions,
-        ),
-    ];
-
-    let hotkey_granted = perms.input_monitoring;
-    let optional_rows = vec![
-        permission_row(
-            PermissionRowSpec {
-                title: "Keyboard shortcuts",
-                detail: if hotkey_granted {
-                    "Esc twice and push to talk are working."
-                } else {
-                    "Esc twice and push to talk need Input Monitoring (or Accessibility). The Stop button still works."
-                },
-                detail_tint: if hotkey_granted {
-                    None
-                } else {
-                    Some(palette.amber)
-                },
-                icon: Icon::Keyboard,
-                granted: hotkey_granted,
-                action_title: "Allow…",
-                pane_url: MACOS_INPUT_MONITORING_SETTINGS_URL,
-            },
-            palette,
-            actions,
-        ),
-        labeled_row(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .flex_1()
-                .min_w_0()
-                .child(row_icon(Icon::Globe, 28.0, palette.amber))
-                .child(setting_label(
-                    "Browser extension",
-                    Some("Lets Cue use web pages through their buttons and fields, without moving your pointer."),
-                    None,
-                    palette,
-                )),
-            vec![form_button(
-                "perm-extension-get",
-                "Get the Extension",
-                palette,
-                false,
-                false,
-                false,
-                actions.click(|this, _window, _cx| {
-                    this.open_external_url(GITHUB_REPO_URL.to_string());
-                }),
-            )],
-            palette,
-        ),
-    ];
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(18.0))
-        .w_full()
-        .child(page_header(SettingsSidebarPage::Permissions, palette))
-        .child(section_card(
-            "Needed",
-            Some("Status updates on its own after you change it in System Settings."),
-            palette,
-            needed_rows,
-        ))
-        .child(section_card("Optional", None, palette, optional_rows))
-}
-
-// ---------------------------------------------------------------------------
-// MCP & Shortcuts page
+// Tab 5: About & Updates (Cue mascot hero, live Auto-Updater, MCP config, diagnostics)
 // ---------------------------------------------------------------------------
 
 fn code_box(palette: ScribblePalette, lines: &[&str]) -> Div {
@@ -6305,8 +6593,8 @@ fn code_box(palette: ScribblePalette, lines: &[&str]) -> Div {
         .py(px(10.0))
         .rounded(px(8.0))
         .bg(palette.paper)
-        .border(px(ScribbleMetrics::HAIRLINE))
-        .border_color(palette.ink_faint)
+        .border(px(1.0))
+        .border_color(palette.card_hairline)
         .font_family("Menlo")
         .text_size(px(11.0))
         .line_height(px(16.5))
@@ -6320,163 +6608,14 @@ fn code_box(palette: ScribblePalette, lines: &[&str]) -> Div {
         }))
 }
 
-fn render_mcp_page(palette: ScribblePalette, actions: &AppActions) -> Div {
-    let snapshot = SETTINGS_UI.with(|s| s.borrow().snapshot());
-
-    let config_button = form_button(
-        "settings-mcp-copy",
-        if snapshot.copied_mcp {
-            "Copied!"
-        } else {
-            "Copy Config"
-        },
-        palette,
-        true,
-        false,
-        false,
-        actions.click(|_this, _window, cx| {
-            copy_feedback(MCP_CONFIG_JSON, CopyWhich::McpConfig, cx);
-        }),
-    );
-    let stdio_button = form_button(
-        "settings-mcp-stdio-copy",
-        if snapshot.copied_stdio {
-            "Copied!"
-        } else {
-            "Copy"
-        },
-        palette,
-        false,
-        false,
-        false,
-        actions.click(|_this, _window, cx| {
-            copy_feedback(MCP_STDIO_COMMAND, CopyWhich::Stdio, cx);
-        }),
-    );
-    let config_lines: Vec<&str> = MCP_CONFIG_JSON.lines().collect();
-
-    let server_rows = vec![
-        labeled_row(
-            setting_label(
-                "MCP server",
-                Some("Lets Claude Code, Cursor or Codex drive Cue safely (Cue --mcp)."),
-                None,
-                palette,
-            ),
-            vec![config_button],
-            palette,
-        ),
-        labeled_row(
-            setting_label(
-                "Stdio command",
-                Some("Runs the Model Context Protocol server over stdin and stdout."),
-                None,
-                palette,
-            ),
-            vec![keycap(MCP_STDIO_COMMAND, palette), stdio_button],
-            palette,
-        ),
-        div()
-            .px(px(14.0))
-            .pb(px(12.0))
-            .pt(px(2.0))
-            .child(code_box(palette, &config_lines)),
-    ];
-
-    let shortcut_rows = vec![
-        labeled_row(
-            setting_label(
-                "Push to talk",
-                Some("Press to talk and again to stop. Press twice quickly to type instead."),
-                None,
-                palette,
-            ),
-            vec![keycap("⌥ Space", palette)],
-            palette,
-        ),
-        labeled_row(
-            setting_label(
-                "Stop",
-                Some("Halts whatever Cue is doing. Esc twice and the Stop button always work too."),
-                None,
-                palette,
-            ),
-            vec![keycap("Esc", palette), keycap("Esc", palette)],
-            palette,
-        ),
-        labeled_row(
-            setting_label(
-                "Type to Cue",
-                Some("Opens the compact typing bar at the top of the screen."),
-                None,
-                palette,
-            ),
-            vec![keycap("⌥ Space ×2", palette)],
-            palette,
-        ),
-    ];
-
-    let protocol_rows = vec![
-        labeled_row(
-            setting_label(
-                "Transport",
-                Some("stdio — JSON-RPC 2.0 over stdin and stdout."),
-                None,
-                palette,
-            ),
-            vec![status_badge(
-                format!("MCP {MCP_PROTOCOL_VERSION}"),
-                None,
-                palette.muted_ink,
-                palette,
-            )],
-            palette,
-        ),
-        labeled_row(
-            setting_label(
-                "Safety",
-                Some(
-                    "Every MCP tool call passes through SafetyGate. Absolute checkout safeguards always apply.",
-                ),
-                None,
-                palette,
-            ),
-            vec![status_badge(
-                "Guarded",
-                Some(Icon::Check),
-                palette.emerald,
-                palette,
-            )],
-            palette,
-        ),
-    ];
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(18.0))
-        .w_full()
-        .child(page_header(SettingsSidebarPage::Mcp, palette))
-        .child(section_card(
-            "MCP server",
-            Some("Paste this into your MCP client's configuration. Cue --mcp speaks JSON-RPC over stdio."),
-            palette,
-            server_rows,
-        ))
-        .child(section_card("Shortcuts", None, palette, shortcut_rows))
-        .child(section_card("Protocol", None, palette, protocol_rows))
-}
-
-// ---------------------------------------------------------------------------
-// About page
-// ---------------------------------------------------------------------------
-
+#[allow(dead_code)]
 struct CreditRow {
     name: &'static str,
     detail: &'static str,
     licence: &'static str,
 }
 
+#[allow(dead_code)]
 fn credit_rows() -> Vec<CreditRow> {
     vec![
         CreditRow {
@@ -6502,6 +6641,7 @@ fn credit_rows() -> Vec<CreditRow> {
     ]
 }
 
+#[allow(dead_code)]
 fn link_rows() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         (
@@ -6516,7 +6656,7 @@ fn link_rows() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             "Report a problem",
-            "Copy diagnostics on the Activity page and paste them into an issue.",
+            "Copy diagnostics on the About page and paste them into an issue.",
             GITHUB_ISSUES_URL,
         ),
     ]
@@ -6539,10 +6679,7 @@ fn find_licence_path_for(executable: &Path, cwd: &Path) -> Option<PathBuf> {
     candidates
         .into_iter()
         .find(|path| path.is_file())
-        .map(|path| {
-            // Resolve `MacOS/../Resources` so the caller gets a clean, clickable path.
-            fs::canonicalize(&path).unwrap_or(path)
-        })
+        .map(|path| fs::canonicalize(&path).unwrap_or(path))
 }
 
 fn find_licence_path() -> Option<PathBuf> {
@@ -6571,130 +6708,230 @@ fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
 }
 
 fn render_about_page(app: &ScribbleApp, palette: ScribblePalette, actions: &AppActions) -> Div {
+    let snapshot = SETTINGS_UI.with(|s| s.borrow().snapshot());
+    let mcp_open = SETTINGS_UI.with(|s| s.borrow().mcp_drawer_open);
+
+    let version_subtitle = div()
+        .pb(px(3.0))
+        .text_size(px(12.0))
+        .text_color(palette.muted_ink)
+        .child(format!("v{APP_VERSION} · Rust + GPUI"));
+
+    // ---- Cue Mascot Hero Card
     let hero = div()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(16.0))
-        .px(px(14.0))
-        .py(px(6.0))
-        .child(render_cue_mascot_at(CuePose::Done, palette, 72.0))
+        .gap(px(20.0))
+        .p(px(20.0))
+        .child(render_cue_mascot_at(CuePose::Done, palette, 64.0))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .items_start()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .flex_1()
                 .min_w_0()
-                .child(serif_title("Cue", 24.0, palette.ink))
-                .child(title_underline(palette, 68.0, 5.0, "about.title.underline"))
+                .child(serif_title("Aere Cue", 20.0, palette.ink))
                 .child(
                     div()
-                        .pt(px(1.0))
-                        .text_size(px(13.0))
+                        .text_size(px(12.5))
                         .line_height(px(18.0))
                         .text_color(palette.muted_ink)
-                        .child("Hands-free voice control for your Mac. Local speech, your own API key."),
+                        .child("Hands-free computer use for your Mac. Local speech, your own agent or key."),
                 )
                 .child(
                     div()
-                        .font_family("Menlo")
-                        .text_size(px(11.5))
-                        .text_color(palette.muted_ink)
-                        .child(format!("Version {APP_VERSION}")),
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(form_button(
+                            "about-btn-github",
+                            "GitHub",
+                            palette,
+                            false,
+                            false,
+                            false,
+                            actions.click(|this, _window, _cx| {
+                                this.open_external_url(GITHUB_REPO_URL.to_string());
+                            }),
+                        ))
+                        .child(form_button(
+                            "about-btn-releases",
+                            "Releases",
+                            palette,
+                            false,
+                            false,
+                            false,
+                            actions.click(|this, _window, _cx| {
+                                this.open_external_url(GITHUB_RELEASES_URL.to_string());
+                            }),
+                        ))
+                        .child(form_button(
+                            "about-btn-diagnostics",
+                            if snapshot.copied_diagnostics {
+                                "Copied!"
+                            } else {
+                                "Copy Diagnostics"
+                            },
+                            palette,
+                            false,
+                            false,
+                            false,
+                            actions.click(|this, _window, cx| {
+                                let report = diagnostics_report(&this.state, swm_lite_enabled());
+                                copy_feedback(&report, CopyWhich::Diagnostics, cx);
+                            }),
+                        ))
+                        .child(form_button(
+                            "about-show-licences",
+                            "Licence",
+                            palette,
+                            false,
+                            false,
+                            false,
+                            actions.click(|this, _window, _cx| {
+                                let revealed = find_licence_path()
+                                    .is_some_and(|path| reveal_in_file_manager(&path).is_ok());
+                                if !revealed {
+                                    this.open_external_url(format!(
+                                        "{GITHUB_REPO_URL}/blob/main/LICENSE"
+                                    ));
+                                }
+                            }),
+                        )),
                 ),
         );
 
-    let mut links_rows = Vec::new();
-    for (title, detail, url) in link_rows() {
-        links_rows.push(labeled_row(
-            setting_label(title, Some(detail), None, palette),
-            vec![form_button(
-                SharedString::from(format!("about-link-{title}")),
-                "Open",
-                palette,
-                false,
-                false,
-                false,
-                actions.click(move |this, _window, _cx| {
-                    this.open_external_url(url.to_string());
-                }),
-            )],
+    // ---- Updates (persisted auto-check + live Auto-Updater card)
+    let update_rows = vec![
+        pill_toggle_row(
             palette,
-        ));
-    }
+            "settings-update-auto",
+            "Check for updates automatically",
+            None,
+            Some("Verified against SHA-256 before installing."),
+            None,
+            app.state.update.auto_check_updates,
+            false,
+            None,
+            actions,
+            |this, _window, _cx| {
+                this.toggle_auto_check_updates();
+            },
+        ),
+        render_update_card(
+            &app.state.update,
+            palette,
+            reduced_motion_active(app),
+            actions,
+        ),
+    ];
 
-    let mut credit_card_rows = Vec::new();
-    for credit in credit_rows() {
-        credit_card_rows.push(labeled_row(
-            setting_label(credit.name, Some(credit.detail), None, palette),
-            vec![status_badge(
-                credit.licence,
-                None,
-                palette.muted_ink,
-                palette,
-            )],
-            palette,
-        ));
-    }
-    credit_card_rows.push(labeled_row(
-        setting_label(
-            "Licence texts",
-            Some("The full licences ship inside Cue."),
+    // ---- Developer: MCP Server with 1-click Copy Config + inline JSON disclosure
+    let mcp_pill = status_pill(
+        MCP_STDIO_COMMAND,
+        palette.muted_ink,
+        palette.paper,
+        false,
+        true,
+    );
+    let config_lines: Vec<&str> = MCP_CONFIG_JSON.lines().collect();
+    let mut developer_rows = vec![labeled_row(
+        setting_label_with_badge(
+            "MCP Server",
+            Some(mcp_pill),
+            Some(&format!(
+                "Let Claude Code, Cursor, or Codex drive Cue over stdio (MCP {MCP_PROTOCOL_VERSION})."
+            )),
             None,
             palette,
         ),
-        vec![form_button(
-            "about-show-licences",
-            if cfg!(target_os = "macos") {
-                "Show in Finder"
-            } else {
-                "Show in Folder"
-            },
-            palette,
-            false,
-            false,
-            false,
-            actions.click(|this, _window, _cx| {
-                let revealed =
-                    find_licence_path().is_some_and(|path| reveal_in_file_manager(&path).is_ok());
-                if !revealed {
-                    this.open_external_url(format!("{GITHUB_REPO_URL}/blob/main/LICENSE"));
-                }
-            }),
-        )],
+        vec![
+            quiet_button(
+                "settings-mcp-drawer-toggle",
+                if mcp_open { "Hide ▴" } else { "JSON ▾" },
+                palette,
+                actions.click(|_this, _window, cx| {
+                    SETTINGS_UI.with(|s| {
+                        let mut ui = s.borrow_mut();
+                        ui.mcp_drawer_open = !ui.mcp_drawer_open;
+                    });
+                    cx.notify();
+                }),
+            ),
+            form_button(
+                "settings-mcp-copy",
+                if snapshot.copied_mcp {
+                    "Copied!"
+                } else {
+                    "Copy Config"
+                },
+                palette,
+                false,
+                false,
+                false,
+                actions.click(|_this, _window, cx| {
+                    copy_feedback(MCP_CONFIG_JSON, CopyWhich::McpConfig, cx);
+                }),
+            ),
+        ],
         palette,
-    ));
-
-    // Scribble update card (mirrors Aere Browser's UpdateCardView): Check for Updates → live
-    // progress → Verifying… → Install & Restart, with Try Again / Release Page on failure.
-    let update_rows = vec![div().px(px(14.0)).py(px(12.0)).child(render_update_card(
-        &app.state.update,
-        palette,
-        reduced_motion_active(app),
-        actions,
-    ))];
+    )];
+    if mcp_open {
+        developer_rows.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .px(px(16.0))
+                .py(px(12.0))
+                .child(code_box(palette, &config_lines))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.muted_ink)
+                                .child("Every MCP tool call passes through SafetyGate."),
+                        )
+                        .child(quiet_button(
+                            "settings-mcp-stdio-copy",
+                            if snapshot.copied_stdio {
+                                "Copied!"
+                            } else {
+                                "Copy command"
+                            },
+                            palette,
+                            actions.click(|_this, _window, cx| {
+                                copy_feedback(MCP_STDIO_COMMAND, CopyWhich::Stdio, cx);
+                            }),
+                        )),
+                ),
+        );
+    }
 
     div()
         .flex()
         .flex_col()
-        .gap(px(18.0))
+        .gap(px(20.0))
         .w_full()
-        .child(section_card("", None, palette, vec![hero]))
-        .child(section_card(
-            "Updates",
-            Some("Cue downloads from GitHub Releases, checks SHA256SUMS.txt, then swaps itself in on restart."),
+        .child(editorial_page_header(
+            SettingsPage::About,
+            Some(version_subtitle),
             palette,
-            update_rows,
         ))
-        .child(section_card("Links", None, palette, links_rows))
-        .child(section_card(
-            "Credits and licences",
-            Some("Aere Cue is open source under the MIT licence. Third-party licences are listed above."),
-            palette,
-            credit_card_rows,
-        ))
+        .child(hairline_group(palette, vec![hero]))
+        .child(titled_group("Updates", None, palette, update_rows))
+        .child(titled_group("Developer", None, palette, developer_rows))
 }
 
 // ---------------------------------------------------------------------------
@@ -6706,59 +6943,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sidebar_order_matches_swift_layout() {
-        let titles: Vec<&str> = sidebar_pages().into_iter().map(|p| p.title()).collect();
+    fn top_tab_order_matches_a29_v2_five_tabs() {
+        let labels: Vec<&str> = SettingsPage::ALL
+            .into_iter()
+            .map(|p| p.tab_label())
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["General", "AI & Models", "Voice & Keys", "Safety", "About"]
+        );
+        let titles: Vec<&str> = SettingsPage::ALL
+            .into_iter()
+            .map(|p| p.page_title())
+            .collect();
         assert_eq!(
             titles,
             vec![
                 "General",
-                "Voice",
-                "Skills",
-                "Model & Keys",
-                "Permissions",
-                "Privacy & Safety",
-                "Local Models",
-                "Activity",
-                "About"
+                "AI & Models",
+                "Voice & Shortcuts",
+                "Safety & Privacy",
+                "About & Updates"
             ]
-        );
-        assert_eq!(
-            SettingsSidebarPage::MAIN,
-            [
-                SettingsSidebarPage::General,
-                SettingsSidebarPage::Voice,
-                SettingsSidebarPage::Skills,
-                SettingsSidebarPage::ModelKeys,
-                SettingsSidebarPage::Permissions,
-                SettingsSidebarPage::Privacy,
-                SettingsSidebarPage::LocalModels
-            ]
-        );
-        assert_eq!(
-            SettingsSidebarPage::BOTTOM,
-            [SettingsSidebarPage::Activity, SettingsSidebarPage::About]
         );
     }
 
     #[test]
     fn page_summaries_and_keys_are_stable() {
-        assert_eq!(SettingsSidebarPage::General.key(), "general");
-        assert_eq!(
-            SettingsSidebarPage::Voice.summary(),
-            "How Cue hears you and how it answers."
-        );
-        assert_eq!(
-            SettingsSidebarPage::Permissions.summary(),
-            "What macOS lets Cue do, and the browser extension."
-        );
-        assert_eq!(
-            SettingsSidebarPage::Privacy.summary(),
-            "What Cue can see, and when it asks first."
-        );
-        assert_eq!(
-            SettingsSidebarPage::About.summary(),
-            "Version, links, credits and licences."
-        );
+        assert_eq!(SettingsPage::General.key(), "general");
+        assert_eq!(SettingsPage::AiModels.key(), "ai-models");
+        assert_eq!(SettingsPage::VoiceKeys.key(), "voice-keys");
+        assert_eq!(SettingsPage::Safety.key(), "safety");
+        assert_eq!(SettingsPage::About.key(), "about");
+        for page in SettingsPage::ALL {
+            assert!(!page.summary().is_empty());
+        }
     }
 
     #[test]
@@ -6784,69 +7003,59 @@ mod tests {
     }
 
     #[test]
-    fn general_page_shortcut_copy_matches_swift() {
-        assert_eq!(
-            GENERAL_SHORTCUTS,
-            [
-                (
-                    "Turn Cue on or off",
-                    "On, it listens at once and until you turn it off. Off, everything stops and the microphone is off, for its name too.",
-                    "⌥B",
-                ),
-                (
-                    "Mute the microphone",
-                    "While Cue is on. What it is doing goes on, and you can type.",
-                    "⌥M",
-                ),
-                (
-                    "Talk to Cue",
-                    "Press to talk and again to stop. Press twice quickly to type instead.",
-                    "⌥Space",
-                ),
-            ]
-        );
-        assert_eq!(
-            ALWAYS_SHOW_COMMAND_BAR_DETAIL,
-            "Keeps the compact type and voice bar at the top of the screen while Cue is idle, not while it is off. Click it to type. Drag it to move it; right-click it to put it back."
+    fn voice_shortcut_previews_cover_all_four_cheat_sheet_tiles() {
+        for preview in [
+            VoiceShortcutPreview::TalkType,
+            VoiceShortcutPreview::ToggleCue,
+            VoiceShortcutPreview::MuteMic,
+            VoiceShortcutPreview::EmergencyStop,
+        ] {
+            let caption = preview.caption("⌥ Space");
+            assert!(!caption.is_empty());
+        }
+        assert!(
+            VoiceShortcutPreview::EmergencyStop
+                .caption("⌥ Space")
+                .contains("Esc")
         );
     }
 
     #[test]
-    fn sidebar_icons_match_swift_symbols() {
-        let icons: Vec<Icon> = sidebar_pages().into_iter().map(|p| p.icon()).collect();
+    fn top_tab_icons_match_a29_v2_symbols() {
+        let icons: Vec<Icon> = SettingsPage::ALL.into_iter().map(|p| p.icon()).collect();
         assert_eq!(
             icons,
             vec![
                 Icon::Gear,
+                Icon::Sparkle,
                 Icon::Waveform,
-                Icon::Layers,
-                Icon::Key,
-                Icon::HandRaised,
                 Icon::ShieldLock,
-                Icon::Drive,
-                Icon::ChartBar,
-                Icon::Info,
+                Icon::MascotCard,
             ]
         );
     }
 
     #[test]
     fn settings_destination_deep_links_to_the_right_page() {
-        for (destination, expected_tab, expected_page) in [
+        reset_thread_state();
+        for (destination, expected_tab, expected_page, expected_brain) in [
             (
                 SettingsDestination::General,
                 SettingsTab::General,
-                SettingsSidebarPage::General,
+                SettingsPage::General,
+                None,
             ),
             (
                 SettingsDestination::ModelKeys,
                 SettingsTab::McpAndShortcuts,
-                SettingsSidebarPage::ModelKeys,
+                SettingsPage::AiModels,
+                None,
             ),
             (
                 SettingsDestination::Activity,
                 SettingsTab::McpAndShortcuts,
-                SettingsSidebarPage::Activity,
+                SettingsPage::AiModels,
+                Some(AiBrainMode::ApiKeys),
             ),
         ] {
             let mut state = CueAppState::default();
@@ -6854,7 +7063,12 @@ mod tests {
             open_settings_destination(&mut state, destination);
             assert_eq!(state.settings_tab, expected_tab);
             assert_eq!(resolve_active_page(state.settings_tab), expected_page);
+            assert_eq!(
+                SETTINGS_UI.with(|s| s.borrow().ai_brain_mode),
+                expected_brain
+            );
         }
+        reset_thread_state();
     }
 
     #[test]
@@ -7051,11 +7265,73 @@ mod tests {
     }
 
     #[test]
-    fn search_matches_titles_and_summaries() {
-        assert!(SettingsSidebarPage::Privacy.matches_search("privacy"));
-        assert!(SettingsSidebarPage::Voice.matches_search("hears"));
-        assert!(!SettingsSidebarPage::About.matches_search("zzz-no-match"));
-        assert!(SettingsSidebarPage::General.matches_search("  "));
+    fn ai_brain_mode_switches_across_acp_api_and_local_providers() {
+        reset_thread_state();
+        for acp in ModelProvider::ACP_PROVIDERS {
+            assert_eq!(AiBrainMode::from_provider(acp), AiBrainMode::Subscriptions);
+            assert_eq!(resolve_ai_brain_mode(acp), AiBrainMode::Subscriptions);
+        }
+        for api in [
+            ModelProvider::OpenRouter,
+            ModelProvider::Anthropic,
+            ModelProvider::OpenAi,
+            ModelProvider::Google,
+        ] {
+            assert_eq!(AiBrainMode::from_provider(api), AiBrainMode::ApiKeys);
+            assert_eq!(resolve_ai_brain_mode(api), AiBrainMode::ApiKeys);
+        }
+        assert_eq!(
+            AiBrainMode::from_provider(ModelProvider::LocalOllama),
+            AiBrainMode::Local
+        );
+
+        // Explicit mode override takes precedence over provider default.
+        SETTINGS_UI.with(|s| s.borrow_mut().ai_brain_mode = Some(AiBrainMode::Local));
+        assert_eq!(
+            resolve_ai_brain_mode(ModelProvider::OpenRouter),
+            AiBrainMode::Local
+        );
+        SETTINGS_UI.with(|s| s.borrow_mut().ai_brain_mode = Some(AiBrainMode::Subscriptions));
+        assert_eq!(
+            resolve_ai_brain_mode(ModelProvider::Anthropic),
+            AiBrainMode::Subscriptions
+        );
+
+        // Local runtime presets cover Ollama, LM Studio, and MLX.
+        assert_eq!(
+            LocalRuntimePreset::Ollama.endpoint(),
+            "http://localhost:11434/v1"
+        );
+        assert_eq!(
+            LocalRuntimePreset::LmStudio.endpoint(),
+            "http://localhost:1234/v1"
+        );
+        assert_eq!(
+            LocalRuntimePreset::Mlx.endpoint(),
+            "http://localhost:8080/v1"
+        );
+        for preset in LocalRuntimePreset::ALL {
+            assert!(!preset.label().is_empty());
+            assert!(!preset.default_model().is_empty());
+        }
+
+        // Spending stepper clamps cleanly to SPENDING_LIMITS bounds.
+        assert_eq!(step_spending_limit(5, -1), 5);
+        assert_eq!(step_spending_limit(5, 1), 10);
+        assert_eq!(step_spending_limit(25, 1), 50);
+        assert_eq!(step_spending_limit(100, 1), 100);
+
+        // Voice shortcut preview tiles map to distinct mascot poses and non-empty captions.
+        assert_eq!(VoiceShortcutPreview::TalkType.pose(), CuePose::Listening);
+        assert_eq!(VoiceShortcutPreview::ToggleCue.pose(), CuePose::Resting);
+        assert_eq!(VoiceShortcutPreview::MuteMic.pose(), CuePose::Paused);
+        assert_eq!(VoiceShortcutPreview::EmergencyStop.pose(), CuePose::Error);
+        assert!(
+            VoiceShortcutPreview::TalkType
+                .caption("⌥ Space")
+                .contains("⌥ Space")
+        );
+        reset_thread_state();
     }
 
     #[test]

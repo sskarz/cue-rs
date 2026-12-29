@@ -574,9 +574,9 @@ impl AuxRole {
 
     fn size(self) -> gpui::Size<gpui::Pixels> {
         match self {
-            // GPUI adds its 32 pt native title bar to the requested content height; these
-            // give the same outer frames as Swift: 820×620 Settings and 492×588 onboarding.
-            Self::Settings => size(px(820.0), px(588.0)),
+            // GPUI adds its 32 pt native title bar to the requested content height; 672×620
+            // matches the approved a29 v2 5-tab top-icon Settings layout and 492×588 onboarding.
+            Self::Settings => size(px(672.0), px(620.0)),
             Self::Onboarding => size(px(492.0), px(556.0)),
         }
     }

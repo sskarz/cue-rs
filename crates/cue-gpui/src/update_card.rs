@@ -30,7 +30,6 @@ use gpui::{
 
 use crate::AppActions;
 use crate::app_state::{CURRENT_APP_VERSION, CueAppState, percent_label};
-use crate::confirm_card::scribble_surface;
 use crate::settings::{Icon, icon};
 use crate::theme::{ScribbleMetrics, ScribblePalette, scribble_pen, scribble_seed};
 
@@ -421,8 +420,8 @@ fn mark_tile(copy: &UpdateCardCopy, palette: ScribblePalette, reduce_motion: boo
         .h(px(30.0))
         .rounded(px(7.0))
         .bg(palette.paper)
-        .border(px(ScribbleMetrics::HAIRLINE))
-        .border_color(palette.ink);
+        .border(px(1.0))
+        .border_color(palette.card_hairline);
     if copy.working {
         tile.child(working_dots(palette, reduce_motion))
     } else {
@@ -643,7 +642,8 @@ fn celebrate(content: Div, request: u64, reduce_motion: bool, seed: &'static str
 // ---------------------------------------------------------------------------
 
 /// Native Settings row (plus inline progress line while downloading / verifying) for the
-/// General → Updates section.
+/// Updates section.
+#[allow(dead_code)]
 pub fn render_update_settings_row(
     snapshot: &UpdateSnapshot,
     palette: ScribblePalette,
@@ -770,8 +770,8 @@ pub fn render_update_settings_row(
     let mut row = div()
         .flex()
         .flex_col()
-        .px(px(14.0))
-        .py(px(10.0))
+        .px(px(16.0))
+        .py(px(13.0))
         .gap(px(8.0))
         .child(
             div()
@@ -1050,19 +1050,12 @@ pub fn render_update_card(
     } else {
         body
     };
-    div().w_full().child(scribble_surface(
-        ScribbleMetrics::CORNER_RADIUS,
-        ScribbleMetrics::COMPACT_SHADOW_OFFSET,
-        ScribbleMetrics::LINE,
-        14.0,
-        "cue.update.card",
-        palette.card,
-        palette.ink,
-        palette.ink,
-        None,
-        None,
-        animated,
-    ))
+    div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(13.0))
+        .bg(palette.card)
+        .child(animated)
 }
 
 /// × in the card's top-right corner (cancels while checking/downloading, closes a result).

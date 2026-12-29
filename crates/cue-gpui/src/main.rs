@@ -575,9 +575,10 @@ impl AuxRole {
     fn size(self) -> gpui::Size<gpui::Pixels> {
         match self {
             // GPUI adds its 32 pt native title bar to the requested content height; 672×620
-            // matches the approved a29 v2 5-tab top-icon Settings layout and 492×588 onboarding.
+            // matches the approved a29 v2 5-tab top-icon Settings layout and 840×640 matches
+            // the approved a31 v2 4-step Animated Mascot Guide Onboarding stage.
             Self::Settings => size(px(672.0), px(620.0)),
-            Self::Onboarding => size(px(492.0), px(556.0)),
+            Self::Onboarding => size(px(840.0), px(640.0)),
         }
     }
 }
@@ -1356,6 +1357,14 @@ impl ScribbleApp {
         })
     }
 
+    pub(crate) fn onboarding_window_open(&self, cx: &App) -> bool {
+        (self.dev_mode && self.state.active_view == AppView::Onboarding)
+            || cx
+                .windows()
+                .iter()
+                .any(|handle| handle.downcast::<OnboardingWindow>().is_some())
+    }
+
     fn open_aux_window(&mut self, role: AuxRole, cx: &mut Context<Self>) {
         let app = cx.entity();
         let bounds = Bounds::centered(None, role.size(), cx);
@@ -1414,6 +1423,9 @@ impl ScribbleApp {
                         });
                         #[cfg(target_os = "macos")]
                         mac_hud_window::activate_window_by_title(role.title());
+                        if !self.reduce_motion {
+                            crate::onboarding::start_onboarding_clock(cx);
+                        }
                         return;
                     }
                 }
@@ -1422,6 +1434,9 @@ impl ScribbleApp {
                         OnboardingWindow(AuxWindow::new(AuxRole::Onboarding, app, window, cx))
                     })
                 });
+                if !self.reduce_motion {
+                    crate::onboarding::start_onboarding_clock(cx);
+                }
                 cx.spawn(async move |_this, cx| {
                     if let Ok(handle) = opened.await {
                         let _ = handle.update(cx, |view, window, cx| {

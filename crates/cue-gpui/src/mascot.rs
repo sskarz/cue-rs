@@ -226,6 +226,40 @@ pub fn render_cue_mascot_at_transition(
     render_cue_mascot_frame_with_transition(pose, from_pose, blend, palette, s, s, phase)
 }
 
+/// Deterministic single-frame variant of [`render_cue_mascot_at`] at an explicit `phase` in `[0, 1)`
+/// with normalized eye-tracking gaze `(gaze_x, gaze_y)` in `[-1.0, 1.0]`.
+#[allow(dead_code)]
+pub fn render_cue_mascot_at_gaze(
+    pose: CuePose,
+    palette: ScribblePalette,
+    size_px: f32,
+    phase: f32,
+    gaze_x: f32,
+    gaze_y: f32,
+) -> Div {
+    let s = sanitize_size_px(size_px);
+    let gx = if gaze_x.is_finite() {
+        gaze_x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let gy = if gaze_y.is_finite() {
+        gaze_y.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    render_cue_mascot_frame_with_transition_and_gaze(
+        pose,
+        pose,
+        1.0,
+        palette,
+        s,
+        s,
+        phase,
+        V2::new(gx, gy),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_cue_mascot_frame_with_transition(
     pose: CuePose,
@@ -235,6 +269,29 @@ fn render_cue_mascot_frame_with_transition(
     w: f32,
     h: f32,
     phase: f32,
+) -> Div {
+    render_cue_mascot_frame_with_transition_and_gaze(
+        pose,
+        from_pose,
+        blend,
+        palette,
+        w,
+        h,
+        phase,
+        V2::new(0.0, 0.0),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cue_mascot_frame_with_transition_and_gaze(
+    pose: CuePose,
+    from_pose: CuePose,
+    blend: f32,
+    palette: ScribblePalette,
+    w: f32,
+    h: f32,
+    phase: f32,
+    gaze: V2,
 ) -> Div {
     let phase = normalize_phase(phase);
     let blend = if blend.is_finite() {
@@ -246,7 +303,9 @@ fn render_cue_mascot_frame_with_transition(
         canvas(
             |_bounds, _window, _cx| {},
             move |bounds, (), window, cx| {
-                paint_cue(bounds, pose, from_pose, blend, palette, phase, window, cx);
+                paint_cue_with_gaze(
+                    bounds, pose, from_pose, blend, palette, phase, gaze, window, cx,
+                );
             },
         )
         .w(px(w))
@@ -1124,13 +1183,14 @@ impl Painter<'_> {
 // MARK: - Mascot painting
 
 #[allow(clippy::too_many_arguments)]
-fn paint_cue(
+fn paint_cue_with_gaze(
     bounds: Bounds<Pixels>,
     pose: CuePose,
     from_pose: CuePose,
     blend: f32,
     palette: ScribblePalette,
     phase: f32,
+    gaze: V2,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -1185,7 +1245,7 @@ fn paint_cue(
     );
 
     // Eyes (Option 1 vertical ovals + single crisp paper highlight; `^ ^` for Done; `︶ ︶` for Paused)
-    paint_eyes(&mut painter, pose, &layout, &anim, &palette);
+    paint_eyes(&mut painter, pose, &layout, &anim, &palette, gaze);
 
     // Small red checkmark tucked neatly on Cue's right cheek (Done only, never covering eyes).
     if pose == CuePose::Done {
@@ -1274,6 +1334,7 @@ fn paint_eyes(
     layout: &Layout,
     anim: &Anim,
     palette: &ScribblePalette,
+    gaze: V2,
 ) {
     let origin = painter.origin;
     let center = V2::new(layout.w * 0.5, layout.h * 0.5);
@@ -1319,14 +1380,20 @@ fn paint_eyes(
         }
         _ => {
             let (l_c, l_w, l_h, l_shift, r_c, r_w, r_h, r_shift) = eye_spec(pose, layout);
+            let gaze_eye = V2::new(gaze.x * eye_w * 0.16, gaze.y * eye_h * 0.12);
+            let gaze_hi = V2::new(gaze.x * eye_w * 0.10, gaze.y * eye_h * 0.08);
             for (c, w, h, shift) in [(l_c, l_w, l_h, l_shift), (r_c, r_w, r_h, r_shift)] {
+                let c = V2::new(c.x + gaze_eye.x, c.y + gaze_eye.y);
                 // Ink oval.
                 painter.paint_fill(fill_style(), palette.ink, |b| {
                     push_ellipse(b, origin, c, w * 0.5, h * 0.5, &eye_xf);
                 });
                 // ONE large crisp paper circle highlight (96×96 ratio of the 196-wide eye).
                 let hi_d = w * (96.0 / 196.0);
-                let hi_center = V2::new(c.x + w * 0.10 + shift.x, c.y - h * 0.16 + shift.y);
+                let hi_center = V2::new(
+                    c.x + w * 0.10 + shift.x + gaze_hi.x,
+                    c.y - h * 0.16 + shift.y + gaze_hi.y,
+                );
                 painter.paint_fill(fill_style(), palette.card, |b| {
                     push_ellipse(b, origin, hi_center, hi_d * 0.5, hi_d * 0.5, &eye_xf);
                 });

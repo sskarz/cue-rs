@@ -992,6 +992,76 @@ pub fn position_hud_window_by_title(
     }
 }
 
+/// Converts a 24-bit `0xRRGGBB` color into normalized sRGB `(r, g, b)` components in `0.0..=1.0`.
+pub fn rgb_u24_to_srgb_components(rgb: u32) -> (f64, f64, f64) {
+    let r = f64::from((rgb >> 16) & 0xFF) / 255.0;
+    let g = f64::from((rgb >> 8) & 0xFF) / 255.0;
+    let b = f64::from(rgb & 0xFF) / 255.0;
+    (r, g, b)
+}
+
+/// Converts a 24-bit `0xRRGGBB` color into a Win32 `COLORREF` (`0x00BBGGRR`).
+pub const fn rgb_u24_to_win32_colorref(rgb: u32) -> u32 {
+    let r = (rgb >> 16) & 0xFF;
+    let g = (rgb >> 8) & 0xFF;
+    let b = rgb & 0xFF;
+    (b << 16) | (g << 8) | r
+}
+
+/// Applies the native OS window titlebar theme (appearance, background/caption color, and title
+/// text contrast) to any open window owned by this process whose title matches `title`.
+///
+/// - **macOS**: Sets `NSWindow.appearance` (`NSAppearanceNameDarkAqua` / `NSAppearanceNameAqua`),
+///   `titlebarAppearsTransparent = YES`, and `backgroundColor` to the sRGB color `bg_rgb`
+///   (`0xRRGGBB`) without modifying `styleMask`.
+/// - **Windows**: Sets `DWMWA_USE_IMMERSIVE_DARK_MODE`, `DWMWA_CAPTION_COLOR`, and
+///   `DWMWA_TEXT_COLOR` via `dwmapi.dll` (`DwmSetWindowAttribute`).
+/// - **Linux**: Safe no-op (titlebar chrome is controlled by the desktop compositor / WM).
+///
+/// Returns `Ok(true)` if at least one matching window was updated, or `Ok(false)` otherwise.
+pub fn apply_window_titlebar_theme(
+    title: &str,
+    is_dark: bool,
+    bg_rgb: u32,
+) -> PlatformResult<bool> {
+    if title.is_empty() {
+        return Ok(false);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::apply_window_titlebar_theme(title, is_dark, bg_rgb)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::apply_window_titlebar_theme(title, is_dark, bg_rgb)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::apply_window_titlebar_theme(title, is_dark, bg_rgb)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (is_dark, bg_rgb);
+        Ok(false)
+    }
+}
+
+/// Applies [`apply_window_titlebar_theme`] to every title in `titles`, returning the number of
+/// titles that matched at least one open window.
+pub fn sync_window_titlebar_themes(
+    titles: &[&str],
+    is_dark: bool,
+    bg_rgb: u32,
+) -> PlatformResult<usize> {
+    let mut updated = 0usize;
+    for title in titles {
+        if apply_window_titlebar_theme(title, is_dark, bg_rgb)? {
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
 /// Aggregate platform backend combining all OS capabilities.
 pub trait PlatformBackend:
     ScreenCapture
@@ -1847,5 +1917,33 @@ mod tests {
         let primary = mock.capture_primary_png().unwrap();
         let active = mock.capture_active_window_or_primary().unwrap();
         assert_eq!(active, primary);
+    }
+
+    #[test]
+    fn titlebar_color_helpers_convert_scribble_paper_and_ink() {
+        // Dark paper (#141413) and Light paper (#F7F5EF).
+        let (dr, dg, db) = rgb_u24_to_srgb_components(0x14_14_13);
+        assert!((dr - 20.0 / 255.0).abs() < 1e-6);
+        assert!((dg - 20.0 / 255.0).abs() < 1e-6);
+        assert!((db - 19.0 / 255.0).abs() < 1e-6);
+
+        let (lr, lg, lb) = rgb_u24_to_srgb_components(0xF7_F5_EF);
+        assert!((lr - 247.0 / 255.0).abs() < 1e-6);
+        assert!((lg - 245.0 / 255.0).abs() < 1e-6);
+        assert!((lb - 239.0 / 255.0).abs() < 1e-6);
+
+        // Win32 COLORREF is 0x00BBGGRR.
+        assert_eq!(rgb_u24_to_win32_colorref(0x14_14_13), 0x0013_1414);
+        assert_eq!(rgb_u24_to_win32_colorref(0xF7_F5_EF), 0x00EF_F5F7);
+        assert_eq!(rgb_u24_to_win32_colorref(0xF2_F0_E8), 0x00E8_F0F2);
+        assert_eq!(rgb_u24_to_win32_colorref(0x15_15_15), 0x0015_1515);
+
+        // Empty title and non-matching titles are safe no-ops in headless test runs.
+        assert!(!apply_window_titlebar_theme("", true, 0x14_14_13).unwrap());
+        assert_eq!(
+            sync_window_titlebar_themes(&["Cue Settings", "Welcome to Cue"], true, 0x14_14_13)
+                .unwrap(),
+            0
+        );
     }
 }

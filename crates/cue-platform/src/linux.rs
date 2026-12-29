@@ -1065,6 +1065,18 @@ pub fn apply_to_front_app_windows(enabled: bool) -> PlatformResult<()> {
     apply_hud_state(enabled, &hints, enabled)
 }
 
+/// Applies native window titlebar theme styling on Linux.
+///
+/// Linux window decorations are owned by the compositor / window manager, so this is a safe no-op.
+pub fn apply_window_titlebar_theme(
+    title: &str,
+    is_dark: bool,
+    bg_rgb: u32,
+) -> PlatformResult<bool> {
+    let _ = (title, is_dark, bg_rgb);
+    Ok(false)
+}
+
 /// Sets EWMH `_NET_WM_STATE_ABOVE` / `_NET_WM_STATE_SKIP_TASKBAR` on the HUD through `wmctrl`.
 ///
 /// Without an X server (pure Wayland) this is a no-op: compositors do not let clients do this.

@@ -37,8 +37,8 @@ use cue_core::{
 use cue_platform::hotkeys::{HotkeyEvent, HotkeyListener, default_hotkey_listener};
 use cue_platform::{
     NotchGeometry, RectF, SystemTrayController, TrayCommand, TrayState, apply_to_front_app_windows,
-    default_backend, default_system_tray, mouse_location, notch_geometry,
-    position_hud_window_by_title, tray_pose_label,
+    apply_window_titlebar_theme, default_backend, default_system_tray, mouse_location,
+    notch_geometry, position_hud_window_by_title, sync_window_titlebar_themes, tray_pose_label,
 };
 use futures::StreamExt;
 use gpui::{
@@ -73,6 +73,32 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const HUD_WINDOW_TITLE: &str = "Aere Cue HUD";
 /// Native window title of the borderless Scribble menu bar popover window.
 pub const POPOVER_WINDOW_TITLE: &str = "Aere Cue Menu";
+/// Native window title of the `--dev` developer harness window.
+pub const DEV_WINDOW_TITLE: &str = "Aere Cue: Developer Harness";
+
+/// Standard auxiliary and developer window titles that receive native titlebar theming.
+/// The borderless floating HUD (`HUD_WINDOW_TITLE`) and menu bar popover (`POPOVER_WINDOW_TITLE`)
+/// are intentionally excluded so HUD chrome is never touched.
+pub(crate) const THEMED_TITLEBAR_WINDOWS: &[&str] =
+    &["Cue Settings", "Welcome to Cue", DEV_WINDOW_TITLE];
+
+/// Returns `(is_dark, paper_rgb_u24)` for native OS titlebar theming matching [`ScribblePalette`].
+pub(crate) const fn titlebar_theme_for_mode(mode: ThemeMode) -> (bool, u32) {
+    match mode {
+        ThemeMode::WarmPaper => (false, 0xF7_F5_EF),
+        ThemeMode::ChalkOnSlate => (true, 0x14_14_13),
+    }
+}
+
+fn apply_titlebar_theme_for_title(title: &str, mode: ThemeMode) {
+    let (is_dark, bg_rgb) = titlebar_theme_for_mode(mode);
+    let _ = apply_window_titlebar_theme(title, is_dark, bg_rgb);
+}
+
+fn sync_all_themed_titlebars(mode: ThemeMode) {
+    let (is_dark, bg_rgb) = titlebar_theme_for_mode(mode);
+    let _ = sync_window_titlebar_themes(THEMED_TITLEBAR_WINDOWS, is_dark, bg_rgb);
+}
 
 /// Builds the canonical [`TrayState`] for the OS menu bar / system tray from [`CueAppState`].
 pub fn tray_state_from_app(state: &CueAppState) -> TrayState {
@@ -607,6 +633,8 @@ impl AuxWindow {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let theme = app.read(cx).state.settings.theme;
+        apply_titlebar_theme_for_title(role.title(), theme);
         let _observe_app = cx.observe(&app, |_, _, cx| cx.notify());
         Self {
             app,
@@ -1105,7 +1133,7 @@ impl ScribbleApp {
             window.focus(&focus_handle, cx);
         }
         window.set_window_title(if dev_mode {
-            "Aere Cue — Developer Harness"
+            DEV_WINDOW_TITLE
         } else {
             HUD_WINDOW_TITLE
         });
@@ -1117,6 +1145,9 @@ impl ScribbleApp {
             onboarding_completed: onboarding_completed_on_disk(),
             ..CueAppState::default()
         };
+        if dev_mode {
+            apply_titlebar_theme_for_title(DEV_WINDOW_TITLE, state.settings.theme);
+        }
 
         // Install native OS menu bar / system tray controller on the main UI thread.
         let system_tray = default_system_tray();
@@ -1399,6 +1430,7 @@ impl ScribbleApp {
         // Bring Cue forward so the new or already-open auxiliary window actually takes key
         // focus (and the deep-linked Settings page is visible immediately).
         cx.activate(true);
+        let initial_theme = self.state.settings.theme;
         match role {
             AuxRole::Settings => {
                 // Focus the already-open Settings window instead of opening a duplicate.
@@ -1408,6 +1440,7 @@ impl ScribbleApp {
                             window.focus(&view.aux().focus_handle, cx);
                             window.activate_window();
                         });
+                        apply_titlebar_theme_for_title(role.title(), initial_theme);
                         #[cfg(target_os = "macos")]
                         mac_hud_window::activate_window_by_title(role.title());
                         return;
@@ -1416,12 +1449,16 @@ impl ScribbleApp {
                 let opened = cx.open_window(options, move |window, cx| {
                     cx.new(|cx| SettingsWindow(AuxWindow::new(AuxRole::Settings, app, window, cx)))
                 });
-                cx.spawn(async move |_this, cx| {
+                cx.spawn(async move |this, cx| {
                     if let Ok(handle) = opened.await {
                         let _ = handle.update(cx, |view, window, cx| {
                             window.focus(&view.aux().focus_handle, cx);
                             window.activate_window();
                         });
+                        let theme = this
+                            .read_with(cx, |app, _| app.state.settings.theme)
+                            .unwrap_or(initial_theme);
+                        apply_titlebar_theme_for_title(AuxRole::Settings.title(), theme);
                         #[cfg(target_os = "macos")]
                         mac_hud_window::activate_window_by_title(AuxRole::Settings.title());
                     }
@@ -1435,6 +1472,7 @@ impl ScribbleApp {
                             window.focus(&view.aux().focus_handle, cx);
                             window.activate_window();
                         });
+                        apply_titlebar_theme_for_title(role.title(), initial_theme);
                         #[cfg(target_os = "macos")]
                         mac_hud_window::activate_window_by_title(role.title());
                         if !self.reduce_motion {
@@ -1451,12 +1489,16 @@ impl ScribbleApp {
                 if !self.reduce_motion {
                     crate::onboarding::start_onboarding_clock(cx);
                 }
-                cx.spawn(async move |_this, cx| {
+                cx.spawn(async move |this, cx| {
                     if let Ok(handle) = opened.await {
                         let _ = handle.update(cx, |view, window, cx| {
                             window.focus(&view.aux().focus_handle, cx);
                             window.activate_window();
                         });
+                        let theme = this
+                            .read_with(cx, |app, _| app.state.settings.theme)
+                            .unwrap_or(initial_theme);
+                        apply_titlebar_theme_for_title(AuxRole::Onboarding.title(), theme);
                         #[cfg(target_os = "macos")]
                         mac_hud_window::activate_window_by_title(AuxRole::Onboarding.title());
                     }
@@ -1961,6 +2003,7 @@ impl ScribbleApp {
                 );
                 self.sync_system_tray();
                 self.sync_voice_settings();
+                sync_all_themed_titlebars(self.state.settings.theme);
                 self.state.push_log(format!(
                     "Loaded settings · {} ({})",
                     self.state.provider.label(),
@@ -2199,11 +2242,13 @@ impl ScribbleApp {
 
     pub fn toggle_theme(&mut self) {
         self.state.toggle_theme();
+        sync_all_themed_titlebars(self.state.settings.theme);
         self.persist_config();
     }
 
     pub fn set_theme(&mut self, mode: ThemeMode) {
         self.state.set_theme(mode);
+        sync_all_themed_titlebars(self.state.settings.theme);
         self.persist_config();
     }
 
@@ -2745,6 +2790,9 @@ impl ScribbleApp {
                 || self.state.settings.live_dangerously != prev_live_dangerously
             {
                 self.sync_system_tray();
+            }
+            if self.state.settings.theme != prev_theme {
+                sync_all_themed_titlebars(self.state.settings.theme);
             }
             if self.state.settings.theme != prev_theme
                 || self.state.settings.live_dangerously != prev_live_dangerously
@@ -3670,7 +3718,7 @@ fn main() {
                         WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
                             titlebar: Some(TitlebarOptions {
-                                title: Some("Aere Cue — Developer Harness".into()),
+                                title: Some(DEV_WINDOW_TITLE.into()),
                                 ..Default::default()
                             }),
                             focus: true,
@@ -3691,8 +3739,9 @@ mod tests {
     use cue_core::{CuePose, SafetyDecision, ThemeMode};
 
     use super::{
-        CliMode, PopoverCommand, mouse_near_status_anchor, parse_cli_mode, poll_wait_ms,
-        popover_settings_destination,
+        CliMode, DEV_WINDOW_TITLE, HUD_WINDOW_TITLE, POPOVER_WINDOW_TITLE, PopoverCommand,
+        THEMED_TITLEBAR_WINDOWS, mouse_near_status_anchor, parse_cli_mode, poll_wait_ms,
+        popover_settings_destination, titlebar_theme_for_mode,
     };
     use crate::app_state::{
         AppView, CueAppState, DemoAction, HotkeyStatus, IDLE_POLL_INTERVAL_MS,
@@ -3712,6 +3761,24 @@ mod tests {
         assert_eq!(parse_cli_mode(["cue-gpui", "--mcp"]), CliMode::Mcp);
         assert_eq!(parse_cli_mode(["cue-gpui", "--version"]), CliMode::Version);
         assert_eq!(parse_cli_mode(["cue-gpui", "-V"]), CliMode::Version);
+    }
+
+    #[test]
+    fn titlebar_theme_mapping_matches_scribble_modes_and_excludes_hud() {
+        assert_eq!(
+            titlebar_theme_for_mode(ThemeMode::WarmPaper),
+            (false, 0xF7_F5_EF)
+        );
+        assert_eq!(
+            titlebar_theme_for_mode(ThemeMode::ChalkOnSlate),
+            (true, 0x14_14_13)
+        );
+        assert!(!DEV_WINDOW_TITLE.contains('—'));
+        assert!(THEMED_TITLEBAR_WINDOWS.contains(&"Cue Settings"));
+        assert!(THEMED_TITLEBAR_WINDOWS.contains(&"Welcome to Cue"));
+        assert!(THEMED_TITLEBAR_WINDOWS.contains(&DEV_WINDOW_TITLE));
+        assert!(!THEMED_TITLEBAR_WINDOWS.contains(&HUD_WINDOW_TITLE));
+        assert!(!THEMED_TITLEBAR_WINDOWS.contains(&POPOVER_WINDOW_TITLE));
     }
 
     #[test]

@@ -694,6 +694,45 @@ pub fn apply_to_front_app_windows(enabled: bool) -> PlatformResult<()> {
     hud::apply(enabled, &hints, enabled)
 }
 
+/// DWM attribute IDs for Windows 10/11 dark mode and custom titlebar colors.
+pub(crate) const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+pub(crate) const DWMWA_CAPTION_COLOR: u32 = 35;
+pub(crate) const DWMWA_TEXT_COLOR: u32 = 36;
+
+/// Canonical Scribble titlebar ink color (`0xRRGGBB`) for Windows `DWMWA_TEXT_COLOR`.
+pub(crate) const fn win32_titlebar_text_rgb(is_dark: bool) -> u32 {
+    if is_dark { 0xF2_F0_E8 } else { 0x15_15_15 }
+}
+
+/// Computes `(use_dark_mode, caption_colorref, text_colorref)` for Win32 `DwmSetWindowAttribute`.
+pub(crate) const fn win32_dwm_titlebar_attributes(is_dark: bool, bg_rgb: u32) -> (u32, u32, u32) {
+    let dark_flag = if is_dark { 1 } else { 0 };
+    let caption = crate::rgb_u24_to_win32_colorref(bg_rgb);
+    let text = crate::rgb_u24_to_win32_colorref(win32_titlebar_text_rgb(is_dark));
+    (dark_flag, caption, text)
+}
+
+/// Applies native Windows 10/11 DWM dark mode, caption color, and title text color to every
+/// top-level window owned by this process whose title matches `title`.
+pub fn apply_window_titlebar_theme(
+    title: &str,
+    is_dark: bool,
+    bg_rgb: u32,
+) -> PlatformResult<bool> {
+    if title.is_empty() {
+        return Ok(false);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        hud::apply_titlebar_theme(title, is_dark, bg_rgb)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (is_dark, bg_rgb);
+        Ok(false)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Platform-neutral Win32 input, GDI, and UIA helpers (unit-tested on all OSes)
 // ---------------------------------------------------------------------------
@@ -1811,7 +1850,10 @@ mod hud {
     use std::ffi::c_void;
     use std::sync::Mutex;
 
-    use super::{WS_EX_LAYERED, hud_window_styles};
+    use super::{
+        DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, WS_EX_LAYERED,
+        hud_window_styles, win32_dwm_titlebar_attributes,
+    };
     use crate::{
         DisplayBounds, HUD_WINDOW_TITLE, OverlayHints, PlatformError, PlatformResult, RectF,
         compute_overlay_placement,
@@ -1861,6 +1903,82 @@ mod hud {
         fn SetLayeredWindowAttributes(window: Hwnd, key: u32, alpha: u8, flags: u32) -> i32;
         fn GetWindowRect(window: Hwnd, rect: *mut Rect) -> i32;
         fn SystemParametersInfoW(action: u32, param: u32, data: *mut Rect, update: u32) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: Hwnd,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    struct TitleMatchQuery<'a> {
+        expected: &'a str,
+        matches: Vec<Hwnd>,
+    }
+
+    unsafe extern "system" fn collect_windows_by_title(window: Hwnd, data: isize) -> i32 {
+        unsafe {
+            let query = &mut *(data as *mut TitleMatchQuery<'_>);
+            let mut process_id = 0;
+            GetWindowThreadProcessId(window, &mut process_id);
+            if process_id == std::process::id() {
+                let mut title = [0u16; 256];
+                let len = GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32);
+                if len > 0 && String::from_utf16_lossy(&title[..len as usize]) == query.expected {
+                    query.matches.push(window);
+                }
+            }
+        }
+        1
+    }
+
+    pub(super) fn apply_titlebar_theme(
+        title: &str,
+        is_dark: bool,
+        bg_rgb: u32,
+    ) -> PlatformResult<bool> {
+        let mut query = TitleMatchQuery {
+            expected: title,
+            matches: Vec::new(),
+        };
+        unsafe {
+            EnumWindows(
+                collect_windows_by_title,
+                (&mut query as *mut TitleMatchQuery<'_>) as isize,
+            );
+        }
+        if query.matches.is_empty() {
+            return Ok(false);
+        }
+        let (dark_flag, caption_color, text_color) = win32_dwm_titlebar_attributes(is_dark, bg_rgb);
+        let attr_size = std::mem::size_of::<u32>() as u32;
+        for hwnd in &query.matches {
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    *hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&dark_flag as *const u32).cast::<c_void>(),
+                    attr_size,
+                );
+                let _ = DwmSetWindowAttribute(
+                    *hwnd,
+                    DWMWA_CAPTION_COLOR,
+                    (&caption_color as *const u32).cast::<c_void>(),
+                    attr_size,
+                );
+                let _ = DwmSetWindowAttribute(
+                    *hwnd,
+                    DWMWA_TEXT_COLOR,
+                    (&text_color as *const u32).cast::<c_void>(),
+                    attr_size,
+                );
+            }
+        }
+        Ok(true)
     }
 
     /// Original `(style, extended style)` per restyled window.
@@ -2155,5 +2273,24 @@ mod tests {
 
         assert_eq!(compute_capture_target_size(1920, 1080, 1280), (1280, 720));
         assert_eq!(compute_capture_target_size(800, 600, 1280), (800, 600));
+    }
+
+    #[test]
+    fn dwm_titlebar_attributes_match_scribble_light_and_dark_themes() {
+        assert_eq!(DWMWA_USE_IMMERSIVE_DARK_MODE, 20);
+        assert_eq!(DWMWA_CAPTION_COLOR, 35);
+        assert_eq!(DWMWA_TEXT_COLOR, 36);
+
+        // Dark ("Chalk on Slate"): paper #141413 -> 0x00131414, ink #F2F0E8 -> 0x00E8F0F2.
+        assert_eq!(
+            win32_dwm_titlebar_attributes(true, 0x14_14_13),
+            (1, 0x0013_1414, 0x00E8_F0F2)
+        );
+        // Light ("Warm Paper"): paper #F7F5EF -> 0x00EFF5F7, ink #151515 -> 0x00151515.
+        assert_eq!(
+            win32_dwm_titlebar_attributes(false, 0xF7_F5_EF),
+            (0, 0x00EF_F5F7, 0x0015_1515)
+        );
+        assert!(!apply_window_titlebar_theme("", true, 0x14_14_13).unwrap());
     }
 }

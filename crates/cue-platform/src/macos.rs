@@ -1492,6 +1492,25 @@ unsafe fn msg_send_id_usize(receiver: ObjcId, sel: ObjcSel, arg: usize) -> ObjcI
     unsafe { f(receiver, sel, arg) }
 }
 
+unsafe fn msg_send_id_id(receiver: ObjcId, sel: ObjcSel, arg: ObjcId) -> ObjcId {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcId =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg) }
+}
+
+unsafe fn msg_send_id_f64x4(
+    receiver: ObjcId,
+    sel: ObjcSel,
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+) -> ObjcId {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, f64, f64, f64, f64) -> ObjcId =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, a, b, c, d) }
+}
+
 unsafe fn msg_send_id_id_id(receiver: ObjcId, sel: ObjcSel, arg1: ObjcId, arg2: ObjcId) -> ObjcId {
     let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcId) -> ObjcId =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
@@ -3001,6 +3020,103 @@ pub fn position_hud_window_by_title(
             }
             matched = true;
         }
+        Ok(matched)
+    }
+}
+
+/// Returns the AppKit `NSAppearanceName` identifier matching Cue's light/dark theme.
+pub(crate) const fn ns_appearance_name(is_dark: bool) -> &'static str {
+    if is_dark {
+        "NSAppearanceNameDarkAqua"
+    } else {
+        "NSAppearanceNameAqua"
+    }
+}
+
+/// Applies the native macOS window appearance, transparent titlebar, and sRGB background color
+/// to every open `NSWindow` in `[NSApp windows]` whose title matches `title`.
+///
+/// Leaves `styleMask` untouched so the standard titlebar strip (traffic lights + title text)
+/// stays cleanly above the GPUI content view without overlapping the top tab bar.
+pub fn apply_window_titlebar_theme(
+    title: &str,
+    is_dark: bool,
+    bg_rgb: u32,
+) -> PlatformResult<bool> {
+    if title.is_empty() || !is_appkit_main_thread_ready() {
+        return Ok(false);
+    }
+    let expected = title.as_bytes();
+    let (r, g, b) = crate::rgb_u24_to_srgb_components(bg_rgb);
+    let Some(appearance_name_cf) = cf_string_from_str(ns_appearance_name(is_dark)) else {
+        return Ok(false);
+    };
+
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let matched = (|| {
+            let app_cls = objc_class(c"NSApplication");
+            if app_cls.is_null() {
+                return false;
+            }
+            let app = msg_send_id0(app_cls, objc_sel(c"sharedApplication"));
+            if app.is_null() {
+                return false;
+            }
+            let windows = msg_send_id0(app, objc_sel(c"windows"));
+            if windows.is_null() {
+                return false;
+            }
+
+            let appearance_cls = objc_class(c"NSAppearance");
+            let appearance = if appearance_cls.is_null() {
+                std::ptr::null_mut()
+            } else {
+                msg_send_id_id(
+                    appearance_cls,
+                    objc_sel(c"appearanceNamed:"),
+                    appearance_name_cf.as_ptr() as ObjcId,
+                )
+            };
+
+            let color_cls = objc_class(c"NSColor");
+            let bg_color = if color_cls.is_null() {
+                std::ptr::null_mut()
+            } else {
+                msg_send_id_f64x4(
+                    color_cls,
+                    objc_sel(c"colorWithSRGBRed:green:blue:alpha:"),
+                    r,
+                    g,
+                    b,
+                    1.0,
+                )
+            };
+
+            let count = msg_send_usize0(windows, objc_sel(c"count"));
+            let sel_object_at = objc_sel(c"objectAtIndex:");
+            let sel_set_appearance = objc_sel(c"setAppearance:");
+            let sel_set_titlebar_transparent = objc_sel(c"setTitlebarAppearsTransparent:");
+            let sel_set_background_color = objc_sel(c"setBackgroundColor:");
+
+            let mut matched = false;
+            for idx in 0..count {
+                let win = msg_send_id_usize(windows, sel_object_at, idx);
+                if win.is_null() || ns_window_title_bytes(win) != Some(expected) {
+                    continue;
+                }
+                if !appearance.is_null() {
+                    msg_send_void_id(win, sel_set_appearance, appearance);
+                }
+                msg_send_void_bool(win, sel_set_titlebar_transparent, true);
+                if !bg_color.is_null() {
+                    msg_send_void_id(win, sel_set_background_color, bg_color);
+                }
+                matched = true;
+            }
+            matched
+        })();
+        objc_autoreleasePoolPop(pool);
         Ok(matched)
     }
 }
@@ -5652,5 +5768,12 @@ mod popover_anchor_tests {
         };
         assert_eq!(tray_command_to_menu_tag(cmd), 0);
         assert_eq!(tray_command_from_menu_tag(0), None);
+    }
+
+    #[test]
+    fn titlebar_appearance_name_matches_theme_mode() {
+        assert_eq!(ns_appearance_name(true), "NSAppearanceNameDarkAqua");
+        assert_eq!(ns_appearance_name(false), "NSAppearanceNameAqua");
+        assert!(!apply_window_titlebar_theme("Cue Settings", true, 0x14_14_13).unwrap());
     }
 }

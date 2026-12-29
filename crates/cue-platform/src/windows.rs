@@ -12,8 +12,7 @@ use crate::{
     DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds, InputInjector, MouseButton, OverlayHints,
     OverlayPlacement, PlatformBackend, PlatformError, PlatformResult, PngFrame, RectF,
     ScreenCapture, SecretStore, SystemTray, WindowOverlay, compute_active_window_crop_rect,
-    compute_capture_scale_factor, compute_overlay_placement, compute_rect_scale_factor,
-    parse_key_chord, parse_png_dimensions,
+    compute_overlay_placement, compute_rect_scale_factor, parse_key_chord, parse_png_dimensions,
 };
 
 const WINDOWS_CAPTURE_JPEG_QUALITY: u8 = 65;
@@ -92,6 +91,7 @@ impl WindowsPlatform {
         format!("'{}'", s.replace('\'', "''"))
     }
 
+    #[cfg(test)]
     fn build_capture_jpeg_script(path: &str, max_width: u32, quality: u8) -> String {
         Self::build_capture_rect_jpeg_script(path, None, max_width, quality)
     }
@@ -836,6 +836,7 @@ mod hud {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compute_capture_scale_factor;
 
     #[test]
     fn hud_styles_strip_chrome_and_float_without_activating() {

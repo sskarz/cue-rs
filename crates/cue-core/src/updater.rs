@@ -34,6 +34,12 @@ pub const MAX_RELEASE_ASSET_BYTES: usize = 512 * 1024 * 1024;
 /// Upper bound on a downloaded `SHA256SUMS.txt` manifest (1 MiB).
 pub const MAX_CHECKSUM_MANIFEST_BYTES: usize = 1024 * 1024;
 
+/// Upper bound on total uncompressed bytes allowed when extracting an update archive (1 GiB).
+pub const MAX_EXTRACTED_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Upper bound on the number of entries allowed inside an update archive.
+pub const MAX_ARCHIVE_ENTRIES: usize = 4096;
+
 const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
 const GITHUB_API_VERSION: &str = "2022-11-28";
 const GITHUB_PER_PAGE: &str = "100";
@@ -65,6 +71,8 @@ pub enum UpdateError {
     MissingChecksumManifest(String),
     #[error("release asset '{asset}' exceeds the {max} byte download limit")]
     AssetTooLarge { asset: String, max: usize },
+    #[error("update URL must use HTTPS: '{0}'")]
+    InsecureUrl(String),
     #[error("update staged file '{0}' is missing")]
     StagedFileMissing(String),
     #[error("{0}")]
@@ -769,6 +777,57 @@ pub struct VerifiedDownload {
     pub sha256: String,
 }
 
+fn is_loopback_host(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn is_allowed_update_url(url: &reqwest::Url, allow_insecure_loopback: bool) -> bool {
+    if url.scheme().eq_ignore_ascii_case("https") && url.host().is_some() {
+        return true;
+    }
+    allow_insecure_loopback && url.scheme().eq_ignore_ascii_case("http") && is_loopback_host(url)
+}
+
+fn validate_update_url(
+    raw: &str,
+    allow_insecure_loopback: bool,
+) -> Result<reqwest::Url, UpdateError> {
+    let trimmed = raw.trim();
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|_| UpdateError::InsecureUrl(raw.to_string()))?;
+    if !is_allowed_update_url(&parsed, allow_insecure_loopback) {
+        return Err(UpdateError::InsecureUrl(raw.to_string()));
+    }
+    Ok(parsed)
+}
+
+fn build_update_client(user_agent: &str, allow_insecure_loopback: bool) -> reqwest::Client {
+    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        if !is_allowed_update_url(attempt.url(), allow_insecure_loopback) {
+            return attempt.error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "redirect to insecure update URL blocked",
+            ));
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .timeout(DEFAULT_HTTP_TIMEOUT)
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .user_agent(user_agent.to_string())
+        .redirect(redirect)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 /// Checks GitHub Releases for newer versions of Aere Cue and resolves the
 /// matching OS + architecture release artifact and `SHA256SUMS.txt` URL.
 #[derive(Debug, Clone)]
@@ -780,6 +839,7 @@ pub struct UpdateChecker {
     target_os: Option<TargetOs>,
     target_arch: Option<TargetArch>,
     user_agent: String,
+    allow_insecure_loopback: bool,
 }
 
 impl UpdateChecker {
@@ -791,12 +851,7 @@ impl UpdateChecker {
     pub fn new(current_version: AppVersion) -> Self {
         let include_prereleases = current_version.is_prerelease();
         let user_agent = format!("AereCue/{current_version}");
-        let client = reqwest::Client::builder()
-            .timeout(DEFAULT_HTTP_TIMEOUT)
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .user_agent(user_agent.clone())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = build_update_client(&user_agent, false);
         Self {
             client,
             releases_url: DEFAULT_GITHUB_RELEASES_URL.to_string(),
@@ -805,7 +860,15 @@ impl UpdateChecker {
             target_os: TargetOs::current(),
             target_arch: TargetArch::current(),
             user_agent,
+            allow_insecure_loopback: false,
         }
+    }
+
+    /// Test-only opt-in allowing `http://127.0.0.1` / `http://localhost` mock servers.
+    #[cfg(test)]
+    pub(crate) fn with_allow_insecure_loopback(mut self, allow: bool) -> Self {
+        self.allow_insecure_loopback = allow;
+        self
     }
 
     /// Creates an [`UpdateChecker`] initialized with the compiled crate version.
@@ -931,15 +994,15 @@ impl UpdateChecker {
             else {
                 continue;
             };
-            let Some(asset) = release
-                .assets
-                .iter()
-                .find(|a| a.name == expected_asset && !a.browser_download_url.trim().is_empty())
-            else {
+            let Some(asset) = release.assets.iter().find(|a| {
+                a.name == expected_asset
+                    && validate_update_url(&a.browser_download_url, self.allow_insecure_loopback)
+                        .is_ok()
+            }) else {
                 debug!(
                     tag = %release.tag_name,
                     expected_asset = %expected_asset,
-                    "Skipping release without matching platform asset"
+                    "Skipping release without matching HTTPS platform asset"
                 );
                 continue;
             };
@@ -948,7 +1011,12 @@ impl UpdateChecker {
                 .assets
                 .iter()
                 .find(|a| {
-                    a.name == SHA256SUMS_ASSET_NAME && !a.browser_download_url.trim().is_empty()
+                    a.name == SHA256SUMS_ASSET_NAME
+                        && validate_update_url(
+                            &a.browser_download_url,
+                            self.allow_insecure_loopback,
+                        )
+                        .is_ok()
                 })
                 .map(|a| a.browser_download_url.clone());
 
@@ -1036,6 +1104,7 @@ impl UpdateChecker {
         let mut releases = Vec::new();
 
         for page in 0..GITHUB_MAX_RELEASE_PAGES {
+            validate_update_url(&url, self.allow_insecure_loopback)?;
             let response = self
                 .client
                 .get(&url)
@@ -1076,6 +1145,7 @@ impl UpdateChecker {
     }
 
     async fn fetch_sha256sums_text(&self, url: &str) -> Result<String, UpdateError> {
+        validate_update_url(url, self.allow_insecure_loopback)?;
         let response = self
             .client
             .get(url)
@@ -1121,6 +1191,7 @@ impl UpdateChecker {
 
     /// Downloads the raw bytes of `info`'s release asset, enforcing [`MAX_RELEASE_ASSET_BYTES`].
     pub async fn download_asset(&self, info: &ReleaseInfo) -> Result<Vec<u8>, UpdateError> {
+        validate_update_url(&info.asset_download_url, self.allow_insecure_loopback)?;
         let response = self
             .client
             .get(&info.asset_download_url)
@@ -1198,6 +1269,7 @@ impl UpdateChecker {
     where
         F: FnMut(DownloadProgress),
     {
+        validate_update_url(&info.asset_download_url, self.allow_insecure_loopback)?;
         let manifest_url = info
             .sha256sums_download_url
             .as_deref()
@@ -1809,9 +1881,25 @@ pub fn posix_shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// Quotes `value` as a PowerShell single-quoted literal (embedded `'` doubles to `''`).
+/// Quotes `value` as a PowerShell single-quoted literal.
+///
+/// PowerShell treats ASCII `'` and Unicode smart single quotes (`\u{2018}`, `\u{2019}`,
+/// `\u{201A}`, `\u{201B}`) as single-quote string delimiters; doubling each prevents
+/// string breakout and command injection.
 pub fn powershell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        match ch {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                out.push(ch);
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// Returns the trimmed path with its last component removed, understanding both `/` and `\`.
@@ -2184,29 +2272,62 @@ pub fn prepare_macos_staging(
     let mounted_app = plan.mount_point.join(MACOS_APP_BUNDLE_NAME);
     let mounted_binary = mounted_app.join(MACOS_BUNDLE_EXECUTABLE);
     let staged = (|| -> Result<(), UpdateError> {
-        if !mounted_app.is_dir() {
-            return Err(UpdateError::InstallerStep {
+        let app_meta =
+            std::fs::symlink_metadata(&mounted_app).map_err(|_| UpdateError::InstallerStep {
                 step: "verify bundle".to_string(),
                 detail: format!("{} is missing from the disk image", mounted_app.display()),
+            })?;
+        if app_meta.file_type().is_symlink() || !app_meta.file_type().is_dir() {
+            return Err(UpdateError::InstallerStep {
+                step: "verify bundle".to_string(),
+                detail: format!(
+                    "{} must be a regular app bundle directory (not a symlink)",
+                    mounted_app.display()
+                ),
             });
         }
-        if !mounted_binary.is_file() {
-            return Err(UpdateError::InstallerStep {
+        let bin_meta =
+            std::fs::symlink_metadata(&mounted_binary).map_err(|_| UpdateError::InstallerStep {
                 step: "verify bundle".to_string(),
                 detail: format!(
                     "{} is missing from the disk image",
                     mounted_binary.display()
                 ),
+            })?;
+        if bin_meta.file_type().is_symlink() || !bin_meta.file_type().is_file() {
+            return Err(UpdateError::InstallerStep {
+                step: "verify bundle".to_string(),
+                detail: format!(
+                    "{} must be a regular file inside the disk image",
+                    mounted_binary.display()
+                ),
+            });
+        }
+        let canonical_app = std::fs::canonicalize(&mounted_app)?;
+        let canonical_bin = std::fs::canonicalize(&mounted_binary)?;
+        if !canonical_bin.starts_with(&canonical_app) {
+            return Err(UpdateError::InstallerStep {
+                step: "verify bundle".to_string(),
+                detail: "mounted executable escapes Cue.app bundle".to_string(),
             });
         }
         runner(&macos_codesign_verify_command(&mounted_app))?;
         runner(&macos_ditto_command(&mounted_app, &plan.staged_app))?;
-        if !plan.staged_app.join(MACOS_BUNDLE_EXECUTABLE).is_file() {
-            return Err(UpdateError::InstallerStep {
+        let staged_binary = plan.staged_app.join(MACOS_BUNDLE_EXECUTABLE);
+        let staged_meta =
+            std::fs::symlink_metadata(&staged_binary).map_err(|_| UpdateError::InstallerStep {
                 step: "stage app".to_string(),
                 detail: format!(
                     "{} was not copied out of the disk image",
                     plan.staged_app.display()
+                ),
+            })?;
+        if staged_meta.file_type().is_symlink() || !staged_meta.file_type().is_file() {
+            return Err(UpdateError::InstallerStep {
+                step: "stage app".to_string(),
+                detail: format!(
+                    "{} is not a regular executable file",
+                    staged_binary.display()
                 ),
             });
         }
@@ -2597,6 +2718,327 @@ pub enum PreparedUpdate {
     },
 }
 
+/// Validates that an archive entry path is relative, normalized, and cannot escape staging.
+fn validate_archive_entry_path(raw: &str, step: &str) -> Result<(), UpdateError> {
+    if raw.is_empty() || raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err(UpdateError::InstallerStep {
+            step: step.to_string(),
+            detail: "archive contains an invalid or control-character entry path".to_string(),
+        });
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(UpdateError::InstallerStep {
+            step: step.to_string(),
+            detail: format!("archive contains an absolute path entry: '{raw}'"),
+        });
+    }
+    for segment in raw.split(['/', '\\']) {
+        if segment == ".." {
+            return Err(UpdateError::InstallerStep {
+                step: step.to_string(),
+                detail: format!("archive contains a path traversal entry: '{raw}'"),
+            });
+        }
+        if segment.contains(':') {
+            return Err(UpdateError::InstallerStep {
+                step: step.to_string(),
+                detail: format!("archive contains a drive or stream path entry: '{raw}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validates a `.zip` archive's Central Directory before invoking `Expand-Archive`:
+/// blocks zip-slip (`..`, absolute/drive paths), Unix symlink entries, excessive entry counts,
+/// and decompression bombs exceeding [`MAX_EXTRACTED_ARCHIVE_BYTES`].
+fn validate_zip_archive(archive: &Path) -> Result<(), UpdateError> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    const CD_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+    const MAX_EOCD_SEARCH: usize = 65_557;
+
+    let step = "validate zip";
+    let mut file = std::fs::File::open(archive)?;
+    let file_len = file.metadata()?.len();
+    if file_len > MAX_RELEASE_ASSET_BYTES as u64 {
+        return Err(UpdateError::AssetTooLarge {
+            asset: archive.display().to_string(),
+            max: MAX_RELEASE_ASSET_BYTES,
+        });
+    }
+    if file_len < 22 {
+        return Err(UpdateError::InstallerStep {
+            step: step.to_string(),
+            detail: "zip archive is truncated".to_string(),
+        });
+    }
+
+    let search_len = (file_len as usize).min(MAX_EOCD_SEARCH);
+    file.seek(SeekFrom::End(-(search_len as i64)))?;
+    let mut tail = vec![0u8; search_len];
+    file.read_exact(&mut tail)?;
+
+    let eocd_pos = (0..=tail.len().saturating_sub(22))
+        .rev()
+        .find(|&i| tail[i..i + 4] == EOCD_SIG)
+        .ok_or_else(|| UpdateError::InstallerStep {
+            step: step.to_string(),
+            detail: "zip archive is missing end-of-central-directory record".to_string(),
+        })?;
+    let eocd = &tail[eocd_pos..];
+    let entry_count = u16::from_le_bytes([eocd[10], eocd[11]]);
+    let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]);
+    let cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]);
+
+    if entry_count == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
+        return Err(UpdateError::InstallerStep {
+            step: step.to_string(),
+            detail: "unsupported ZIP64 archive".to_string(),
+        });
+    }
+    if usize::from(entry_count) > MAX_ARCHIVE_ENTRIES {
+        return Err(UpdateError::InstallerStep {
+            step: step.to_string(),
+            detail: format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entry limit"),
+        });
+    }
+    let cd_end = u64::from(cd_offset)
+        .checked_add(u64::from(cd_size))
+        .ok_or_else(|| UpdateError::InstallerStep {
+            step: step.to_string(),
+            detail: "zip central directory offset overflow".to_string(),
+        })?;
+    if cd_end > file_len || (cd_size as usize) > MAX_RELEASE_ASSET_BYTES {
+        return Err(UpdateError::InstallerStep {
+            step: step.to_string(),
+            detail: "zip central directory is out of bounds".to_string(),
+        });
+    }
+
+    file.seek(SeekFrom::Start(u64::from(cd_offset)))?;
+    let mut cd = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd)?;
+
+    let mut pos = 0usize;
+    let mut total_uncompressed = 0u64;
+    for _ in 0..entry_count {
+        if pos + 46 > cd.len() || cd[pos..pos + 4] != CD_SIG {
+            return Err(UpdateError::InstallerStep {
+                step: step.to_string(),
+                detail: "malformed zip central directory entry".to_string(),
+            });
+        }
+        let version_made_by = u16::from_le_bytes([cd[pos + 4], cd[pos + 5]]);
+        let uncompressed =
+            u32::from_le_bytes([cd[pos + 24], cd[pos + 25], cd[pos + 26], cd[pos + 27]]);
+        let name_len = usize::from(u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]));
+        let extra_len = usize::from(u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]));
+        let comment_len = usize::from(u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]));
+        let external_attrs =
+            u32::from_le_bytes([cd[pos + 38], cd[pos + 39], cd[pos + 40], cd[pos + 41]]);
+
+        let name_start = pos + 46;
+        let name_end = name_start.saturating_add(name_len);
+        let next_pos = name_end
+            .saturating_add(extra_len)
+            .saturating_add(comment_len);
+        if next_pos > cd.len() {
+            return Err(UpdateError::InstallerStep {
+                step: step.to_string(),
+                detail: "zip entry header extends past central directory".to_string(),
+            });
+        }
+
+        // Reject Unix symlink entries (creator OS == 3 and S_IFLNK == 0o120000).
+        let unix_mode = (external_attrs >> 16) & 0o170000;
+        if (version_made_by >> 8) == 3 && unix_mode == 0o120000 {
+            return Err(UpdateError::InstallerStep {
+                step: step.to_string(),
+                detail: "zip archive contains a symlink entry".to_string(),
+            });
+        }
+
+        let name = std::str::from_utf8(&cd[name_start..name_end]).map_err(|_| {
+            UpdateError::InstallerStep {
+                step: step.to_string(),
+                detail: "zip archive contains a non-UTF-8 entry path".to_string(),
+            }
+        })?;
+        validate_archive_entry_path(name, step)?;
+
+        total_uncompressed = total_uncompressed.saturating_add(u64::from(uncompressed));
+        if total_uncompressed > MAX_EXTRACTED_ARCHIVE_BYTES {
+            return Err(UpdateError::InstallerStep {
+                step: step.to_string(),
+                detail: format!(
+                    "zip archive uncompressed size exceeds {MAX_EXTRACTED_ARCHIVE_BYTES} byte limit"
+                ),
+            });
+        }
+
+        pos = next_pos;
+    }
+
+    Ok(())
+}
+
+/// Validates a `.tar.gz` archive before extraction: blocks tar-slip (`..`, absolute paths),
+/// symlinks, hardlinks, device nodes, excessive entry counts, and oversized declared entries.
+fn validate_tar_gz_archive(archive: &Path) -> Result<(), UpdateError> {
+    let step = "validate tar.gz";
+    let file_len = std::fs::metadata(archive)?.len();
+    if file_len > MAX_RELEASE_ASSET_BYTES as u64 {
+        return Err(UpdateError::AssetTooLarge {
+            asset: archive.display().to_string(),
+            max: MAX_RELEASE_ASSET_BYTES,
+        });
+    }
+
+    let list_output = Command::new("tar")
+        .arg("-tzf")
+        .arg(archive)
+        .output()
+        .map_err(|err| UpdateError::InstallerStep {
+            step: step.to_string(),
+            detail: err.to_string(),
+        })?;
+    if !list_output.status.success() {
+        return Err(UpdateError::InstallerStep {
+            step: step.to_string(),
+            detail: truncate_message(String::from_utf8_lossy(&list_output.stderr).trim()),
+        });
+    }
+    let names_text =
+        std::str::from_utf8(&list_output.stdout).map_err(|_| UpdateError::InstallerStep {
+            step: step.to_string(),
+            detail: "tar.gz archive contains a non-UTF-8 entry path".to_string(),
+        })?;
+    let mut entry_count = 0usize;
+    for line in names_text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(UpdateError::InstallerStep {
+                step: step.to_string(),
+                detail: format!("tar.gz archive exceeds {MAX_ARCHIVE_ENTRIES} entry limit"),
+            });
+        }
+        validate_archive_entry_path(line, step)?;
+    }
+
+    let verbose_output = Command::new("tar")
+        .arg("-tvzf")
+        .arg(archive)
+        .output()
+        .map_err(|err| UpdateError::InstallerStep {
+            step: step.to_string(),
+            detail: err.to_string(),
+        })?;
+    if !verbose_output.status.success() {
+        return Err(UpdateError::InstallerStep {
+            step: step.to_string(),
+            detail: truncate_message(String::from_utf8_lossy(&verbose_output.stderr).trim()),
+        });
+    }
+    let verbose_text = String::from_utf8_lossy(&verbose_output.stdout);
+    let mut total_bytes = 0u64;
+    for line in verbose_text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let kind = trimmed.as_bytes()[0];
+        if kind != b'-' && kind != b'd' {
+            return Err(UpdateError::InstallerStep {
+                step: step.to_string(),
+                detail: format!(
+                    "tar.gz archive contains disallowed non-regular entry type '{}'",
+                    kind as char
+                ),
+            });
+        }
+        // GNU tar (`-rw-r--r-- user/group 1234 ...`) puts size at token 2;
+        // BSD tar (`-rw-r--r--  0 user group 1234 ...`) puts size at token 4.
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let size = tokens
+            .get(4)
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| tokens.get(2).and_then(|s| s.parse::<u64>().ok()))
+            .unwrap_or(0);
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > MAX_EXTRACTED_ARCHIVE_BYTES {
+            return Err(UpdateError::InstallerStep {
+                step: step.to_string(),
+                detail: format!(
+                    "tar.gz archive uncompressed size exceeds {MAX_EXTRACTED_ARCHIVE_BYTES} byte limit"
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Post-extraction verification ensuring no symlinks, escaping paths, excessive entry counts,
+/// or oversized trees exist inside `staging_dir`.
+fn verify_staging_tree_confined(staging_dir: &Path, step: &str) -> Result<(), UpdateError> {
+    let canonical_root = std::fs::canonicalize(staging_dir)?;
+    let mut stack = vec![canonical_root.clone()];
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            entries += 1;
+            if entries > MAX_ARCHIVE_ENTRIES {
+                return Err(UpdateError::InstallerStep {
+                    step: step.to_string(),
+                    detail: format!("extracted archive exceeds {MAX_ARCHIVE_ENTRIES} entry limit"),
+                });
+            }
+            let file_type = entry.file_type()?;
+            let path = entry.path();
+            if file_type.is_symlink() {
+                return Err(UpdateError::InstallerStep {
+                    step: step.to_string(),
+                    detail: format!("extracted archive contains a symlink: {}", path.display()),
+                });
+            }
+            let canonical = std::fs::canonicalize(&path)?;
+            if !canonical.starts_with(&canonical_root) {
+                return Err(UpdateError::InstallerStep {
+                    step: step.to_string(),
+                    detail: format!(
+                        "extracted path escapes staging directory: {}",
+                        path.display()
+                    ),
+                });
+            }
+            if file_type.is_dir() {
+                stack.push(canonical);
+            } else if file_type.is_file() {
+                let len = std::fs::symlink_metadata(&path)?.len();
+                total_bytes = total_bytes.saturating_add(len);
+                if total_bytes > MAX_EXTRACTED_ARCHIVE_BYTES {
+                    return Err(UpdateError::InstallerStep {
+                        step: step.to_string(),
+                        detail: format!(
+                            "extracted archive exceeds {MAX_EXTRACTED_ARCHIVE_BYTES} byte limit"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Verifies the archive is present and unpacks it into `staging_dir` for `target_os` (macOS needs
 /// no unpacking step: the `.dmg` is mounted at install time).
 pub fn extract_staged_update(
@@ -2613,39 +3055,52 @@ pub fn extract_staged_update(
         std::fs::remove_dir_all(staging_dir)?;
     }
     std::fs::create_dir_all(staging_dir)?;
-    match target_os {
-        TargetOs::MacOs => Ok(PreparedUpdate::MacOsDmg {
-            dmg_path: archive.to_path_buf(),
-        }),
-        TargetOs::Windows => {
-            run_command_spec(&windows_extract_command(archive, staging_dir))?;
-            let exe_path = find_file_named(
-                staging_dir,
-                &[WINDOWS_EXECUTABLE_NAME, "cue.exe", "cue-gpui.exe"],
-                3,
-            )
-            .ok_or_else(|| UpdateError::InstallerStep {
-                step: "extract zip".to_string(),
-                detail: format!("{WINDOWS_EXECUTABLE_NAME} was not found inside the archive"),
-            })?;
-            Ok(PreparedUpdate::WindowsBundle {
-                staging_dir: staging_dir.to_path_buf(),
-                exe_path,
-            })
-        }
-        TargetOs::Linux => {
-            run_command_spec(&linux_extract_command(archive, staging_dir))?;
-            let binary_path = find_file_named(staging_dir, &[LINUX_EXECUTABLE_NAME, "cue-gpui"], 3)
+    let result = (|| -> Result<PreparedUpdate, UpdateError> {
+        match target_os {
+            TargetOs::MacOs => Ok(PreparedUpdate::MacOsDmg {
+                dmg_path: archive.to_path_buf(),
+            }),
+            TargetOs::Windows => {
+                validate_zip_archive(archive)?;
+                run_command_spec(&windows_extract_command(archive, staging_dir))?;
+                verify_staging_tree_confined(staging_dir, "extract zip")?;
+                let exe_path = find_file_named(
+                    staging_dir,
+                    &[WINDOWS_EXECUTABLE_NAME, "cue.exe", "cue-gpui.exe"],
+                    3,
+                )
                 .ok_or_else(|| UpdateError::InstallerStep {
-                    step: "extract tar.gz".to_string(),
-                    detail: format!("{LINUX_EXECUTABLE_NAME} was not found inside the archive"),
+                    step: "extract zip".to_string(),
+                    detail: format!("{WINDOWS_EXECUTABLE_NAME} was not found inside the archive"),
                 })?;
-            Ok(PreparedUpdate::LinuxBinary {
-                staging_dir: staging_dir.to_path_buf(),
-                binary_path,
-            })
+                Ok(PreparedUpdate::WindowsBundle {
+                    staging_dir: staging_dir.to_path_buf(),
+                    exe_path,
+                })
+            }
+            TargetOs::Linux => {
+                validate_tar_gz_archive(archive)?;
+                run_command_spec(&linux_extract_command(archive, staging_dir))?;
+                verify_staging_tree_confined(staging_dir, "extract tar.gz")?;
+                let binary_path =
+                    find_file_named(staging_dir, &[LINUX_EXECUTABLE_NAME, "cue-gpui"], 3)
+                        .ok_or_else(|| UpdateError::InstallerStep {
+                            step: "extract tar.gz".to_string(),
+                            detail: format!(
+                                "{LINUX_EXECUTABLE_NAME} was not found inside the archive"
+                            ),
+                        })?;
+                Ok(PreparedUpdate::LinuxBinary {
+                    staging_dir: staging_dir.to_path_buf(),
+                    binary_path,
+                })
+            }
         }
+    })();
+    if result.is_err() && target_os != TargetOs::MacOs {
+        let _ = std::fs::remove_dir_all(staging_dir);
     }
+    result
 }
 
 /// Installs the verified, staged update and arranges for Cue to relaunch into the new version.
@@ -3847,6 +4302,7 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
 
         let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
             .with_client(local_client())
+            .with_allow_insecure_loopback(true)
             .with_releases_url(server.url("/releases"))
             .with_target_os(TargetOs::Linux);
         let releases = checker.fetch_releases().await.unwrap();
@@ -3877,6 +4333,7 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
         });
         let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
             .with_client(local_client())
+            .with_allow_insecure_loopback(true)
             .with_releases_url(server.url("/releases?per_page=30"));
         let releases = checker.fetch_releases().await.unwrap();
         assert_eq!(releases.len(), 1);
@@ -3895,6 +4352,7 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
         let server = FakeHttpServer::start(|_| vec![FakeResponse::new(403, long_body)]);
         let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
             .with_client(local_client())
+            .with_allow_insecure_loopback(true)
             .with_releases_url(server.url("/releases"));
         let err = checker.fetch_releases().await.unwrap_err();
         match err {
@@ -3914,6 +4372,7 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
         let server = FakeHttpServer::start(|_| vec![FakeResponse::text(&manifest)]);
         let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
             .with_client(local_client())
+            .with_allow_insecure_loopback(true)
             .with_target_os(TargetOs::Linux);
         let sums = checker
             .fetch_sha256sums(&server.url("/download/SHA256SUMS.txt"))
@@ -3939,6 +4398,7 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
         });
         let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
             .with_client(local_client())
+            .with_allow_insecure_loopback(true)
             .with_target_os(TargetOs::MacOs);
         let info = release_info(&server, "v0.2.0", "Cue-v0.2.0-macos-arm64.dmg");
         let downloaded = checker.download_and_verify_asset(&info).await.unwrap();
@@ -3964,6 +4424,7 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
         });
         let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
             .with_client(local_client())
+            .with_allow_insecure_loopback(true)
             .with_target_os(TargetOs::MacOs);
         let info = release_info(&server, "v0.2.0", "Cue-v0.2.0-macos-arm64.dmg");
         let err = checker.download_and_verify_asset(&info).await.unwrap_err();
@@ -3982,6 +4443,7 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
         let server = FakeHttpServer::start(|_| vec![FakeResponse::text(&manifest)]);
         let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
             .with_client(local_client())
+            .with_allow_insecure_loopback(true)
             .with_target_os(TargetOs::MacOs);
 
         let info = release_info(&server, "v0.2.0", "Cue-v0.2.0-macos-arm64.dmg");
@@ -4012,6 +4474,7 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
         });
         let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
             .with_client(local_client())
+            .with_allow_insecure_loopback(true)
             .with_target_os(TargetOs::Linux);
         let info = release_info(&server, "v0.2.0", "Cue-v0.2.0-linux-x64.tar.gz");
         let err = checker.download_asset(&info).await.unwrap_err();
@@ -4027,6 +4490,7 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
         let server = FakeHttpServer::start(|_| vec![FakeResponse::new(404, "missing asset")]);
         let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
             .with_client(local_client())
+            .with_allow_insecure_loopback(true)
             .with_target_os(TargetOs::Linux);
         let info = release_info(&server, "v0.2.0", "Cue-v0.2.0-linux-x64.tar.gz");
         let err = checker.download_asset(&info).await.unwrap_err();
@@ -4464,6 +4928,7 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
         });
         let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
             .with_client(local_client())
+            .with_allow_insecure_loopback(true)
             .with_target_os(TargetOs::MacOs);
         let info = release_info(&server, "v0.2.0", "Cue-v0.2.0-macos-arm64.dmg");
         let dir = fresh_temp_dir("stream-ok");
@@ -4524,6 +4989,7 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
         });
         let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
             .with_client(local_client())
+            .with_allow_insecure_loopback(true)
             .with_target_os(TargetOs::MacOs);
         let info = release_info(&server, "v0.2.0", "Cue-v0.2.0-macos-arm64.dmg");
         let dir = fresh_temp_dir("stream-tamper");
@@ -4553,6 +5019,7 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
         let server = FakeHttpServer::start(|_| vec![FakeResponse::text(&manifest)]);
         let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
             .with_client(local_client())
+            .with_allow_insecure_loopback(true)
             .with_target_os(TargetOs::MacOs);
         let info = release_info(&server, "v0.2.0", "Cue-v0.2.0-macos-arm64.dmg");
         let dir = fresh_temp_dir("stream-missing");
@@ -4604,6 +5071,7 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
         });
         let checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
             .with_client(local_client())
+            .with_allow_insecure_loopback(true)
             .with_target_os(TargetOs::MacOs);
         let info = release_info(&server, "v0.2.0", "big.dmg");
         let dir = fresh_temp_dir("stream-oversize");
@@ -5322,5 +5790,243 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.bin
         };
         let err = install_and_relaunch(Path::new("/tmp/whatever.zip"), &context, 1).unwrap_err();
         assert!(matches!(err, UpdateError::UnsupportedPlatform));
+    }
+
+    #[tokio::test]
+    async fn https_is_strictly_enforced_for_releases_manifests_and_assets_by_default() {
+        let checker =
+            UpdateChecker::new(AppVersion::parse("0.1.0").unwrap()).with_target_os(TargetOs::Linux);
+
+        for bad_url in [
+            "http://127.0.0.1:8080/releases",
+            "http://localhost:8080/releases",
+            "http://example.com/releases",
+            "file:///etc/passwd",
+            "ftp://example.com/releases",
+        ] {
+            let err = checker
+                .clone()
+                .with_releases_url(bad_url)
+                .fetch_releases()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, UpdateError::InsecureUrl(_)),
+                "expected InsecureUrl for releases URL {bad_url}, got {err:?}"
+            );
+
+            let err = checker.fetch_sha256sums(bad_url).await.unwrap_err();
+            assert!(
+                matches!(err, UpdateError::InsecureUrl(_)),
+                "expected InsecureUrl for manifest URL {bad_url}, got {err:?}"
+            );
+
+            let mut info = sample_release("v0.2.0");
+            info.asset_download_url = bad_url.to_string();
+            let err = checker.download_asset(&info).await.unwrap_err();
+            assert!(
+                matches!(err, UpdateError::InsecureUrl(_)),
+                "expected InsecureUrl for asset URL {bad_url}, got {err:?}"
+            );
+        }
+
+        // Even with test loopback opt-in, non-loopback HTTP Link pagination is rejected.
+        let server = FakeHttpServer::start(|_| {
+            vec![
+                FakeResponse::json(&json!([
+                    {"tag_name": "v0.1.5", "draft": false, "prerelease": false, "assets": []}
+                ]))
+                .with_header("Link", "<http://example.com/releases?page=2>; rel=\"next\""),
+            ]
+        });
+        let loopback_checker = UpdateChecker::new(AppVersion::parse("0.1.0").unwrap())
+            .with_client(local_client())
+            .with_allow_insecure_loopback(true)
+            .with_releases_url(server.url("/releases"));
+        let err = loopback_checker.fetch_releases().await.unwrap_err();
+        assert!(matches!(err, UpdateError::InsecureUrl(_)));
+
+        // select_update ignores releases whose assets use plaintext HTTP.
+        let insecure_releases = json!([
+            {
+                "tag_name": "v0.9.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "Cue-v0.9.0-linux-x64.tar.gz",
+                        "browser_download_url": "http://example.com/Cue-v0.9.0-linux-x64.tar.gz",
+                        "size": 100
+                    }
+                ]
+            }
+        ]);
+        let parsed: Vec<GitHubRelease> = serde_json::from_value(insecure_releases).unwrap();
+        assert_eq!(
+            checker.select_update(&parsed).unwrap(),
+            UpdateStatus::UpToDate
+        );
+    }
+
+    #[test]
+    fn powershell_single_quote_escapes_unicode_smart_quotes() {
+        let injected = "C:\\Users\\a\u{2019};calc.exe;\u{2018}b\u{201A}c\u{201B}";
+        let quoted = powershell_single_quote(injected);
+        assert!(quoted.starts_with('\'') && quoted.ends_with('\''));
+        assert!(quoted.contains("\u{2019}\u{2019}"));
+        assert!(quoted.contains("\u{2018}\u{2018}"));
+        assert!(quoted.contains("\u{201A}\u{201A}"));
+        assert!(quoted.contains("\u{201B}\u{201B}"));
+    }
+
+    fn build_minimal_zip(entries: &[(&str, u32, u16, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, uncompressed_size, version_made_by, external_attrs) in entries {
+            let local_offset = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            // Minimal Local File Header (30 bytes + name)
+            out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // compression (store)
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            out.extend_from_slice(&0u32.to_le_bytes()); // compressed size
+            out.extend_from_slice(&uncompressed_size.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+
+            // Central Directory File Header (46 bytes + name)
+            cd.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            cd.extend_from_slice(&version_made_by.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+            cd.extend_from_slice(&0u16.to_le_bytes()); // compression
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            cd.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            cd.extend_from_slice(&0u32.to_le_bytes()); // compressed size
+            cd.extend_from_slice(&uncompressed_size.to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            cd.extend_from_slice(&external_attrs.to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        // End of Central Directory (22 bytes)
+        out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn validate_zip_archive_blocks_zip_slip_symlinks_and_bombs() {
+        let dir = fresh_temp_dir("zip-validate");
+
+        let ok_zip = dir.join("ok.zip");
+        std::fs::write(&ok_zip, build_minimal_zip(&[("Cue/Cue.exe", 1024, 0, 0)])).unwrap();
+        validate_zip_archive(&ok_zip).unwrap();
+
+        for (label, entries) in [
+            ("dotdot", vec![("../evil.exe", 10, 0, 0)]),
+            ("abs", vec![("/etc/passwd", 10, 0, 0)]),
+            ("drive", vec![("C:\\evil.exe", 10, 0, 0)]),
+            ("symlink", vec![("Cue/link", 10, 3 << 8, 0o120777u32 << 16)]),
+            ("bomb", vec![("Cue/big.bin", u32::MAX - 1, 0, 0)]),
+        ] {
+            let p = dir.join(format!("{label}.zip"));
+            std::fs::write(&p, build_minimal_zip(&entries)).unwrap();
+            assert!(
+                validate_zip_archive(&p).is_err(),
+                "expected validate_zip_archive to reject {label}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_staged_update_blocks_tar_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = fresh_temp_dir("tar-symlink");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        symlink("/etc/passwd", src.join("cue")).unwrap();
+        let archive = dir.join("evil.tar.gz");
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .arg("cue")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let staging = dir.join("staging");
+        let err = extract_staged_update(&archive, TargetOs::Linux, &staging).unwrap_err();
+        assert!(
+            matches!(err, UpdateError::InstallerStep { ref step, .. } if step == "validate tar.gz"),
+            "expected validate tar.gz failure, got {err:?}"
+        );
+        assert!(!staging.exists(), "failed extraction must clean up staging");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_macos_staging_rejects_symlinked_bundle_or_binary() {
+        use std::os::unix::fs::symlink;
+
+        let dir = fresh_temp_dir("mac-stage-symlink");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("Cue"), b"outside").unwrap();
+        let dmg = dir.join("Cue.dmg");
+        std::fs::write(&dmg, b"dmg").unwrap();
+        let plan = macos_install_plan(&dmg, &dir.join("Cue.app"), None, 59);
+
+        let mut detached = false;
+        let err = prepare_macos_staging(&plan, &mut |command| {
+            if command.program == "hdiutil" && command.args[0] == "attach" {
+                let binary = plan
+                    .mount_point
+                    .join(MACOS_APP_BUNDLE_NAME)
+                    .join(MACOS_BUNDLE_EXECUTABLE);
+                std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+                symlink(outside.join("Cue"), &binary).unwrap();
+            } else if command.program == "hdiutil" && command.args[0] == "detach" {
+                detached = true;
+                let _ = std::fs::remove_dir_all(&plan.mount_point);
+                std::fs::create_dir_all(&plan.mount_point).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, UpdateError::InstallerStep { ref step, .. } if step == "verify bundle")
+        );
+        assert!(
+            detached,
+            "disk image must be detached even on symlink rejection"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

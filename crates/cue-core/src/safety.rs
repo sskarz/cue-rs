@@ -853,9 +853,40 @@ fn strip_format_characters(input: &str) -> String {
 }
 
 fn canonical_host(raw: &str) -> String {
-    let trimmed = raw.trim().to_ascii_lowercase();
+    let stripped = strip_format_characters(raw);
+    let trimmed = stripped.trim().to_ascii_lowercase();
     let trimmed = trimmed.trim_end_matches('.');
     trimmed.strip_prefix("www.").unwrap_or(trimmed).to_string()
+}
+
+/// Decodes `%XX` ASCII hex escapes in a URL path or query component for security matching.
+/// Malformed escapes are preserved literally.
+fn percent_decode_ascii_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn is_word_char(c: char) -> bool {
@@ -890,7 +921,8 @@ fn contains_whole_phrase(phrase: &str, haystack: &str) -> bool {
 }
 
 fn parse_coordinate_pair(raw: &str) -> bool {
-    raw.trim().split_once(',').is_some_and(|(x, y)| {
+    let stripped = strip_format_characters(raw);
+    stripped.trim().split_once(',').is_some_and(|(x, y)| {
         !x.trim().is_empty()
             && !y.trim().is_empty()
             && x.trim().parse::<f64>().is_ok()
@@ -1093,7 +1125,7 @@ impl SafetyGate {
         {
             return false;
         }
-        let path_low = url.path().to_ascii_lowercase();
+        let path_low = percent_decode_ascii_lossy(url.path()).to_ascii_lowercase();
         if host == "paypal.com" || host.ends_with(".paypal.com") {
             let paypal_flows = [
                 "checkout",
@@ -1128,7 +1160,7 @@ impl SafetyGate {
             return true;
         }
         if let Some(query) = url.query() {
-            let query_low = query.to_ascii_lowercase();
+            let query_low = percent_decode_ascii_lossy(query).to_ascii_lowercase();
             if [
                 "checkout=true",
                 "action=checkout",
@@ -1224,7 +1256,7 @@ impl SafetyGate {
 
     /// Returns `true` if a browser script references checkout, payment, or card fields.
     pub fn is_checkout_script(script: &str) -> bool {
-        let low = script.to_ascii_lowercase();
+        let low = strip_format_characters(script).to_ascii_lowercase();
         CHECKOUT_SCRIPT_SIGNALS.iter().any(|sig| low.contains(sig))
     }
 
@@ -1513,9 +1545,10 @@ impl SafetyGate {
 
             ActionKind::SubmitForm | ActionKind::KeyCombo => {
                 let raw_target = step.target.as_str();
-                let combo_low = raw_target.trim().to_ascii_lowercase();
+                let stripped_target = strip_format_characters(raw_target);
+                let combo_low = stripped_target.trim().to_ascii_lowercase();
                 let is_raw_newline =
-                    raw_target == "\n" || raw_target == "\r" || raw_target == "\r\n";
+                    stripped_target == "\n" || stripped_target == "\r" || stripped_target == "\r\n";
                 let is_submit_key = step.kind == ActionKind::SubmitForm
                     || is_raw_newline
                     || matches!(
@@ -2294,6 +2327,76 @@ mod tests {
                 SafetyGate::evaluate_decision_with_hidden_apps(&step, &ctx, &settings, &extra),
                 SafetyDecision::Allow,
                 "routine non-checkout action should stay allowed in dangerous mode: {step:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unicode_format_chars_and_percent_encoding_cannot_bypass_checkout_or_vault_guards() {
+        let settings = live_dangerously_settings();
+
+        // Zero-width space in browser script cannot bypass checkout safeguard.
+        let obfuscated_script = ActionStep::new(
+            ActionKind::BrowserScript,
+            "document.querySelector('#submit\u{200B}Payment').click()",
+        );
+        assert!(matches!(
+            SafetyGate::evaluate_decision(
+                &obfuscated_script,
+                &SafetyOutboundContext::default(),
+                &settings
+            ),
+            SafetyDecision::RequireConfirmation(r) if r.is_absolute_checkout_safeguard
+        ));
+
+        // Zero-width space in page_host cannot bypass checkout or private vault guards.
+        let obfuscated_checkout_ctx = SafetyOutboundContext {
+            page_host: "\u{200B}checkout.stripe.com".into(),
+            ..Default::default()
+        };
+        assert!(SafetyGate::is_checkout_host("\u{200B}checkout.stripe.com"));
+        let coord_click = ActionStep::new(ActionKind::Click, "\u{200B}20, 30");
+        assert!(matches!(
+            SafetyGate::evaluate_decision(&coord_click, &obfuscated_checkout_ctx, &settings),
+            SafetyDecision::RequireConfirmation(r) if r.is_absolute_checkout_safeguard
+        ));
+        let obfuscated_return = ActionStep::new(ActionKind::KeyCombo, "\u{200B}Return");
+        assert!(matches!(
+            SafetyGate::evaluate_decision(&obfuscated_return, &obfuscated_checkout_ctx, &settings),
+            SafetyDecision::RequireConfirmation(r) if r.is_absolute_checkout_safeguard
+        ));
+
+        let obfuscated_vault_ctx = SafetyOutboundContext {
+            frontmost_app: "Safari".into(),
+            page_host: "\u{200B}1password.com".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            SafetyGate::evaluate_decision(
+                &ActionStep::new(ActionKind::Click, "Reveal"),
+                &obfuscated_vault_ctx,
+                &settings
+            ),
+            SafetyDecision::HardBlock(_)
+        ));
+
+        // Percent-encoded checkout URL paths and queries still trigger absolute checkout guard.
+        for url in [
+            "https://shop.example.com/%63heckout",
+            "https://shop.example.com/pay%6dent/confirm",
+            "https://store.example.com/cart?step=%70ayment",
+        ] {
+            let step = ActionStep::new(ActionKind::OpenUrl, url);
+            assert!(
+                matches!(
+                    SafetyGate::evaluate_decision(
+                        &step,
+                        &SafetyOutboundContext::default(),
+                        &settings
+                    ),
+                    SafetyDecision::RequireConfirmation(r) if r.is_absolute_checkout_safeguard
+                ),
+                "expected checkout safeguard for percent-encoded URL {url}"
             );
         }
     }

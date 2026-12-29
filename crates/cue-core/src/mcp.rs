@@ -24,6 +24,8 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MCP_SERVER_NAME: &str = "aere-cue";
 pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of JSON-RPC messages permitted in a single batch array.
+pub const MAX_BATCH_SIZE: usize = 256;
 
 /// JSON-RPC 2.0 standard error codes.
 const PARSE_ERROR: i32 = -32700;
@@ -216,6 +218,17 @@ impl McpServer {
                 Value::Null,
                 INVALID_REQUEST,
                 "Invalid Request: batch must contain at least one message",
+            );
+            return Some(Self::encode_response(&resp));
+        }
+        if items.len() > MAX_BATCH_SIZE {
+            let resp = Self::error_response(
+                Value::Null,
+                INVALID_REQUEST,
+                format!(
+                    "Invalid Request: batch size {} exceeds limit of {MAX_BATCH_SIZE}",
+                    items.len()
+                ),
             );
             return Some(Self::encode_response(&resp));
         }
@@ -1275,5 +1288,25 @@ mod tests {
         let decision: SafetyDecision =
             serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert!(matches!(decision, SafetyDecision::HardBlock(_)));
+    }
+
+    #[test]
+    fn mcp_rejects_oversized_batch_requests() {
+        let mut server = McpServer::default();
+        let batch: Vec<Value> = (0..=MAX_BATCH_SIZE)
+            .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+            .collect();
+        let raw = server
+            .handle_line(&serde_json::to_string(&batch).unwrap())
+            .unwrap();
+        let resp = parse_response(&raw);
+        assert_eq!(resp["id"], Value::Null);
+        assert_eq!(resp["error"]["code"], INVALID_REQUEST);
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("batch size")
+        );
     }
 }

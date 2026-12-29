@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
@@ -49,6 +49,61 @@ pub const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_STDERR_TAIL_BYTES: usize = 16 * 1024;
 /// Maximum single JSON-RPC line size accepted from an agent (8 MiB).
 const MAX_RPC_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum stdout size read from `opencode models` discovery (1 MiB).
+const MAX_DISCOVERY_STDOUT_BYTES: usize = 1024 * 1024;
+/// Maximum allowed length of a model identifier.
+const MAX_MODEL_ID_BYTES: usize = 256;
+
+/// Validates an ACP/CLI model identifier before passing it to a subprocess or protocol request.
+///
+/// Rejects empty strings, leading `-` (which would inject CLI flags such as
+/// `--dangerously-skip-permissions`), whitespace, control characters, and any characters outside
+/// ASCII alphanumerics plus `.`, `_`, `-`, `/`, `:`, `@`, and `+`.
+pub fn is_valid_model_id(model: &str) -> bool {
+    if model.is_empty() || model.len() > MAX_MODEL_ID_BYTES || model.starts_with('-') {
+        return false;
+    }
+    model.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':' | b'@' | b'+')
+    })
+}
+
+/// Validates that a launch spec does not carry a flag-injecting or malformed `--model` value.
+fn validate_launch_spec(spec: &AcpLaunchSpec) -> Result<(), AcpError> {
+    if let Some(model) = spec.model.as_deref()
+        && !is_valid_model_id(model)
+    {
+        return Err(AcpError::LaunchFailed {
+            agent: spec.agent.display_name(),
+            detail: "invalid model identifier rejected".to_string(),
+        });
+    }
+    let mut iter = spec.arguments.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--model" {
+            let Some(value) = iter.next() else {
+                return Err(AcpError::LaunchFailed {
+                    agent: spec.agent.display_name(),
+                    detail: "missing value for --model flag".to_string(),
+                });
+            };
+            if !is_valid_model_id(value) {
+                return Err(AcpError::LaunchFailed {
+                    agent: spec.agent.display_name(),
+                    detail: "invalid model identifier rejected".to_string(),
+                });
+            }
+        } else if let Some(value) = arg.strip_prefix("--model=")
+            && !is_valid_model_id(value)
+        {
+            return Err(AcpError::LaunchFailed {
+                agent: spec.agent.display_name(),
+                detail: "invalid model identifier rejected".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
 
 /// Subscription coding-agent CLIs supported via ACP / JSON-RPC stdio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -115,10 +170,11 @@ impl AcpAgentKind {
         trimmed.is_empty() || trimmed == self.default_model_id()
     }
 
-    /// Extracts an explicit model override for this agent, returning `None` for the agent default.
+    /// Extracts a validated explicit model override for this agent, returning `None` for the
+    /// agent default or any invalid / flag-injecting model string.
     pub fn resolve_model_override(self, model: &str) -> Option<&str> {
         let trimmed = model.trim();
-        if trimmed.is_empty() || trimmed == self.default_model_id() {
+        if trimmed.is_empty() || trimmed == self.default_model_id() || !is_valid_model_id(trimmed) {
             None
         } else {
             Some(trimmed)
@@ -701,15 +757,26 @@ fn looks_signed_out(text: &str) -> bool {
         || lower.contains("invalid api key")
 }
 
+/// Redacts common bearer tokens, API keys, and key=value secrets from diagnostic text.
+fn redact_sensitive_tokens(text: &str) -> String {
+    static SECRET_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = SECRET_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:sk-ant-|sk-proj-|sk-|ghp_|gho_|github_pat_|AIza)[A-Za-z0-9_\-]{10,}|(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|authorization)\s*[:=]\s*[^\s,;]+)",
+        )
+        .expect("valid secret redaction regex")
+    });
+    re.replace_all(text, "[REDACTED]").into_owned()
+}
+
 fn last_non_empty_line(text: &str) -> String {
-    text.lines()
+    let raw = text
+        .lines()
         .rev()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .chars()
-        .take(240)
-        .collect()
+        .unwrap_or("");
+    redact_sensitive_tokens(raw).chars().take(240).collect()
 }
 
 fn append_stderr_tail(buf: &StdMutex<String>, chunk: &str) {
@@ -750,8 +817,84 @@ struct LiveProcess {
     next_id: u64,
 }
 
+enum AsyncLineRead {
+    Eof,
+    Line(Vec<u8>),
+    TooLong,
+}
+
+/// Reads a single `\n`-terminated line from `reader` without ever buffering more than
+/// `max_bytes` bytes in memory. Overlong lines are drained through their newline and
+/// reported as [`AsyncLineRead::TooLong`].
+async fn read_bounded_line_async<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+) -> std::io::Result<AsyncLineRead> {
+    let mut buf = Vec::new();
+    let mut too_long = false;
+
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if too_long {
+                return Ok(AsyncLineRead::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(AsyncLineRead::Eof);
+            }
+            return Ok(AsyncLineRead::Line(buf));
+        }
+
+        let (chunk_len, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+
+        if !too_long {
+            if buf.len().saturating_add(chunk_len) > max_bytes {
+                too_long = true;
+                buf.clear();
+                buf.shrink_to_fit();
+            } else {
+                buf.extend_from_slice(&available[..chunk_len]);
+            }
+        }
+        reader.consume(chunk_len);
+
+        if found_newline {
+            return Ok(if too_long {
+                AsyncLineRead::TooLong
+            } else {
+                AsyncLineRead::Line(buf)
+            });
+        }
+    }
+}
+
+/// Reads at most `max_bytes` from `reader`, draining any excess bytes so a noisy child
+/// process never blocks on a full pipe or causes unbounded memory growth.
+async fn read_bounded_bytes_async<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if out.len() < max_bytes {
+            let take = n.min(max_bytes - out.len());
+            out.extend_from_slice(&chunk[..take]);
+        }
+    }
+    Ok(out)
+}
+
 impl LiveProcess {
     fn spawn(spec: &AcpLaunchSpec, cwd: &Path) -> Result<Self, AcpError> {
+        validate_launch_spec(spec)?;
         let mut cmd = Command::new(&spec.executable);
         cmd.args(&spec.arguments)
             .current_dir(cwd)
@@ -781,17 +924,16 @@ impl LiveProcess {
         let stderr = child.stderr.take();
 
         let stderr_tail = Arc::new(StdMutex::new(String::new()));
-        if let Some(stderr) = stderr {
+        if let Some(mut stderr) = stderr {
             let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr);
-                let mut line = String::new();
-                while let Ok(n) = reader.read_line(&mut line).await {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut buf).await {
                     if n == 0 {
                         break;
                     }
-                    append_stderr_tail(&tail, &line);
-                    line.clear();
+                    let text = String::from_utf8_lossy(&buf[..n]);
+                    append_stderr_tail(&tail, &text);
                 }
             });
         }
@@ -824,15 +966,18 @@ impl LiveProcess {
 
     async fn read_json_line(&mut self, agent: &'static str) -> Result<Option<Value>, AcpError> {
         loop {
-            let mut raw = Vec::new();
-            let n = self.stdout.read_until(b'\n', &mut raw).await?;
-            if n == 0 {
-                return Ok(None);
-            }
-            if raw.len() > MAX_RPC_LINE_BYTES {
-                warn!(agent, bytes = raw.len(), "Dropping oversized JSON-RPC line");
-                continue;
-            }
+            let raw = match read_bounded_line_async(&mut self.stdout, MAX_RPC_LINE_BYTES).await? {
+                AsyncLineRead::Eof => return Ok(None),
+                AsyncLineRead::TooLong => {
+                    warn!(
+                        agent,
+                        limit = MAX_RPC_LINE_BYTES,
+                        "Dropping oversized JSON-RPC line"
+                    );
+                    continue;
+                }
+                AsyncLineRead::Line(bytes) => bytes,
+            };
             let text = String::from_utf8_lossy(&raw);
             let trimmed = text.trim();
             if trimmed.is_empty() {
@@ -1383,11 +1528,11 @@ impl AcpSession {
                         && !err.is_null()
                     {
                         let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
-                        let message = err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown JSON-RPC error")
-                            .to_string();
+                        let message = redact_sensitive_tokens(
+                            err.get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown JSON-RPC error"),
+                        );
                         if code == -32000 || looks_signed_out(&message) {
                             return Err(AcpError::NotSignedIn {
                                 agent: agent_name,
@@ -1939,6 +2084,7 @@ impl AcpSession {
     where
         F: FnMut(&str),
     {
+        validate_launch_spec(&self.spec)?;
         let agent_name = self.spec.agent.display_name();
         let mut cmd = Command::new(&self.spec.executable);
         cmd.args(&self.spec.arguments)
@@ -1955,23 +2101,45 @@ impl AcpSession {
             agent: agent_name,
             detail: err.to_string(),
         })?;
+        let stdout_pipe = child.stdout.take().ok_or_else(|| AcpError::LaunchFailed {
+            agent: agent_name,
+            detail: "failed to capture stdout".to_string(),
+        })?;
+        let stderr_pipe = child.stderr.take().ok_or_else(|| AcpError::LaunchFailed {
+            agent: agent_name,
+            detail: "failed to capture stderr".to_string(),
+        })?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(input.text.as_bytes()).await?;
             stdin.shutdown().await?;
         }
 
-        let output = timeout(turn_timeout, child.wait_with_output())
-            .await
-            .map_err(|_| AcpError::Timeout {
-                agent: agent_name,
-                stage: "claude -p",
-                timeout_ms: turn_timeout.as_millis(),
-            })??;
+        let wait_fut = async {
+            let (status, stdout_bytes, stderr_bytes) = tokio::try_join!(
+                child.wait(),
+                read_bounded_bytes_async(stdout_pipe, MAX_RPC_LINE_BYTES),
+                read_bounded_bytes_async(stderr_pipe, MAX_STDERR_TAIL_BYTES),
+            )?;
+            Ok::<_, std::io::Error>((status, stdout_bytes, stderr_bytes))
+        };
 
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let (status, stdout_bytes, stderr_bytes) = match timeout(turn_timeout, wait_fut).await {
+            Ok(res) => res?,
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = timeout(Duration::from_secs(1), child.wait()).await;
+                return Err(AcpError::Timeout {
+                    agent: agent_name,
+                    stage: "claude -p",
+                    timeout_ms: turn_timeout.as_millis(),
+                });
+            }
+        };
 
-        if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+
+        if !status.success() {
             let detail = if !stderr.is_empty() {
                 last_non_empty_line(&stderr)
             } else {
@@ -1986,7 +2154,7 @@ impl AcpSession {
             return Err(AcpError::ProtocolError {
                 agent: agent_name,
                 detail: if detail.is_empty() {
-                    format!("exited with status {}", output.status)
+                    format!("exited with status {status}")
                 } else {
                     detail
                 },
@@ -2263,7 +2431,7 @@ pub(crate) fn parse_acp_models_from_session_new(
         let current = models_obj
             .get("currentModelId")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_valid_model_id(s))
             .map(ToString::to_string);
         let mut models = Vec::new();
         if let Some(list) = models_obj.get("availableModels").and_then(Value::as_array) {
@@ -2272,7 +2440,7 @@ pub(crate) fn parse_acp_models_from_session_new(
                     .get("modelId")
                     .or_else(|| item.get("id"))
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| is_valid_model_id(s))
                 else {
                     continue;
                 };
@@ -2325,7 +2493,7 @@ pub(crate) fn parse_acp_models_from_session_new(
         let current = model_opt
             .get("currentValue")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_valid_model_id(s))
             .map(ToString::to_string);
         let mut models = Vec::new();
         if let Some(options) = model_opt.get("options").and_then(Value::as_array) {
@@ -2334,7 +2502,7 @@ pub(crate) fn parse_acp_models_from_session_new(
                     .get("value")
                     .or_else(|| item.get("id"))
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| is_valid_model_id(s))
                 else {
                     continue;
                 };
@@ -2440,7 +2608,7 @@ pub(crate) fn parse_codex_models_from_list(result: &Value) -> AcpModelCatalog {
                 .get("id")
                 .or_else(|| item.get("model"))
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+                .filter(|s| is_valid_model_id(s))
             else {
                 continue;
             };
@@ -2490,21 +2658,48 @@ async fn discover_opencode_models_cli(
     if let Some(path) = merged_path_env() {
         cmd.env("PATH", path);
     }
-    let output = timeout(Duration::from_secs(10), cmd.output())
-        .await
-        .map_err(|_| AcpError::Timeout {
-            agent: AcpAgentKind::OpenCode.display_name(),
-            stage: "opencode models",
-            timeout_ms: 10_000,
-        })??;
-    if !output.status.success() {
+    let mut child = cmd.spawn().map_err(|err| AcpError::LaunchFailed {
+        agent: AcpAgentKind::OpenCode.display_name(),
+        detail: err.to_string(),
+    })?;
+    let stdout_pipe = child.stdout.take().ok_or_else(|| AcpError::LaunchFailed {
+        agent: AcpAgentKind::OpenCode.display_name(),
+        detail: "failed to capture stdout".to_string(),
+    })?;
+    let stderr_pipe = child.stderr.take().ok_or_else(|| AcpError::LaunchFailed {
+        agent: AcpAgentKind::OpenCode.display_name(),
+        detail: "failed to capture stderr".to_string(),
+    })?;
+
+    let wait_fut = async {
+        let (status, stdout_bytes, _stderr_bytes) = tokio::try_join!(
+            child.wait(),
+            read_bounded_bytes_async(stdout_pipe, MAX_DISCOVERY_STDOUT_BYTES),
+            read_bounded_bytes_async(stderr_pipe, MAX_STDERR_TAIL_BYTES),
+        )?;
+        Ok::<_, std::io::Error>((status, stdout_bytes))
+    };
+
+    let (status, stdout_bytes) = match timeout(Duration::from_secs(10), wait_fut).await {
+        Ok(res) => res?,
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = timeout(Duration::from_secs(1), child.wait()).await;
+            return Err(AcpError::Timeout {
+                agent: AcpAgentKind::OpenCode.display_name(),
+                stage: "opencode models",
+                timeout_ms: 10_000,
+            });
+        }
+    };
+    if !status.success() {
         return Ok(AcpModelCatalog::default());
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let mut models = Vec::new();
     for line in stdout.lines() {
         let id = line.trim();
-        if id.is_empty() || !id.contains('/') || id.contains(' ') {
+        if !is_valid_model_id(id) || !id.contains('/') {
             continue;
         }
         models.push(AcpModelInfo {
@@ -2530,7 +2725,7 @@ fn discover_claude_cli_models() -> AcpModelCatalog {
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_string())
         })
-        .filter(|s| !s.is_empty());
+        .filter(|s| is_valid_model_id(s));
 
     let mut models: Vec<AcpModelInfo> = AcpAgentKind::ClaudeCode
         .fallback_models()
@@ -2991,7 +3186,10 @@ impl AcpClient {
                 ))
             }
             Err(err) => {
-                if matches!(err, AcpError::Closed { .. } | AcpError::Timeout { .. }) {
+                if matches!(
+                    err,
+                    AcpError::Closed { .. } | AcpError::Timeout { .. } | AcpError::Io(_)
+                ) {
                     sess.close().await;
                 } else {
                     // Protocol/RPC errors don't necessarily kill the process; return if alive.
@@ -4099,5 +4297,115 @@ sys.stdout.write(json.dumps({"is_error": False, "result": f"fallback-print:{prom
         }
 
         AcpSessionPool::global().close_all().await;
+    }
+
+    #[test]
+    fn model_id_validation_blocks_cli_flag_injection() {
+        for bad in [
+            "",
+            "-p",
+            "--dangerously-skip-permissions",
+            "--model=foo",
+            "claude sonnet",
+            "claude\nsonnet",
+            "claude;rm",
+            "claude\0null",
+        ] {
+            assert!(!is_valid_model_id(bad), "should reject model id {bad:?}");
+            assert!(
+                AcpAgentKind::ClaudeCode
+                    .resolve_model_override(bad)
+                    .is_none(),
+                "resolve_model_override should reject {bad:?}"
+            );
+        }
+
+        let long = "a".repeat(MAX_MODEL_ID_BYTES + 1);
+        assert!(!is_valid_model_id(&long));
+
+        for good in [
+            "claude-sonnet-5-6",
+            "gpt-6.3-astra",
+            "opencode-go/deepseek-v4.1-flash",
+            "openrouter/anthropic/claude-3.5-sonnet:beta",
+            "gemini-4-neon@2026+exp",
+        ] {
+            assert!(is_valid_model_id(good), "should accept model id {good:?}");
+        }
+
+        let spec = AcpLaunchSpec {
+            agent: AcpAgentKind::ClaudeCode,
+            transport: AcpTransportKind::ClaudeStreamJson,
+            executable: PathBuf::from("/usr/bin/claude"),
+            arguments: launch_arguments_for(
+                AcpAgentKind::ClaudeCode,
+                AcpTransportKind::ClaudeStreamJson,
+            ),
+            model: None,
+        }
+        .with_model(Some("--dangerously-skip-permissions"));
+        assert!(spec.model.is_none());
+        assert!(!spec.arguments.iter().any(|a| a == "--model"));
+        assert!(
+            !spec
+                .arguments
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        );
+
+        // Direct construction with a malicious --model value is also rejected by validate_launch_spec.
+        let tampered = AcpLaunchSpec {
+            agent: AcpAgentKind::ClaudeCode,
+            transport: AcpTransportKind::ClaudeCliPrint,
+            executable: PathBuf::from("/usr/bin/claude"),
+            arguments: vec!["--model".into(), "--dangerously-skip-permissions".into()],
+            model: None,
+        };
+        assert!(validate_launch_spec(&tampered).is_err());
+
+        // Discovered catalogs filter out flag-injecting model IDs.
+        let raw_catalog = json!({
+            "models": {
+                "currentModelId": "--evil",
+                "availableModels": [
+                    { "modelId": "--evil", "name": "Evil" },
+                    { "modelId": "claude-sonnet-5-6", "name": "Sonnet" }
+                ]
+            }
+        });
+        let (catalog, _, _) = parse_acp_models_from_session_new(&raw_catalog);
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].id, "claude-sonnet-5-6");
+        assert!(catalog.current_model_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_async_line_reader_discards_overlong_lines_without_oom() {
+        let mut payload = vec![b'x'; 200];
+        payload.push(b'\n');
+        payload.extend_from_slice(b"{\"ok\":true}\n");
+        let mut reader = BufReader::new(std::io::Cursor::new(payload));
+
+        let first = read_bounded_line_async(&mut reader, 64).await.unwrap();
+        assert!(matches!(first, AsyncLineRead::TooLong));
+
+        let second = read_bounded_line_async(&mut reader, 64).await.unwrap();
+        match second {
+            AsyncLineRead::Line(bytes) => assert_eq!(bytes, b"{\"ok\":true}\n"),
+            _ => panic!("expected aligned second line"),
+        }
+
+        let eof = read_bounded_line_async(&mut reader, 64).await.unwrap();
+        assert!(matches!(eof, AsyncLineRead::Eof));
+    }
+
+    #[test]
+    fn redact_sensitive_tokens_strips_api_keys_and_bearer_tokens() {
+        let sample = "Auth failed: Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig key=sk-ant-api03-1234567890abcdef api_key=my_secret_value";
+        let redacted = last_non_empty_line(sample);
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!redacted.contains("sk-ant-api03-1234567890abcdef"));
+        assert!(!redacted.contains("my_secret_value"));
+        assert!(redacted.contains("[REDACTED]"));
     }
 }

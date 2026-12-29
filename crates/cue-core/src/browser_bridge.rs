@@ -27,6 +27,10 @@ pub const MAX_HOST_TO_EXTENSION_BYTES: usize = 1024 * 1024;
 /// Maximum message size accepted from the browser extension (64 MiB).
 pub const MAX_EXTENSION_TO_HOST_BYTES: usize = 64 * 1024 * 1024;
 
+/// Initial allocation cap when reading a framed payload, preventing an unverified
+/// length prefix from immediately reserving tens of MiB before bytes actually arrive.
+const INITIAL_READ_CAPACITY_BYTES: usize = 64 * 1024;
+
 /// Errors returned while encoding, decoding, or correlating Native Messaging frames.
 #[derive(Debug, Error)]
 pub enum BridgeError {
@@ -556,14 +560,11 @@ pub fn read_native_message_with_limit<R: Read, T: DeserializeOwned>(
             max: max_bytes,
         });
     }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).map_err(|e| {
-        if e.kind() == ErrorKind::UnexpectedEof {
-            BridgeError::UnexpectedEof
-        } else {
-            BridgeError::Io(e)
-        }
-    })?;
+    let mut payload = Vec::with_capacity(len.min(INITIAL_READ_CAPACITY_BYTES));
+    reader.take(len as u64).read_to_end(&mut payload)?;
+    if payload.len() < len {
+        return Err(BridgeError::UnexpectedEof);
+    }
     let value = serde_json::from_slice::<T>(&payload)?;
     Ok(Some(value))
 }
@@ -646,8 +647,8 @@ pub async fn read_native_message_async_with_limit<R: AsyncRead + Unpin, T: Deser
             max: max_bytes,
         });
     }
-    let mut payload = vec![0u8; len];
-    read_exact_async(reader, &mut payload).await?;
+    let mut payload = Vec::with_capacity(len.min(INITIAL_READ_CAPACITY_BYTES));
+    read_exact_bounded_async(reader, len, &mut payload).await?;
     let value = serde_json::from_slice::<T>(&payload)?;
     Ok(Some(value))
 }
@@ -686,15 +687,18 @@ pub async fn read_native_message_async_with_limit_timeout<
     }
 }
 
-async fn read_exact_async<R: AsyncRead + Unpin>(
+async fn read_exact_bounded_async<R: AsyncRead + Unpin>(
     reader: &mut R,
-    payload: &mut [u8],
+    expected_len: usize,
+    out: &mut Vec<u8>,
 ) -> Result<(), BridgeError> {
-    let mut filled = 0;
-    while filled < payload.len() {
-        match reader.read(&mut payload[filled..]).await {
+    let mut chunk = [0u8; 8192];
+    while out.len() < expected_len {
+        let remaining = expected_len - out.len();
+        let to_read = remaining.min(chunk.len());
+        match reader.read(&mut chunk[..to_read]).await {
             Ok(0) => return Err(BridgeError::UnexpectedEof),
-            Ok(n) => filled += n,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(BridgeError::Io(e)),
         }
@@ -1419,5 +1423,23 @@ mod tests {
 
         // Retries stop once max_attempts is exhausted.
         assert_eq!(policy.should_retry(&timeout, 5), None);
+    }
+
+    #[tokio::test]
+    async fn truncated_large_length_prefix_fails_with_unexpected_eof() {
+        // Claims a full 64 MiB frame but provides only 4 bytes of payload.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(MAX_EXTENSION_TO_HOST_BYTES as u32).to_le_bytes());
+        raw.extend_from_slice(b"{\"a\"");
+
+        let mut sync_cursor = Cursor::new(raw.clone());
+        let err = read_native_message::<_, BridgeResponse>(&mut sync_cursor).unwrap_err();
+        assert!(matches!(err, BridgeError::UnexpectedEof));
+
+        let mut async_cursor = Cursor::new(raw);
+        let err = read_native_message_async::<_, BridgeResponse>(&mut async_cursor)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BridgeError::UnexpectedEof));
     }
 }

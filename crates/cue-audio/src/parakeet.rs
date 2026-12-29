@@ -543,6 +543,10 @@ pub fn candidate_parakeet_cache_dirs(
                     ParakeetCacheSource::FluidAudioCoreMl,
                     fluid_base.join("parakeet-tdt-0.6b-v2-coreml"),
                 ));
+                dirs.push((
+                    ParakeetCacheSource::FluidAudioCoreMl,
+                    fluid_base.join("parakeet-tdt-0.6b-v2"),
+                ));
             }
             ParakeetModelChoice::MultilingualUltra => {
                 dirs.push((
@@ -552,6 +556,14 @@ pub fn candidate_parakeet_cache_dirs(
                 dirs.push((
                     ParakeetCacheSource::FluidAudioCoreMl,
                     fluid_base.join("parakeet-tdt-0.6b-v3-coreml"),
+                ));
+                dirs.push((
+                    ParakeetCacheSource::FluidAudioCoreMl,
+                    fluid_base.join("parakeet-tdt-0.6b-ultra"),
+                ));
+                dirs.push((
+                    ParakeetCacheSource::FluidAudioCoreMl,
+                    fluid_base.join("parakeet-tdt-0.6b-v3"),
                 ));
             }
         }
@@ -2233,5 +2245,19 @@ mod tests {
         assert_eq!(chunk.language.as_deref(), Some("en"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn candidate_dirs_include_unqualified_fluidaudio_parakeet_names() {
+        let v2_dirs = candidate_parakeet_cache_dirs(ParakeetModelChoice::EnglishV2);
+        assert!(v2_dirs.iter().any(|(src, p)| {
+            *src == ParakeetCacheSource::FluidAudioCoreMl
+                && p.file_name().and_then(|n| n.to_str()) == Some("parakeet-tdt-0.6b-v2")
+        }));
+        let ultra_dirs = candidate_parakeet_cache_dirs(ParakeetModelChoice::MultilingualUltra);
+        assert!(ultra_dirs.iter().any(|(src, p)| {
+            *src == ParakeetCacheSource::FluidAudioCoreMl
+                && p.file_name().and_then(|n| n.to_str()) == Some("parakeet-tdt-0.6b-v3")
+        }));
     }
 }

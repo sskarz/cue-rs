@@ -545,9 +545,48 @@ impl SileroVadController {
 
     /// Find an already-cached Silero VAD weights file on disk without downloading anything.
     pub fn find_cached_model_in(cache_dir_override: Option<&Path>) -> Option<PathBuf> {
-        Self::candidate_model_paths(cache_dir_override)
+        if let Some(found) = Self::candidate_model_paths(cache_dir_override)
             .into_iter()
             .find(|p| p.is_file())
+        {
+            return Some(found);
+        }
+        // Also scan versioned FluidAudio CoreML bundle directories such as
+        // `~/Library/Application Support/FluidAudio/Models/silero-vad/silero-vad-unified-256ms-v6.2.1.mlmodelc/coremldata.bin`.
+        let mut bundle_roots = Vec::new();
+        if let Some(dir) = cache_dir_override {
+            bundle_roots.push(dir.to_path_buf());
+        } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let fluid_models = home
+                .join("Library")
+                .join("Application Support")
+                .join("FluidAudio")
+                .join("Models");
+            bundle_roots.push(fluid_models.join("silero-vad"));
+            bundle_roots.push(fluid_models.join("silero-vad-coreml"));
+        }
+        for root in bundle_roots {
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            let mut subdirs: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.is_dir()
+                        && p.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("mlmodelc"))
+                })
+                .collect();
+            subdirs.sort();
+            for sub in subdirs.into_iter().rev() {
+                let candidate = sub.join("coremldata.bin");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
     }
 
     /// Returns `true` when Silero VAD weights already exist on disk.
@@ -1085,6 +1124,25 @@ mod tests {
         ctrl.remove_cached_model().unwrap();
         assert!(!ctrl.is_model_cached_on_disk());
         assert!(!ctrl.is_ready_for_audio_tap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_versioned_fluidaudio_coreml_silero_bundle() {
+        let dir = temp_cache_dir("fluidaudio_v6");
+        let bundle = dir.join("silero-vad-unified-256ms-v6.2.1.mlmodelc");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let weights = bundle.join("coremldata.bin");
+        std::fs::write(&weights, b"coreml").unwrap();
+
+        let found = SileroVadController::find_cached_model_in(Some(&dir));
+        assert_eq!(found, Some(weights));
+
+        let ctrl = SileroVadController::with_cache_dir(Some(dir.clone()));
+        assert!(ctrl.is_model_cached_on_disk());
+        assert!(ctrl.warm_load_if_cached());
+        assert!(ctrl.is_ready_for_audio_tap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

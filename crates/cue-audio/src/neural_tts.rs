@@ -994,6 +994,21 @@ pub fn paradee_assets_for_voice(voice: CueVoiceChoice) -> Vec<ParadeeAssetSpec> 
     ]
 }
 
+/// Returns `true` if the FluidAudio CoreML Paradee 8M layout exists under `models_root`
+/// (e.g. `~/Library/Application Support/FluidAudio/Models/`).
+fn is_paradee_coreml_downloaded_in(voice: CueVoiceChoice, models_root: &Path) -> bool {
+    let Some(profile) = voice.paradee_profile() else {
+        return false;
+    };
+    let required = [
+        models_root.join("paradee-8m-coreml/v1.3/int8/ParadeeAcoustic.mlmodelc/coremldata.bin"),
+        models_root.join("paradee-8m-coreml/v1.3/int8/vocab.json"),
+        models_root.join("paradee-8m-coreml/v1.3/g2p/paradee_g2p.json"),
+        models_root.join("kokoro").join(profile.lexicon_filename),
+    ];
+    required.iter().all(|p| p.is_file())
+}
+
 /// Returns `true` if every required Paradee asset for `voice` exists under `models_root`.
 pub fn is_paradee_voice_downloaded_in(
     voice: CueVoiceChoice,
@@ -1006,6 +1021,7 @@ pub fn is_paradee_voice_downloaded_in(
     assets
         .iter()
         .all(|asset| models_root.join(&asset.relative_path).is_file())
+        || is_paradee_coreml_downloaded_in(voice, models_root)
 }
 
 /// Discover an already-downloaded Paradee voice cache across candidate directories.
@@ -3673,6 +3689,34 @@ mod tests {
         assert_eq!(pcm_out.played_chunks.lock().unwrap()[0].len(), 16);
         assert!(sys.spoken.lock().unwrap().is_empty());
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn discovers_fluidaudio_coreml_paradee_bundle() {
+        let tmp =
+            std::env::temp_dir().join(format!("cue-audio-paradee-coreml-{}", uuid::Uuid::new_v4()));
+        for rel in [
+            "paradee-8m-coreml/v1.3/int8/ParadeeAcoustic.mlmodelc/coremldata.bin",
+            "paradee-8m-coreml/v1.3/int8/vocab.json",
+            "paradee-8m-coreml/v1.3/g2p/paradee_g2p.json",
+            "kokoro/us_lexicon_cache.json",
+        ] {
+            let p = tmp.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"coreml").unwrap();
+        }
+        let assets = paradee_assets_for_voice(CueVoiceChoice::ParadeeHeart);
+        assert!(is_paradee_voice_downloaded_in(
+            CueVoiceChoice::ParadeeHeart,
+            &tmp,
+            &assets
+        ));
+        assert!(!is_paradee_voice_downloaded_in(
+            CueVoiceChoice::ParadeeIsabella,
+            &tmp,
+            &paradee_assets_for_voice(CueVoiceChoice::ParadeeIsabella)
+        ));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

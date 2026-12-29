@@ -422,7 +422,7 @@ impl SttProvider for LocalWhisperStt {
             ));
             // Construct the guard before writing so a failed/partial write is cleaned up too.
             let guard = TempFileGuard::new(temp_wav_path);
-            tokio::fs::write(guard.path(), wav_bytes).await?;
+            crate::write_private_file(guard.path(), wav_bytes).await?;
 
             let args = build_whisper_cli_args(model, guard.path(), config);
             let output = match tokio::time::timeout(

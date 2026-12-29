@@ -3,8 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1448,7 +1449,7 @@ fn frontmost_app_via_workspace() -> Option<AppInfo> {
                 }
             }
             .filter(|b| !b.trim().is_empty());
-            let pid = u32::try_from(msg_send_isize0(app, objc_sel(c"processIdentifier"))).ok();
+            let pid = u32::try_from(msg_send_i320(app, objc_sel(c"processIdentifier"))).ok();
             Some(AppInfo {
                 name,
                 bundle_id,
@@ -1533,6 +1534,12 @@ unsafe fn msg_send_id_id_size(receiver: ObjcId, sel: ObjcSel, arg: ObjcId, size:
     let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, CGSize) -> ObjcId =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     unsafe { f(receiver, sel, arg, size) }
+}
+
+unsafe fn msg_send_i320(receiver: ObjcId, sel: ObjcSel) -> i32 {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> i32 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel) }
 }
 
 unsafe fn msg_send_isize0(receiver: ObjcId, sel: ObjcSel) -> isize {
@@ -4673,6 +4680,51 @@ impl InputInjector for MacOsPlatform {
     }
 }
 
+fn quote_security_interactive_arg(label: &str, value: &str) -> PlatformResult<String> {
+    if value.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err(PlatformError::InvalidInput(format!(
+            "{label} cannot contain control characters"
+        )));
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        if matches!(ch, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    Ok(out)
+}
+
+fn build_security_set_secret_stdin(
+    service: &str,
+    key: &str,
+    value: &str,
+) -> PlatformResult<String> {
+    if key.trim().is_empty() {
+        return Err(PlatformError::InvalidInput(
+            "secret key cannot be empty".into(),
+        ));
+    }
+    let service_quoted = quote_security_interactive_arg("keychain service", service)?;
+    let key_quoted = quote_security_interactive_arg("secret key", key)?;
+    if value.is_empty() {
+        return Ok(format!(
+            "add-generic-password -U -s {service_quoted} -a {key_quoted} -w \"\"\n"
+        ));
+    }
+    let mut hex = String::with_capacity(value.len() * 2);
+    for byte in value.as_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(format!(
+        "add-generic-password -U -s {service_quoted} -a {key_quoted} -X {hex}\n"
+    ))
+}
+
 impl SecretStore for MacOsPlatform {
     fn get_secret(&self, key: &str) -> PlatformResult<Option<String>> {
         if key.trim().is_empty() {
@@ -4711,24 +4763,19 @@ impl SecretStore for MacOsPlatform {
     }
 
     fn set_secret(&self, key: &str, value: &str) -> PlatformResult<()> {
-        if key.trim().is_empty() {
-            return Err(PlatformError::InvalidInput(
-                "secret key cannot be empty".into(),
-            ));
-        }
-        let output = Command::new("/usr/bin/security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                &self.keychain_service,
-                "-a",
-                key,
-                "-w",
-                value,
-            ])
-            .output()?;
+        let stdin_script = build_security_set_secret_stdin(&self.keychain_service, key, value)?;
+        let mut child = Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
 
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(stdin_script.as_bytes())?;
+        }
+
+        let output = child.wait_with_output()?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(PlatformError::CommandFailed {
@@ -5775,5 +5822,25 @@ mod popover_anchor_tests {
         assert_eq!(ns_appearance_name(true), "NSAppearanceNameDarkAqua");
         assert_eq!(ns_appearance_name(false), "NSAppearanceNameAqua");
         assert!(!apply_window_titlebar_theme("Cue Settings", true, 0x14_14_13).unwrap());
+    }
+
+    #[test]
+    fn security_set_secret_stdin_uses_hex_and_rejects_control_chars() {
+        let cmd = build_security_set_secret_stdin("com.aere.cue", "api_key", "sk-secret\n123")
+            .expect("valid service and key");
+        assert!(cmd.starts_with("add-generic-password -U -s \"com.aere.cue\" -a \"api_key\" -X "));
+        assert!(!cmd.contains("sk-secret"));
+        assert!(cmd.ends_with('\n'));
+
+        let empty = build_security_set_secret_stdin("com.aere.cue", "empty_key", "")
+            .expect("empty secret allowed");
+        assert_eq!(
+            empty,
+            "add-generic-password -U -s \"com.aere.cue\" -a \"empty_key\" -w \"\"\n"
+        );
+
+        assert!(build_security_set_secret_stdin("com.aere.cue", "   ", "val").is_err());
+        assert!(build_security_set_secret_stdin("com.aere.cue", "bad\nkey", "val").is_err());
+        assert!(build_security_set_secret_stdin("bad\rservice", "key", "val").is_err());
     }
 }

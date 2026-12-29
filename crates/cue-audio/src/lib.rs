@@ -17,6 +17,121 @@ pub mod stt;
 pub mod tts;
 pub mod vad;
 
+/// Validate that a download or API URL uses `https://`, permitting `http://` only for loopback
+/// hosts (`localhost`, `127.0.0.1`, `[::1]`) used by local test servers.
+pub(crate) fn validate_https_or_loopback_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("invalid URL: {e}"))?;
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" if is_loopback_url(&url) => Ok(url),
+        other => Err(format!(
+            "insecure or unsupported URL scheme `{other}` (HTTPS required for remote hosts)"
+        )),
+    }
+}
+
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+        return true;
+    }
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Redirect policy that allows up to `max_redirects` hops while rejecting any redirect whose
+/// target violates [`validate_https_or_loopback_url`] (blocking HTTPS-to-HTTP downgrades).
+pub(crate) fn https_or_loopback_redirect_policy(max_redirects: usize) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= max_redirects {
+            return attempt.error("too many redirects");
+        }
+        if let Err(reason) = validate_https_or_loopback_url(attempt.url().as_str()) {
+            return attempt.error(reason);
+        }
+        attempt.follow()
+    })
+}
+
+/// Validate a relative asset subpath (e.g. `"voices/af_heart.bin"`), rejecting empty paths, NUL
+/// bytes, Windows drive prefixes, leading slashes, and `..` traversal components.
+pub(crate) fn is_safe_relative_subpath(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains('\\')
+    {
+        return false;
+    }
+    let mut saw_normal = false;
+    for comp in std::path::Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) if !seg.is_empty() => saw_normal = true,
+            _ => return false,
+        }
+    }
+    saw_normal
+}
+
+/// Write `bytes` to a brand-new private file (`create_new(true)`, mode `0o600` on Unix) so
+/// sensitive temporary audio files are never world-readable and never follow symlinks.
+pub(crate) async fn write_private_file(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).await?;
+    file.write_all(bytes).await?;
+    file.flush().await?;
+    Ok(())
+}
+
+/// Replace `dest` with `part`, handling Windows where `rename` fails if `dest` already exists.
+pub(crate) async fn replace_file_atomic(
+    part: &std::path::Path,
+    dest: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if dest.exists() {
+            let _ = tokio::fs::remove_file(dest).await;
+        }
+    }
+    tokio::fs::rename(part, dest).await
+}
+
+/// RAII guard that removes a `.part` download file if dropped before [`PartFileGuard::disarm`].
+pub(crate) struct PartFileGuard(Option<std::path::PathBuf>);
+
+impl PartFileGuard {
+    pub(crate) fn new(path: std::path::PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub use capture::{
     AudioCaptureSource, AudioFrame, CaptureError, CpalAudioCapture, CpalCaptureConfig,
     DEFAULT_CAPTURE_SAMPLE_RATE, DEFAULT_FRAME_DURATION_MS, FrameCallback, LinearResampler,
@@ -108,6 +223,49 @@ mod tests {
         let wav_info = parse_wav_header(&spoken.wav_bytes).unwrap();
         assert_eq!(wav_info.audio_format, 1);
         assert!(wav_info.duration_ms >= 50);
+    }
+
+    #[test]
+    fn url_validation_enforces_https_except_loopback() {
+        assert!(validate_https_or_loopback_url("https://huggingface.co/model.onnx").is_ok());
+        assert!(validate_https_or_loopback_url("http://127.0.0.1:8080/model.onnx").is_ok());
+        assert!(validate_https_or_loopback_url("http://localhost:9000/model.onnx").is_ok());
+        assert!(validate_https_or_loopback_url("http://[::1]:9000/model.onnx").is_ok());
+
+        assert!(validate_https_or_loopback_url("http://huggingface.co/model.onnx").is_err());
+        assert!(validate_https_or_loopback_url("http://192.168.1.10/model.onnx").is_err());
+        assert!(validate_https_or_loopback_url("file:///etc/passwd").is_err());
+        assert!(validate_https_or_loopback_url("ftp://example.com/a").is_err());
+    }
+
+    #[test]
+    fn safe_relative_subpath_blocks_traversal_and_absolute_paths() {
+        assert!(is_safe_relative_subpath("voices/af_heart.bin"));
+        assert!(is_safe_relative_subpath("kokoro-v1.0.int8.onnx"));
+
+        assert!(!is_safe_relative_subpath(""));
+        assert!(!is_safe_relative_subpath("../escape.bin"));
+        assert!(!is_safe_relative_subpath("voices/../../escape.bin"));
+        assert!(!is_safe_relative_subpath("/etc/passwd"));
+        assert!(!is_safe_relative_subpath("\\windows\\system32"));
+        assert!(!is_safe_relative_subpath("voices\\af_heart.bin"));
+        assert!(!is_safe_relative_subpath("bad\0name"));
+    }
+
+    #[tokio::test]
+    async fn write_private_file_creates_owner_only_and_refuses_overwrite() {
+        let dir = std::env::temp_dir().join(format!("cue-audio-priv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secret.wav");
+        write_private_file(&path, b"RIFF").await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(write_private_file(&path, b"RIFF").await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

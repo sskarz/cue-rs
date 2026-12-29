@@ -52,6 +52,12 @@ pub enum SileroVadError {
     #[error("Silero VAD download already in progress")]
     AlreadyDownloading,
 
+    #[error("invalid download URL: {0}")]
+    InvalidUrl(String),
+
+    #[error("download exceeded maximum allowed size of {max_bytes} bytes")]
+    SizeLimitExceeded { max_bytes: u64 },
+
     #[error("HTTP download failed: {0}")]
     Http(#[from] reqwest::Error),
 
@@ -754,11 +760,17 @@ impl SileroVadController {
     where
         F: Fn(f64, &str) + Send + Sync,
     {
+        const MAX_SILERO_VAD_BYTES: u64 = 32 * 1024 * 1024;
+
+        let parsed_url =
+            crate::validate_https_or_loopback_url(url).map_err(SileroVadError::InvalidUrl)?;
+
         let dest = self.target_download_path()?;
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let part_path = dest.with_extension("onnx.part");
+        let part_path = dest.with_extension(format!("onnx.{}.part", uuid::Uuid::new_v4().simple()));
+        let mut part_guard = crate::PartFileGuard::new(part_path.clone());
 
         *self
             .download_state
@@ -773,9 +785,10 @@ impl SileroVadController {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120))
+            .redirect(crate::https_or_loopback_redirect_policy(10))
             .build()?;
 
-        let mut response = client.get(url).send().await?;
+        let mut response = client.get(parsed_url).send().await?;
         let status = response.status();
         if !status.is_success() {
             return Err(SileroVadError::HttpStatus {
@@ -784,6 +797,11 @@ impl SileroVadController {
         }
 
         let total_bytes = response.content_length().unwrap_or(0);
+        if total_bytes > MAX_SILERO_VAD_BYTES {
+            return Err(SileroVadError::SizeLimitExceeded {
+                max_bytes: MAX_SILERO_VAD_BYTES,
+            });
+        }
         let mut downloaded: u64 = 0;
         let mut hasher = Sha256Hasher::new();
         let throttle = DownloadProgressThrottle::new();
@@ -791,9 +809,15 @@ impl SileroVadController {
         use tokio::io::AsyncWriteExt;
         let mut file = tokio::fs::File::create(&part_path).await?;
         while let Some(chunk) = response.chunk().await? {
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_SILERO_VAD_BYTES {
+                drop(file);
+                return Err(SileroVadError::SizeLimitExceeded {
+                    max_bytes: MAX_SILERO_VAD_BYTES,
+                });
+            }
             file.write_all(&chunk).await?;
             hasher.update(&chunk);
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
             let frac = if total_bytes > 0 {
                 (downloaded as f64 / total_bytes as f64).clamp(0.0, 1.0)
             } else {
@@ -820,7 +844,6 @@ impl SileroVadController {
         if let Some(expected) = expected_sha256 {
             let expected_norm = expected.trim().to_ascii_lowercase();
             if !expected_norm.is_empty() && actual_sha != expected_norm {
-                let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(SileroVadError::ChecksumMismatch {
                     expected: expected_norm,
                     actual: actual_sha,
@@ -828,7 +851,8 @@ impl SileroVadController {
             }
         }
 
-        tokio::fs::rename(&part_path, &dest).await?;
+        crate::replace_file_atomic(&part_path, &dest).await?;
+        part_guard.disarm();
         on_progress(1.0, "Silero VAD ready");
         Ok(dest)
     }
@@ -1144,6 +1168,18 @@ mod tests {
         assert!(ctrl.warm_load_if_cached());
         assert!(ctrl.is_ready_for_audio_tap());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn silero_download_rejects_remote_plaintext_http_url() {
+        let dir = temp_cache_dir("http_reject");
+        let ctrl = SileroVadController::with_cache_dir(Some(dir.clone()));
+        let err = ctrl
+            .download_and_load(Some("http://example.com/silero_vad.onnx"), None, |_, _| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SileroVadError::InvalidUrl(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

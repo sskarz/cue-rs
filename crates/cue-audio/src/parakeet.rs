@@ -799,6 +799,12 @@ pub enum VoicePackError {
     #[error("invalid voice pack path component")]
     InvalidPath,
 
+    #[error("invalid download URL: {0}")]
+    InvalidUrl(String),
+
+    #[error("download exceeded maximum allowed size of {max_bytes} bytes")]
+    SizeLimitExceeded { max_bytes: u64 },
+
     #[error("download already in progress")]
     AlreadyDownloading,
 
@@ -964,9 +970,12 @@ impl VoicePackManager {
             VoicePackDownloadState::Downloading(init_prog.clone());
         on_progress(&init_prog);
 
+        const MAX_VOICE_PACK_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(600))
+            .redirect(crate::https_or_loopback_redirect_policy(10))
             .build()?;
 
         let throttle = DownloadProgressThrottle::new();
@@ -978,10 +987,18 @@ impl VoicePackManager {
                 return Err(VoicePackError::Cancelled);
             }
 
-            let dest = install_dir.join(&artifact.filename);
-            let part = install_dir.join(format!("{}.part", artifact.filename));
+            let parsed_url = crate::validate_https_or_loopback_url(&artifact.url)
+                .map_err(VoicePackError::InvalidUrl)?;
 
-            let mut resp = client.get(&artifact.url).send().await?;
+            let dest = install_dir.join(&artifact.filename);
+            let part = install_dir.join(format!(
+                "{}.{}.part",
+                artifact.filename,
+                Uuid::new_v4().simple()
+            ));
+            let mut part_guard = crate::PartFileGuard::new(part.clone());
+
+            let mut resp = client.get(parsed_url).send().await?;
             let status = resp.status();
             if !status.is_success() {
                 return Err(VoicePackError::HttpStatus {
@@ -990,8 +1007,17 @@ impl VoicePackManager {
                 });
             }
 
+            if let Some(content_len) = resp.content_length()
+                && content_len > MAX_VOICE_PACK_ARTIFACT_BYTES
+            {
+                return Err(VoicePackError::SizeLimitExceeded {
+                    max_bytes: MAX_VOICE_PACK_ARTIFACT_BYTES,
+                });
+            }
+
             let file_total = resp.content_length().unwrap_or(artifact.approx_bytes);
             let effective_total = approx_total.max(cumulative_bytes.saturating_add(file_total));
+            let mut artifact_bytes: u64 = 0;
             let mut hasher = Sha256Hasher::new();
 
             use tokio::io::AsyncWriteExt;
@@ -999,8 +1025,14 @@ impl VoicePackManager {
             while let Some(chunk) = resp.chunk().await? {
                 if self.cancel_flag.load(Ordering::Acquire) {
                     drop(file);
-                    let _ = tokio::fs::remove_file(&part).await;
                     return Err(VoicePackError::Cancelled);
+                }
+                artifact_bytes = artifact_bytes.saturating_add(chunk.len() as u64);
+                if artifact_bytes > MAX_VOICE_PACK_ARTIFACT_BYTES {
+                    drop(file);
+                    return Err(VoicePackError::SizeLimitExceeded {
+                        max_bytes: MAX_VOICE_PACK_ARTIFACT_BYTES,
+                    });
                 }
                 file.write_all(&chunk).await?;
                 hasher.update(&chunk);
@@ -1040,7 +1072,6 @@ impl VoicePackManager {
             if let Some(ref expected) = artifact.expected_sha256 {
                 let expected_norm = expected.trim().to_ascii_lowercase();
                 if !expected_norm.is_empty() && actual_sha != expected_norm {
-                    let _ = tokio::fs::remove_file(&part).await;
                     return Err(VoicePackError::ChecksumMismatch {
                         filename: artifact.filename.clone(),
                         expected: expected_norm,
@@ -1049,7 +1080,8 @@ impl VoicePackManager {
                 }
             }
 
-            tokio::fs::rename(&part, &dest).await?;
+            crate::replace_file_atomic(&part, &dest).await?;
+            part_guard.disarm();
             sha256_by_file.insert(artifact.filename.clone(), actual_sha);
         }
 
@@ -1862,8 +1894,8 @@ impl SttProvider for ParakeetLocalStt {
 
             let tmp_path =
                 std::env::temp_dir().join(format!("cue-parakeet-{}.wav", Uuid::new_v4().simple()));
-            tokio::fs::write(&tmp_path, wav_bytes).await?;
             let _guard = TempWavGuard(tmp_path.clone());
+            crate::write_private_file(&tmp_path, wav_bytes).await?;
 
             let args = build_sherpa_parakeet_args(&bundle, &tmp_path);
             let mut cmd = Command::new(runtime);
@@ -2310,5 +2342,25 @@ mod tests {
             *src == ParakeetCacheSource::FluidAudioCoreMl
                 && p.file_name().and_then(|n| n.to_str()) == Some("parakeet-tdt-0.6b-v3")
         }));
+    }
+
+    #[tokio::test]
+    async fn voice_pack_manager_rejects_remote_plaintext_http_url() {
+        let root = std::env::temp_dir().join(format!("cue-vp-http-{}", Uuid::new_v4()));
+        let mgr = VoicePackManager::with_models_root(Some(root.clone()));
+        let manifest = VoicePackManifest {
+            id: "test-pack".into(),
+            display_name: "Test Pack".into(),
+            choice: Some(ParakeetModelChoice::EnglishV2),
+            artifacts: vec![VoicePackArtifact {
+                filename: "tokens.txt".into(),
+                url: "http://example.com/tokens.txt".into(),
+                approx_bytes: 16,
+                expected_sha256: None,
+            }],
+        };
+        let err = mgr.download_pack(&manifest, |_| {}).await.unwrap_err();
+        assert!(matches!(err, VoicePackError::InvalidUrl(_)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

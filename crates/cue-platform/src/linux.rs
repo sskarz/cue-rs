@@ -583,13 +583,51 @@ fn extract_xprop_quoted_strings(raw: &str) -> Vec<String> {
     out
 }
 
+struct PrivateCaptureFile {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl PrivateCaptureFile {
+    fn new(prefix: &str) -> PlatformResult<Self> {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("aere-cue-{prefix}-{pid}-{nanos}-{seq}"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            // Non-recursive mkdir with 0700 fails atomically if a symlink/dir already exists.
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(&dir)?;
+        }
+        let path = dir.join("capture.jpg");
+        Ok(Self { dir, path })
+    }
+}
+
+impl Drop for PrivateCaptureFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
 impl ScreenCapture for LinuxPlatform {
     fn capture_primary_png(&self) -> PlatformResult<PngFrame> {
         let display = self.display_bounds()?;
-        let seq = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path: PathBuf =
-            std::env::temp_dir().join(format!("aere-cue-capture-{}-{seq}.jpg", std::process::id()));
-        let path_str = temp_path.to_string_lossy().to_string();
+        let temp = PrivateCaptureFile::new("capture")?;
+        let path_str = temp.path.to_string_lossy().to_string();
         let quality_str = LINUX_CAPTURE_JPEG_QUALITY.to_string();
 
         let capture_res = if Self::is_wayland() {
@@ -614,13 +652,10 @@ impl ScreenCapture for LinuxPlatform {
                 .or_else(|_| Self::run_cmd("import", &import_refs))
         };
 
-        if let Err(err) = capture_res {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(err);
-        }
+        capture_res?;
 
-        let image_bytes = std::fs::read(&temp_path)?;
-        let _ = std::fs::remove_file(&temp_path);
+        let image_bytes = std::fs::read(&temp.path)?;
+        drop(temp);
 
         let (width, height) = parse_png_dimensions(&image_bytes)
             .unwrap_or((display.bounds.width as u32, display.bounds.height as u32));
@@ -640,11 +675,9 @@ impl ScreenCapture for LinuxPlatform {
             )
             && let Some(win_rect) = Self::parse_xdotool_window_geometry(&geom_out)
             && let Some(crop) = compute_active_window_crop_rect(&[win_rect], display.bounds)
+            && let Ok(temp) = PrivateCaptureFile::new("crop")
         {
-            let seq = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let temp_path: PathBuf = std::env::temp_dir()
-                .join(format!("aere-cue-crop-{}-{seq}.jpg", std::process::id()));
-            let path_str = temp_path.to_string_lossy().to_string();
+            let path_str = temp.path.to_string_lossy().to_string();
             let import_args = Self::build_x11_crop_import_args(
                 crop,
                 ACTIVE_WINDOW_CAPTURE_MAX_WIDTH,
@@ -653,9 +686,9 @@ impl ScreenCapture for LinuxPlatform {
             );
             let import_refs: Vec<&str> = import_args.iter().map(String::as_str).collect();
             if Self::run_cmd("import", &import_refs).is_ok()
-                && let Ok(image_bytes) = std::fs::read(&temp_path)
+                && let Ok(image_bytes) = std::fs::read(&temp.path)
             {
-                let _ = std::fs::remove_file(&temp_path);
+                drop(temp);
                 if !image_bytes.is_empty() {
                     let (width, height) = parse_png_dimensions(&image_bytes).unwrap_or((
                         crop.width.round().max(1.0) as u32,
@@ -667,7 +700,6 @@ impl ScreenCapture for LinuxPlatform {
                         .with_origin(crop.x, crop.y));
                 }
             }
-            let _ = std::fs::remove_file(&temp_path);
         }
 
         self.capture_primary_png()
@@ -882,7 +914,8 @@ impl InputInjector for LinuxPlatform {
             return Ok(());
         }
         if Self::is_wayland() {
-            Self::run_cmd("ydotool", &["type", text])
+            // Terminate option parsing so text beginning with `-` (e.g. `-f /etc/passwd`) is typed literally.
+            Self::run_cmd("ydotool", &["type", "--", text])
                 .map_err(|err| Self::format_wayland_tool_error("ydotool", "text typing", err))?;
         } else {
             Self::run_cmd("xdotool", &["type", "--clearmodifiers", "--", text])?;
@@ -929,7 +962,7 @@ impl SecretStore for LinuxPlatform {
             ));
         }
         let output = Command::new("secret-tool")
-            .args(["lookup", "service", &self.secret_service, "key", key])
+            .args(["lookup", "--", "service", &self.secret_service, "key", key])
             .output()?;
         if output.status.success() {
             let val = String::from_utf8_lossy(&output.stdout)
@@ -957,6 +990,7 @@ impl SecretStore for LinuxPlatform {
                 "store",
                 "--label",
                 &label,
+                "--",
                 "service",
                 &self.secret_service,
                 "key",
@@ -988,7 +1022,7 @@ impl SecretStore for LinuxPlatform {
             ));
         }
         let _ = Command::new("secret-tool")
-            .args(["clear", "service", &self.secret_service, "key", key])
+            .args(["clear", "--", "service", &self.secret_service, "key", key])
             .output()?;
         Ok(())
     }
@@ -1396,5 +1430,27 @@ WM_NAME(STRING) = "bash"
 
         let expired = LinuxInspectBudget::new(10, Duration::ZERO);
         assert!(expired.is_exhausted());
+    }
+
+    #[test]
+    fn private_capture_file_uses_private_dir_and_cleans_up_on_drop() {
+        let dir_path = {
+            let temp = PrivateCaptureFile::new("test").expect("create private capture dir");
+            assert!(temp.dir.is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&temp.dir)
+                    .expect("stat dir")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700);
+            }
+            std::fs::write(&temp.path, b"jpg").expect("write capture");
+            assert!(temp.path.is_file());
+            temp.dir.clone()
+        };
+        assert!(!dir_path.exists());
     }
 }

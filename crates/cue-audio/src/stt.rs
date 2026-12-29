@@ -206,6 +206,7 @@ impl WhisperApiStt {
         let client = reqwest::Client::builder()
             .connect_timeout(WHISPER_API_CONNECT_TIMEOUT)
             .timeout(WHISPER_API_TIMEOUT)
+            .redirect(crate::https_or_loopback_redirect_policy(5))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -281,12 +282,15 @@ impl SttProvider for WhisperApiStt {
                 return Err(SttError::InvalidAudio("WAV payload is empty".into()));
             }
 
+            let endpoint_url = crate::validate_https_or_loopback_url(&self.endpoint)
+                .map_err(SttError::Unavailable)?;
+
             let boundary = format!("----AereCueBoundary{}", Uuid::new_v4().simple());
             let body = Self::build_multipart_body(&boundary, wav_bytes, config);
 
-            let response = self
+            let mut response = self
                 .client
-                .post(self.endpoint.trim())
+                .post(endpoint_url)
                 .header(AUTHORIZATION, format!("Bearer {api_key}"))
                 .header(
                     CONTENT_TYPE,
@@ -297,7 +301,17 @@ impl SttProvider for WhisperApiStt {
                 .await?;
 
             let status = response.status();
-            let raw_text = response.text().await?;
+            const MAX_STT_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+            let mut raw_bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if raw_bytes.len().saturating_add(chunk.len()) > MAX_STT_RESPONSE_BYTES {
+                    return Err(SttError::ParseError(format!(
+                        "STT response exceeded {MAX_STT_RESPONSE_BYTES} byte limit"
+                    )));
+                }
+                raw_bytes.extend_from_slice(&chunk);
+            }
+            let raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
             if !status.is_success() {
                 return Err(SttError::ApiError {
                     status: status.as_u16(),
@@ -578,5 +592,16 @@ mod tests {
             other => panic!("expected ApiError, got {other:?}"),
         }
         let _ = server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn whisper_client_rejects_remote_plaintext_http_endpoint() {
+        let client = WhisperApiStt::with_endpoint("http://example.com/v1/audio", "sk-key");
+        let wav = encode_pcm16_to_wav(&[0; 160], 16_000, 1).unwrap();
+        let err = client
+            .transcribe_wav(&wav, &SttConfig::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SttError::Unavailable(_)));
     }
 }

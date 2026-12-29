@@ -626,7 +626,7 @@ mod linux_bridge {
             return;
         }
         let child = Command::new("notify-send")
-            .args(["--app-name=Aere Cue", "Aere Cue", body])
+            .args(["--app-name=Aere Cue", "--", "Aere Cue", body])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();

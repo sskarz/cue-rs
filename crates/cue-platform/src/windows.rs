@@ -2,7 +2,7 @@
 //! display metrics, foreground inspection, `SendInput` mouse/keyboard synthesis, and GDI screen
 //! capture, with bounded UIAutomation / DPAPI fallbacks where needed.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -86,16 +86,39 @@ impl WindowsPlatform {
     }
 
     fn run_powershell(script: &str) -> PlatformResult<String> {
-        let output = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                script,
-            ])
-            .output()?;
+        Self::run_powershell_with_stdin(script, None)
+    }
+
+    fn run_powershell_with_stdin(
+        script: &str,
+        stdin_bytes: Option<&[u8]>,
+    ) -> PlatformResult<String> {
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        if stdin_bytes.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+
+        let mut child = cmd.spawn()?;
+        if let Some(bytes) = stdin_bytes
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            stdin.write_all(bytes)?;
+        }
+
+        let output = child.wait_with_output()?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(PlatformError::CommandFailed {
@@ -175,7 +198,20 @@ impl WindowsPlatform {
     }
 
     fn ps_single_quote(s: &str) -> String {
-        format!("'{}'", s.replace('\'', "''"))
+        // PowerShell treats ASCII `'` and four Unicode single-quote variants as string delimiters.
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('\'');
+        for ch in s.chars() {
+            match ch {
+                '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                    out.push(ch);
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            }
+        }
+        out.push('\'');
+        out
     }
 
     #[cfg(test)]
@@ -593,16 +629,17 @@ Write-Output ([System.Text.Encoding]::UTF8.GetString($dec))
         let path = self.secret_file_path(key)?;
         std::fs::create_dir_all(&self.secrets_dir)?;
         let path_ps = Self::ps_single_quote(&path.to_string_lossy());
-        let val_ps = Self::ps_single_quote(value);
         let script = format!(
             r#"
 Add-Type -AssemblyName System.Security
-$raw = [System.Text.Encoding]::UTF8.GetBytes({val_ps})
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+$val = [Console]::In.ReadToEnd()
+$raw = [System.Text.Encoding]::UTF8.GetBytes($val)
 $enc = [System.Security.Cryptography.ProtectedData]::Protect($raw, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
 [System.IO.File]::WriteAllBytes({path_ps}, $enc)
 "#
         );
-        Self::run_powershell(&script)?;
+        Self::run_powershell_with_stdin(&script, Some(value.as_bytes()))?;
         Ok(())
     }
 
@@ -1723,6 +1760,13 @@ mod win32 {
             }
 
             let prev_obj = SelectObject(mem_dc, bitmap);
+            if prev_obj.is_null() {
+                DeleteObject(bitmap);
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return Err(PlatformError::Backend("Win32 SelectObject failed".into()));
+            }
+
             let blt_ok = if dst_w == src_w as u32 && dst_h == src_h as u32 {
                 BitBlt(
                     mem_dc,
@@ -1754,6 +1798,9 @@ mod win32 {
                 )
             };
 
+            // Win32 GetDIBits requires that `bitmap` NOT be selected into any DC during the call.
+            SelectObject(mem_dc, prev_obj);
+
             let mut bmi = BitmapInfo {
                 bmi_header: BitmapInfoHeader {
                     bi_size: size_of::<BitmapInfoHeader>() as u32,
@@ -1767,7 +1814,19 @@ mod win32 {
                 bmi_colors: [RgbQuad::default(); 1],
             };
 
-            let mut pixels = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+            let Some(pixel_bytes) = (dst_w as usize)
+                .checked_mul(dst_h as usize)
+                .and_then(|n| n.checked_mul(4))
+            else {
+                DeleteObject(bitmap);
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return Err(PlatformError::Backend(
+                    "Win32 GDI pixel buffer size overflow".into(),
+                ));
+            };
+
+            let mut pixels = vec![0u8; pixel_bytes];
             let scanlines = if blt_ok != 0 {
                 GetDIBits(
                     mem_dc,
@@ -1782,7 +1841,6 @@ mod win32 {
                 0
             };
 
-            SelectObject(mem_dc, prev_obj);
             DeleteObject(bitmap);
             DeleteDC(mem_dc);
             ReleaseDC(null_mut(), screen_dc);
@@ -2292,5 +2350,14 @@ mod tests {
             (0, 0x00EF_F5F7, 0x0015_1515)
         );
         assert!(!apply_window_titlebar_theme("", true, 0x14_14_13).unwrap());
+    }
+
+    #[test]
+    fn ps_single_quote_escapes_ascii_and_unicode_single_quotes() {
+        let input = "a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}f";
+        assert_eq!(
+            WindowsPlatform::ps_single_quote(input),
+            "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f'"
+        );
     }
 }

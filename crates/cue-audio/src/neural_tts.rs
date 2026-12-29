@@ -1048,17 +1048,34 @@ pub trait VoiceAssetFetcher: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TtsError>> + Send + 'a>>;
 }
 
+/// Hard upper bound for a single Paradee/Kokoro voice asset download (256 MiB).
+const MAX_PARADEE_ASSET_BYTES: u64 = 256 * 1024 * 1024;
+/// Upper bound for pre-allocating download buffers from untrusted `Content-Length` headers.
+const MAX_PREALLOC_ASSET_BYTES: u64 = 1024 * 1024;
+/// Upper bound for reading HTTP error response bodies.
+const MAX_ASSET_ERROR_BODY_BYTES: usize = 8 * 1024;
+
 /// Default HTTPS asset fetcher backed by `reqwest`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HttpVoiceAssetFetcher {
     client: reqwest::Client,
 }
 
+impl Default for HttpVoiceAssetFetcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HttpVoiceAssetFetcher {
     pub fn new() -> Self {
-        Self {
-            client: reqwest::Client::new(),
-        }
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(300))
+            .redirect(crate::https_or_loopback_redirect_policy(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { client }
     }
 }
 
@@ -1069,18 +1086,41 @@ impl VoiceAssetFetcher for HttpVoiceAssetFetcher {
         on_chunk: Arc<dyn Fn(u64, Option<u64>) + Send + Sync>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TtsError>> + Send + 'a>> {
         Box::pin(async move {
-            let mut resp = self.client.get(url).send().await?;
+            let parsed_url =
+                crate::validate_https_or_loopback_url(url).map_err(TtsError::SynthesisFailed)?;
+            let mut resp = self.client.get(parsed_url).send().await?;
             let status = resp.status();
             if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
+                let mut err_buf = Vec::new();
+                while let Some(chunk) = resp.chunk().await.unwrap_or(None) {
+                    let remaining = MAX_ASSET_ERROR_BODY_BYTES.saturating_sub(err_buf.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    err_buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                }
+                let body = String::from_utf8_lossy(&err_buf).into_owned();
                 return Err(TtsError::ApiError {
                     status: status.as_u16(),
                     body,
                 });
             }
             let total = resp.content_length();
-            let mut buf = Vec::with_capacity(total.unwrap_or(0) as usize);
+            if let Some(len) = total
+                && len > MAX_PARADEE_ASSET_BYTES
+            {
+                return Err(TtsError::SynthesisFailed(format!(
+                    "voice asset exceeds maximum size of {MAX_PARADEE_ASSET_BYTES} bytes"
+                )));
+            }
+            let initial_cap = total.unwrap_or(0).min(MAX_PREALLOC_ASSET_BYTES) as usize;
+            let mut buf = Vec::with_capacity(initial_cap);
             while let Some(chunk) = resp.chunk().await? {
+                if (buf.len() as u64).saturating_add(chunk.len() as u64) > MAX_PARADEE_ASSET_BYTES {
+                    return Err(TtsError::SynthesisFailed(format!(
+                        "voice asset download exceeded {MAX_PARADEE_ASSET_BYTES} byte limit"
+                    )));
+                }
                 buf.extend_from_slice(&chunk);
                 on_chunk(buf.len() as u64, total);
             }
@@ -1143,7 +1183,9 @@ impl ParadeeSynthesizer for LocalParadeeCliSynthesizer {
                 )
             })?;
 
-            let output = tokio::process::Command::new(&binary)
+            use tokio::io::AsyncReadExt;
+
+            let mut child = tokio::process::Command::new(&binary)
                 .args([
                     "--raw",
                     "--models-dir",
@@ -1158,16 +1200,36 @@ impl ParadeeSynthesizer for LocalParadeeCliSynthesizer {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .output()
-                .await
+                .kill_on_drop(true)
+                .spawn()
                 .map_err(|e| TtsError::SynthesisFailed(format!("paradee spawn failed: {e}")))?;
 
-            if !output.status.success() || output.stdout.is_empty() {
+            let mut stdout_buf = Vec::new();
+            if let Some(stdout) = child.stdout.take() {
+                let mut reader = stdout.take((MAX_DARIAN_PCM_BYTES + 1) as u64);
+                reader
+                    .read_to_end(&mut stdout_buf)
+                    .await
+                    .map_err(|e| TtsError::SynthesisFailed(format!("paradee read failed: {e}")))?;
+                if stdout_buf.len() > MAX_DARIAN_PCM_BYTES {
+                    let _ = child.kill().await;
+                    return Err(TtsError::SynthesisFailed(format!(
+                        "paradee synthesizer output exceeded {MAX_DARIAN_PCM_BYTES} byte limit"
+                    )));
+                }
+            }
+
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| TtsError::SynthesisFailed(format!("paradee wait failed: {e}")))?;
+
+            if !status.success() || stdout_buf.is_empty() {
                 return Err(TtsError::SynthesisFailed(
                     "paradee synthesizer returned no audio".to_string(),
                 ));
             }
-            Ok(pcm16_le_to_f32(&output.stdout))
+            Ok(pcm16_le_to_f32(&stdout_buf))
         })
     }
 }
@@ -1384,6 +1446,12 @@ impl ParadeeVoiceSpeaker {
 
         let result: Result<PathBuf, TtsError> = async {
             for (idx, asset) in assets.iter().enumerate() {
+                if !crate::is_safe_relative_subpath(&asset.relative_path) {
+                    return Err(TtsError::SynthesisFailed(format!(
+                        "invalid voice asset relative path: {}",
+                        asset.relative_path
+                    )));
+                }
                 let target_path = self.models_dir.join(&asset.relative_path);
                 if target_path.is_file() {
                     let progress = VoiceDownloadProgress {
@@ -1437,14 +1505,16 @@ impl ParadeeVoiceSpeaker {
                     )));
                 }
 
-                let part_path = target_path.with_extension("part");
+                let part_path =
+                    target_path.with_extension(format!("{}.part", uuid::Uuid::new_v4().simple()));
+                let mut part_guard = crate::PartFileGuard::new(part_path.clone());
                 tokio::fs::write(&part_path, &bytes).await.map_err(|e| {
                     TtsError::SynthesisFailed(format!(
                         "failed writing {}: {e}",
                         part_path.display()
                     ))
                 })?;
-                tokio::fs::rename(&part_path, &target_path)
+                crate::replace_file_atomic(&part_path, &target_path)
                     .await
                     .map_err(|e| {
                         TtsError::SynthesisFailed(format!(
@@ -1452,6 +1522,7 @@ impl ParadeeVoiceSpeaker {
                             target_path.display()
                         ))
                     })?;
+                part_guard.disarm();
 
                 let done_progress = VoiceDownloadProgress {
                     voice,
@@ -3718,6 +3789,45 @@ mod tests {
             &tmp,
             &paradee_assets_for_voice(CueVoiceChoice::ParadeeIsabella)
         ));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn http_voice_asset_fetcher_rejects_remote_plaintext_http() {
+        let fetcher = HttpVoiceAssetFetcher::new();
+        let err = fetcher
+            .fetch("http://example.com/voice.bin", Arc::new(|_, _| {}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TtsError::SynthesisFailed(_)));
+    }
+
+    #[tokio::test]
+    async fn paradee_download_rejects_path_traversal_asset_spec() {
+        let tmp =
+            std::env::temp_dir().join(format!("cue-audio-paradee-trav-{}", uuid::Uuid::new_v4()));
+        let speaker = ParadeeVoiceSpeaker::with_backends(
+            tmp.clone(),
+            Vec::new(),
+            Duration::from_millis(60),
+            Duration::from_secs(2),
+            Arc::new(HttpVoiceAssetFetcher::new()),
+            Arc::new(LocalParadeeCliSynthesizer),
+        );
+        speaker.set_voice_assets(
+            CueVoiceChoice::ParadeeHeart,
+            vec![ParadeeAssetSpec {
+                relative_path: "../escaped.bin".to_string(),
+                download_url: "https://example.com/escaped.bin".to_string(),
+                expected_sha256: None,
+            }],
+        );
+        let err = speaker
+            .download_voice(CueVoiceChoice::ParadeeHeart, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TtsError::SynthesisFailed(_)));
+        assert!(!tmp.join("../escaped.bin").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

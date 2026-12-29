@@ -255,9 +255,9 @@ impl Default for CueAudioPlayer {
 }
 
 impl CueAudioPlayer {
-    /// Create a new enabled player using the system temp directory (`aere-cue-sounds`).
+    /// Create a new enabled player using a per-user private cache directory.
     pub fn new() -> Self {
-        Self::with_cache_dir(std::env::temp_dir().join("aere-cue-sounds"))
+        Self::with_cache_dir(default_cues_cache_dir())
     }
 
     /// Create a new enabled player storing cached WAV files in `cache_dir`.
@@ -380,11 +380,30 @@ fn reap_in_background(mut child: Child) {
     }
 }
 
+fn default_cues_cache_dir() -> PathBuf {
+    if let Some(models_dir) = crate::local_stt::default_models_dir()
+        && let Some(parent) = models_dir.parent()
+    {
+        return parent.join("sounds");
+    }
+    std::env::temp_dir().join(format!("aere-cue-sounds-{}", std::process::id()))
+}
+
+fn safe_relative_audio_path(path: &Path) -> PathBuf {
+    if path.is_relative() && path.to_string_lossy().starts_with('-') {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn spawn_native_wav_playback(path: &Path) -> Result<(), CueAudioError> {
+    let safe_path = safe_relative_audio_path(path);
+
     #[cfg(target_os = "macos")]
     {
         let child = Command::new("afplay")
-            .arg(path)
+            .arg(&safe_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -395,8 +414,6 @@ fn spawn_native_wav_playback(path: &Path) -> Result<(), CueAudioError> {
 
     #[cfg(target_os = "windows")]
     {
-        let escaped = path.to_string_lossy().replace('\'', "''");
-        let script = format!("(New-Object Media.SoundPlayer '{escaped}').PlaySync()");
         let child = Command::new("powershell")
             .args([
                 "-NoProfile",
@@ -404,8 +421,9 @@ fn spawn_native_wav_playback(path: &Path) -> Result<(), CueAudioError> {
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                &script,
+                "(New-Object Media.SoundPlayer $env:CUE_WAV_PATH).PlaySync()",
             ])
+            .env("CUE_WAV_PATH", &safe_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -417,7 +435,8 @@ fn spawn_native_wav_playback(path: &Path) -> Result<(), CueAudioError> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         match Command::new("paplay")
-            .arg(path)
+            .arg("--")
+            .arg(&safe_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -432,7 +451,8 @@ fn spawn_native_wav_playback(path: &Path) -> Result<(), CueAudioError> {
             }
         }
         match Command::new("pw-play")
-            .arg(path)
+            .arg("--")
+            .arg(&safe_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -447,8 +467,8 @@ fn spawn_native_wav_playback(path: &Path) -> Result<(), CueAudioError> {
             }
         }
         let child = Command::new("aplay")
-            .arg("-q")
-            .arg(path)
+            .args(["-q", "--"])
+            .arg(&safe_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -635,5 +655,17 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_relative_audio_path_prefixes_leading_dash() {
+        assert_eq!(
+            safe_relative_audio_path(Path::new("-evil.wav")),
+            PathBuf::from("./-evil.wav")
+        );
+        assert_eq!(
+            safe_relative_audio_path(Path::new("/tmp/-evil.wav")),
+            PathBuf::from("/tmp/-evil.wav")
+        );
     }
 }

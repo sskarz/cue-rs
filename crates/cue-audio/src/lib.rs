@@ -112,10 +112,44 @@ mod tests {
 }
 
 pub mod controller;
+pub mod parakeet;
+pub mod silero_vad;
 pub mod steerer;
+pub mod voice_policy;
 
 pub use controller::{ControllerEvent, ListeningMode, VoiceController, WAKE_FOLLOW_UP_WINDOW};
+pub use parakeet::{
+    DownloadPhase, DownloadProgressThrottle, InstalledVoicePack, MAX_RECOGNITION_SAMPLES,
+    PARAKEET_RUNTIME_BINARIES, ParakeetCacheLocation, ParakeetCacheSource, ParakeetHybridStt,
+    ParakeetLocalStt, ParakeetModelChoice, ParakeetOnnxBundle, Sha256Hasher, SttProviderMode,
+    TranscriptionOutcome, VoicePackArtifact, VoicePackDownloadState, VoicePackError,
+    VoicePackManager, VoicePackManifest, VoicePackProgress, build_sherpa_parakeet_args,
+    candidate_parakeet_cache_dirs, compute_robust_gain, default_parakeet_cache_dir,
+    detect_onnx_bundle, discover_cached_parakeet_in_roots, discover_cached_parakeet_model,
+    discover_parakeet_runtime, discover_parakeet_runtime_in, extract_vocabulary_strings,
+    extract_window_title_terms, normalize_pcm16k_for_stt, parse_parakeet_stdout, pcm16_to_float,
+    progress_label, select_best_refined_transcript, sha256_hex, soft_clip,
+};
+pub use silero_vad::{
+    BuiltinSpectralSileroBackend, CappedHysteresisRmsVad, DEFAULT_SILERO_VAD_URL,
+    MAX_AMBIENT_FLOOR_RMS, SILERO_BACKDATE_WINDOW_SECS, SILERO_CHUNK_SAMPLES,
+    SILERO_DEFAULT_THRESHOLD, SILERO_FRESHNESS_SECS, SILERO_ONNX_FILENAME, SileroDownloadState,
+    SileroFrameVerdict, SileroVadBackend, SileroVadController, SileroVadError, SileroVadSnapshot,
+    SileroVadThresholds, normalized_chunk_for_vad, updated_ambient_floor_rms, vad_thresholds,
+};
 pub use steerer::{
     CancelIntent, DEFAULT_MIN_LAUNCH_WORDS, DEFAULT_STEER_WORD_STRIDE, SteerEmission,
     SteererConfig, StreamingSteerer, detect_cancel_intent,
+};
+pub use voice_policy::{
+    AddresseeVerdict, DEFAULT_PARAKEET_LINGER_SECONDS, DomainReplacement, DormantWakeDecision,
+    EndpointContext, EndpointLexicon, EngineEndpointConfig, EnglishLexiconPack, LocaleLexiconPack,
+    OpenMicAddressee, OpeningKind, PARAKEET_ULTRA_LANGUAGES, ResolvedVoiceLexicon,
+    ShortAnswerWindow, SpeechLanguagePlan, UnfinishedSentence, VoiceEndpointPolicy,
+    VoiceHoldDecision, VoiceHoldPolicy, VoiceIntent, VoiceIntentClassifier, VoiceIntentContext,
+    VoiceIntentResult, VoiceLexicon, VoicePowerPolicy, VoiceTurnPolicy, WakeLexicon,
+    classify_dormant_wake, confirmation_answer, default_domain_replacements,
+    has_trailing_continuation_word, is_explicit_stop_intent, looks_like_asr_hallucination_loop,
+    looks_like_third_person_or_hypothetical, normalize_stt_transcript, phonetic_wake_near_misses,
+    strip_leading_wake_word_with_lexicon, wake_bias_phrase, wake_word_variants,
 };

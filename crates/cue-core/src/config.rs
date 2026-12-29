@@ -466,6 +466,13 @@ pub fn resolve_swm_lite_enabled(env_override: Option<&str>, saved_setting: Optio
     }
 }
 
+/// Resolves an optional `CUE_LLM_PROVIDER` environment override into an [`crate::acp::AcpAgentKind`]
+/// when the user targets one of the subscription CLI agents (`claude_code`, `codex`, `antigravity`, `opencode`).
+pub fn resolve_acp_provider_override() -> Option<crate::acp::AcpAgentKind> {
+    let raw = resolve_env_var("CUE_LLM_PROVIDER")?;
+    crate::acp::AcpAgentKind::from_str_loose(&raw)
+}
+
 /// Persistent JSON settings store with atomic write-and-rename semantics.
 #[derive(Debug, Clone)]
 pub struct ConfigStore {

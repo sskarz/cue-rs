@@ -8,8 +8,21 @@ mod app_state {
         OpenAi,
         Google,
         LocalOllama,
+        ClaudeCode,
+        Codex,
+        Antigravity,
+        OpenCode,
     }
     impl ModelProvider {
+        pub const fn acp_agent(self) -> Option<cue_core::AcpAgentKind> {
+            match self {
+                Self::ClaudeCode => Some(cue_core::AcpAgentKind::ClaudeCode),
+                Self::Codex => Some(cue_core::AcpAgentKind::Codex),
+                Self::Antigravity => Some(cue_core::AcpAgentKind::Antigravity),
+                Self::OpenCode => Some(cue_core::AcpAgentKind::OpenCode),
+                _ => None,
+            }
+        }
         pub const fn label(self) -> &'static str {
             match self {
                 Self::OpenRouter => "OpenRouter",
@@ -17,6 +30,10 @@ mod app_state {
                 Self::OpenAi => "OpenAI",
                 Self::Google => "Google Gemini",
                 Self::LocalOllama => "Local (Ollama)",
+                Self::ClaudeCode => "Claude Code",
+                Self::Codex => "Codex",
+                Self::Antigravity => "Antigravity",
+                Self::OpenCode => "OpenCode",
             }
         }
         pub const fn models(self) -> &'static [&'static str] {
@@ -26,6 +43,10 @@ mod app_state {
                 Self::OpenAi => &["gpt-4.1"],
                 Self::Google => &["gemini-2.5-flash"],
                 Self::LocalOllama => &["qwen2.5-vl:7b"],
+                Self::ClaudeCode => &["acp/claude-code"],
+                Self::Codex => &["acp/codex"],
+                Self::Antigravity => &["acp/antigravity"],
+                Self::OpenCode => &["acp/opencode"],
             }
         }
     }
@@ -57,6 +78,10 @@ fn main() {
             "openai" => app_state::ModelProvider::OpenAi,
             "google" => app_state::ModelProvider::Google,
             "ollama" => app_state::ModelProvider::LocalOllama,
+            "claude_code" | "claude-code" | "claude" => app_state::ModelProvider::ClaudeCode,
+            "codex" => app_state::ModelProvider::Codex,
+            "antigravity" | "agy" => app_state::ModelProvider::Antigravity,
+            "opencode" => app_state::ModelProvider::OpenCode,
             _ => app_state::ModelProvider::Anthropic,
         };
         if std::env::var("CUE_MODEL").is_err() {

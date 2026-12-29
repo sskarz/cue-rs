@@ -7,6 +7,7 @@
 //! core computer-use `Orchestrator`, Manifest V3 `browser_bridge`, and the JSON-RPC 2.0
 //! MCP stdio server.
 
+pub mod acp;
 pub mod browser_bridge;
 pub mod config;
 pub mod llm;
@@ -18,6 +19,11 @@ pub mod state;
 pub mod swm;
 pub mod updater;
 
+pub use acp::{
+    ACP_PROTOCOL_VERSION, AcpAgentKind, AcpCapabilities, AcpClient, AcpDetectionStatus, AcpError,
+    AcpLaunchSpec, AcpPromptInput, AcpPromptOutput, AcpSession, AcpTransportKind, discover_agent,
+    discover_agent_in_dirs, discover_all_agents, resolve_launch_spec,
+};
 pub use browser_bridge::{
     BridgeError, BridgeRequest, BridgeResponse, BrowserCommand, MAX_EXTENSION_TO_HOST_BYTES,
     MAX_HOST_TO_EXTENSION_BYTES, decode_frame, decode_frame_with_limit, encode_frame,

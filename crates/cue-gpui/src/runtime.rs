@@ -19,14 +19,14 @@ use cue_audio::cues::{CueAudioPlayer, TactileCue};
 use cue_audio::local_stt::{HybridSttProvider, LocalWhisperStt, default_models_dir};
 use cue_audio::stt::WhisperApiStt;
 use cue_core::{
-    AUTO_CHECK_STARTUP_DELAY_SECS, ActionKind, ActionPlanner, ActionStep, AppSettings, BoxFuture,
-    ConfigStore, ConfirmationHandler, ConfirmationResponse, CuePose, ImageAttachment,
-    InstallContext, LlmClient, LlmError, LlmMessage, LlmProvider, LlmRequest, Orchestrator,
-    OrchestratorConfig, OrchestratorError, PlannerOutput, PreparedUpdate, SafetyRisk,
+    AUTO_CHECK_STARTUP_DELAY_SECS, AcpAgentKind, ActionKind, ActionPlanner, ActionStep,
+    AppSettings, BoxFuture, ConfigStore, ConfirmationHandler, ConfirmationResponse, CuePose,
+    ImageAttachment, InstallContext, LlmClient, LlmError, LlmMessage, LlmProvider, LlmRequest,
+    Orchestrator, OrchestratorConfig, OrchestratorError, PlannerOutput, PreparedUpdate, SafetyRisk,
     SpendingGuard, StepExecutor, StepOutcome, StepOutput, StepRecord, StreamEvent, TokenUsage,
     UP_TO_DATE_AUTO_HIDE_SECS, UpdateCenter, UpdateChecker, UpdatePhase, UpdateSnapshot,
-    WorldModel, WorldState, current_install_context, extract_staged_update, friendly_update_error,
-    install_and_relaunch, unix_now, update_staging_dir,
+    WorldModel, WorldState, current_install_context, discover_agent, extract_staged_update,
+    friendly_update_error, install_and_relaunch, unix_now, update_staging_dir,
 };
 use cue_platform::cursor_overlay::AiCursorOverlay;
 use cue_platform::{
@@ -226,6 +226,10 @@ pub fn provider_secret_key(provider: ModelProvider) -> &'static str {
         ModelProvider::OpenAi => "api_key_openai",
         ModelProvider::Google => "api_key_google",
         ModelProvider::LocalOllama => "api_key_local_ollama",
+        ModelProvider::ClaudeCode => "acp_claude_code",
+        ModelProvider::Codex => "acp_codex",
+        ModelProvider::Antigravity => "acp_antigravity",
+        ModelProvider::OpenCode => "acp_opencode",
     }
 }
 
@@ -236,22 +240,25 @@ fn provider_env_var(provider: ModelProvider) -> Option<&'static str> {
         ModelProvider::Anthropic => Some("ANTHROPIC_API_KEY"),
         ModelProvider::OpenAi => Some("OPENAI_API_KEY"),
         ModelProvider::Google => Some("GEMINI_API_KEY"),
-        ModelProvider::LocalOllama => None,
+        ModelProvider::LocalOllama
+        | ModelProvider::ClaudeCode
+        | ModelProvider::Codex
+        | ModelProvider::Antigravity
+        | ModelProvider::OpenCode => None,
     }
 }
 
 /// Optional developer/runtime override selecting an LLM provider directly from
-/// the environment (`CUE_LLM_PROVIDER=openrouter`). Lets headless runs and
-/// OpenRouter users bypass the UI provider list without changing settings.
+/// the environment (`CUE_LLM_PROVIDER=openrouter|claude_code|codex|antigravity|opencode`).
 fn llm_provider_override() -> Option<LlmProvider> {
     parse_llm_provider_override(&cue_core::config::resolve_env_var("CUE_LLM_PROVIDER")?)
 }
 
 fn parse_llm_provider_override(raw: &str) -> Option<LlmProvider> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "openrouter" => Some(LlmProvider::OpenRouter),
-        _ => None,
+    if raw.trim().eq_ignore_ascii_case("openrouter") {
+        return Some(LlmProvider::OpenRouter);
     }
+    AcpAgentKind::from_str_loose(raw).map(|agent| LlmProvider::Acp { agent })
 }
 
 /// Resolves the API key for an env-selected provider: Keychain account
@@ -285,6 +292,18 @@ pub fn to_llm_provider(provider: ModelProvider) -> LlmProvider {
         },
         ModelProvider::LocalOllama => LlmProvider::Custom {
             base_url: "http://localhost:11434/v1".to_string(),
+        },
+        ModelProvider::ClaudeCode => LlmProvider::Acp {
+            agent: AcpAgentKind::ClaudeCode,
+        },
+        ModelProvider::Codex => LlmProvider::Acp {
+            agent: AcpAgentKind::Codex,
+        },
+        ModelProvider::Antigravity => LlmProvider::Acp {
+            agent: AcpAgentKind::Antigravity,
+        },
+        ModelProvider::OpenCode => LlmProvider::Acp {
+            agent: AcpAgentKind::OpenCode,
         },
     }
 }
@@ -1157,10 +1176,34 @@ fn resolve_llm_credentials(
                     ),
                 }
             }
+            LlmProvider::Acp { agent } => {
+                let status = discover_agent(agent);
+                if status.installed {
+                    Ok((LlmProvider::Acp { agent }, String::new()))
+                } else {
+                    Err(format!(
+                        "{} CLI is not installed. {}",
+                        agent.display_name(),
+                        agent.install_hint()
+                    ))
+                }
+            }
             other => Err(format!(
                 "CUE_LLM_PROVIDER selected {} but no credential resolver exists for it.",
                 other.label()
             )),
+        };
+    }
+    if let Some(agent) = prefs_provider.acp_agent() {
+        let status = discover_agent(agent);
+        return if status.installed {
+            Ok((LlmProvider::Acp { agent }, String::new()))
+        } else {
+            Err(format!(
+                "{} CLI is not installed. {}",
+                agent.display_name(),
+                agent.install_hint()
+            ))
         };
     }
     match prefs_provider {
@@ -1480,6 +1523,28 @@ async fn run_runtime_loop(
                 }
             }
             RuntimeCommand::CheckApiKey { provider } => {
+                if let Some(agent) = provider.acp_agent() {
+                    let status = discover_agent(agent);
+                    let message = if let Some(path) = &status.executable_path {
+                        format!(
+                            "{} (detected at {}).",
+                            agent.subscription_note(),
+                            path.display()
+                        )
+                    } else {
+                        format!(
+                            "{} CLI not found. {}",
+                            agent.display_name(),
+                            agent.install_hint()
+                        )
+                    };
+                    let _ = event_tx.send(RuntimeEvent::ApiKeyStatus {
+                        provider,
+                        configured: status.installed,
+                        message,
+                    });
+                    continue;
+                }
                 let configured = has_api_key(&*backend, provider);
                 let in_keychain = backend
                     .get_secret(provider_secret_key(provider))
@@ -1717,6 +1782,9 @@ fn effective_task_model(
 }
 
 fn has_api_key(backend: &dyn PlatformBackend, provider: ModelProvider) -> bool {
+    if let Some(agent) = provider.acp_agent() {
+        return discover_agent(agent).installed;
+    }
     provider == ModelProvider::LocalOllama || resolve_api_key(backend, provider).is_some()
 }
 
@@ -1947,7 +2015,7 @@ async fn execute_live_task(
     )
     .with_config(OrchestratorConfig {
         max_steps: 12,
-        estimated_step_cost_usd: 0.01,
+        estimated_step_cost_usd: if llm_provider.is_acp() { 0.0 } else { 0.01 },
     });
 
     let _ = event_tx.send(RuntimeEvent::Log {
@@ -3312,6 +3380,9 @@ fn should_attach_screenshot(
 
 fn supports_images(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
+    if model.starts_with("acp/") {
+        return matches!(model.as_str(), "acp/opencode" | "acp/antigravity");
+    }
     [
         "claude",
         "gemini",
@@ -3379,6 +3450,10 @@ fn is_retryable_llm_error(err: &LlmError) -> bool {
         | LlmError::InvalidApiKey { .. }
         | LlmError::InvalidEndpoint(_)
         | LlmError::InvalidRequest(_) => false,
+        LlmError::Acp(acp_err) => matches!(
+            acp_err,
+            cue_core::AcpError::Timeout { .. } | cue_core::AcpError::Closed { .. }
+        ),
     }
 }
 

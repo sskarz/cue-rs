@@ -21,6 +21,7 @@ use thiserror::Error;
 use tracing::{debug, warn};
 use url::Url;
 
+use crate::acp::{AcpAgentKind, AcpClient, AcpError};
 use crate::spending::TokenUsage;
 
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
@@ -84,6 +85,8 @@ pub enum LlmError {
     },
     #[error("model response did not contain valid JSON: {0}")]
     InvalidJson(String),
+    #[error("ACP agent error: {0}")]
+    Acp(#[from] AcpError),
 }
 
 /// Supported LLM API providers.
@@ -97,6 +100,10 @@ pub enum LlmProvider {
     Custom {
         base_url: String,
     },
+    /// Local subscription CLI agent via Agent Client Protocol (ACP) / JSON-RPC stdio.
+    Acp {
+        agent: AcpAgentKind,
+    },
 }
 
 impl LlmProvider {
@@ -106,6 +113,7 @@ impl LlmProvider {
             LlmProvider::Anthropic => "anthropic",
             LlmProvider::OpenAi => "openai",
             LlmProvider::Custom { .. } => "custom",
+            LlmProvider::Acp { agent } => agent.id(),
         }
     }
 
@@ -116,7 +124,13 @@ impl LlmProvider {
             LlmProvider::Anthropic => "Anthropic",
             LlmProvider::OpenAi => "OpenAI",
             LlmProvider::Custom { .. } => "custom OpenAI-compatible endpoint",
+            LlmProvider::Acp { agent } => agent.display_name(),
         }
+    }
+
+    /// Returns `true` when this provider runs through a local ACP subscription agent.
+    pub fn is_acp(&self) -> bool {
+        matches!(self, LlmProvider::Acp { .. })
     }
 
     /// Resolves the full HTTP endpoint URL for this provider.
@@ -156,6 +170,7 @@ impl LlmProvider {
                 parsed.set_path(&normalized);
                 Ok(parsed.to_string())
             }
+            LlmProvider::Acp { agent } => Ok(format!("acp://{}", agent.id())),
         }
     }
 }
@@ -1701,13 +1716,30 @@ pub struct LlmClient {
     api_key: String,
     endpoint_url: String,
     options: LlmClientOptions,
+    acp: Option<AcpClient>,
 }
 
 impl LlmClient {
     /// Creates a new `LlmClient` for `provider` and `api_key`.
-    /// Custom endpoints allow an empty API key (e.g. local Ollama/vLLM); hosted providers require one.
+    /// Custom endpoints and ACP subscription agents allow an empty API key; hosted API providers require one.
     pub fn new(provider: LlmProvider, api_key: impl Into<String>) -> Result<Self, LlmError> {
         Self::with_options(provider, api_key, LlmClientOptions::default())
+    }
+
+    /// Creates an [`LlmClient`] backed by an explicit [`AcpClient`] (useful for tests or custom launch specs).
+    pub fn from_acp_client(acp: AcpClient) -> Result<Self, LlmError> {
+        let provider = LlmProvider::Acp { agent: acp.agent() };
+        let endpoint_url = provider.endpoint_url()?;
+        let options = LlmClientOptions::default();
+        let http = shared_default_http_client()?;
+        Ok(Self {
+            http,
+            provider,
+            api_key: String::new(),
+            endpoint_url,
+            options,
+            acp: Some(acp),
+        })
     }
 
     /// Creates a new `LlmClient` with explicit retry/timeout options (mainly for
@@ -1719,7 +1751,16 @@ impl LlmClient {
     ) -> Result<Self, LlmError> {
         let raw_key = api_key.into();
         let api_key = normalize_api_key(&raw_key);
-        if api_key.is_empty() && !matches!(provider, LlmProvider::Custom { .. }) {
+        let acp = match provider {
+            LlmProvider::Acp { agent } => Some(AcpClient::for_agent(agent)?),
+            _ => None,
+        };
+        if api_key.is_empty()
+            && !matches!(
+                provider,
+                LlmProvider::Custom { .. } | LlmProvider::Acp { .. }
+            )
+        {
             return Err(LlmError::MissingApiKey(provider.label()));
         }
         let endpoint_url = provider.endpoint_url()?;
@@ -1737,6 +1778,7 @@ impl LlmClient {
             api_key,
             endpoint_url,
             options,
+            acp,
         })
     }
 
@@ -1758,7 +1800,9 @@ impl LlmClient {
             LlmProvider::Anthropic => build_anthropic_body(req, stream),
             LlmProvider::OpenAi => build_openai_body(req, stream, true, false, true),
             LlmProvider::OpenRouter => build_openai_body(req, stream, false, true, true),
-            LlmProvider::Custom { .. } => build_openai_body(req, stream, false, false, true),
+            LlmProvider::Custom { .. } | LlmProvider::Acp { .. } => {
+                build_openai_body(req, stream, false, false, true)
+            }
         }
     }
 
@@ -1769,6 +1813,24 @@ impl LlmClient {
     /// non-streaming JSON response when a proxy returns JSON instead of SSE.
     pub async fn stream_chat(&self, req: &LlmRequest) -> Result<LlmEventStream, LlmError> {
         validate_request(&self.provider, req)?;
+        if let Some(acp) = &self.acp {
+            debug!(
+                provider = self.provider.label(),
+                model = %req.model.trim(),
+                "Dispatching LLM request to ACP subscription agent"
+            );
+            let output = acp
+                .prompt_messages(&req.messages, self.options.request_timeout)
+                .await?;
+            let mut events = Vec::new();
+            if !output.text.is_empty() {
+                events.push(Ok(StreamEvent::TextDelta(output.text)));
+            }
+            events.push(Ok(StreamEvent::Done {
+                stop_reason: output.stop_reason,
+            }));
+            return Ok(Box::pin(stream::iter(events)));
+        }
         let mut body = self.build_request_body(req, true);
         let headers = self.build_headers()?;
         let display_name = self.provider.display_name();
@@ -2075,7 +2137,7 @@ impl LlmClient {
                 headers.insert("http-referer", HeaderValue::from_static("https://aere.ai"));
                 headers.insert("x-title", HeaderValue::from_static("Aere Cue"));
             }
-            LlmProvider::OpenAi | LlmProvider::Custom { .. } => {
+            LlmProvider::OpenAi | LlmProvider::Custom { .. } | LlmProvider::Acp { .. } => {
                 if !self.api_key.is_empty() {
                     let val = HeaderValue::from_str(&format!("Bearer {}", self.api_key)).map_err(
                         |err| LlmError::InvalidApiKey {
@@ -2218,9 +2280,10 @@ fn enqueue_parsed(
             LlmProvider::Anthropic => {
                 parse_anthropic_sse_event_for(display, raw.event.as_deref(), &raw.data)
             }
-            LlmProvider::OpenRouter | LlmProvider::OpenAi | LlmProvider::Custom { .. } => {
-                parse_openai_sse_event_for(display, &raw.data)
-            }
+            LlmProvider::OpenRouter
+            | LlmProvider::OpenAi
+            | LlmProvider::Custom { .. }
+            | LlmProvider::Acp { .. } => parse_openai_sse_event_for(display, &raw.data),
         };
         match parsed {
             Ok(evs) => {

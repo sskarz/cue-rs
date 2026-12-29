@@ -476,6 +476,16 @@ fn cloud_key_details(provider: ModelProvider, selected_model: &str) -> (&'static
             "Only if your server requires one",
             "Runs on this Mac.".to_string(),
         ),
+        ModelProvider::ClaudeCode
+        | ModelProvider::Codex
+        | ModelProvider::Antigravity
+        | ModelProvider::OpenCode => (
+            "No API key required",
+            provider
+                .acp_agent()
+                .map(|a| a.subscription_note().to_string())
+                .unwrap_or_default(),
+        ),
     }
 }
 
@@ -1364,6 +1374,10 @@ fn provider_tab_label(provider: ModelProvider) -> &'static str {
         ModelProvider::OpenAi => "OpenAI",
         ModelProvider::Google => "Gemini",
         ModelProvider::LocalOllama => "Local",
+        ModelProvider::ClaudeCode => "Claude Code",
+        ModelProvider::Codex => "Codex",
+        ModelProvider::Antigravity => "Antigravity",
+        ModelProvider::OpenCode => "OpenCode",
     }
 }
 
@@ -1439,7 +1453,22 @@ fn connect_step(app: &ScribbleApp, palette: ScribblePalette, actions: &AppAction
         && local_config_problem(&local_url, &local_model).is_none();
     let trimmed = state.api_key_input.trim();
     let key_plausible = !trimmed.is_empty() && api_key_problem(trimmed).is_none();
-    let has_key_or_local_ready = if provider == ModelProvider::LocalOllama {
+    let acp_detected = provider.acp_agent().map(|agent| {
+        if cfg!(test) {
+            cue_core::AcpDetectionStatus {
+                agent,
+                installed: false,
+                executable_path: None,
+                transport: None,
+                install_hint: agent.install_hint(),
+            }
+        } else {
+            state.acp_status(agent)
+        }
+    });
+    let has_key_or_local_ready = if let Some(ref detected) = acp_detected {
+        detected.installed
+    } else if provider == ModelProvider::LocalOllama {
         local_ready
     } else {
         selected_key_saved || key_plausible
@@ -1489,8 +1518,155 @@ fn connect_step(app: &ScribbleApp, palette: ScribblePalette, actions: &AppAction
             ))
         }));
 
+    // Subscription CLI strip (ACP — no API key required)
+    let acp_strip = div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .w_full()
+        .pt(px(10.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.muted_ink)
+                .child("Or use your agent subscription (no API key)"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .w_full()
+                .children(ModelProvider::ACP_PROVIDERS.into_iter().map(|item| {
+                    let selected = item == provider;
+                    let label = provider_tab_label(item);
+                    let installed = !cfg!(test)
+                        && item
+                            .acp_agent()
+                            .is_some_and(|agent| state.acp_status(agent).installed);
+                    let button_label = if installed {
+                        format!("{label} ✓")
+                    } else {
+                        label.to_string()
+                    };
+                    div().flex_1().min_w(px(0.0)).child(scribble_button(
+                        SharedString::from(format!("onboarding-provider-{label}")),
+                        button_label,
+                        palette,
+                        selected,
+                        true,
+                        selected,
+                        saving_key,
+                        true,
+                        actions.click(move |this, window, cx| {
+                            focus_onboarding(this, window, cx);
+                            blur_text_targets();
+                            if this.state.provider == item {
+                                return;
+                            }
+                            this.state.api_key_input.clear();
+                            this.state.show_api_key = false;
+                            this.state.api_key_status = None;
+                            this.select_provider(item);
+                            ONBOARDING_UI.with(|u| {
+                                let mut ui = u.borrow_mut();
+                                ui.provider = item;
+                                ui.key_error = None;
+                                ui.saving_key = false;
+                                ui.key_save_generation = ui.key_save_generation.wrapping_add(1);
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                })),
+        );
+
     // Provider card
-    let card = if provider == ModelProvider::LocalOllama {
+    let card = if let Some(ref detected) = acp_detected {
+        let agent = detected.agent;
+        let status_row = if let Some(path) = &detected.executable_path {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .min_h(px(38.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(palette.paper)
+                .border(px(ScribbleMetrics::HAIRLINE))
+                .border_color(palette.ink)
+                .child(check_circle(palette, 15.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.ink)
+                        .child(format!("Detected at {}", path.display())),
+                )
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .min_h(px(38.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(palette.paper)
+                .border(px(ScribbleMetrics::HAIRLINE))
+                .border_color(palette.amber)
+                .child(status_badge(
+                    "Not found",
+                    Some(Icon::Info),
+                    palette.amber,
+                    palette,
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(palette.muted_ink)
+                        .child(agent.install_hint()),
+                )
+        };
+        div().pt(px(14.0)).w_full().child(scribble_card(
+            palette,
+            12.0,
+            3.0,
+            ScribbleMetrics::LINE,
+            14.0,
+            "onboarding.acp.card",
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.0))
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.ink)
+                        .child(agent.subscription_note()),
+                )
+                .child(status_row)
+                .child(
+                    div()
+                        .pt(px(2.0))
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
+                        .text_color(palette.muted_ink)
+                        .child("No API key required. Cue communicates locally over ACP stdio and keeps all desktop actions behind SafetyGate."),
+                ),
+        ))
+    } else if provider == ModelProvider::LocalOllama {
         let endpoint = text_value(TextTarget::OnboardingLocalUrl);
         let is_gemini = looks_like_gemini(&endpoint, &local_model);
         div().pt(px(14.0)).w_full().child(scribble_card(
@@ -1626,6 +1802,7 @@ fn connect_step(app: &ScribbleApp, palette: ScribblePalette, actions: &AppAction
             palette,
         )))
         .child(strip)
+        .child(acp_strip)
         .child(card);
 
     if let Some(error) = key_error.as_deref() {
@@ -1716,6 +1893,12 @@ fn connect_primary(this: &mut ScribbleApp, cx: &mut Context<ScribbleApp>) {
     }
     blur_text_targets();
     let provider = this.state.provider;
+
+    if provider.is_acp() {
+        this.state.set_focused_input(None);
+        go_to_step(STEP_PERMISSIONS, this, cx);
+        return;
+    }
 
     if provider == ModelProvider::LocalOllama {
         let url = text_value(TextTarget::OnboardingLocalUrl);

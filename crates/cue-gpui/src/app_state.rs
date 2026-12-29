@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use cue_core::{
-    ActionKind, ActionStep, AppSettings, ConfigStore, CuePose, ReleaseInfo, SafetyDecision,
-    SafetyGate, SafetyOutboundContext, SafetyRisk, ThemeMode, UpdateCenter, UpdatePhase,
-    UpdateSnapshot,
+    AcpAgentKind, AcpDetectionStatus, ActionKind, ActionStep, AppSettings, ConfigStore, CuePose,
+    ReleaseInfo, SafetyDecision, SafetyGate, SafetyOutboundContext, SafetyRisk, ThemeMode,
+    UpdateCenter, UpdatePhase, UpdateSnapshot, discover_agent, discover_all_agents,
 };
 use serde::{Deserialize, Serialize};
 
@@ -339,16 +339,74 @@ pub enum ModelProvider {
     OpenAi,
     Google,
     LocalOllama,
+    ClaudeCode,
+    Codex,
+    Antigravity,
+    OpenCode,
 }
 
 impl ModelProvider {
-    /// Provider tabs shown in Cue's UI, in Swift's onboarding / settings order.
+    /// API / local provider tabs shown in Cue's primary row, in Swift's onboarding / settings order.
     pub const ALL: [Self; 4] = [
         Self::OpenRouter,
         Self::Anthropic,
         Self::OpenAi,
         Self::LocalOllama,
     ];
+
+    /// Subscription CLI agents powered by Agent Client Protocol (ACP) — no API key required.
+    pub const ACP_PROVIDERS: [Self; 4] = [
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::Antigravity,
+        Self::OpenCode,
+    ];
+
+    /// All providers selectable in Settings and Onboarding (API/local + ACP subscription agents).
+    pub const ALL_WITH_ACP: [Self; 8] = [
+        Self::OpenRouter,
+        Self::Anthropic,
+        Self::OpenAi,
+        Self::LocalOllama,
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::Antigravity,
+        Self::OpenCode,
+    ];
+
+    /// Returns `true` when this provider runs via a local ACP subscription CLI agent.
+    pub const fn is_acp(self) -> bool {
+        self.acp_agent().is_some()
+    }
+
+    /// Returns the corresponding [`AcpAgentKind`] for ACP subscription providers.
+    pub const fn acp_agent(self) -> Option<AcpAgentKind> {
+        match self {
+            Self::ClaudeCode => Some(AcpAgentKind::ClaudeCode),
+            Self::Codex => Some(AcpAgentKind::Codex),
+            Self::Antigravity => Some(AcpAgentKind::Antigravity),
+            Self::OpenCode => Some(AcpAgentKind::OpenCode),
+            _ => None,
+        }
+    }
+
+    /// Converts an [`AcpAgentKind`] to its UI [`ModelProvider`] variant.
+    pub const fn from_acp_agent(agent: AcpAgentKind) -> Self {
+        match agent {
+            AcpAgentKind::ClaudeCode => Self::ClaudeCode,
+            AcpAgentKind::Codex => Self::Codex,
+            AcpAgentKind::Antigravity => Self::Antigravity,
+            AcpAgentKind::OpenCode => Self::OpenCode,
+        }
+    }
+
+    /// Returns `true` when this provider requires an API key in Keychain or environment.
+    pub const fn requires_api_key(self) -> bool {
+        !matches!(
+            self,
+            Self::LocalOllama | Self::ClaudeCode | Self::Codex | Self::Antigravity | Self::OpenCode
+        )
+    }
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -357,6 +415,10 @@ impl ModelProvider {
             Self::OpenAi => "OpenAI",
             Self::Google => "Google Gemini",
             Self::LocalOllama => "Local (Ollama)",
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+            Self::OpenCode => "OpenCode",
         }
     }
 
@@ -371,6 +433,10 @@ impl ModelProvider {
             Self::OpenAi => &["gpt-4.1", "o4-mini", "gpt-4o"],
             Self::Google => &["gemini-2.5-pro", "gemini-2.5-flash"],
             Self::LocalOllama => &["qwen2.5-vl:7b", "llama3.2-vision:11b"],
+            Self::ClaudeCode => &["acp/claude-code"],
+            Self::Codex => &["acp/codex"],
+            Self::Antigravity => &["acp/antigravity"],
+            Self::OpenCode => &["acp/opencode"],
         }
     }
 }
@@ -699,6 +765,8 @@ pub struct CueAppState {
     pub usage_ledger: RollingUsageLedger,
     /// Estimated USD spent during the current session.
     pub session_spend_usd: f64,
+    /// Cached cross-platform binary discovery status for ACP subscription agents.
+    pub acp_agents: Vec<AcpDetectionStatus>,
 }
 
 impl Default for CueAppState {
@@ -757,6 +825,7 @@ impl Default for CueAppState {
             remembers_earlier_conversation: true,
             usage_ledger: RollingUsageLedger::default(),
             session_spend_usd: 0.0,
+            acp_agents: Vec::new(),
         }
     }
 }
@@ -1446,6 +1515,19 @@ impl CueAppState {
         )
     }
 
+    /// Refreshes the cached ACP agent detection statuses on demand.
+    pub fn refresh_acp_agents(&mut self) {
+        self.acp_agents = discover_all_agents();
+    }
+
+    /// Returns the detected status for `agent` (reading from cache when available).
+    pub fn acp_status(&self, agent: AcpAgentKind) -> AcpDetectionStatus {
+        if let Some(found) = self.acp_agents.iter().find(|s| s.agent == agent) {
+            return found.clone();
+        }
+        discover_agent(agent)
+    }
+
     /// Provider label shown after the middle dot in the popover model row.
     pub fn model_place_label(&self) -> &'static str {
         match self.provider {
@@ -1454,11 +1536,18 @@ impl CueAppState {
             ModelProvider::OpenAi => "OpenAI",
             ModelProvider::Google => "Google",
             ModelProvider::LocalOllama => "Local",
+            ModelProvider::ClaudeCode => "Claude Code",
+            ModelProvider::Codex => "Codex",
+            ModelProvider::Antigravity => "Antigravity",
+            ModelProvider::OpenCode => "OpenCode",
         }
     }
 
     /// Readable model name derived from `selected_model` (e.g. `"Deepseek V4.1 Flash 1214"`).
     pub fn model_display_name(&self) -> String {
+        if self.provider.is_acp() {
+            return "Subscription".to_string();
+        }
         display_model_name(&self.selected_model)
     }
 
@@ -3537,5 +3626,34 @@ mod hud_state_tests {
         state.cancel_prompt_input();
         assert_eq!(state.focused_input, None);
         assert!(!state.hud_expanded);
+    }
+
+    #[test]
+    fn acp_model_providers_serde_roundtrip_and_no_api_key() {
+        for provider in ModelProvider::ACP_PROVIDERS {
+            assert!(provider.is_acp());
+            assert!(!provider.requires_api_key());
+            let agent = provider.acp_agent().expect("ACP agent");
+            assert_eq!(ModelProvider::from_acp_agent(agent), provider);
+
+            let json = serde_json::to_string(&provider).unwrap();
+            let decoded: ModelProvider = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, provider);
+
+            let mut state = CueAppState::default();
+            state.select_provider(provider);
+            assert_eq!(state.model_display_name(), "Subscription");
+            assert_eq!(state.model_place_label(), provider.label());
+            assert_eq!(
+                state.model_title(),
+                format!("Subscription · {}", provider.label())
+            );
+        }
+
+        // Legacy providers still deserialize identically (backwards-compatible ui_prefs.json).
+        let legacy: ModelProvider = serde_json::from_str("\"OpenRouter\"").unwrap();
+        assert_eq!(legacy, ModelProvider::OpenRouter);
+        assert!(!legacy.is_acp());
+        assert!(legacy.requires_api_key());
     }
 }

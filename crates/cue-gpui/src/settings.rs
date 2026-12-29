@@ -1101,7 +1101,8 @@ struct SettingsUi {
     diagnostics_copied_until: Option<Instant>,
     last_redaction_count: usize,
     local_key_status_seen: Option<String>,
-    keychain_present: [Option<bool>; 5],
+    keychain_present: [Option<bool>; 9],
+    acp_cache: Option<Vec<cue_core::AcpDetectionStatus>>,
     override_env_key: bool,
     testing_api_provider: Option<ModelProvider>,
     permissions_refresh_running: bool,
@@ -1136,7 +1137,8 @@ impl Default for SettingsUi {
             diagnostics_copied_until: None,
             last_redaction_count: 0,
             local_key_status_seen: None,
-            keychain_present: [None; 5],
+            keychain_present: [None; 9],
+            acp_cache: None,
             override_env_key: false,
             testing_api_provider: None,
             permissions_refresh_running: false,
@@ -3166,7 +3168,8 @@ fn resolve_active_page(tab: SettingsTab) -> SettingsSidebarPage {
 fn invalidate_keychain_cache() {
     SETTINGS_UI.with(|s| {
         let mut ui = s.borrow_mut();
-        ui.keychain_present = [None; 5];
+        ui.keychain_present = [None; 9];
+        ui.acp_cache = None;
         ui.override_env_key = false;
     });
 }
@@ -3178,7 +3181,8 @@ fn sync_api_key_status_cache(status: Option<&str>) {
             ui.local_key_status_seen = status.map(str::to_string);
             // The runtime just reported a key save/remove/check result; re-read Keychain
             // presence on the next render so Keychain vs shell environment stays accurate.
-            ui.keychain_present = [None; 5];
+            ui.keychain_present = [None; 9];
+            ui.acp_cache = None;
         }
     });
 }
@@ -3713,6 +3717,28 @@ fn sidebar_page_row(
 // General page
 // ---------------------------------------------------------------------------
 
+fn cached_acp_status(agent: cue_core::AcpAgentKind) -> cue_core::AcpDetectionStatus {
+    if cfg!(test) {
+        return cue_core::AcpDetectionStatus {
+            agent,
+            installed: false,
+            executable_path: None,
+            transport: None,
+            install_hint: agent.install_hint(),
+        };
+    }
+    SETTINGS_UI.with(|s| {
+        let mut ui = s.borrow_mut();
+        let list = ui
+            .acp_cache
+            .get_or_insert_with(cue_core::discover_all_agents);
+        list.iter()
+            .find(|entry| entry.agent == agent)
+            .cloned()
+            .unwrap_or_else(|| cue_core::discover_agent(agent))
+    })
+}
+
 fn provider_placeholder(provider: ModelProvider) -> &'static str {
     match provider {
         ModelProvider::OpenRouter => "sk-or-v1-…",
@@ -3720,10 +3746,17 @@ fn provider_placeholder(provider: ModelProvider) -> &'static str {
         ModelProvider::OpenAi => "sk-proj-...",
         ModelProvider::Google => "AIza...",
         ModelProvider::LocalOllama => "Only if your server requires one",
+        ModelProvider::ClaudeCode
+        | ModelProvider::Codex
+        | ModelProvider::Antigravity
+        | ModelProvider::OpenCode => "No API key required (uses your subscription)",
     }
 }
 
 fn provider_key_detail(provider: ModelProvider) -> String {
+    if let Some(agent) = provider.acp_agent() {
+        return format!("{} — no API key required.", agent.subscription_note());
+    }
     format!(
         "Stored in your Keychain ({KEYCHAIN_SERVICE}) and sent only to {}.",
         provider.label()
@@ -3737,6 +3770,10 @@ fn provider_model_detail(provider: ModelProvider) -> &'static str {
         ModelProvider::OpenAi => "The OpenAI model Cue uses.",
         ModelProvider::Google => "The Gemini model Cue uses.",
         ModelProvider::LocalOllama => "The local model served on this Mac.",
+        ModelProvider::ClaudeCode => "Uses your Claude Code subscription via ACP.",
+        ModelProvider::Codex => "Uses your Codex subscription via ACP / app-server.",
+        ModelProvider::Antigravity => "Uses your Antigravity (AGY) subscription via ACP.",
+        ModelProvider::OpenCode => "Uses your OpenCode subscription via ACP.",
     }
 }
 
@@ -3747,6 +3784,10 @@ fn provider_short_label(provider: ModelProvider) -> &'static str {
         ModelProvider::OpenAi => "OpenAI",
         ModelProvider::Google => "Gemini",
         ModelProvider::LocalOllama => "Local",
+        ModelProvider::ClaudeCode => "Claude Code",
+        ModelProvider::Codex => "Codex",
+        ModelProvider::Antigravity => "Antigravity",
+        ModelProvider::OpenCode => "OpenCode",
     }
 }
 
@@ -3832,26 +3873,40 @@ fn provider_model_rows(
             })
             .collect(),
     );
-    let model_chips = segmented_control(
-        provider
-            .models()
-            .iter()
-            .map(|model| {
-                let model = *model;
+    let acp_chips = segmented_control(
+        ModelProvider::ACP_PROVIDERS
+            .into_iter()
+            .map(|item| {
+                let installed = item
+                    .acp_agent()
+                    .is_some_and(|agent| cached_acp_status(agent).installed);
+                let chip_label = if installed {
+                    format!("{} ✓", provider_short_label(item))
+                } else {
+                    provider_short_label(item).to_string()
+                };
                 chip_slot(picker_chip(
-                    SharedString::from(format!("settings-model-{model}")),
-                    model,
-                    model == state.selected_model,
-                    true,
+                    SharedString::from(format!("settings-provider-{}", item.label())),
+                    chip_label,
+                    item == provider,
+                    false,
                     palette,
                     actions.click(move |this, _window, _cx| {
-                        this.select_model(model);
+                        if this.state.provider != item {
+                            blur_text_targets();
+                            this.state.set_focused_input(None);
+                            this.state.api_key_input.clear();
+                            this.state.show_api_key = false;
+                            this.state.api_key_status = None;
+                            invalidate_keychain_cache();
+                            this.select_provider(item);
+                        }
                     }),
                 ))
             })
             .collect(),
     );
-    vec![
+    let mut rows = vec![
         labeled_row(
             setting_label(
                 "Provider",
@@ -3869,21 +3924,58 @@ fn provider_model_rows(
             .px(px(14.0))
             .py(px(10.0))
             .child(setting_label(
-                "Model",
-                Some(provider_model_detail(provider)),
+                "Agent Subscriptions (ACP)",
+                Some("Run Cue with your existing CLI subscription — no API key required."),
                 None,
                 palette,
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(model_chips),
-            ),
-    ]
+            .child(acp_chips),
+    ];
+    if !provider.is_acp() {
+        let model_chips = segmented_control(
+            provider
+                .models()
+                .iter()
+                .map(|model| {
+                    let model = *model;
+                    chip_slot(picker_chip(
+                        SharedString::from(format!("settings-model-{model}")),
+                        model,
+                        model == state.selected_model,
+                        true,
+                        palette,
+                        actions.click(move |this, _window, _cx| {
+                            this.select_model(model);
+                        }),
+                    ))
+                })
+                .collect(),
+        );
+        rows.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .child(setting_label(
+                    "Model",
+                    Some(provider_model_detail(provider)),
+                    None,
+                    palette,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(model_chips),
+                ),
+        );
+    }
+    rows
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3924,7 +4016,11 @@ fn provider_env_var_name(provider: ModelProvider) -> Option<&'static str> {
         ModelProvider::Anthropic => Some("ANTHROPIC_API_KEY"),
         ModelProvider::OpenAi => Some("OPENAI_API_KEY"),
         ModelProvider::Google => Some("GEMINI_API_KEY"),
-        ModelProvider::LocalOllama => None,
+        ModelProvider::LocalOllama
+        | ModelProvider::ClaudeCode
+        | ModelProvider::Codex
+        | ModelProvider::Antigravity
+        | ModelProvider::OpenCode => None,
     }
 }
 
@@ -3934,6 +4030,9 @@ fn resolve_api_key_for_test(
     stored_key: Option<String>,
     env_value: Option<String>,
 ) -> Option<String> {
+    if provider.is_acp() {
+        return Some(String::new());
+    }
     let typed = typed_key.trim();
     if !typed.is_empty() {
         return Some(typed.to_string());
@@ -3962,6 +4061,10 @@ const fn provider_index(provider: ModelProvider) -> usize {
         ModelProvider::OpenAi => 2,
         ModelProvider::Google => 3,
         ModelProvider::LocalOllama => 4,
+        ModelProvider::ClaudeCode => 5,
+        ModelProvider::Codex => 6,
+        ModelProvider::Antigravity => 7,
+        ModelProvider::OpenCode => 8,
     }
 }
 
@@ -4175,7 +4278,6 @@ fn start_api_key_test(
 
 fn api_key_rows(state: &CueAppState, palette: ScribblePalette, actions: &AppActions) -> Vec<Div> {
     let provider = state.provider;
-    let typed_key = state.api_key_input.clone();
     let (is_testing, override_env_key) = SETTINGS_UI.with(|s| {
         let ui = s.borrow();
         (
@@ -4183,6 +4285,88 @@ fn api_key_rows(state: &CueAppState, palette: ScribblePalette, actions: &AppActi
             ui.override_env_key,
         )
     });
+
+    if let Some(agent) = provider.acp_agent() {
+        let detected = cached_acp_status(agent);
+        let detail = if let Some(path) = &detected.executable_path {
+            format!(
+                "{} · Detected at {}",
+                agent.subscription_note(),
+                path.display()
+            )
+        } else {
+            format!("{} · {}", agent.subscription_note(), agent.install_hint())
+        };
+        let badge = if detected.installed {
+            status_badge("Installed", Some(Icon::Check), palette.emerald, palette)
+        } else {
+            status_badge("Not found", Some(Icon::Info), palette.amber, palette)
+        };
+        let mut rows = vec![
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .child(setting_label(
+                    format!("{} subscription", agent.display_name()),
+                    Some(&detail),
+                    None,
+                    palette,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(badge)
+                        .child(form_button(
+                            "settings-acp-test",
+                            if is_testing { "Testing…" } else { "Test" },
+                            palette,
+                            false,
+                            is_testing || !detected.installed,
+                            false,
+                            actions.click(move |this, _window, cx| {
+                                let model = this.state.selected_model.clone();
+                                start_api_key_test(this, provider, String::new(), model, cx);
+                            }),
+                        ))
+                        .child(form_button(
+                            "settings-acp-refresh",
+                            "Refresh",
+                            palette,
+                            false,
+                            false,
+                            false,
+                            actions.click(move |this, _window, cx| {
+                                SETTINGS_UI.with(|s| s.borrow_mut().acp_cache = None);
+                                this.state.refresh_acp_agents();
+                                this.select_provider(provider);
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        ];
+        if let Some(raw_status) = state.api_key_status.as_deref().filter(|s| !s.is_empty()) {
+            let (kind_icon, tint) = match api_key_status_kind(raw_status) {
+                ApiKeyStatusKind::Success => (Icon::Check, Some(palette.emerald)),
+                ApiKeyStatusKind::Warning => (Icon::Info, Some(palette.amber)),
+                ApiKeyStatusKind::Info => (Icon::Info, None),
+            };
+            rows.push(note_row(
+                palette,
+                Some(kind_icon),
+                tint,
+                raw_status.to_string(),
+            ));
+        }
+        return rows;
+    }
+
+    let typed_key = state.api_key_input.clone();
     let key_source = api_key_source_for(provider, state.api_key_configured);
     let showing_saved = key_source != ApiKeySource::None
         && typed_key.is_empty()

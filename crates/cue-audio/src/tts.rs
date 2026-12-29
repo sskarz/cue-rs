@@ -12,6 +12,26 @@ use tracing::debug;
 
 use crate::stt::encode_pcm16_to_wav;
 
+#[path = "neural_tts.rs"]
+pub mod neural_tts;
+
+pub use neural_tts::{
+    CpalPcmOutput, CueVoiceChoice, DEFAULT_DARIAN_TIMEOUT, DEFAULT_PARADEE_KEPT_LOADED,
+    DEFAULT_PARADEE_LONGEST_WAIT, DarianTtsPlayer, HttpVoiceAssetFetcher, INITIAL_JITTER_BYTES,
+    LocalParadeeCliSynthesizer, MASTER_OUTPUT_VOLUME, MAX_DARIAN_PCM_BYTES,
+    MAX_SPOKEN_CHARS_PER_REPLY, NEURAL_TTS_SAMPLE_RATE, ParadeeAssetSpec, ParadeeSynthesizer,
+    ParadeeVoiceProfile, ParadeeVoiceSpeaker, ParadeeVoiceState, PcmAudioOutput, PcmPlaybackHandle,
+    ReplyAudioEvent, ReplyVoiceEngine, ReplyVoiceSpeed, SOFTLY_VOLUME, SpeakOutcome,
+    StreamingSentenceChunker, SystemSpeechFallback, SystemVoiceCandidate, VoiceAssetFetcher,
+    VoiceDownloadProgress, build_system_fallback_command, default_paradee_cache_search_dirs,
+    default_voices_dir, discover_darian_helper, discover_darian_helper_in,
+    discover_paradee_cache_root, f32_to_pcm16_le, fluiddaudio_models_dir_for_macos,
+    is_paradee_voice_downloaded_in, paradee_assets_for_voice, pcm16_le_to_f32,
+    pick_system_voice_identifier, post_playback_mute_tail_ms, ready_to_play, sanitize_for_speech,
+    sha256_hex, speakable_sentences, verify_sha256, voices_dir_for_linux, voices_dir_for_macos,
+    voices_dir_for_windows, wrap_pcm_24k_mono_in_wav,
+};
+
 /// Boxed future type for object-safe async [`TtsProvider`] methods.
 pub type TtsFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, TtsError>> + Send + 'a>>;
 
@@ -51,6 +71,34 @@ impl Default for TtsVoice {
             name: "Cue Default".to_string(),
             language: "en-US".to_string(),
             rate_percent: 100,
+        }
+    }
+}
+
+impl TtsVoice {
+    /// Construct a native OS system [`TtsVoice`] configured with a [`ReplyVoiceSpeed`] preset.
+    pub fn for_system_speed(speed: ReplyVoiceSpeed) -> Self {
+        speed.to_system_tts_voice()
+    }
+
+    /// Construct a [`TtsVoice`] from a [`CueVoiceChoice`] and [`ReplyVoiceSpeed`] preset.
+    pub fn from_cue_choice(choice: CueVoiceChoice, speed: ReplyVoiceSpeed) -> Self {
+        let rate_percent = if choice.is_paradee() {
+            (speed.effective_paradee_speed(choice) * 100.0)
+                .round()
+                .clamp(50.0, 300.0) as u16
+        } else {
+            speed.system_rate_percent()
+        };
+        let language = match choice.paradee_profile() {
+            Some(profile) if profile.is_british => "en-GB",
+            _ => "en-US",
+        };
+        Self {
+            id: choice.id().to_string(),
+            name: choice.display_name().to_string(),
+            language: language.to_string(),
+            rate_percent,
         }
     }
 }
@@ -196,7 +244,22 @@ fn is_native_voice_id(id: &str) -> Option<&str> {
     if trimmed.is_empty()
         || matches!(
             trimmed.to_ascii_lowercase().as_str(),
-            "default" | "system" | "alloy" | "echo" | "fable" | "onyx" | "nova" | "shimmer"
+            "default"
+                | "system"
+                | "off"
+                | "alloy"
+                | "echo"
+                | "fable"
+                | "onyx"
+                | "nova"
+                | "shimmer"
+                | "paradee-heart"
+                | "paradee-puck"
+                | "paradee-isabella"
+                | "paradee-fable"
+                | "pico"
+                | "nano"
+                | "clear"
         )
     {
         None
@@ -266,6 +329,12 @@ impl SystemTts {
         };
         *guard = Some(child);
         Ok(())
+    }
+
+    /// Speak `text` using the native OS speech synthesizer at the given [`ReplyVoiceSpeed`].
+    pub fn speak_with_speed(&self, text: &str, speed: ReplyVoiceSpeed) -> Result<(), TtsError> {
+        let voice = TtsVoice::for_system_speed(speed);
+        self.speak(text, &voice)
     }
 
     /// Immediately stop/cancel any currently playing OS speech process and reap it.
@@ -691,5 +760,21 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, TtsError::EmptyText));
+    }
+
+    #[test]
+    fn cue_voice_choice_and_reply_voice_speed_integrate_with_system_tts_commands() {
+        for choice in CueVoiceChoice::ALL {
+            let voice = TtsVoice::from_cue_choice(choice, ReplyVoiceSpeed::Normal);
+            assert_eq!(voice.id, choice.id());
+            // Neural/placeholder voice IDs must not be passed as `-v` to native OS `say`.
+            let mac = build_speech_command(SpeechPlatform::MacOs, "Ready", &voice);
+            assert!(!mac.args.iter().any(|a| a == "-v"));
+        }
+
+        let slow_voice = TtsVoice::for_system_speed(ReplyVoiceSpeed::Slower);
+        assert_eq!(slow_voice.rate_percent, 92);
+        let fast_voice = TtsVoice::for_system_speed(ReplyVoiceSpeed::Faster);
+        assert_eq!(fast_voice.rate_percent, 108);
     }
 }

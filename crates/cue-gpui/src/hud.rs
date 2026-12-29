@@ -457,6 +457,32 @@ pub enum HudMode {
     UndoChip { summary: String },
 }
 
+/// Returns `true` when `text` is error/failure copy that must NEVER be paired with `CuePose::Done`.
+pub fn is_error_message_text(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.starts_with("voice unavailable")
+        || lower.starts_with("something went wrong")
+        || lower.starts_with("hard blocked")
+        || lower.starts_with("error:")
+        || lower.starts_with("failed:")
+        || lower.starts_with("microphone unavailable")
+        || lower.starts_with("cannot allow")
+        || lower.contains("voice unavailable")
+}
+
+/// Resolves the mascot pose for a floating reply/toast card. Error copy or error state ALWAYS
+/// maps to `CuePose::Error` and NEVER to `CuePose::Done`.
+pub fn reply_card_pose(text: &str, state_pose: CuePose, has_voice_error: bool) -> CuePose {
+    if state_pose == CuePose::Error || has_voice_error || is_error_message_text(text) {
+        CuePose::Error
+    } else {
+        CuePose::Done
+    }
+}
+
 /// Swift `resolvedStatusTitle` error label: trimmed status text, max 24 chars, fallback `Error`.
 fn error_label(state: &CueAppState) -> Option<String> {
     let pose = state.settings.pose;
@@ -478,6 +504,9 @@ fn error_label(state: &CueAppState) -> Option<String> {
             .collect::<Vec<_>>()
             .join(" ");
         let trimmed = collapsed.trim();
+        if state.voice_error.is_some() || trimmed.starts_with("Voice unavailable") {
+            return Some("Voice unavailable".to_string());
+        }
         if trimmed.is_empty() || trimmed == CuePose::Error.status_line() {
             return Some("Error".to_string());
         }
@@ -602,22 +631,26 @@ fn undo_summary(state: &CueAppState) -> Option<String> {
 }
 
 /// Reply overlay text (`TypewriterReplyCardView`): the finished answer, hidden while working,
-/// listening, erroring, or while a confirmation is pending.
+/// listening, paused, erroring, or while a confirmation is pending.
 fn reply_text(state: &CueAppState) -> Option<String> {
     if state.pending_guard.is_some()
         || state.task_running
         || state.voice_ptt_active
+        || state.voice_error.is_some()
+        || state.settings.pose == CuePose::Paused
+        || state.settings.pose == CuePose::Error
         || error_label(state).is_some()
     {
         return None;
     }
     let msg = state.status_message.trim();
-    if msg.is_empty() {
+    if msg.is_empty() || is_error_message_text(msg) {
         return None;
     }
     let idle_message = msg == "Ready when you are"
         || msg == "All set!"
         || msg.starts_with("Ready —")
+        || msg.starts_with("Ready:")
         || msg.starts_with("Stopped.")
         || msg.starts_with("Type a task")
         || msg.starts_with("Listening")
@@ -802,7 +835,11 @@ pub fn ambient_hover_surface_size(
     // canvas up to 224 pt is added in step with the reply card's own fade so inline typing never
     // holds open a transparent click-blocking strip below the bar.
     let typing_h = typing_surface_height(state);
-    let reply_p = anim.reply.value().clamp(0.0, 1.0);
+    let reply_p = if state.settings.pose == CuePose::Paused {
+        0.0
+    } else {
+        anim.reply.value().clamp(0.0, 1.0)
+    };
     let typing_extra = (typing_h - vis_bar_h).max(0.0) * p;
     let reply_extra = (HUD_EXPANDED_H - (vis_bar_h + typing_extra)).max(0.0) * reply_p;
     let surface_h = vis_bar_h + typing_extra + reply_extra;
@@ -1014,7 +1051,11 @@ pub fn render_ambient_hud(
     palette: ScribblePalette,
     actions: &AppActions,
 ) -> Div {
-    let _ = app.state.tick_notch_retract(Instant::now());
+    let now = Instant::now();
+    if app.state.tick_error_auto_dismiss(now) {
+        app.animation.clear_reply_hold();
+    }
+    let _ = app.state.tick_notch_retract(now);
     let _ = app
         .animation
         .sync_retract_from_state(&app.state, app.reduce_motion);
@@ -1068,12 +1109,23 @@ pub fn render_ambient_hud(
         blend: pose_blend,
     };
     let reply_p = app.animation.reply.value().clamp(0.0, 1.0);
-    // Reply fades/slides independently from the notch; hide immediately under a Confirm Card.
-    let reply = if app.state.pending_guard.is_none() {
+    // Reply fades/slides independently from the notch; hide immediately under a Confirm Card
+    // or whenever Cue is Paused.
+    let reply = if app.state.pending_guard.is_none() && app.state.settings.pose != CuePose::Paused {
         app.animation.visible_reply().map(str::to_string)
     } else {
         None
     };
+    let reply_pose = reply
+        .as_deref()
+        .map(|text| {
+            reply_card_pose(
+                text,
+                app.state.settings.pose,
+                app.state.voice_error.is_some(),
+            )
+        })
+        .unwrap_or(CuePose::Done);
 
     let shell_palette = hud_shell_palette();
     let reduce_motion = app.reduce_motion;
@@ -1110,7 +1162,13 @@ pub fn render_ambient_hud(
                     ))
                     .opacity(notch_presentation.opacity * reply_p)
                     .mt(px(HUD_REPLY_GAP))
-                    .child(render_reply_card(&text, palette, live_elapsed)),
+                    .child(render_reply_card(
+                        &text,
+                        reply_pose,
+                        palette,
+                        live_elapsed,
+                        Some(actions),
+                    )),
             )
         })
         .when_some(card_risk, |this, risk| {
@@ -1844,6 +1902,12 @@ fn render_working_row(
                             cx.notify();
                         }))
                 })
+                .when(is_error, |this| {
+                    this.cursor_pointer()
+                        .on_click(actions.click(|this, _window, _cx| {
+                            this.dismiss_error();
+                        }))
+                })
                 .child(
                     div()
                         .min_w_0()
@@ -2002,16 +2066,7 @@ fn error_dismiss_button(palette: &ScribblePalette, actions: &AppActions) -> impl
         .h(px(28.0))
         .hover(|s| s.opacity(0.85))
         .on_click(actions.click(|this, _window, _cx| {
-            this.state.voice_error = None;
-            this.stop_task();
-            // Dismissing an error returns to the clean resting bar rather than an Undo chip.
-            // Only drop the stop record created by this dismissal (an Error/hard-block pose or
-            // pending guard), never an earlier unrelated Undo entry.
-            if this.state.history.last().is_some_and(|entry| {
-                entry.description == "Stopped active task" && entry.previous_pose == CuePose::Error
-            }) {
-                this.state.history.pop();
-            }
+            this.dismiss_error();
         }))
         .child(
             div()
@@ -2101,7 +2156,18 @@ fn render_undo_row(
 /// Swift reply card: `CueScribbleCard(radius 12, shadow +4, line 1.75, padding 10 single-line /
 /// 12 multiline)`, fixed outer width 264, `CueMark` 26 single-line / 30 multiline, rounded
 /// 13.5 medium ink text with 2.5 line spacing, leading aligned, scrollable after ~5 lines.
-pub fn render_reply_card(text: &str, palette: ScribblePalette, live_elapsed: Option<f32>) -> Div {
+///
+/// Error copy or `CuePose::Error` ALWAYS renders with `CuePose::Error` (never `CuePose::Done`)
+/// and dismisses immediately on click when `actions` is provided.
+pub fn render_reply_card(
+    text: &str,
+    pose: CuePose,
+    palette: ScribblePalette,
+    live_elapsed: Option<f32>,
+    actions: Option<&AppActions>,
+) -> Div {
+    let effective_pose = reply_card_pose(text, pose, false);
+    let is_error = effective_pose == CuePose::Error;
     let compact = text.chars().count() <= 44 && !text.contains('\n');
     let padding = if compact { 10.0 } else { 12.0 };
     let mark_size = if compact { 26.0 } else { 30.0 };
@@ -2112,7 +2178,7 @@ pub fn render_reply_card(text: &str, palette: ScribblePalette, live_elapsed: Opt
         .gap(px(8.0))
         .w_full()
         .child(render_cue_mark_clocked(
-            CuePose::Done,
+            effective_pose,
             palette,
             mark_size,
             live_elapsed,
@@ -2127,7 +2193,11 @@ pub fn render_reply_card(text: &str, palette: ScribblePalette, live_elapsed: Opt
                     .text_size(px(13.5))
                     .line_height(px(20.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.ink)
+                    .text_color(if is_error {
+                        palette.vermilion
+                    } else {
+                        palette.ink
+                    })
                     .child(text.to_string()),
             ),
         );
@@ -2137,19 +2207,41 @@ pub fn render_reply_card(text: &str, palette: ScribblePalette, live_elapsed: Opt
         row.items_start()
     };
 
-    scribble_surface(
+    let border_color = if is_error {
+        palette.vermilion
+    } else {
+        palette.ink
+    };
+    let card = scribble_surface(
         12.0,
         ScribbleMetrics::SHADOW_OFFSET,
         ScribbleMetrics::LINE,
         padding,
-        "reply.card",
+        if is_error {
+            "reply.error_card"
+        } else {
+            "reply.card"
+        },
         palette.card,
-        palette.ink,
+        border_color,
         palette.ink,
         Some(HUD_REPLY_W),
         None,
         row,
-    )
+    );
+    if is_error && let Some(actions) = actions {
+        div().child(
+            div()
+                .id("hud-error-reply-card")
+                .cursor_pointer()
+                .on_click(actions.click(|this, _window, _cx| {
+                    this.dismiss_error();
+                }))
+                .child(card),
+        )
+    } else {
+        card
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2346,11 +2438,15 @@ pub fn render_hud_view(app: &ScribbleApp, actions: &AppActions) -> Div {
                     &app.prompt_scroll_handle,
                 ))
                 .when_some(reply, |this, text| {
-                    this.child(
-                        div()
-                            .mt(px(HUD_REPLY_GAP))
-                            .child(render_reply_card(&text, palette, None)),
-                    )
+                    let pose =
+                        reply_card_pose(&text, state.settings.pose, state.voice_error.is_some());
+                    this.child(div().mt(px(HUD_REPLY_GAP)).child(render_reply_card(
+                        &text,
+                        pose,
+                        palette,
+                        None,
+                        Some(actions),
+                    )))
                 })
                 .when_some(state.pending_guard.as_ref(), |this, pending| {
                     this.child(
@@ -3837,5 +3933,86 @@ mod tests {
             "retract must shrink ONCE to exact tucked size upon settling"
         );
         assert_eq!(requested, tucked_size);
+    }
+
+    #[test]
+    fn voice_unavailable_and_error_copy_never_render_with_done_pose() {
+        assert_eq!(
+            reply_card_pose("Voice unavailable: see Settings", CuePose::Done, false),
+            CuePose::Error
+        );
+        assert_eq!(
+            reply_card_pose("Something went wrong", CuePose::Done, false),
+            CuePose::Error
+        );
+        assert_eq!(
+            reply_card_pose("Anything", CuePose::Error, false),
+            CuePose::Error
+        );
+        assert_eq!(
+            reply_card_pose("Anything", CuePose::Done, true),
+            CuePose::Error
+        );
+        assert_eq!(
+            reply_card_pose("Opened Safari and checked your tabs.", CuePose::Done, false),
+            CuePose::Done
+        );
+
+        // Even if Cue was in `CuePose::Done` right before a voice error during listen,
+        // `record_voice_error` must switch to `CuePose::Error`, strip em dashes, hide any
+        // floating Done reply, and route the HUD mascot to `CuePose::Error`.
+        let mut state = CueAppState::default();
+        state.settings.pose = CuePose::Done;
+        state.status_message = "Sent the message.".to_string();
+        assert!(state.record_voice_error("Microphone unavailable".to_string(), true));
+        assert_eq!(state.settings.pose, CuePose::Error);
+        assert_eq!(state.status_message, "Voice unavailable: see Settings");
+        assert!(!state.status_message.contains('—'));
+        assert_eq!(ambient_reply_display(&state), None);
+        let mode = resolve_hud_mode(&state);
+        assert_eq!(mode, HudMode::Working);
+        assert_eq!(bar_mark_pose(&state, &mode), CuePose::Error);
+        assert_eq!(resolved_status_title(&state), "Voice unavailable");
+    }
+
+    #[test]
+    fn paused_pose_suppresses_lingering_reply_hold_in_layout_and_display() {
+        let mut state = CueAppState::default();
+        state.settings.pose = CuePose::Done;
+        state.status_message = "Finished the task.".to_string();
+
+        let mut anim = HudAnimationState::new();
+        let _ = anim.sync_targets(
+            ambient_expanded(&state),
+            None,
+            None,
+            ambient_reply_display(&state),
+            false,
+        );
+        for _ in 0..20 {
+            let _ = anim.tick(
+                crate::motion::FRAME_60FPS_DT,
+                ambient_expanded(&state),
+                None,
+                None,
+                ambient_reply_display(&state),
+                true,
+                false,
+            );
+        }
+        assert!(anim.visible_reply().is_some());
+
+        // Switching to Paused must never show a floating reply/error card or reserve its height,
+        // even if `reply_hold` was still populated from the prior frame.
+        state.toggle_pause();
+        assert_eq!(state.settings.pose, CuePose::Paused);
+        assert_eq!(ambient_reply_display(&state), None);
+        let paused_surface = ambient_hover_surface_size(&state, &anim);
+        assert!(
+            paused_surface.1 < HUD_EXPANDED_H - 40.0,
+            "Paused notch must not reserve floating reply card height: {paused_surface:?}"
+        );
+        anim.clear_reply_hold();
+        assert_eq!(anim.visible_reply(), None);
     }
 }

@@ -23,6 +23,10 @@ use crate::runtime::{LocalSttStatus, UiPreferences};
 /// File name of the tiny first-run marker persisted next to `ConfigStore::default_settings_path()`.
 pub const ONBOARDING_MARKER_FILE: &str = "onboarding_completed";
 
+/// Transient error banners and toasts auto-dismiss after 5.5 seconds so an error never lingers
+/// permanently on screen.
+pub const ERROR_AUTO_DISMISS_AFTER: Duration = Duration::from_millis(5_500);
+
 /// Returns the `onboarding_completed` marker path in the same directory as `settings.json`.
 pub fn onboarding_marker_path() -> Option<PathBuf> {
     ConfigStore::default_settings_path()
@@ -759,6 +763,9 @@ pub struct CueAppState {
     pub voice_partial: String,
     /// Most recent voice/microphone error surfaced to the user.
     pub voice_error: Option<String>,
+    /// Timestamp when the current transient error (`voice_error` or `CuePose::Error`) was shown,
+    /// used to auto-dismiss stale error banners after [`ERROR_AUTO_DISMISS_AFTER`].
+    pub(crate) error_shown_at: Option<Instant>,
     /// Global hotkey event-tap status.
     pub hotkey_status: HotkeyStatus,
     /// Selected effort pill in the menu bar popover (`Fast` | `Balanced` | `Thorough`).
@@ -829,6 +836,7 @@ impl Default for CueAppState {
             voice_wake_active: false,
             voice_partial: String::new(),
             voice_error: None,
+            error_shown_at: None,
             hotkey_status: HotkeyStatus::Unknown,
             effort: EffortLevel::default(),
             session_turns: 0,
@@ -1239,7 +1247,7 @@ impl CueAppState {
 
     /// True when `status_message` carries a finished-task reply while in `CuePose::Done`.
     fn has_done_reply(&self) -> bool {
-        if self.settings.pose != CuePose::Done {
+        if self.settings.pose != CuePose::Done || self.voice_error.is_some() {
             return false;
         }
         let msg = self.status_message.trim();
@@ -1249,6 +1257,8 @@ impl CueAppState {
         !(msg == "Ready when you are"
             || msg == "All set!"
             || msg.starts_with("Ready —")
+            || msg.starts_with("Ready:")
+            || msg.starts_with("Voice unavailable")
             || msg.starts_with("Stopped.")
             || msg.starts_with("Type a task")
             || msg.starts_with("Listening")
@@ -1618,19 +1628,92 @@ impl CueAppState {
         }
     }
 
-    /// Dismisses the ambient HUD typing bar when its window loses activation (user clicked into
-    /// another app, the desktop, or another Cue window such as Settings).
-    ///
-    /// Preserves active tasks, live push-to-talk capture, and pending Confirm Cards. Returns
-    /// `true` when HUD focus/expansion/retract state changed.
-    pub fn dismiss_hud_prompt_on_deactivate(&mut self) -> bool {
-        if self.focused_input != Some(InputField::HudPrompt) {
+    /// True when a transient error banner/toast (`voice_error` or `CuePose::Error` without a
+    /// pending Confirm Card) is currently active and eligible for dismissal.
+    pub fn has_transient_error(&self) -> bool {
+        self.voice_error.is_some()
+            || (self.settings.pose == CuePose::Error && self.pending_guard.is_none())
+    }
+
+    /// Records the timestamp when a transient error became visible so it auto-dismisses after
+    /// [`ERROR_AUTO_DISMISS_AFTER`].
+    pub fn mark_error_shown(&mut self, now: Instant) {
+        self.error_shown_at = Some(now);
+    }
+
+    /// Clears any transient error (`voice_error`, `error_shown_at`, stale error `status_message`,
+    /// and `CuePose::Error` -> `CuePose::Resting`), preserving `CuePose::Paused` if paused and
+    /// leaving an active Confirm Card untouched. Returns `true` when any error state was cleared.
+    pub fn clear_error(&mut self) -> bool {
+        let had_voice_error = self.voice_error.take().is_some();
+        let had_error_pose = self.settings.pose == CuePose::Error && self.pending_guard.is_none();
+        let had_timestamp = self.error_shown_at.take().is_some();
+        if !had_voice_error && !had_error_pose && !had_timestamp {
             return false;
         }
+        if had_error_pose {
+            self.settings.pose = CuePose::Resting;
+        }
+        if had_error_pose
+            || (had_voice_error && self.status_message.starts_with("Voice unavailable"))
+        {
+            self.status_message = self.settings.pose.status_line().to_string();
+        }
+        if !self.task_running && self.pending_guard.is_none() && self.focused_input.is_none() {
+            self.hud_expanded = false;
+        }
+        true
+    }
+
+    /// Remaining duration before the active transient error auto-dismisses, or `None` when no
+    /// transient error is eligible for auto-dismiss.
+    pub fn error_dismiss_remaining(&self, now: Instant) -> Option<Duration> {
+        if !self.has_transient_error() || self.pending_guard.is_some() {
+            return None;
+        }
+        let started = self.error_shown_at.unwrap_or(now);
+        Some(ERROR_AUTO_DISMISS_AFTER.saturating_sub(now.saturating_duration_since(started)))
+    }
+
+    /// Auto-dismisses a transient error once [`ERROR_AUTO_DISMISS_AFTER`] has elapsed.
+    /// Returns `true` when the error was cleared on this tick.
+    pub fn tick_error_auto_dismiss(&mut self, now: Instant) -> bool {
+        if !self.has_transient_error() {
+            self.error_shown_at = None;
+            return false;
+        }
+        if self.pending_guard.is_some() {
+            return false;
+        }
+        let started = *self.error_shown_at.get_or_insert(now);
+        if now.saturating_duration_since(started) < ERROR_AUTO_DISMISS_AFTER {
+            return false;
+        }
+        let cleared = self.clear_error();
+        if cleared && !self.hud_needs_expanded() && !self.notch_hovered {
+            self.notch_collapse_scheduled_at = Some(now);
+        }
+        cleared
+    }
+
+    /// Dismisses the ambient HUD typing bar or any transient error when its window loses
+    /// activation (user clicked into another app, the desktop, or another Cue window such as
+    /// Settings).
+    ///
+    /// Preserves active tasks, live push-to-talk capture, and pending Confirm Cards. Returns
+    /// `true` when HUD focus/expansion/error/retract state changed.
+    pub fn dismiss_hud_prompt_on_deactivate(&mut self) -> bool {
         if self.task_running || self.pending_guard.is_some() || self.voice_ptt_active {
             return false;
         }
-        self.set_focused_input(None);
+        let had_prompt_focus = self.focused_input == Some(InputField::HudPrompt);
+        let cleared_error = self.clear_error();
+        if !had_prompt_focus && !cleared_error {
+            return false;
+        }
+        if had_prompt_focus {
+            self.set_focused_input(None);
+        }
         self.collapse_hud_if_idle();
         if !self.hud_needs_expanded() && !self.notch_hovered {
             self.hud_retracted = true;
@@ -1648,6 +1731,11 @@ impl CueAppState {
         self.voice_ptt_active = false;
         self.voice_partial.clear();
         self.voice_error = None;
+        self.error_shown_at = None;
+        if self.settings.pose == CuePose::Error && self.pending_guard.is_none() {
+            self.settings.pose = CuePose::Resting;
+            self.status_message = CuePose::Resting.status_line().to_string();
+        }
         self.set_focused_input(Some(InputField::HudPrompt));
         // Deliberately keep `status_message`: a Done reply must return after cancelling typing.
     }
@@ -1665,6 +1753,7 @@ impl CueAppState {
         self.voice_ptt_active = true;
         self.voice_wake_active = false;
         self.voice_error = None;
+        self.error_shown_at = None;
         self.voice_partial.clear();
         self.hud_expanded = true;
         self.hud_retracted = false;
@@ -1722,15 +1811,25 @@ impl CueAppState {
 
     /// Records a voice pipeline error and returns `true` when it interrupted an active listen.
     pub fn record_voice_error(&mut self, message: String, during_listen: bool) -> bool {
-        self.voice_error = Some(message.clone());
+        self.record_voice_error_at(message, during_listen, Instant::now())
+    }
+
+    /// Deterministic timestamp variant of [`record_voice_error`](Self::record_voice_error) so
+    /// auto-dismiss timeouts can be unit-tested without sleeping.
+    pub fn record_voice_error_at(
+        &mut self,
+        message: String,
+        during_listen: bool,
+        now: Instant,
+    ) -> bool {
+        self.voice_error = Some(message);
+        self.error_shown_at = Some(now);
         if during_listen {
             self.voice_ptt_active = false;
             self.voice_collapse_after_listen = false;
             self.voice_partial.clear();
-            if self.settings.pose == CuePose::Listening {
-                self.settings.pose = CuePose::Resting;
-            }
-            self.status_message = "Voice unavailable — see Settings".to_string();
+            self.settings.pose = CuePose::Error;
+            self.status_message = "Voice unavailable: see Settings".to_string();
             if !self.task_running && self.pending_guard.is_none() && self.focused_input.is_none() {
                 self.hud_expanded = false;
             }
@@ -1744,7 +1843,7 @@ impl CueAppState {
     pub fn skip_onboarding(&mut self) {
         self.onboarding_completed = true;
         self.active_view = AppView::Hud;
-        self.status_message = "Ready — press ⌥Space to talk".to_string();
+        self.status_message = "Ready: press ⌥Space to talk".to_string();
     }
 
     pub fn toggle_theme(&mut self) {
@@ -1762,10 +1861,10 @@ impl CueAppState {
     pub fn toggle_live_dangerously(&mut self) {
         self.settings.live_dangerously = !self.settings.live_dangerously;
         self.status_message = if self.settings.live_dangerously {
-            "Live Dangerously ON — routine prompts bypassed; checkout safeguard stays LOCKED."
+            "Live Dangerously ON: routine prompts bypassed; checkout safeguard stays LOCKED."
                 .to_string()
         } else {
-            "Standard SafetyGate active — routine & checkout confirmations ON.".to_string()
+            "Standard SafetyGate active: routine & checkout confirmations ON.".to_string()
         };
     }
 
@@ -1776,6 +1875,14 @@ impl CueAppState {
                 previous_pose: self.settings.pose,
             });
             self.settings.pose = pose;
+        }
+        if pose == CuePose::Error && self.pending_guard.is_none() {
+            self.error_shown_at = Some(Instant::now());
+        } else if pose != CuePose::Error {
+            self.error_shown_at = None;
+            if pose == CuePose::Paused {
+                self.voice_error = None;
+            }
         }
         self.status_message = pose.status_line().to_string();
     }
@@ -1804,6 +1911,7 @@ impl CueAppState {
             );
         self.pending_guard = None;
         self.voice_error = None;
+        self.error_shown_at = None;
         if had_active_work {
             self.history.push(ActionHistoryEntry {
                 description: "Stopped active task".to_string(),
@@ -1819,9 +1927,11 @@ impl CueAppState {
     }
 
     pub fn toggle_pause(&mut self) {
+        self.voice_error = None;
+        self.error_shown_at = None;
         if self.settings.pose == CuePose::Paused {
             self.set_pose(CuePose::Resting);
-            self.status_message = "Resumed — ready when you are.".to_string();
+            self.status_message = "Resumed: ready when you are.".to_string();
         } else {
             self.set_pose(CuePose::Paused);
         }
@@ -2305,6 +2415,13 @@ impl HudAnimationState {
         } else {
             None
         }
+    }
+
+    /// Immediately clears any held reply/error card and settles its fade transition to hidden.
+    pub fn clear_reply_hold(&mut self) {
+        self.reply_hold = None;
+        self.reply_target = false;
+        self.reply = TransitionProgress::settled(0.0);
     }
 
     /// Seamless Ink Notch progress `0.0..=1.0` (`0.0` compact pill, `1.0` expanded drawer).
@@ -3355,7 +3472,7 @@ mod hud_state_tests {
     fn stop_action_is_a_noop_on_idle_and_clears_stale_voice_errors() {
         let mut state = CueAppState {
             voice_error: Some("Microphone unavailable".to_string()),
-            status_message: "Voice unavailable — see Settings".to_string(),
+            status_message: "Voice unavailable: see Settings".to_string(),
             ..CueAppState::default()
         };
         state.stop_action();
@@ -3423,9 +3540,9 @@ mod hud_state_tests {
         state.begin_voice_listen();
         state.voice_ptt_active = false;
         state.settings.pose = CuePose::Resting;
-        state.status_message = "Cue didn't catch that — try again.".to_string();
+        state.status_message = "Cue didn't catch that, try again.".to_string();
         state.end_voice_listen(true);
-        assert_eq!(state.status_message, "Cue didn't catch that — try again.");
+        assert_eq!(state.status_message, "Cue didn't catch that, try again.");
     }
 
     #[test]
@@ -3815,5 +3932,91 @@ mod hud_state_tests {
         assert!(!restored.silero_vad_enabled);
         assert_eq!(restored.reply_voice, CueVoiceChoice::ParadeeHeart);
         assert_eq!(restored.reply_voice_speed, ReplyVoiceSpeed::Faster);
+    }
+
+    #[test]
+    fn error_auto_dismisses_after_timeout_and_preserves_paused_and_confirm_cards() {
+        let t0 = Instant::now();
+        let mut state = CueAppState::default();
+        assert!(state.record_voice_error_at("Microphone unavailable".to_string(), true, t0));
+        assert_eq!(state.settings.pose, CuePose::Error);
+        assert_eq!(state.status_message, "Voice unavailable: see Settings");
+        assert!(state.has_transient_error());
+        assert!(state.error_dismiss_remaining(t0).is_some());
+
+        // Still visible just before the 5.5 s timeout.
+        assert!(!state.tick_error_auto_dismiss(t0 + Duration::from_millis(5_499)));
+        assert_eq!(state.settings.pose, CuePose::Error);
+        assert!(state.voice_error.is_some());
+
+        // Auto-dismisses at 5.5 s: clears voice_error, resets pose to Resting, clears status.
+        assert!(state.tick_error_auto_dismiss(t0 + ERROR_AUTO_DISMISS_AFTER));
+        assert_eq!(state.settings.pose, CuePose::Resting);
+        assert!(state.voice_error.is_none());
+        assert_eq!(state.status_message, CuePose::Resting.status_line());
+        assert!(!state.has_transient_error());
+        assert!(
+            state
+                .error_dismiss_remaining(t0 + ERROR_AUTO_DISMISS_AFTER)
+                .is_none()
+        );
+
+        // Preserves Paused if a background voice error occurred while paused.
+        let mut paused = CueAppState::default();
+        paused.set_pose(CuePose::Paused);
+        assert!(!paused.record_voice_error_at("Wake word unavailable".to_string(), false, t0));
+        assert!(paused.tick_error_auto_dismiss(t0 + ERROR_AUTO_DISMISS_AFTER));
+        assert_eq!(paused.settings.pose, CuePose::Paused);
+        assert!(paused.voice_error.is_none());
+
+        // Never auto-dismisses while a HardBlock Confirm Card is pending user review.
+        let mut blocked = CueAppState::default();
+        let _ = blocked.trigger_demo_action(DemoAction::KeychainHardBlock, false);
+        blocked.mark_error_shown(t0);
+        assert!(!blocked.tick_error_auto_dismiss(t0 + Duration::from_secs(30)));
+        assert!(blocked.pending_guard.is_some());
+    }
+
+    #[test]
+    fn error_dismisses_on_click_deactivate_pause_and_new_prompt() {
+        // 1. Click-to-dismiss (`clear_error` + `clear_reply_hold`).
+        let mut state = CueAppState::default();
+        let mut anim = HudAnimationState::new();
+        anim.reply_hold = Some("Voice unavailable: see Settings".to_string());
+        state.record_voice_error("Microphone unavailable".to_string(), true);
+        assert!(state.clear_error());
+        anim.clear_reply_hold();
+        assert_eq!(state.settings.pose, CuePose::Resting);
+        assert!(state.voice_error.is_none());
+        assert!(anim.reply_hold.is_none());
+
+        // 2. Outside-click / window deactivation clears a transient error even without prompt focus.
+        let mut outside = CueAppState::default();
+        outside.record_voice_error("Microphone unavailable".to_string(), true);
+        assert_eq!(outside.focused_input, None);
+        assert!(outside.dismiss_hud_prompt_on_deactivate());
+        assert_eq!(outside.settings.pose, CuePose::Resting);
+        assert!(outside.voice_error.is_none());
+        assert!(outside.hud_retracted);
+
+        // 3. Pausing clears any stale voice error and switches cleanly to Paused.
+        let mut pausing = CueAppState::default();
+        pausing.record_voice_error("Microphone unavailable".to_string(), true);
+        pausing.toggle_pause();
+        assert_eq!(pausing.settings.pose, CuePose::Paused);
+        assert!(pausing.voice_error.is_none());
+
+        // 4. Starting typed mode or voice listen clears stale error pose and voice_error.
+        let mut typing = CueAppState::default();
+        typing.record_voice_error("Microphone unavailable".to_string(), true);
+        typing.prepare_type_mode();
+        assert_eq!(typing.settings.pose, CuePose::Resting);
+        assert!(typing.voice_error.is_none());
+
+        let mut listening = CueAppState::default();
+        listening.record_voice_error("Microphone unavailable".to_string(), true);
+        listening.begin_voice_listen();
+        assert_eq!(listening.settings.pose, CuePose::Listening);
+        assert!(listening.voice_error.is_none());
     }
 }

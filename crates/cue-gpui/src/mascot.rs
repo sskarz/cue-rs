@@ -331,8 +331,8 @@ pub fn pose_cycle_seconds(pose: CuePose) -> f32 {
         CuePose::Confirming => 5.6,
         // double-hop keyframe cycle
         CuePose::Done => 1.45,
-        // double-take 2.0 s (21×) + `?` bob 2.1 s (20×)
-        CuePose::Error => 42.0,
+        // snappy dampened shudder + `!` alert pulse cycle
+        CuePose::Error => 1.8,
         // slow breath 6.4 s (11×) + `z` drift 4.4 s (16×)
         CuePose::Paused => 70.4,
     }
@@ -642,7 +642,10 @@ struct Anim {
     check_scale: f32,
     z_drift: [V2; 2],
     z_alphas: [f32; 2],
-    q_drift_y: f32,
+    error_wince_squeeze: f32,
+    alert_drift_y: f32,
+    alert_scale: f32,
+    alert_alpha: f32,
     /// Fade-in multiplier for the accessories introduced by the current pose (1.0 once settled).
     accessory_alpha: f32,
 }
@@ -671,7 +674,10 @@ impl Anim {
             check_scale: 1.0,
             z_drift: [V2::new(0.0, 0.0); 2],
             z_alphas: [1.0; 2],
-            q_drift_y: 0.0,
+            error_wince_squeeze: 0.0,
+            alert_drift_y: 0.0,
+            alert_scale: 1.0,
+            alert_alpha: 1.0,
             accessory_alpha: 1.0,
         }
     }
@@ -851,22 +857,94 @@ fn sample_animation(pose: CuePose, phase: f32, layout: &Layout) -> Anim {
             a.happy_spark_alphas = [spark_alpha; 4];
         }
         CuePose::Error => {
-            // Playful +8° double-take wiggle + bobbing Scribble `?`.
-            let t_double_take = (p * 21.0).rem_euclid(1.0);
+            // Expressive wincing head-shake shudder: snappy dampened left-right recoil +
+            // chevron eye squeeze + pulsing vermilion `!` alert mark. At phase 0.0 (used under
+            // Reduce Motion), settles cleanly to the static crisp wince pose (`tx = 0`, `rot = tilt`).
+            let shake = card_w * 0.068;
+            a.tx = keyframes(
+                &[
+                    0.0,
+                    -shake,
+                    shake * 0.88,
+                    -shake * 0.62,
+                    shake * 0.36,
+                    -shake * 0.16,
+                    0.0,
+                    0.0,
+                ],
+                &[0.0, 0.08, 0.17, 0.26, 0.35, 0.43, 0.52, 1.0],
+                &[
+                    Ease::FastStart,
+                    Ease::FastStart,
+                    Ease::FastStart,
+                    Ease::SoftStart,
+                    Ease::SoftStart,
+                    Ease::Exit,
+                    Ease::Linear,
+                ],
+                p,
+            );
             a.rot = keyframes(
-                &[tilt, tilt + 0.06, tilt - 0.055, tilt + 0.045, tilt, tilt],
-                &[0.0, 0.18, 0.36, 0.52, 0.68, 1.0],
+                &[
+                    tilt,
+                    tilt - 0.115,
+                    tilt + 0.095,
+                    tilt - 0.065,
+                    tilt + 0.035,
+                    tilt,
+                    tilt,
+                ],
+                &[0.0, 0.09, 0.19, 0.29, 0.39, 0.52, 1.0],
                 &[
                     Ease::FastStart,
                     Ease::FastStart,
                     Ease::SoftStart,
                     Ease::SoftStart,
+                    Ease::Exit,
                     Ease::Linear,
                 ],
-                t_double_take,
+                p,
             );
-            let t_bob = (p * 20.0).rem_euclid(1.0);
-            a.q_drift_y = -2.6 * autorev(t_bob, Ease::SoftStart);
+            a.sx = keyframes(
+                &[1.0, 1.045, 0.975, 1.015, 1.0, 1.0],
+                &[0.0, 0.10, 0.24, 0.38, 0.52, 1.0],
+                &[
+                    Ease::FastStart,
+                    Ease::SoftStart,
+                    Ease::SoftStart,
+                    Ease::Exit,
+                    Ease::Linear,
+                ],
+                p,
+            );
+            a.sy = keyframes(
+                &[1.0, 0.945, 1.025, 0.99, 1.0, 1.0],
+                &[0.0, 0.10, 0.24, 0.38, 0.52, 1.0],
+                &[
+                    Ease::FastStart,
+                    Ease::SoftStart,
+                    Ease::SoftStart,
+                    Ease::Exit,
+                    Ease::Linear,
+                ],
+                p,
+            );
+            a.error_wince_squeeze = keyframes(
+                &[0.0, 1.0, 0.85, 0.45, 0.0, 0.0],
+                &[0.0, 0.09, 0.24, 0.40, 0.54, 1.0],
+                &[
+                    Ease::FastStart,
+                    Ease::SoftStart,
+                    Ease::SoftStart,
+                    Ease::Exit,
+                    Ease::Linear,
+                ],
+                p,
+            );
+            let pulse = autorev(p, Ease::SoftStart);
+            a.alert_drift_y = -(card_h * 0.048).clamp(1.2, 3.6) * pulse;
+            a.alert_scale = 1.0 + 0.12 * pulse;
+            a.alert_alpha = 0.86 + 0.14 * pulse;
         }
         CuePose::Paused => {
             // Slow peaceful breath + lazily drifting `z z`.
@@ -1257,7 +1335,7 @@ fn paint_cue_with_gaze(
         CuePose::Thinking => paint_thought_cloud(&mut painter, &layout, &anim, &palette),
         CuePose::Acting => paint_action_props(&mut painter, &layout, &anim, &palette),
         CuePose::Done => paint_happy_sparks(&mut painter, &layout, &anim, &palette),
-        CuePose::Error => paint_puzzled_mark(&mut painter, &layout, &anim, &palette),
+        CuePose::Error => paint_alert_mark(&mut painter, &layout, &anim, &palette),
         CuePose::Paused => paint_sleep_zs(&mut painter, &layout, &anim, &palette),
         _ => {}
     }
@@ -1375,6 +1453,22 @@ fn paint_eyes(
                     stroke_style(stroke_w, LineCap::Round, LineJoin::Round),
                     palette.ink,
                     |b| push_quad(b, origin, from, ctrl, to, &eye_xf),
+                );
+            }
+        }
+        CuePose::Error => {
+            // Crisp wincing `> <` Scribble chevrons facing inward, squeezing on the shake beat.
+            let (left_chevron, right_chevron) = error_chevron_eyes(layout, anim);
+            let wince_stroke_w = (stroke_w * 1.08).max(1.35);
+            for [top, apex, bot] in [left_chevron, right_chevron] {
+                painter.paint_fill(
+                    stroke_style(wince_stroke_w, LineCap::Round, LineJoin::Round),
+                    palette.ink,
+                    |b| {
+                        b.move_to(map_pt(origin, eye_xf(top)));
+                        b.line_to(map_pt(origin, eye_xf(apex)));
+                        b.line_to(map_pt(origin, eye_xf(bot)));
+                    },
                 );
             }
         }
@@ -1736,34 +1830,73 @@ fn paint_sleep_zs(painter: &mut Painter, layout: &Layout, anim: &Anim, palette: 
     );
 }
 
-fn paint_puzzled_mark(
+/// Computes the wincing `> <` Scribble chevron vertices `[top, apex, bottom]` for the left and
+/// right eyes in card space. The chevrons face inward and pinch slightly tighter when
+/// `anim.error_wince_squeeze` peaks on the head-shake beat.
+fn error_chevron_eyes(layout: &Layout, anim: &Anim) -> ([V2; 3], [V2; 3]) {
+    let eye_w = layout.eye_w;
+    let eye_h = layout.eye_h;
+    let eye_y = layout.eye_y;
+    let squeeze = anim.error_wince_squeeze.clamp(0.0, 1.0);
+    let half_w = eye_w * (0.45 - 0.05 * squeeze);
+    let half_h = eye_h * (0.31 - 0.06 * squeeze);
+    let inward = eye_w * 0.08 * squeeze;
+
+    let left = [
+        V2::new(layout.lx - half_w + inward, eye_y - half_h),
+        V2::new(layout.lx + half_w * 0.85 + inward, eye_y),
+        V2::new(layout.lx - half_w + inward, eye_y + half_h),
+    ];
+    let right = [
+        V2::new(layout.rx + half_w - inward, eye_y - half_h),
+        V2::new(layout.rx - half_w * 0.85 - inward, eye_y),
+        V2::new(layout.rx + half_w - inward, eye_y + half_h),
+    ];
+    (left, right)
+}
+
+fn paint_alert_mark(
     painter: &mut Painter,
     layout: &Layout,
     anim: &Anim,
     palette: &ScribblePalette,
 ) {
-    let accessory_alpha = anim.accessory_alpha.clamp(0.0, 1.0);
+    let accessory_alpha = (anim.accessory_alpha * anim.alert_alpha).clamp(0.0, 1.0);
     if accessory_alpha <= 0.001 {
         return;
     }
+    let origin = painter.origin;
     let card = layout.card;
     let cw = card.w;
     let ch = card.h;
-    let font_size = (cw * 0.42).max(8.0);
-    let frame = Rect::new(
-        card.max_x() - cw * 0.10,
-        (card.y - ch * 0.20).max(0.0),
-        cw * 0.42,
-        ch * 0.48,
+    let scale = anim.alert_scale.clamp(0.5, 1.5);
+    let anchor = V2::new(
+        (card.max_x() + cw * 0.11).min(layout.w - cw * 0.11),
+        (card.y + ch * 0.06).max(ch * 0.16),
     );
-    paint_text(
-        painter,
-        "?",
-        font_size,
-        frame,
-        V2::new(0.0, anim.q_drift_y),
-        palette.vermilion.opacity(accessory_alpha),
+    let xf = |p: V2| {
+        V2::new(
+            anchor.x + (p.x - anchor.x) * scale,
+            anchor.y + (p.y - anchor.y) * scale + anim.alert_drift_y,
+        )
+    };
+    let color = palette.vermilion.opacity(accessory_alpha);
+    let stem_w = (cw * 0.135 * scale).max(1.8);
+    let stem_top = V2::new(anchor.x + cw * 0.035, anchor.y - ch * 0.17);
+    let stem_bot = V2::new(anchor.x - cw * 0.005, anchor.y + ch * 0.03);
+    painter.paint_fill(
+        stroke_style(stem_w, LineCap::Round, LineJoin::Round),
+        color,
+        |b| {
+            b.move_to(map_pt(origin, xf(stem_top)));
+            b.line_to(map_pt(origin, xf(stem_bot)));
+        },
     );
+    let dot_r = (cw * 0.072 * scale).max(1.05);
+    let dot_center = V2::new(anchor.x - cw * 0.02, anchor.y + ch * 0.145);
+    painter.paint_fill(fill_style(), color, |b| {
+        push_ellipse(b, origin, dot_center, dot_r, dot_r, &xf);
+    });
 }
 
 #[cfg(test)]
@@ -1850,7 +1983,10 @@ mod tests {
                     a.action_spark_scale,
                     a.action_spark_alpha,
                     a.check_scale,
-                    a.q_drift_y,
+                    a.error_wince_squeeze,
+                    a.alert_drift_y,
+                    a.alert_scale,
+                    a.alert_alpha,
                 ] {
                     assert!(v.is_finite(), "{pose:?} phase {phase} produced {v}");
                 }
@@ -2132,5 +2268,62 @@ mod tests {
         assert!((normalize_phase(-0.25) - 0.75).abs() < 1e-6);
         assert_eq!(normalize_phase(f32::NAN), 0.0);
         assert_eq!(normalize_phase(f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn error_pose_has_inward_wince_chevrons_head_shake_and_reduce_motion_static_frame() {
+        for (w, h) in [
+            MascotSize::Row.canvas_size(),
+            MascotSize::Standard.canvas_size(),
+        ] {
+            let layout = Layout::new(w, h, CuePose::Error);
+
+            // Phase 0 (also used under Reduce Motion): static crisp wince pose, zero shudder.
+            let rest = sample_animation(CuePose::Error, 0.0, &layout);
+            assert!(
+                rest.tx.abs() < 1e-5,
+                "phase 0 must not shudder horizontally"
+            );
+            assert!((rest.rot - base_tilt(CuePose::Error)).abs() < 1e-5);
+            assert!(rest.error_wince_squeeze.abs() < 1e-5);
+            assert!(rest.alert_drift_y.abs() < 1e-5);
+            assert!((rest.alert_scale - 1.0).abs() < 1e-5);
+
+            // Chevron geometry: left eye `>` points right (inward), right eye `<` points left (inward).
+            let (left_rest, right_rest) = error_chevron_eyes(&layout, &rest);
+            assert!(
+                left_rest[1].x > left_rest[0].x && left_rest[1].x > left_rest[2].x,
+                "left error eye must be an inward-facing `>` chevron"
+            );
+            assert!(
+                right_rest[1].x < right_rest[0].x && right_rest[1].x < right_rest[2].x,
+                "right error eye must be an inward-facing `<` chevron"
+            );
+            assert!(left_rest[0].y < left_rest[1].y && left_rest[1].y < left_rest[2].y);
+            assert!(right_rest[0].y < right_rest[1].y && right_rest[1].y < right_rest[2].y);
+
+            // Active shudder beat: horizontal head-shake recoil + squeezed chevrons.
+            let shake_left = sample_animation(CuePose::Error, 0.08, &layout);
+            let shake_right = sample_animation(CuePose::Error, 0.17, &layout);
+            assert!(shake_left.tx < -0.5, "shudder must swing left");
+            assert!(shake_right.tx > 0.5, "shudder must rebound right");
+            assert!(
+                shake_left.tx.abs() > shake_right.tx.abs(),
+                "shudder must dampen across beats"
+            );
+            assert!(shake_left.error_wince_squeeze > 0.7);
+            let (left_squeezed, _) = error_chevron_eyes(&layout, &shake_left);
+            let rest_height = left_rest[2].y - left_rest[0].y;
+            let squeezed_height = left_squeezed[2].y - left_squeezed[0].y;
+            assert!(
+                squeezed_height < rest_height,
+                "chevrons must pinch tighter on the wince beat"
+            );
+
+            // Mid-cycle: vermilion `!` alert prop bobs upward and pulses.
+            let mid = sample_animation(CuePose::Error, 0.5, &layout);
+            assert!(mid.alert_drift_y < -0.5);
+            assert!(mid.alert_scale > 1.05);
+        }
     }
 }

@@ -1307,10 +1307,22 @@ impl ScribbleApp {
                         {
                             changed = true;
                         }
+                        // Auto-dismiss transient error banners/toasts after ~5.5 s even when idle.
+                        let now = Instant::now();
+                        if app.state.tick_error_auto_dismiss(now) {
+                            app.animation.clear_reply_hold();
+                            app.sync_system_tray();
+                            changed = true;
+                        }
                         if changed {
                             cx.notify();
                         }
-                        poll_wait_ms(app.poll_housekeeping_needed(cx))
+                        let mut next_wait = poll_wait_ms(app.poll_housekeeping_needed(cx));
+                        if let Some(remaining) = app.state.error_dismiss_remaining(now) {
+                            let rem_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+                            next_wait = next_wait.min(rem_ms.max(16));
+                        }
+                        next_wait
                     })
                     .ok();
                 let Some(next_wait_ms) = next else {
@@ -2044,6 +2056,15 @@ impl ScribbleApp {
             }
             RuntimeEvent::PoseChanged(pose) => {
                 self.state.settings.pose = pose;
+                if pose == CuePose::Error && self.state.pending_guard.is_none() {
+                    self.state.mark_error_shown(Instant::now());
+                } else if pose != CuePose::Error {
+                    self.state.error_shown_at = None;
+                    if pose == CuePose::Paused {
+                        self.state.voice_error = None;
+                        self.animation.clear_reply_hold();
+                    }
+                }
                 if !self.state.task_running {
                     self.state.status_message = pose.status_line().to_string();
                 }
@@ -2082,7 +2103,12 @@ impl ScribbleApp {
                 self.state.last_decision_summary = Some(summary);
                 if ok {
                     self.state.settings.pose = CuePose::Done;
+                    self.state.error_shown_at = None;
                     self.state.record_session_turn();
+                } else {
+                    self.state.settings.pose = CuePose::Error;
+                    self.state.mark_error_shown(Instant::now());
+                    self.animation.clear_reply_hold();
                 }
                 // Collapse back to the compact pill when idle (unless a Confirm Card is attached).
                 if self.state.pending_guard.is_none() && !self.state.voice_ptt_active {
@@ -2129,6 +2155,7 @@ impl ScribbleApp {
                 let prompt = text.trim().to_string();
                 self.state.voice_partial.clear();
                 self.state.voice_error = None;
+                self.state.error_shown_at = None;
                 if !via_wake_word {
                     self.state.voice_ptt_active = false;
                     self.expanded_for_voice = false;
@@ -2137,7 +2164,7 @@ impl ScribbleApp {
                     }
                 }
                 if prompt.is_empty() {
-                    self.state.status_message = "Cue didn't catch that — try again.".to_string();
+                    self.state.status_message = "Cue didn't catch that, try again.".to_string();
                     self.sync_system_tray();
                 } else {
                     self.state.push_log(format!("Voice command: {prompt}"));
@@ -2148,6 +2175,7 @@ impl ScribbleApp {
                 let during_listen = context == VoiceErrorContext::Listen;
                 if during_listen {
                     self.expanded_for_voice = false;
+                    self.animation.clear_reply_hold();
                 }
                 let interrupted = self
                     .state
@@ -2265,6 +2293,7 @@ impl ScribbleApp {
 
     pub fn toggle_pause(&mut self) {
         self.state.toggle_pause();
+        self.animation.clear_reply_hold();
         self.sync_system_tray();
         self.runtime
             .send(RuntimeCommand::PlayPoseCue(self.state.settings.pose));
@@ -2478,15 +2507,35 @@ impl ScribbleApp {
         }
     }
 
-    /// Dismisses the ambient HUD typing bar when its window loses activation (clicking outside
-    /// into another app, the desktop, or another Cue window such as Settings). Preserves active
-    /// tasks, live voice capture, and pending Confirm Cards.
+    /// Dismisses the ambient HUD typing bar or any transient error when its window loses
+    /// activation (clicking outside into another app, the desktop, or another Cue window such as
+    /// Settings). Preserves active tasks, live voice capture, and pending Confirm Cards.
     pub(crate) fn dismiss_hud_on_window_deactivate(&mut self) -> bool {
         if !self.state.dismiss_hud_prompt_on_deactivate() {
             return false;
         }
         self.hud_hover.expanded_by_hover = false;
+        if ambient_reply_display(&self.state).is_none() {
+            self.animation.clear_reply_hold();
+        }
+        self.sync_system_tray();
         true
+    }
+
+    /// Immediately dismisses any active error banner/toast (`voice_error`, `CuePose::Error`,
+    /// stale error `reply_hold` / `status_message`) and returns Cue cleanly to `Resting`
+    /// (preserving `Paused` if paused).
+    pub fn dismiss_error(&mut self) {
+        let cleared = self.state.clear_error();
+        self.animation.clear_reply_hold();
+        if self.state.history.last().is_some_and(|entry| {
+            entry.description == "Stopped active task" && entry.previous_pose == CuePose::Error
+        }) {
+            self.state.history.pop();
+        }
+        if cleared {
+            self.sync_system_tray();
+        }
     }
 
     pub fn submit_prompt(&mut self) {
@@ -2506,6 +2555,9 @@ impl ScribbleApp {
     /// Dispatches a task prompt (typed or transcribed by voice) straight to the live runtime.
     pub fn start_task_with_prompt(&mut self, prompt: String) {
         self.hud_hover.expanded_by_hover = false;
+        self.state.voice_error = None;
+        self.state.error_shown_at = None;
+        self.animation.clear_reply_hold();
         self.state.task_running = true;
         self.state.hud_expanded = true;
         self.state.status_message = format!("Working on: {prompt}");
@@ -2531,6 +2583,7 @@ impl ScribbleApp {
         self.state.task_running = false;
         self.active_task_prompt = None;
         self.state.stop_action();
+        self.animation.clear_reply_hold();
         self.state.hud_expanded = false;
         self.state.set_focused_input(None);
         self.sync_system_tray();
@@ -2637,6 +2690,10 @@ impl ScribbleApp {
             match key {
                 "escape" => {
                     self.state.set_focused_input(None);
+                    if self.state.clear_error() {
+                        self.animation.clear_reply_hold();
+                        self.sync_system_tray();
+                    }
                     let _ = self.voice_tx.send(VoiceCmd::ResumeWake);
                     if !self.dev_mode {
                         self.state.collapse_hud_if_idle();
@@ -2765,6 +2822,8 @@ impl ScribbleApp {
         if key == "escape" {
             if self.state.pending_guard.is_some() {
                 self.deny_pending();
+            } else if self.state.has_transient_error() {
+                self.dismiss_error();
             } else {
                 self.stop_task();
             }
@@ -2825,7 +2884,12 @@ impl ScribbleApp {
     /// state. Called at the top of `render` so every transition starts on frame 0 before window
     /// envelope sizing runs.
     fn sync_animation_targets(&mut self) {
-        let _ = self.state.tick_notch_retract(Instant::now());
+        let now = Instant::now();
+        if self.state.tick_error_auto_dismiss(now) {
+            self.animation.clear_reply_hold();
+            self.sync_system_tray();
+        }
+        let _ = self.state.tick_notch_retract(now);
         let _ = self
             .animation
             .sync_retract_from_state(&self.state, self.reduce_motion);
@@ -2849,6 +2913,10 @@ impl ScribbleApp {
     /// Returns `true` when the HUD must be redrawn.
     fn tick_animation(&mut self) -> bool {
         let now = Instant::now();
+        if self.state.tick_error_auto_dismiss(now) {
+            self.animation.clear_reply_hold();
+            self.sync_system_tray();
+        }
         let dt = self
             .animation_last_tick
             .map(|last| now.saturating_duration_since(last).as_secs_f32())
@@ -3948,8 +4016,8 @@ mod tests {
         assert_eq!(state.voice_error.as_deref(), Some("Microphone unavailable"));
         assert!(!state.voice_ptt_active);
         assert!(!state.hud_expanded);
-        assert_eq!(state.settings.pose, CuePose::Resting);
-        assert!(state.pill_status_line().contains("Voice unavailable"));
+        assert_eq!(state.settings.pose, CuePose::Error);
+        assert_eq!(state.pill_status_line(), "Voice unavailable: see Settings");
 
         // Background wake-monitor errors never interrupt the HUD pose.
         state.expand_hud();

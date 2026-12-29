@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cue_audio::cues::TactileCue;
+use cue_audio::parakeet::ParakeetModelChoice;
+use cue_audio::tts::{CueVoiceChoice, ReplyVoiceSpeed};
 use cue_core::{
     ActionKind, ActionStep, ConfigStore, CuePose, LlmClient, LlmMessage, LlmRequest,
     MCP_PROTOCOL_VERSION, Skill, StreamEvent, ThemeMode,
@@ -40,6 +42,7 @@ use crate::app_state::{
 };
 use crate::confirm_card::checker_shadow_canvas;
 use crate::mascot::render_cue_mascot_at;
+use crate::runtime::{LocalSttStatus, RuntimeCommand};
 use crate::theme::{ScribbleMetrics, ScribblePalette, scribble_pen, scribble_seed};
 use crate::update_card::render_update_card;
 use crate::{AppActions, ScribbleApp};
@@ -5808,12 +5811,90 @@ fn voice_wake_choices() -> [&'static str; 2] {
     ["Hey Cue", "Cue"]
 }
 
-fn stt_badge(stt: &crate::runtime::LocalSttStatus) -> (&'static str, bool) {
-    if stt.local_available {
-        ("Local Whisper", true)
-    } else {
-        ("Cloud Whisper", false)
+fn parakeet_choice_label(choice: ParakeetModelChoice) -> &'static str {
+    match choice {
+        ParakeetModelChoice::EnglishV2 => "Parakeet v2 (English)",
+        ParakeetModelChoice::MultilingualUltra => "Parakeet Ultra (25 languages)",
     }
+}
+
+fn parakeet_download_button_label(choice: ParakeetModelChoice) -> &'static str {
+    match choice {
+        ParakeetModelChoice::EnglishV2 => "Download (~630 MB)",
+        ParakeetModelChoice::MultilingualUltra => "Download (~640 MB)",
+    }
+}
+
+fn silero_vad_status_label(stt: &LocalSttStatus) -> &'static str {
+    if stt.silero_vad_ready {
+        "Ready"
+    } else if stt.silero_vad_cached {
+        "Cached"
+    } else {
+        "Not cached"
+    }
+}
+
+fn reply_voice_detail(choice: CueVoiceChoice, installed: bool) -> &'static str {
+    match choice {
+        CueVoiceChoice::Off => "Spoken replies are muted.",
+        CueVoiceChoice::System => "Native OS voice. Ready with zero download.",
+        CueVoiceChoice::ParadeeHeart
+        | CueVoiceChoice::ParadeePuck
+        | CueVoiceChoice::ParadeeIsabella
+        | CueVoiceChoice::ParadeeFable => {
+            if installed {
+                "On-device neural voice installed locally."
+            } else {
+                "On-device neural voice. Download once to use."
+            }
+        }
+        CueVoiceChoice::DarianPico | CueVoiceChoice::DarianNano | CueVoiceChoice::DarianClear => {
+            if installed {
+                "Local 24 kHz Darian voice installed."
+            } else {
+                "Uses native System voice until local Darian helper is installed."
+            }
+        }
+    }
+}
+
+fn hairline_progress_bar(percent: u8, label: &str, palette: ScribblePalette) -> Div {
+    let pct = percent.min(100);
+    let fill_ratio = (pct as f32 / 100.0).clamp(0.02, 1.0);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .text_size(px(11.0))
+                .text_color(palette.muted_ink)
+                .child(label.to_string())
+                .child(format!("{pct}%")),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(4.0))
+                .rounded(px(999.0))
+                .bg(palette.paper)
+                .border(px(1.0))
+                .border_color(palette.card_hairline)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(fill_ratio))
+                        .rounded(px(999.0))
+                        .bg(palette.ink),
+                ),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6051,35 +6132,179 @@ fn render_voice_keys_page(
     );
 
     let stt = &state.stt_status;
-    let (badge_text, is_local) = stt_badge(stt);
-    let stt_detail = if let Some(model_path) = stt.model_path.as_deref() {
-        let model_name = Path::new(model_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(model_path);
-        format!("On-device Whisper ({model_name}) · free & private.")
-    } else if is_local {
-        "On-device Whisper · free & private.".to_string()
+    let selected_parakeet = state.parakeet_model;
+    let parakeet_installed = stt.is_parakeet_installed(selected_parakeet);
+    let parakeet_downloading = stt
+        .parakeet_download
+        .is_downloading_target(selected_parakeet.model_id());
+    let parakeet_error = stt
+        .parakeet_download
+        .error_for(selected_parakeet.model_id());
+    let parakeet_detail = if parakeet_installed {
+        format!(
+            "{} installed locally. Private on-device transcription.",
+            selected_parakeet.short_name()
+        )
+    } else if stt.local_available {
+        "Local Whisper fallback active until Parakeet is downloaded.".to_string()
     } else {
-        "No local Whisper model found yet. Click Re-scan after installing.".to_string()
+        "On-device Parakeet TDT 0.6B speech recognition.".to_string()
     };
-    let stt_pill = status_pill(
-        badge_text,
-        if is_local {
-            palette.emerald
-        } else {
-            palette.amber
-        },
-        if is_local {
-            palette.emerald_soft
-        } else {
-            palette.amber_soft
-        },
-        true,
-        false,
+
+    let parakeet_seg = segmented_bar(
+        palette,
+        ParakeetModelChoice::ALL
+            .into_iter()
+            .map(|choice| {
+                segmented_btn(
+                    SharedString::from(format!("settings-parakeet-{}", choice.raw_value())),
+                    parakeet_choice_label(choice),
+                    selected_parakeet == choice,
+                    palette,
+                    actions.click(move |this, _window, cx| {
+                        this.state.set_parakeet_model(choice);
+                        this.persist_config();
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect(),
     );
 
-    let voice_rows = vec![
+    let mut parakeet_trailing: Vec<Div> = Vec::new();
+    if parakeet_downloading {
+        parakeet_trailing.push(div().child(form_button(
+            "settings-parakeet-cancel",
+            "Cancel",
+            palette,
+            false,
+            false,
+            false,
+            actions.click(|this, _window, _cx| {
+                this.runtime.send(RuntimeCommand::CancelParakeetDownload);
+            }),
+        )));
+    } else if parakeet_installed {
+        parakeet_trailing.push(status_pill(
+            "Installed",
+            palette.emerald,
+            palette.emerald_soft,
+            true,
+            false,
+        ));
+    } else {
+        parakeet_trailing.push(div().child(form_button(
+            "settings-parakeet-download",
+            parakeet_download_button_label(selected_parakeet),
+            palette,
+            true,
+            false,
+            false,
+            actions.click(move |this, _window, _cx| {
+                this.runtime
+                    .send(RuntimeCommand::DownloadParakeetModel(selected_parakeet));
+            }),
+        )));
+    }
+    parakeet_trailing.push(div().child(quiet_button(
+        "settings-stt-rescan",
+        "Re-scan",
+        palette,
+        actions.click(|this, _window, _cx| {
+            this.refresh_stt_status();
+        }),
+    )));
+
+    let mut speech_model_row = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .px(px(16.0))
+        .py(px(12.0))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .w_full()
+                .child(setting_label(
+                    "Speech Model",
+                    Some(&parakeet_detail),
+                    None,
+                    palette,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_shrink_0()
+                        .children(parakeet_trailing),
+                ),
+        )
+        .child(div().flex().flex_row().items_center().child(parakeet_seg));
+
+    if parakeet_downloading {
+        let pct = stt.parakeet_download.percent().unwrap_or(0);
+        let label = stt
+            .parakeet_download
+            .label()
+            .unwrap_or("Downloading speech model...");
+        speech_model_row = speech_model_row.child(hairline_progress_bar(pct, label, palette));
+    } else if let Some(err) = parakeet_error {
+        speech_model_row = speech_model_row.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(palette.amber)
+                .child(format!("Download failed: {err}")),
+        );
+    }
+
+    let silero_downloading = stt.silero_download.is_downloading();
+    let silero_accessory = if silero_downloading {
+        let pct = stt.silero_download.percent().unwrap_or(0);
+        status_pill(
+            format!("Downloading {pct}%"),
+            palette.amber,
+            palette.amber_soft,
+            false,
+            true,
+        )
+    } else if stt.silero_vad_cached {
+        status_pill(
+            silero_vad_status_label(stt),
+            palette.emerald,
+            palette.emerald_soft,
+            true,
+            false,
+        )
+    } else {
+        div().child(form_button(
+            "settings-silero-download",
+            "Download (~2 MB)",
+            palette,
+            false,
+            false,
+            false,
+            actions.click(|this, _window, _cx| {
+                this.runtime.send(RuntimeCommand::DownloadSileroVad);
+            }),
+        ))
+    };
+
+    let silero_detail = if stt.silero_vad_ready {
+        "Silero VAD active for cleaner speech endpointing."
+    } else if stt.silero_vad_cached {
+        "Silero VAD cached on disk. Toggle on to activate."
+    } else {
+        "Silero VAD filters background noise. Falls back to RMS VAD until cached."
+    };
+
+    let mut voice_rows = vec![
         pill_toggle_row(
             palette,
             "settings-wake-enabled",
@@ -6143,19 +6368,227 @@ fn render_voice_keys_page(
                 this.toggle_tactile_cues();
             },
         ),
-        labeled_row(
-            setting_label("Speech recognition", Some(&stt_detail), None, palette),
-            vec![
-                stt_pill,
-                quiet_button(
-                    "settings-stt-rescan",
-                    "Re-scan",
+        speech_model_row,
+        pill_toggle_row(
+            palette,
+            "settings-silero-vad",
+            "Neural Speech Detection",
+            None,
+            Some(silero_detail),
+            None,
+            state.silero_vad_enabled,
+            false,
+            Some(silero_accessory),
+            actions,
+            |this, _window, cx| {
+                this.state.toggle_silero_vad();
+                this.persist_config();
+                cx.notify();
+            },
+        ),
+    ];
+
+    if silero_downloading {
+        let pct = stt.silero_download.percent().unwrap_or(0);
+        let label = stt
+            .silero_download
+            .label()
+            .unwrap_or("Downloading Silero VAD...");
+        voice_rows.push(
+            div()
+                .px(px(16.0))
+                .py(px(10.0))
+                .w_full()
+                .child(hairline_progress_bar(pct, label, palette)),
+        );
+    } else if let Some(err) = stt.silero_download.error_for("silero-vad") {
+        voice_rows.push(note_row(
+            palette,
+            None,
+            Some(palette.amber),
+            format!("Silero VAD download failed: {err}"),
+        ));
+    }
+
+    // ---- Reply Voice group
+    let selected_voice = state.reply_voice;
+    let selected_speed = state.reply_voice_speed;
+    let voice_installed = stt.is_reply_voice_installed(selected_voice);
+    let voice_downloading = stt
+        .reply_voice_download
+        .is_downloading_target(selected_voice.id());
+    let voice_error = stt.reply_voice_download.error_for(selected_voice.id());
+    let voice_detail = reply_voice_detail(selected_voice, voice_installed);
+
+    let mut reply_voice_trailing: Vec<Div> = Vec::new();
+    if selected_voice.is_paradee() && !voice_installed && !voice_downloading {
+        reply_voice_trailing.push(div().child(form_button(
+            "settings-reply-voice-download",
+            "Download",
+            palette,
+            true,
+            false,
+            false,
+            actions.click(move |this, _window, _cx| {
+                this.runtime
+                    .send(RuntimeCommand::DownloadReplyVoice(selected_voice));
+            }),
+        )));
+    } else if selected_voice != CueVoiceChoice::Off && !voice_downloading {
+        reply_voice_trailing.push(div().child(form_button(
+            "settings-reply-voice-preview",
+            "Preview",
+            palette,
+            false,
+            false,
+            false,
+            actions.click(move |this, _window, _cx| {
+                this.runtime.send(RuntimeCommand::PreviewReplyVoice {
+                    voice: selected_voice,
+                    speed: selected_speed,
+                });
+            }),
+        )));
+    }
+    if voice_installed
+        && selected_voice != CueVoiceChoice::Off
+        && selected_voice != CueVoiceChoice::System
+    {
+        reply_voice_trailing.push(status_pill(
+            "Installed",
+            palette.emerald,
+            palette.emerald_soft,
+            true,
+            false,
+        ));
+    }
+
+    let voice_pills = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(6.0))
+        .w_full()
+        .children(CueVoiceChoice::ALL.into_iter().map(|choice| {
+            let active = selected_voice == choice;
+            div()
+                .id(SharedString::from(format!(
+                    "settings-voice-{}",
+                    choice.id()
+                )))
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(7.0))
+                .bg(if active { palette.card } else { palette.paper })
+                .border(px(1.0))
+                .border_color(if active {
+                    palette.ink
+                } else {
+                    palette.card_hairline
+                })
+                .text_size(px(11.5))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    palette.ink
+                } else {
+                    palette.muted_ink
+                })
+                .hover(move |style| style.text_color(palette.ink))
+                .on_click(actions.click(move |this, _window, cx| {
+                    this.state.set_reply_voice(choice);
+                    if choice == CueVoiceChoice::Off {
+                        this.runtime.send(RuntimeCommand::BargeInSpeech);
+                    }
+                    this.persist_config();
+                    cx.notify();
+                }))
+                .child(choice.short_name())
+        }));
+
+    let mut reply_voice_row = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .px(px(16.0))
+        .py(px(12.0))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .w_full()
+                .child(setting_label(
+                    "Reply Voice",
+                    Some(voice_detail),
+                    None,
                     palette,
-                    actions.click(|this, _window, _cx| {
-                        this.refresh_stt_status();
-                    }),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_shrink_0()
+                        .children(reply_voice_trailing),
                 ),
-            ],
+        )
+        .child(voice_pills);
+
+    if voice_downloading {
+        let pct = stt.reply_voice_download.percent().unwrap_or(0);
+        let label = stt
+            .reply_voice_download
+            .label()
+            .unwrap_or("Downloading reply voice...");
+        reply_voice_row = reply_voice_row.child(hairline_progress_bar(pct, label, palette));
+    } else if let Some(err) = voice_error {
+        reply_voice_row = reply_voice_row.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(palette.amber)
+                .child(format!("Voice download failed: {err}")),
+        );
+    }
+
+    let speed_seg = segmented_bar(
+        palette,
+        ReplyVoiceSpeed::ALL
+            .into_iter()
+            .map(|speed| {
+                segmented_btn(
+                    SharedString::from(format!("settings-reply-speed-{}", speed.id())),
+                    speed.title(),
+                    selected_speed == speed,
+                    palette,
+                    actions.click(move |this, _window, cx| {
+                        this.state.set_reply_voice_speed(speed);
+                        this.persist_config();
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect(),
+    );
+
+    let reply_rows = vec![
+        reply_voice_row,
+        labeled_row(
+            setting_label(
+                "Reply Speed",
+                Some("Adjusts spoken reply cadence."),
+                None,
+                palette,
+            ),
+            vec![speed_seg],
             palette,
         ),
     ];
@@ -6172,6 +6605,7 @@ fn render_voice_keys_page(
         ))
         .child(shortcuts_section)
         .child(titled_group("Voice & Speech", None, palette, voice_rows))
+        .child(titled_group("Reply Voice", None, palette, reply_rows))
 }
 
 // ---------------------------------------------------------------------------
@@ -7955,5 +8389,63 @@ mod tests {
         open_settings_destination(&mut state, SettingsDestination::Activity);
         let offset = SETTINGS_UI.with(|s| s.borrow().detail_scroll.offset());
         assert_eq!(offset, point(px(0.0), px(0.0)));
+    }
+
+    #[test]
+    fn voice_keys_copy_has_zero_em_or_en_dashes() {
+        let mut copy: Vec<&str> = Vec::new();
+        for choice in ParakeetModelChoice::ALL {
+            copy.push(parakeet_choice_label(choice));
+            copy.push(parakeet_download_button_label(choice));
+        }
+        let mut stt = LocalSttStatus::default();
+        copy.push(silero_vad_status_label(&stt));
+        stt.silero_vad_cached = true;
+        copy.push(silero_vad_status_label(&stt));
+        stt.silero_vad_ready = true;
+        copy.push(silero_vad_status_label(&stt));
+
+        for voice in CueVoiceChoice::ALL {
+            copy.push(voice.short_name());
+            copy.push(voice.display_name());
+            copy.push(reply_voice_detail(voice, true));
+            copy.push(reply_voice_detail(voice, false));
+        }
+        for speed in ReplyVoiceSpeed::ALL {
+            copy.push(speed.title());
+        }
+
+        for line in copy {
+            assert!(
+                !line.contains('\u{2014}') && !line.contains('\u{2013}'),
+                "Voice & Keys UI copy must not contain em/en dashes: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn voice_keys_roster_matches_nine_voices_and_parakeet_models() {
+        let voice_names: Vec<&str> = CueVoiceChoice::ALL
+            .into_iter()
+            .map(CueVoiceChoice::short_name)
+            .collect();
+        assert_eq!(
+            voice_names,
+            vec![
+                "Off", "System", "Heart", "Puck", "Isabella", "Fable", "Pico", "Nano", "Clear"
+            ]
+        );
+        assert_eq!(
+            parakeet_choice_label(ParakeetModelChoice::EnglishV2),
+            "Parakeet v2 (English)"
+        );
+        assert_eq!(
+            parakeet_choice_label(ParakeetModelChoice::MultilingualUltra),
+            "Parakeet Ultra (25 languages)"
+        );
+        assert_eq!(
+            parakeet_download_button_label(ParakeetModelChoice::EnglishV2),
+            "Download (~630 MB)"
+        );
     }
 }

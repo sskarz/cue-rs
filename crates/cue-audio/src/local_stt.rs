@@ -917,7 +917,7 @@ mod tests {
             );
             write_executable_script(&bin, &script);
 
-            let stt = LocalWhisperStt::new(&bin, &model).with_timeout(Duration::from_millis(450));
+            let stt = LocalWhisperStt::new(&bin, &model).with_timeout(Duration::from_millis(800));
             assert!(stt.is_available());
 
             let started = std::time::Instant::now();

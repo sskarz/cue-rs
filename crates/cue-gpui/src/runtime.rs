@@ -17,7 +17,14 @@ use std::time::{Duration, Instant};
 
 use cue_audio::cues::{CueAudioPlayer, TactileCue};
 use cue_audio::local_stt::{HybridSttProvider, LocalWhisperStt, default_models_dir};
-use cue_audio::stt::WhisperApiStt;
+use cue_audio::parakeet::{
+    ParakeetHybridStt, ParakeetLocalStt, ParakeetModelChoice, VoicePackError, VoicePackManager,
+    VoicePackManifest, discover_cached_parakeet_model,
+};
+use cue_audio::silero_vad::SileroVadController;
+use cue_audio::stt::{SttConfig, SttProvider, WhisperApiStt};
+use cue_audio::tts::{CueVoiceChoice, DarianTtsPlayer, ReplyVoiceSpeed};
+use cue_audio::voice_policy::VoiceLexicon;
 use cue_core::{
     AUTO_CHECK_STARTUP_DELAY_SECS, AcpAgentKind, ActionKind, ActionPlanner, ActionStep,
     AppSettings, BoxFuture, ConfigStore, ConfirmationHandler, ConfirmationResponse, CuePose,
@@ -42,22 +49,91 @@ use url::Url;
 
 use crate::app_state::ModelProvider;
 
-/// Snapshot of local on-device Whisper STT availability via [`HybridSttProvider`].
+/// Download progress and lifecycle state for speech models, Silero VAD, and neural voices.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SpeechDownloadStatus {
+    #[default]
+    Idle,
+    Downloading {
+        target_id: String,
+        /// Download progress percentage (`0..=100`).
+        percent: u8,
+        label: String,
+    },
+    Ready {
+        target_id: String,
+    },
+    Failed {
+        target_id: String,
+        error: String,
+    },
+}
+
+impl SpeechDownloadStatus {
+    pub fn is_downloading(&self) -> bool {
+        matches!(self, Self::Downloading { .. })
+    }
+
+    pub fn is_downloading_target(&self, target_id: &str) -> bool {
+        matches!(self, Self::Downloading { target_id: id, .. } if id == target_id)
+    }
+
+    pub fn percent(&self) -> Option<u8> {
+        match self {
+            Self::Downloading { percent, .. } => Some(*percent),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            Self::Downloading { label, .. } => Some(label.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn error_for(&self, target_id: &str) -> Option<&str> {
+        match self {
+            Self::Failed {
+                target_id: id,
+                error,
+            } if id == target_id => Some(error.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Snapshot of local on-device speech availability (Parakeet, Whisper, Silero VAD, and neural TTS).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LocalSttStatus {
     pub local_available: bool,
     pub binary_path: Option<String>,
     pub model_path: Option<String>,
     pub models_dir: Option<String>,
+    pub parakeet_v2_installed: bool,
+    pub parakeet_ultra_installed: bool,
+    pub parakeet_download: SpeechDownloadStatus,
+    pub silero_vad_cached: bool,
+    pub silero_vad_ready: bool,
+    pub silero_download: SpeechDownloadStatus,
+    pub installed_reply_voices: Vec<CueVoiceChoice>,
+    pub reply_voice_download: SpeechDownloadStatus,
 }
 
 impl LocalSttStatus {
-    /// Probes the host for a local `whisper-cli` / `whisper-cpp` binary and GGML model
-    /// via [`LocalWhisperStt::auto_discover`] and [`HybridSttProvider`].
+    /// Probes the host for local Parakeet, Whisper, Silero VAD, and reply voice availability.
     pub fn detect() -> Self {
         let local = LocalWhisperStt::auto_discover();
         let hybrid = HybridSttProvider::new(local, WhisperApiStt::new(""));
-        Self::from_hybrid(&hybrid, default_models_dir())
+        let mut status = Self::from_hybrid(&hybrid, default_models_dir());
+        status.parakeet_v2_installed =
+            discover_cached_parakeet_model(ParakeetModelChoice::EnglishV2).is_some();
+        status.parakeet_ultra_installed =
+            discover_cached_parakeet_model(ParakeetModelChoice::MultilingualUltra).is_some();
+        status.silero_vad_cached = SileroVadController::find_cached_model_in(None).is_some();
+        status.silero_vad_ready = status.silero_vad_cached;
+        status.installed_reply_voices = vec![CueVoiceChoice::Off, CueVoiceChoice::System];
+        status
     }
 
     /// Builds a [`LocalSttStatus`] from an explicit [`HybridSttProvider`] (handy for tests).
@@ -70,12 +146,36 @@ impl LocalSttStatus {
                 .map(|p| p.to_string_lossy().into_owned()),
             model_path: local.model_path().map(|p| p.to_string_lossy().into_owned()),
             models_dir: models_dir.map(|p| p.to_string_lossy().into_owned()),
+            parakeet_v2_installed: false,
+            parakeet_ultra_installed: false,
+            parakeet_download: SpeechDownloadStatus::Idle,
+            silero_vad_cached: false,
+            silero_vad_ready: false,
+            silero_download: SpeechDownloadStatus::Idle,
+            installed_reply_voices: vec![CueVoiceChoice::Off, CueVoiceChoice::System],
+            reply_voice_download: SpeechDownloadStatus::Idle,
         }
+    }
+
+    /// Returns `true` when the given Parakeet model variant is cached locally.
+    pub const fn is_parakeet_installed(&self, choice: ParakeetModelChoice) -> bool {
+        match choice {
+            ParakeetModelChoice::EnglishV2 => self.parakeet_v2_installed,
+            ParakeetModelChoice::MultilingualUltra => self.parakeet_ultra_installed,
+        }
+    }
+
+    /// Returns `true` when the given reply voice can speak without downloading assets first.
+    pub fn is_reply_voice_installed(&self, choice: CueVoiceChoice) -> bool {
+        matches!(choice, CueVoiceChoice::Off | CueVoiceChoice::System)
+            || self.installed_reply_voices.contains(&choice)
     }
 
     /// Human-readable active STT backend label.
     pub const fn active_engine_label(&self) -> &'static str {
-        if self.local_available {
+        if self.parakeet_v2_installed || self.parakeet_ultra_installed {
+            "Parakeet Local STT"
+        } else if self.local_available {
             "Local On-Device Whisper"
         } else {
             "Cloud Whisper API"
@@ -93,6 +193,18 @@ pub struct UiPreferences {
     pub wake_word: String,
     pub push_to_talk_shortcut: String,
     pub tactile_cues_enabled: bool,
+    /// Selected on-device Parakeet STT model (`v2` English or `ultra` 25 languages).
+    #[serde(default = "default_parakeet_model")]
+    pub parakeet_model: ParakeetModelChoice,
+    /// Whether neural speech detection (Silero VAD) is enabled.
+    #[serde(default = "default_silero_vad_enabled")]
+    pub silero_vad_enabled: bool,
+    /// Selected spoken reply voice (`off`, `system`, Paradee, or Darian).
+    #[serde(default)]
+    pub reply_voice: CueVoiceChoice,
+    /// Spoken reply speed (`slower`, `normal`, `faster`).
+    #[serde(default)]
+    pub reply_voice_speed: ReplyVoiceSpeed,
     pub always_on_top_hud: bool,
     /// Check GitHub Releases automatically in the background (Settings → General → Updates).
     #[serde(default = "default_auto_check_updates")]
@@ -100,6 +212,14 @@ pub struct UiPreferences {
     /// Unix timestamp of the last completed update check (throttles background checks).
     #[serde(default)]
     pub last_checked_at: Option<u64>,
+}
+
+fn default_parakeet_model() -> ParakeetModelChoice {
+    ParakeetModelChoice::EnglishV2
+}
+
+fn default_silero_vad_enabled() -> bool {
+    true
 }
 
 /// Auto-update checks default to on for fresh and pre-existing preference files.
@@ -118,6 +238,10 @@ impl Default for UiPreferences {
             wake_word: "Cue".to_string(),
             push_to_talk_shortcut: "⌥ Space".to_string(),
             tactile_cues_enabled: true,
+            parakeet_model: ParakeetModelChoice::EnglishV2,
+            silero_vad_enabled: true,
+            reply_voice: CueVoiceChoice::System,
+            reply_voice_speed: ReplyVoiceSpeed::Normal,
             always_on_top_hud: false,
             auto_check_updates: true,
             last_checked_at: None,
@@ -148,8 +272,26 @@ pub enum RuntimeCommand {
     PlayPoseCue(CuePose),
     /// Apply floating always-on-top overlay hints & window style to the platform backend.
     SetAlwaysOnTop(bool),
-    /// Re-scan local `whisper.cpp` binary & GGML model availability.
+    /// Re-scan local Parakeet, Whisper, Silero VAD, and neural voice availability.
     RefreshSttStatus,
+    /// 1-click download for the selected Parakeet TDT 0.6B voice pack (`v2` / `Ultra`).
+    DownloadParakeetModel(ParakeetModelChoice),
+    /// Cooperatively cancel an in-flight Parakeet voice pack download.
+    CancelParakeetDownload,
+    /// 1-click download & load for Silero VAD weights (~2 MB).
+    DownloadSileroVad,
+    /// 1-click download for a Paradee Kokoro 8M neural reply voice.
+    DownloadReplyVoice(CueVoiceChoice),
+    /// Speak a short preview line using the chosen reply voice and speed.
+    PreviewReplyVoice {
+        voice: CueVoiceChoice,
+        speed: ReplyVoiceSpeed,
+    },
+    /// Speak a reply using the currently selected reply voice and speed.
+    #[allow(dead_code)]
+    SpeakReply { text: String },
+    /// Immediately cut off any active reply speech (user barge-in or `Esc Esc`).
+    BargeInSpeech,
     /// Query GitHub Releases (`sskarz/cue-rs`) asynchronously via [`UpdateChecker`].
     /// `user_initiated` is `true` for "Check for Updates" (errors are shown) and `false` for the
     /// background schedule (failures stay quiet).
@@ -1412,6 +1554,360 @@ impl RuntimeBridge {
 
 type PendingConfirmMap = Arc<Mutex<HashMap<u64, oneshot::Sender<ConfirmationResponse>>>>;
 
+/// Live speech subsystem coordinator owned by the background Tokio runtime.
+///
+/// Wires:
+/// - [`ParakeetHybridStt`] (on-device Parakeet v2/Ultra with Whisper + Cloud fallback)
+/// - [`SileroVadController`] with strict cache-only launch via `warm_load_if_cached()`
+/// - [`VoiceLexicon`] transcript normalization
+/// - [`DarianTtsPlayer`] (`ParadeeVoiceSpeaker` / Darian / automatic [`SystemTts`] fallback)
+///   with instant barge-in cancellation
+/// - 1-click [`VoicePackManager`] / Silero / Paradee downloads streaming progress over [`UiWake`]
+#[derive(Clone)]
+pub struct VoiceRuntime {
+    stt: Arc<ParakeetHybridStt<HybridSttProvider<WhisperApiStt>>>,
+    pack_manager: Arc<VoicePackManager>,
+    silero_vad: Arc<SileroVadController>,
+    lexicon: VoiceLexicon,
+    tts_player: Arc<DarianTtsPlayer>,
+    parakeet_download: Arc<Mutex<SpeechDownloadStatus>>,
+    silero_download: Arc<Mutex<SpeechDownloadStatus>>,
+    reply_voice_download: Arc<Mutex<SpeechDownloadStatus>>,
+    reply_voice: Arc<Mutex<CueVoiceChoice>>,
+    reply_voice_speed: Arc<Mutex<ReplyVoiceSpeed>>,
+    emitter: EventEmitter,
+}
+
+impl VoiceRuntime {
+    fn new(prefs: &UiPreferences, cloud_stt_key: String, emitter: EventEmitter) -> Self {
+        let parakeet = ParakeetLocalStt::auto_discover(prefs.parakeet_model);
+        let fallback = HybridSttProvider::new(
+            LocalWhisperStt::auto_discover(),
+            WhisperApiStt::new(cloud_stt_key),
+        );
+        let stt = Arc::new(ParakeetHybridStt::new(parakeet, fallback));
+        let silero_vad = Arc::new(SileroVadController::new());
+        silero_vad.set_enabled(prefs.silero_vad_enabled);
+        // Strictly cache-only on launch: never performs network I/O during startup.
+        let _ = silero_vad.warm_load_if_cached();
+        let tts_player = DarianTtsPlayer::new();
+
+        Self {
+            stt,
+            pack_manager: Arc::new(VoicePackManager::new()),
+            silero_vad,
+            lexicon: VoiceLexicon::built_in(),
+            tts_player,
+            parakeet_download: Arc::new(Mutex::new(SpeechDownloadStatus::Idle)),
+            silero_download: Arc::new(Mutex::new(SpeechDownloadStatus::Idle)),
+            reply_voice_download: Arc::new(Mutex::new(SpeechDownloadStatus::Idle)),
+            reply_voice: Arc::new(Mutex::new(prefs.reply_voice)),
+            reply_voice_speed: Arc::new(Mutex::new(prefs.reply_voice_speed)),
+            emitter,
+        }
+    }
+
+    /// Current snapshot of Parakeet, Whisper, Silero VAD, and neural reply voice readiness.
+    pub fn snapshot(&self) -> LocalSttStatus {
+        let mut status = LocalSttStatus::from_hybrid(self.stt.fallback(), default_models_dir());
+        status.parakeet_v2_installed =
+            discover_cached_parakeet_model(ParakeetModelChoice::EnglishV2).is_some();
+        status.parakeet_ultra_installed =
+            discover_cached_parakeet_model(ParakeetModelChoice::MultilingualUltra).is_some();
+        status.parakeet_download = self
+            .parakeet_download
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        status.silero_vad_cached = self.silero_vad.is_model_cached_on_disk();
+        status.silero_vad_ready = self.silero_vad.is_ready_for_audio_tap();
+        status.silero_download = self
+            .silero_download
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        status.installed_reply_voices = CueVoiceChoice::ALL
+            .into_iter()
+            .filter(|choice| self.tts_player.is_installed(*choice))
+            .collect();
+        status.reply_voice_download = self
+            .reply_voice_download
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        status
+    }
+
+    fn emit_status(&self) {
+        let _ = self.emitter.send(RuntimeEvent::SttStatus(self.snapshot()));
+    }
+
+    fn sync_preferences(&self, prefs: &UiPreferences) {
+        self.stt
+            .parakeet()
+            .select_model_choice(prefs.parakeet_model);
+        self.silero_vad.set_enabled(prefs.silero_vad_enabled);
+        if prefs.silero_vad_enabled {
+            let _ = self.silero_vad.warm_load_if_cached();
+        }
+        if let Ok(mut guard) = self.reply_voice.lock() {
+            *guard = prefs.reply_voice;
+        }
+        if let Ok(mut guard) = self.reply_voice_speed.lock() {
+            *guard = prefs.reply_voice_speed;
+        }
+        self.emit_status();
+    }
+
+    /// Normalize a raw STT transcript through [`VoiceLexicon`] domain rules.
+    pub fn normalize_transcript(&self, raw: &str) -> String {
+        self.lexicon.normalize_domain_terms(raw)
+    }
+
+    /// Transcribe 16 kHz mono PCM through [`ParakeetHybridStt`] and normalize with [`VoiceLexicon`].
+    #[allow(dead_code)]
+    pub async fn transcribe_pcm16k(
+        &self,
+        samples: &[i16],
+    ) -> Result<String, cue_audio::stt::SttError> {
+        let chunk = self
+            .stt
+            .transcribe_pcm(samples, 16_000, 1, &SttConfig::default())
+            .await?;
+        Ok(self.normalize_transcript(&chunk.text))
+    }
+
+    /// Immediately cut off any in-progress reply speech (barge-in or `Esc Esc`).
+    pub fn barge_in(&self) {
+        self.tts_player.barge_in();
+    }
+
+    fn speak_with(&self, text: String, voice: CueVoiceChoice, speed: ReplyVoiceSpeed) {
+        if voice == CueVoiceChoice::Off || text.trim().is_empty() {
+            self.tts_player.barge_in();
+            return;
+        }
+        let player = Arc::clone(&self.tts_player);
+        tokio::spawn(async move {
+            let _ = player.speak(&text, voice, speed).await;
+        });
+    }
+
+    fn speak_reply(&self, text: String) {
+        let voice = self
+            .reply_voice
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(CueVoiceChoice::Off);
+        let speed = self
+            .reply_voice_speed
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(ReplyVoiceSpeed::Normal);
+        self.speak_with(text, voice, speed);
+    }
+
+    fn preview_reply_voice(&self, voice: CueVoiceChoice, speed: ReplyVoiceSpeed) {
+        if voice == CueVoiceChoice::Off {
+            self.barge_in();
+            return;
+        }
+        self.speak_with(
+            "Hi, I am Cue. Ready when you are.".to_string(),
+            voice,
+            speed,
+        );
+    }
+
+    fn start_parakeet_download(&self, choice: ParakeetModelChoice) -> JoinHandle<()> {
+        let target_id = choice.model_id().to_string();
+        if let Ok(mut guard) = self.parakeet_download.lock() {
+            *guard = SpeechDownloadStatus::Downloading {
+                target_id: target_id.clone(),
+                percent: 0,
+                label: format!("Downloading {}...", choice.short_name()),
+            };
+        }
+        self.emit_status();
+
+        let this = self.clone();
+        tokio::spawn(async move {
+            let manifest = VoicePackManifest::for_parakeet(choice);
+            let progress_this = this.clone();
+            let progress_target = target_id.clone();
+            let res = this
+                .pack_manager
+                .download_pack(&manifest, move |prog| {
+                    let pct = (prog.fraction * 100.0).round().clamp(0.0, 100.0) as u8;
+                    if let Ok(mut guard) = progress_this.parakeet_download.lock() {
+                        *guard = SpeechDownloadStatus::Downloading {
+                            target_id: progress_target.clone(),
+                            percent: pct,
+                            label: prog.label.clone(),
+                        };
+                    }
+                    progress_this.emit_status();
+                })
+                .await;
+
+            match res {
+                Ok(_) => {
+                    if let Ok(mut guard) = this.parakeet_download.lock() {
+                        *guard = SpeechDownloadStatus::Ready { target_id };
+                    }
+                    let _ = this.emitter.send(RuntimeEvent::Log {
+                        message: format!("Installed {} speech model.", choice.short_name()),
+                    });
+                }
+                Err(VoicePackError::Cancelled) => {
+                    if let Ok(mut guard) = this.parakeet_download.lock() {
+                        *guard = SpeechDownloadStatus::Idle;
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = this.parakeet_download.lock() {
+                        *guard = SpeechDownloadStatus::Failed {
+                            target_id,
+                            error: err.to_string(),
+                        };
+                    }
+                }
+            }
+            this.emit_status();
+        })
+    }
+
+    fn cancel_parakeet_download(&self) {
+        self.pack_manager.cancel();
+        if let Ok(mut guard) = self.parakeet_download.lock() {
+            *guard = SpeechDownloadStatus::Idle;
+        }
+        self.emit_status();
+    }
+
+    fn start_silero_download(&self) -> JoinHandle<()> {
+        let target_id = "silero-vad".to_string();
+        if let Ok(mut guard) = self.silero_download.lock() {
+            *guard = SpeechDownloadStatus::Downloading {
+                target_id: target_id.clone(),
+                percent: 0,
+                label: "Downloading Silero VAD (~2 MB)...".to_string(),
+            };
+        }
+        self.emit_status();
+
+        let this = self.clone();
+        tokio::spawn(async move {
+            let progress_this = this.clone();
+            let progress_target = target_id.clone();
+            let res = this
+                .silero_vad
+                .download_and_load(None, None, move |frac, label| {
+                    let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+                    if let Ok(mut guard) = progress_this.silero_download.lock() {
+                        *guard = SpeechDownloadStatus::Downloading {
+                            target_id: progress_target.clone(),
+                            percent: pct,
+                            label: label.to_string(),
+                        };
+                    }
+                    progress_this.emit_status();
+                })
+                .await;
+
+            match res {
+                Ok(_) => {
+                    if let Ok(mut guard) = this.silero_download.lock() {
+                        *guard = SpeechDownloadStatus::Ready { target_id };
+                    }
+                    let _ = this.emitter.send(RuntimeEvent::Log {
+                        message: "Installed Silero VAD neural speech detector.".to_string(),
+                    });
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = this.silero_download.lock() {
+                        *guard = SpeechDownloadStatus::Failed {
+                            target_id,
+                            error: err.to_string(),
+                        };
+                    }
+                }
+            }
+            this.emit_status();
+        })
+    }
+
+    fn start_reply_voice_download(&self, choice: CueVoiceChoice) -> JoinHandle<()> {
+        let target_id = choice.id().to_string();
+        if !choice.is_paradee() {
+            if let Ok(mut guard) = self.reply_voice_download.lock() {
+                *guard = SpeechDownloadStatus::Ready { target_id };
+            }
+            self.emit_status();
+            return tokio::spawn(async {});
+        }
+
+        if let Ok(mut guard) = self.reply_voice_download.lock() {
+            *guard = SpeechDownloadStatus::Downloading {
+                target_id: target_id.clone(),
+                percent: 0,
+                label: format!("Downloading {}...", choice.short_name()),
+            };
+        }
+        self.emit_status();
+
+        let this = self.clone();
+        tokio::spawn(async move {
+            let progress_this = this.clone();
+            let progress_target = target_id.clone();
+            let res = this
+                .tts_player
+                .paradee()
+                .download_voice(
+                    choice,
+                    Some(Arc::new(move |prog| {
+                        let pct = (prog.fraction() * 100.0).round().clamp(0.0, 100.0) as u8;
+                        if let Ok(mut guard) = progress_this.reply_voice_download.lock() {
+                            *guard = SpeechDownloadStatus::Downloading {
+                                target_id: progress_target.clone(),
+                                percent: pct,
+                                label: format!("Downloading {}: {pct}%", choice.short_name()),
+                            };
+                        }
+                        progress_this.emit_status();
+                    })),
+                )
+                .await;
+
+            match res {
+                Ok(_) => {
+                    if let Ok(mut guard) = this.reply_voice_download.lock() {
+                        *guard = SpeechDownloadStatus::Ready { target_id };
+                    }
+                    let _ = this.emitter.send(RuntimeEvent::Log {
+                        message: format!("Installed {} reply voice.", choice.display_name()),
+                    });
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = this.reply_voice_download.lock() {
+                        *guard = SpeechDownloadStatus::Failed {
+                            target_id,
+                            error: err.to_string(),
+                        };
+                    }
+                }
+            }
+            this.emit_status();
+        })
+    }
+}
+
+/// Normalize a raw voice transcript using the built-in [`VoiceLexicon`].
+#[allow(dead_code)]
+pub fn normalize_voice_transcript(raw: &str) -> String {
+    VoiceLexicon::built_in().normalize_domain_terms(raw)
+}
+
 async fn run_runtime_loop(
     store: ConfigStore,
     backend: Arc<dyn PlatformBackend>,
@@ -1437,7 +1933,9 @@ async fn run_runtime_loop(
 
     let api_key_configured = has_api_key(&*backend, prefs.provider);
     let has_accessibility = backend.has_accessibility_permission();
-    let stt_status = LocalSttStatus::detect();
+    let cloud_stt_key = resolve_api_key(&*backend, ModelProvider::OpenAi).unwrap_or_default();
+    let voice = VoiceRuntime::new(&prefs, cloud_stt_key, event_tx.clone());
+    let stt_status = voice.snapshot();
 
     // Updater service seeded from persisted preferences (auto-check toggle + last check time).
     let update = UpdateRuntime::new(&prefs, store.path(), event_tx.clone());
@@ -1477,6 +1975,9 @@ async fn run_runtime_loop(
     }
 
     let mut update_download_task: Option<JoinHandle<()>> = None;
+    let mut parakeet_download_task: Option<JoinHandle<()>> = None;
+    let mut silero_download_task: Option<JoinHandle<()>> = None;
+    let mut reply_voice_download_task: Option<JoinHandle<()>> = None;
     let pending_confirms: PendingConfirmMap = Arc::new(Mutex::new(HashMap::new()));
     let next_confirm_id = Arc::new(AtomicU64::new(1));
     let mut active_task: Option<JoinHandle<()>> = None;
@@ -1490,6 +1991,7 @@ async fn run_runtime_loop(
             RuntimeCommand::SaveConfig { settings, prefs } => {
                 audio.set_enabled(prefs.tactile_cues_enabled);
                 cursor.set_dark_mode(settings.theme == ThemeMode::ChalkOnSlate);
+                voice.sync_preferences(&prefs);
                 if let Err(err) = store.save(&settings) {
                     let _ = event_tx.send(RuntimeEvent::Log {
                         message: format!("Settings save warning: {err}"),
@@ -1637,8 +2139,43 @@ async fn run_runtime_loop(
                 });
             }
             RuntimeCommand::RefreshSttStatus => {
-                let status = LocalSttStatus::detect();
-                let _ = event_tx.send(RuntimeEvent::SttStatus(status));
+                voice.emit_status();
+            }
+            RuntimeCommand::DownloadParakeetModel(choice) => {
+                if let Some(handle) = parakeet_download_task.take() {
+                    handle.abort();
+                }
+                parakeet_download_task = Some(voice.start_parakeet_download(choice));
+            }
+            RuntimeCommand::CancelParakeetDownload => {
+                if let Some(handle) = parakeet_download_task.take() {
+                    handle.abort();
+                }
+                voice.cancel_parakeet_download();
+            }
+            RuntimeCommand::DownloadSileroVad => {
+                if let Some(handle) = silero_download_task.take() {
+                    handle.abort();
+                }
+                silero_download_task = Some(voice.start_silero_download());
+            }
+            RuntimeCommand::DownloadReplyVoice(choice) => {
+                if let Some(handle) = reply_voice_download_task.take() {
+                    handle.abort();
+                }
+                reply_voice_download_task = Some(voice.start_reply_voice_download(choice));
+            }
+            RuntimeCommand::PreviewReplyVoice {
+                voice: choice,
+                speed,
+            } => {
+                voice.preview_reply_voice(choice, speed);
+            }
+            RuntimeCommand::SpeakReply { text } => {
+                voice.speak_reply(text);
+            }
+            RuntimeCommand::BargeInSpeech => {
+                voice.barge_in();
             }
             RuntimeCommand::CheckForUpdates { user_initiated } => {
                 update.start_check(user_initiated);
@@ -1690,6 +2227,8 @@ async fn run_runtime_loop(
                 }
             }
             RuntimeCommand::StopTask => {
+                // Instant barge-in cancellation on `Esc Esc` / emergency stop.
+                voice.barge_in();
                 let had_active = match active_task.take() {
                     Some(handle) => {
                         let running = !handle.is_finished();
@@ -1733,6 +2272,7 @@ async fn run_runtime_loop(
                     handle.abort();
                 }
                 let _ = deny_pending_confirms(&pending_confirms, "Superseded by a newer task");
+                voice.barge_in();
                 cursor.hide();
 
                 audio.set_enabled(prefs.tactile_cues_enabled);
@@ -1750,6 +2290,7 @@ async fn run_runtime_loop(
                 let task_confirm_ids = Arc::clone(&next_confirm_id);
                 let task_cursor = cursor.clone();
                 let task_store = store.clone();
+                let task_voice = voice.clone();
 
                 active_task = Some(tokio::spawn(async move {
                     execute_live_task(
@@ -1763,6 +2304,7 @@ async fn run_runtime_loop(
                         task_confirm_ids,
                         task_cursor,
                         task_store,
+                        task_voice,
                     )
                     .await;
                 }));
@@ -2011,6 +2553,7 @@ async fn execute_live_task(
     next_confirm_id: Arc<AtomicU64>,
     cursor: CursorDriver,
     store: ConfigStore,
+    voice: VoiceRuntime,
 ) {
     cursor.set_dark_mode(settings.theme == ThemeMode::ChalkOnSlate);
     let _hide_cursor_on_exit = CursorHideGuard(cursor.clone());
@@ -2188,6 +2731,12 @@ async fn execute_live_task(
             let _ = event_tx.send(RuntimeEvent::Log {
                 message: format!("Done: {summary}"),
             });
+            #[cfg(not(test))]
+            if prefs.reply_voice != CueVoiceChoice::Off {
+                voice.speak_with(summary.clone(), prefs.reply_voice, prefs.reply_voice_speed);
+            }
+            #[cfg(test)]
+            let _ = &voice;
             let _ = event_tx.send(RuntimeEvent::TaskFinished { ok: true, summary });
         }
         Err(OrchestratorError::UserDenied { reason }) => {
@@ -7916,5 +8465,183 @@ mod tests {
         eprintln!("cv_watch settle check: {settle_ms} ms (metrics={metrics:?})");
         assert!(metrics.is_settled);
         assert!(settle_ms < 250);
+    }
+
+    #[test]
+    fn ui_preferences_voice_fields_persist_and_keep_legacy_compat() {
+        let legacy_json = r#"{
+            "provider": "OpenRouter",
+            "selected_model": "anthropic/claude-sonnet-4",
+            "daily_spending_limit_usd": 25,
+            "wake_word_enabled": true,
+            "wake_word": "Cue",
+            "push_to_talk_shortcut": "⌥ Space",
+            "tactile_cues_enabled": true,
+            "always_on_top_hud": false
+        }"#;
+        let legacy: UiPreferences = serde_json::from_str(legacy_json).expect("legacy prefs parse");
+        assert_eq!(legacy.parakeet_model, ParakeetModelChoice::EnglishV2);
+        assert!(legacy.silero_vad_enabled);
+        assert_eq!(legacy.reply_voice, CueVoiceChoice::System);
+        assert_eq!(legacy.reply_voice_speed, ReplyVoiceSpeed::Normal);
+
+        let custom = UiPreferences {
+            parakeet_model: ParakeetModelChoice::MultilingualUltra,
+            silero_vad_enabled: false,
+            reply_voice: CueVoiceChoice::ParadeeIsabella,
+            reply_voice_speed: ReplyVoiceSpeed::Slower,
+            ..UiPreferences::default()
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "cue-voice-prefs-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let settings_path = dir.join("settings.json");
+        save_ui_prefs(&settings_path, &custom).expect("save custom prefs");
+        let reloaded = load_ui_prefs(&settings_path);
+        assert_eq!(
+            reloaded.parakeet_model,
+            ParakeetModelChoice::MultilingualUltra
+        );
+        assert!(!reloaded.silero_vad_enabled);
+        assert_eq!(reloaded.reply_voice, CueVoiceChoice::ParadeeIsabella);
+        assert_eq!(reloaded.reply_voice_speed, ReplyVoiceSpeed::Slower);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speech_download_status_transitions_cover_idle_progress_ready_failed() {
+        let idle = SpeechDownloadStatus::default();
+        assert!(!idle.is_downloading());
+        assert_eq!(idle.percent(), None);
+        assert_eq!(idle.label(), None);
+
+        let downloading = SpeechDownloadStatus::Downloading {
+            target_id: "parakeet-tdt-0.6b-v2".to_string(),
+            percent: 42,
+            label: "Downloading Parakeet v2: 42%".to_string(),
+        };
+        assert!(downloading.is_downloading());
+        assert!(downloading.is_downloading_target("parakeet-tdt-0.6b-v2"));
+        assert!(!downloading.is_downloading_target("parakeet-tdt-0.6b-ultra"));
+        assert_eq!(downloading.percent(), Some(42));
+        assert_eq!(downloading.label(), Some("Downloading Parakeet v2: 42%"));
+
+        let ready = SpeechDownloadStatus::Ready {
+            target_id: "parakeet-tdt-0.6b-v2".to_string(),
+        };
+        assert!(!ready.is_downloading());
+        assert_eq!(ready.error_for("parakeet-tdt-0.6b-v2"), None);
+
+        let failed = SpeechDownloadStatus::Failed {
+            target_id: "silero-vad".to_string(),
+            error: "network offline".to_string(),
+        };
+        assert_eq!(failed.error_for("silero-vad"), Some("network offline"));
+        assert_eq!(failed.error_for("other"), None);
+
+        let mut stt = LocalSttStatus::default();
+        assert!(!stt.is_parakeet_installed(ParakeetModelChoice::EnglishV2));
+        assert!(stt.is_reply_voice_installed(CueVoiceChoice::Off));
+        assert!(stt.is_reply_voice_installed(CueVoiceChoice::System));
+        assert!(!stt.is_reply_voice_installed(CueVoiceChoice::ParadeeHeart));
+
+        stt.parakeet_v2_installed = true;
+        stt.installed_reply_voices
+            .push(CueVoiceChoice::ParadeeHeart);
+        assert!(stt.is_parakeet_installed(ParakeetModelChoice::EnglishV2));
+        assert!(stt.is_reply_voice_installed(CueVoiceChoice::ParadeeHeart));
+        assert_eq!(stt.active_engine_label(), "Parakeet Local STT");
+    }
+
+    #[test]
+    fn runtime_voice_commands_dispatch_and_persist_over_bridge() {
+        let dir = std::env::temp_dir().join(format!(
+            "cue-voice-bridge-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ConfigStore::new(dir.join("settings.json"));
+        let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatform::new());
+        let audio = CueAudioPlayer::new();
+        audio.set_enabled(false);
+        let bridge = RuntimeBridge::spawn_with(store.clone(), backend, audio);
+
+        // 1. Initial ConfigLoaded includes speech status.
+        let _ = wait_for_event(&bridge, Duration::from_secs(3), |ev| {
+            matches!(ev, RuntimeEvent::ConfigLoaded { .. })
+        });
+
+        // 2. SaveConfig persists Parakeet/Silero/ReplyVoice selections and emits updated SttStatus.
+        let prefs = UiPreferences {
+            parakeet_model: ParakeetModelChoice::MultilingualUltra,
+            silero_vad_enabled: false,
+            reply_voice: CueVoiceChoice::ParadeePuck,
+            reply_voice_speed: ReplyVoiceSpeed::Faster,
+            ..UiPreferences::default()
+        };
+        bridge.send(RuntimeCommand::SaveConfig {
+            settings: AppSettings::default(),
+            prefs,
+        });
+        let _ = wait_for_event(&bridge, Duration::from_secs(3), |ev| {
+            matches!(ev, RuntimeEvent::SttStatus(_))
+        });
+
+        // 3. CancelParakeetDownload resets parakeet_download to Idle and emits SttStatus.
+        bridge.send(RuntimeCommand::CancelParakeetDownload);
+        let cancel_ev = wait_for_event(&bridge, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                RuntimeEvent::SttStatus(status)
+                    if status.parakeet_download == SpeechDownloadStatus::Idle
+            )
+        });
+        assert!(matches!(cancel_ev, RuntimeEvent::SttStatus(_)));
+
+        // 4. DownloadReplyVoice on non-Paradee System voice transitions directly to Ready.
+        bridge.send(RuntimeCommand::DownloadReplyVoice(CueVoiceChoice::System));
+        let ready_ev = wait_for_event(&bridge, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                RuntimeEvent::SttStatus(status)
+                    if status.reply_voice_download
+                        == SpeechDownloadStatus::Ready {
+                            target_id: "system".to_string()
+                        }
+            )
+        });
+        assert!(matches!(ready_ev, RuntimeEvent::SttStatus(_)));
+
+        // 5. BargeInSpeech and SpeakReply (empty/muted) execute cleanly without blocking.
+        bridge.send(RuntimeCommand::BargeInSpeech);
+        bridge.send(RuntimeCommand::SpeakReply {
+            text: String::new(),
+        });
+        bridge.send(RuntimeCommand::RefreshSttStatus);
+        let _ = wait_for_event(&bridge, Duration::from_secs(3), |ev| {
+            matches!(ev, RuntimeEvent::SttStatus(_))
+        });
+
+        // Verify persisted preferences on disk.
+        let saved = load_ui_prefs(store.path());
+        assert_eq!(saved.parakeet_model, ParakeetModelChoice::MultilingualUltra);
+        assert!(!saved.silero_vad_enabled);
+        assert_eq!(saved.reply_voice, CueVoiceChoice::ParadeePuck);
+        assert_eq!(saved.reply_voice_speed, ReplyVoiceSpeed::Faster);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_lexicon_normalizes_stt_transcripts() {
+        let normalized = normalize_voice_transcript("open safari and check mail");
+        assert!(!normalized.is_empty());
+        assert!(normalized.to_ascii_lowercase().contains("safari"));
     }
 }

@@ -8,6 +8,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use cue_audio::parakeet::ParakeetModelChoice;
+use cue_audio::tts::{CueVoiceChoice, ReplyVoiceSpeed};
 use cue_core::{
     AcpAgentKind, AcpDetectionStatus, ActionKind, ActionStep, AppSettings, ConfigStore, CuePose,
     ReleaseInfo, SafetyDecision, SafetyGate, SafetyOutboundContext, SafetyRisk, ThemeMode,
@@ -706,6 +708,10 @@ pub struct CueAppState {
     pub wake_word: String,
     pub push_to_talk_shortcut: String,
     pub tactile_cues_enabled: bool,
+    pub parakeet_model: ParakeetModelChoice,
+    pub silero_vad_enabled: bool,
+    pub reply_voice: CueVoiceChoice,
+    pub reply_voice_speed: ReplyVoiceSpeed,
     pub always_on_top_hud: bool,
     pub stt_status: LocalSttStatus,
     /// Full updater snapshot (phase, progress, auto-check preference, last check, celebration).
@@ -789,6 +795,10 @@ impl Default for CueAppState {
             wake_word: "Cue".to_string(),
             push_to_talk_shortcut: "⌥ Space".to_string(),
             tactile_cues_enabled: true,
+            parakeet_model: ParakeetModelChoice::EnglishV2,
+            silero_vad_enabled: true,
+            reply_voice: CueVoiceChoice::System,
+            reply_voice_speed: ReplyVoiceSpeed::Normal,
             always_on_top_hud: false,
             stt_status: LocalSttStatus::default(),
             update: UpdateSnapshot::default(),
@@ -840,10 +850,31 @@ impl CueAppState {
             wake_word: self.wake_word.clone(),
             push_to_talk_shortcut: self.push_to_talk_shortcut.clone(),
             tactile_cues_enabled: self.tactile_cues_enabled,
+            parakeet_model: self.parakeet_model,
+            silero_vad_enabled: self.silero_vad_enabled,
+            reply_voice: self.reply_voice,
+            reply_voice_speed: self.reply_voice_speed,
             always_on_top_hud: self.always_on_top_hud,
             auto_check_updates: self.update.auto_check_updates,
             last_checked_at: self.update.last_checked_at,
         }
+    }
+
+    pub fn set_parakeet_model(&mut self, choice: ParakeetModelChoice) {
+        self.parakeet_model = choice;
+    }
+
+    pub fn toggle_silero_vad(&mut self) -> bool {
+        self.silero_vad_enabled = !self.silero_vad_enabled;
+        self.silero_vad_enabled
+    }
+
+    pub fn set_reply_voice(&mut self, choice: CueVoiceChoice) {
+        self.reply_voice = choice;
+    }
+
+    pub fn set_reply_voice_speed(&mut self, speed: ReplyVoiceSpeed) {
+        self.reply_voice_speed = speed;
     }
 
     pub fn apply_loaded_config(
@@ -862,6 +893,10 @@ impl CueAppState {
         self.wake_word = prefs.wake_word;
         self.push_to_talk_shortcut = prefs.push_to_talk_shortcut;
         self.tactile_cues_enabled = prefs.tactile_cues_enabled;
+        self.parakeet_model = prefs.parakeet_model;
+        self.silero_vad_enabled = prefs.silero_vad_enabled;
+        self.reply_voice = prefs.reply_voice;
+        self.reply_voice_speed = prefs.reply_voice_speed;
         self.always_on_top_hud = prefs.always_on_top_hud;
         self.api_key_configured = api_key_configured;
         self.perm_accessibility = has_accessibility;
@@ -3744,5 +3779,41 @@ mod hud_state_tests {
         assert!(!voice.dismiss_hud_prompt_on_deactivate());
         assert!(voice.voice_ptt_active);
         assert!(voice.hud_expanded);
+    }
+
+    #[test]
+    fn voice_pack_and_reply_voice_state_round_trips_through_ui_preferences() {
+        let mut state = CueAppState::default();
+        assert_eq!(state.parakeet_model, ParakeetModelChoice::EnglishV2);
+        assert!(state.silero_vad_enabled);
+        assert_eq!(state.reply_voice, CueVoiceChoice::System);
+        assert_eq!(state.reply_voice_speed, ReplyVoiceSpeed::Normal);
+
+        state.set_parakeet_model(ParakeetModelChoice::MultilingualUltra);
+        assert!(!state.toggle_silero_vad());
+        state.set_reply_voice(CueVoiceChoice::ParadeeHeart);
+        state.set_reply_voice_speed(ReplyVoiceSpeed::Faster);
+
+        let prefs = state.ui_preferences();
+        assert_eq!(prefs.parakeet_model, ParakeetModelChoice::MultilingualUltra);
+        assert!(!prefs.silero_vad_enabled);
+        assert_eq!(prefs.reply_voice, CueVoiceChoice::ParadeeHeart);
+        assert_eq!(prefs.reply_voice_speed, ReplyVoiceSpeed::Faster);
+
+        let mut restored = CueAppState::default();
+        restored.apply_loaded_config(
+            AppSettings::default(),
+            prefs,
+            true,
+            true,
+            LocalSttStatus::default(),
+        );
+        assert_eq!(
+            restored.parakeet_model,
+            ParakeetModelChoice::MultilingualUltra
+        );
+        assert!(!restored.silero_vad_enabled);
+        assert_eq!(restored.reply_voice, CueVoiceChoice::ParadeeHeart);
+        assert_eq!(restored.reply_voice_speed, ReplyVoiceSpeed::Faster);
     }
 }

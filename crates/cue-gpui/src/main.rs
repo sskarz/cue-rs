@@ -52,14 +52,15 @@ use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::app_state::{
     AppView, CueAppState, DemoAction, EffortLevel, HotkeyStatus, HudAnimationState,
-    IDLE_POLL_INTERVAL_MS, IDLE_WAIT_INTERVAL_MS, InputField, ModelProvider, SettingsDestination,
-    onboarding_completed_on_disk, parse_estimated_model_cost, persist_onboarding_completed,
+    IDLE_POLL_INTERVAL_MS, IDLE_WAIT_INTERVAL_MS, InputField, MAX_ANIMATION_DT, ModelProvider,
+    SettingsDestination, onboarding_completed_on_disk, parse_estimated_model_cost,
+    persist_onboarding_completed,
 };
 use crate::confirm_card::{attached_confirm_card_height, render_confirm_card_view};
 use crate::hud::{
     HUD_SHADOW_PAD_BOTTOM, ambient_expanded, ambient_hover_surface_size, ambient_reply_display,
-    ambient_window_size, ambient_window_size_animated, bar_target_size, hud_top_inset,
-    render_ambient_hud, render_hud_view, resolve_ambient_window_size,
+    ambient_surface_size, ambient_window_size, ambient_window_size_animated, bar_target_size,
+    hud_top_inset, render_ambient_hud, render_hud_view, resolve_ambient_window_size,
 };
 use crate::menu_popover::{popover_placement, popover_window_size_for_state, render_menu_popover};
 use crate::onboarding::render_onboarding_view;
@@ -839,6 +840,56 @@ const HUD_HOVER_DWELL: Duration = Duration::from_millis(80);
 /// How long the expanded HUD stays open after the pointer leaves the hover zone
 /// (1:1 with Swift `StatusPillController.collapseDelayNanos = 350 ms`).
 const HUD_HOVER_COLLAPSE_DELAY: Duration = Duration::from_millis(350);
+/// Maximum idle gap (seconds) before a stale `animation_last_tick` timestamp is treated as a
+/// fresh animation start (`dt = 0.0`) so frame 1 after resting idle never jumps or skips curves.
+const ANIMATION_IDLE_GAP_SECS: f32 = 0.15;
+
+/// Computes the clamped per-frame delta `dt` for the display-synced animation clock.
+///
+/// * On frame 0 (`last_tick == None`) or after an idle gap (`elapsed > ANIMATION_IDLE_GAP_SECS`),
+///   returns `0.0` so transitions always start cleanly at their initial value.
+/// * On every active frame, clamps `dt` to [`MAX_ANIMATION_DT`] (`1 / 30 s`) so an OS hitch or
+///   window-activation stall never jumps or skips most of the curve.
+pub(crate) fn compute_animation_frame_dt(last_tick: &mut Option<Instant>, now: Instant) -> f32 {
+    let dt = match *last_tick {
+        None => 0.0,
+        Some(last) => {
+            let elapsed = now.saturating_duration_since(last).as_secs_f32();
+            if !elapsed.is_finite() || elapsed <= 0.0 || elapsed > ANIMATION_IDLE_GAP_SECS {
+                0.0
+            } else {
+                elapsed.min(MAX_ANIMATION_DT)
+            }
+        }
+    };
+    *last_tick = Some(now);
+    dt
+}
+
+/// Surface `(width, height)` used to compute the notch / pill hover hit zone.
+///
+/// When the HUD is tucked or actively retracting back into the notch (`hud_retracted &&
+/// !hud_needs_expanded()`), always use the tight settled tucked surface (`185×36` on notched
+/// Macs) instead of the shrinking `456×80` animated surface so cursor position near the
+/// shrinking boundary cannot bounce or retarget the collapse.
+pub(crate) fn hud_hover_zone_surface_size(
+    state: &CueAppState,
+    anim: &HudAnimationState,
+) -> (f32, f32) {
+    if state.hud_retracted && !state.hud_needs_expanded() {
+        ambient_surface_size(state)
+    } else {
+        ambient_hover_surface_size(state, anim)
+    }
+}
+
+/// Returns `true` while an active retract-into-notch animation is in flight and hover-dwell
+/// re-expansion must be suppressed so cursor jitter near the shrinking pill never causes
+/// expand/retract oscillation.
+pub(crate) fn should_suppress_hover_reexpand(anim: &HudAnimationState) -> bool {
+    anim.retract.is_active() && anim.retract.target() < 0.5
+}
+
 /// Extra hit-zone margin around the notch / pill so hovering the edge never flickers
 /// (1:1 with Swift `hoverZone.insetBy(dx: -6, dy: -6)`).
 const HUD_HOVER_ZONE_PADDING: f32 = 6.0;
@@ -1339,6 +1390,40 @@ impl ScribbleApp {
                     this.hud_window_was_active = true;
                 } else if this.hud_window_was_active {
                     this.hud_window_was_active = false;
+                    // Refresh hover against the tight tucked notch zone immediately on
+                    // deactivation so a click outside does not see a stale `notch_hovered == true`
+                    // from the 33 ms hover poller and fall into a two-stage Ready -> pause ->
+                    // Retract collapse.
+                    let display_bounds = match cx.primary_display().map(|d| d.bounds()) {
+                        Some(b) => RectF::new(
+                            b.origin.x.as_f32(),
+                            b.origin.y.as_f32(),
+                            b.size.width.as_f32(),
+                            b.size.height.as_f32(),
+                        ),
+                        None => RectF::new(0.0, 0.0, 1440.0, 900.0),
+                    };
+                    let (tucked_w, tucked_h) = if crate::hud::hud_has_notch_display() {
+                        (crate::hud::HUD_NOTCH_W, crate::hud::HUD_TUCKED_H)
+                    } else {
+                        (crate::hud::HUD_COMPACT_W, crate::hud::HUD_COMPACT_H)
+                    };
+                    let tucked_zone = compute_hud_hover_zone(
+                        display_bounds,
+                        notch_geometry(),
+                        tucked_w,
+                        tucked_h,
+                        hud_top_inset(),
+                    );
+                    let in_tucked = mouse_location().is_some_and(|(mx, my)| {
+                        mx >= f64::from(tucked_zone.x)
+                            && mx <= f64::from(tucked_zone.x + tucked_zone.width)
+                            && my >= f64::from(tucked_zone.y)
+                            && my <= f64::from(tucked_zone.y + tucked_zone.height)
+                    });
+                    if !in_tucked {
+                        this.state.notch_hovered = false;
+                    }
                     if this.dismiss_hud_on_window_deactivate() {
                         cx.notify();
                     }
@@ -1587,7 +1672,7 @@ impl ScribbleApp {
             ),
             None => RectF::new(0.0, 0.0, 1440.0, 900.0),
         };
-        let (panel_w, panel_h) = ambient_hover_surface_size(&self.state, &self.animation);
+        let (panel_w, panel_h) = hud_hover_zone_surface_size(&self.state, &self.animation);
         let hover_zone = compute_hud_hover_zone(
             display_bounds,
             notch_geometry(),
@@ -1603,8 +1688,17 @@ impl ScribbleApp {
                 && my >= f64::from(hover_zone.y)
                 && my <= f64::from(hover_zone.y + hover_zone.height)
         });
-        let _ = self.hud_hover.update(cursor, hover_zone, now);
-        let hover_changed = self.state.set_notch_hovered(in_zone, now);
+        let effective_in_zone = if should_suppress_hover_reexpand(&self.animation) {
+            false
+        } else {
+            in_zone
+        };
+        let _ = self.hud_hover.update(
+            effective_in_zone.then_some(cursor).flatten(),
+            hover_zone,
+            now,
+        );
+        let hover_changed = self.state.set_notch_hovered(effective_in_zone, now);
         let retract_changed = self.state.tick_notch_retract(now);
         hover_changed || retract_changed
     }
@@ -2689,14 +2783,15 @@ impl ScribbleApp {
             }
             match key {
                 "escape" => {
-                    self.state.set_focused_input(None);
                     if self.state.clear_error() {
                         self.animation.clear_reply_hold();
                         self.sync_system_tray();
                     }
                     let _ = self.voice_tx.send(VoiceCmd::ResumeWake);
                     if !self.dev_mode {
-                        self.state.collapse_hud_if_idle();
+                        self.state.cancel_prompt_input();
+                    } else {
+                        self.state.set_focused_input(None);
                     }
                     cx.notify();
                     return;
@@ -2873,10 +2968,12 @@ impl ScribbleApp {
     }
 
     /// Whether the display-synced animation loop should keep requesting frames: a CueMotion
-    /// transition is in flight or a live pose is showing. `Resting` & settled → `false`.
+    /// transition is in flight, a notch dwell/collapse timer is pending, or a live pose is
+    /// showing. `Resting` & settled → `false`.
     fn should_animate(&self) -> bool {
         self.animation
             .wants_animation_clock(self.live_pose_active())
+            || self.state.has_pending_notch_timer()
     }
 
     /// Aligns all CueMotion transitions (notch expand/retract, Dynamic Island tuck/retract,
@@ -2917,11 +3014,7 @@ impl ScribbleApp {
             self.animation.clear_reply_hold();
             self.sync_system_tray();
         }
-        let dt = self
-            .animation_last_tick
-            .map(|last| now.saturating_duration_since(last).as_secs_f32())
-            .unwrap_or(0.0);
-        self.animation_last_tick = Some(now);
+        let dt = compute_animation_frame_dt(&mut self.animation_last_tick, now);
         let expanded = ambient_expanded(&self.state);
         let card_risk = self.state.pending_guard.as_ref().map(|guard| &guard.risk);
         let card_height = card_risk.map(attached_confirm_card_height);
@@ -2956,12 +3049,12 @@ impl ScribbleApp {
             .or_else(|| Some((viewport.width.as_f32(), viewport.height.as_f32())));
         let settled_target = ambient_window_size(&self.state);
         let animated_size = ambient_window_size_animated(&self.state, &self.animation);
-        let (width, height) = resolve_ambient_window_size(
-            current_size,
-            settled_target,
-            animated_size,
-            self.animation.is_animating(),
-        );
+        // Hold the window envelope stable while ANY animation OR pending notch dwell/collapse
+        // timer is active so the `NSWindow` never shrinks mid-collapse and resizes ONCE after
+        // the notch has completely settled in its final tucked state.
+        let hold_envelope = self.animation.is_animating() || self.state.has_pending_notch_timer();
+        let (width, height) =
+            resolve_ambient_window_size(current_size, settled_target, animated_size, hold_envelope);
         let key = (width.round() as i32, height.round() as i32);
         let size_matches = |(req_w, req_h): (i32, i32)| {
             (viewport.width.as_f32() - req_w as f32).abs() <= 1.5
@@ -4563,5 +4656,139 @@ mod tests {
         assert!(!hover.is_hovered);
         assert!(!hover.expanded_by_hover);
         assert!(!hover.needs_fast_poll());
+    }
+
+    #[test]
+    fn animation_frame_dt_never_spikes_after_long_idle_gap_and_steps_smoothly_at_120hz() {
+        use crate::app_state::{HudAnimationState, MAX_ANIMATION_DT};
+        use crate::motion::FRAME_120FPS_DT;
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut last_tick = Some(t0);
+
+        // Simulate a 5-second idle gap (e.g. HUD sitting resting or typing bar idle) before
+        // clicking outside to retract: frame 0 must yield dt == 0.0 (never a huge dt spike!).
+        let t_start = t0 + Duration::from_secs(5);
+        let dt0 = super::compute_animation_frame_dt(&mut last_tick, t_start);
+        assert_eq!(
+            dt0, 0.0,
+            "stale animation_last_tick after 5s idle gap must reset to 0.0 on frame 0"
+        );
+
+        let mut anim = HudAnimationState::new();
+        assert!(anim.sync_retract(false, false));
+        // Frame 0 stays cleanly at 0.0 (no frame-1 jump).
+        let _ = anim.tick(dt0, true, None, None, None, false, false);
+        assert_eq!(anim.retract_progress(), 0.0);
+
+        // Step at native 120Hz (8.33 ms) cadence and confirm smooth, strictly monotonic progress.
+        let mut now = t_start;
+        let mut prev = 0.0_f32;
+        let mut frames = 0usize;
+        while anim.retract.is_active() && frames < 40 {
+            now += Duration::from_secs_f32(FRAME_120FPS_DT);
+            let dt = super::compute_animation_frame_dt(&mut last_tick, now);
+            assert!(
+                (dt - FRAME_120FPS_DT).abs() < 1e-4,
+                "120Hz frame delta should be ~8.33ms, got {dt}"
+            );
+            let _ = anim.tick(dt, true, None, None, None, false, false);
+            let cur = anim.retract_progress();
+            assert!(
+                cur >= prev && cur <= 1.0,
+                "progress must be strictly monotonic: prev={prev}, cur={cur}"
+            );
+            prev = cur;
+            frames += 1;
+        }
+        assert!(!anim.retract.is_active());
+        assert_eq!(anim.retract_progress(), 1.0);
+        assert!(
+            (24..=30).contains(&frames),
+            "220ms expand at 120Hz should take ~27 frames, got {frames}"
+        );
+
+        // An OS hitch (90 ms < 150 ms idle gap) is clamped to MAX_ANIMATION_DT (33.3 ms).
+        let hitch_dt =
+            super::compute_animation_frame_dt(&mut last_tick, now + Duration::from_millis(90));
+        assert!((hitch_dt - MAX_ANIMATION_DT).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hover_jitter_near_shrinking_pill_does_not_oscillate_retract() {
+        use crate::app_state::HudAnimationState;
+        use crate::hud::ambient_expanded;
+        use crate::motion::FRAME_120FPS_DT;
+        use std::time::{Duration, Instant};
+
+        let mut state = CueAppState::default();
+        let mut anim = HudAnimationState::new();
+        let t0 = Instant::now();
+
+        // Expand typing bar to settled 456x80.
+        state.prepare_type_mode();
+        let _ = anim.sync_retract_from_state(&state, false);
+        let _ = anim.sync_targets(ambient_expanded(&state), None, None, None, false);
+        for _ in 0..35 {
+            let _ = anim.tick(
+                FRAME_120FPS_DT,
+                ambient_expanded(&state),
+                None,
+                None,
+                None,
+                false,
+                false,
+            );
+        }
+        assert_eq!(anim.retract_progress(), 1.0);
+
+        // Dismiss typing bar -> actively retracting into tucked notch.
+        assert!(state.dismiss_hud_prompt_on_deactivate());
+        assert!(state.hud_retracted);
+        let _ = anim.sync_retract_from_state(&state, false);
+        let _ = anim.sync_targets(ambient_expanded(&state), None, None, None, false);
+        assert!(super::should_suppress_hover_reexpand(&anim));
+
+        // Hover zone surface size immediately snaps to the tight tucked notch, NOT the wide
+        // shrinking 456x80 bar, so a cursor resting near the old typing bar boundary is outside.
+        assert_eq!(
+            super::hud_hover_zone_surface_size(&state, &anim),
+            ambient_surface_size(&state)
+        );
+
+        // Even if cursor jitters near the shrinking pill for >80ms during the 200ms retract,
+        // suppression prevents `hud_retracted` from bouncing back to false mid-collapse.
+        let mut now = t0;
+        for _ in 0..26 {
+            now += Duration::from_secs_f32(FRAME_120FPS_DT);
+            let effective_in_zone = !super::should_suppress_hover_reexpand(&anim);
+            let _ = state.set_notch_hovered(effective_in_zone, now);
+            let _ = state.tick_notch_retract(now);
+            let _ = anim.tick(
+                FRAME_120FPS_DT,
+                ambient_expanded(&state),
+                None,
+                None,
+                None,
+                false,
+                false,
+            );
+            if anim.retract.is_active() {
+                assert!(
+                    state.hud_retracted,
+                    "retract must not bounce back open mid-collapse"
+                );
+            }
+        }
+        assert!(!anim.retract.is_active());
+        assert_eq!(anim.retract_progress(), 0.0);
+        assert!(!super::should_suppress_hover_reexpand(&anim));
+
+        // Once settled tucked, deliberate hover inside the tucked notch expands after 80 ms dwell.
+        let t_hover = now + Duration::from_millis(10);
+        let _ = state.set_notch_hovered(true, t_hover);
+        let _ = state.tick_notch_retract(t_hover + Duration::from_millis(85));
+        assert!(!state.hud_retracted);
     }
 }

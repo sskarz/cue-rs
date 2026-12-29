@@ -3585,10 +3585,10 @@ mod tests {
             (HUD_COLLAPSED_W, HUD_COLLAPSED_H)
         );
 
-        // Returning to tucked retracts smoothly back to 36 pt.
+        // Returning to tucked retracts smoothly back to 36 pt (200 ms = 12 frames at 60 fps).
         state.set_hud_retracted_immediately(true);
         assert!(anim.sync_retract_from_state(&state, false));
-        for _ in 0..10 {
+        for _ in 0..13 {
             anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
         }
         assert_eq!(
@@ -4014,5 +4014,196 @@ mod tests {
         );
         anim.clear_reply_hold();
         assert_eq!(anim.visible_reply(), None);
+    }
+
+    #[test]
+    fn regress_from_typing_bar_to_tucked_notch_is_monotonic_single_glide_with_zero_mid_resizes() {
+        use crate::app_state::HudAnimationState;
+        use crate::motion::FRAME_120FPS_DT;
+
+        let mut state = CueAppState::default();
+        let mut anim = HudAnimationState::new();
+        let tucked_size = ambient_window_size(&state);
+
+        // 1. Click notch -> expand from tucked (185x36) into typing (456x80) along one curve.
+        state.prepare_type_mode();
+        let _ = anim.sync_retract_from_state(&state, false);
+        let _ = anim.sync_targets(ambient_expanded(&state), None, None, None, false);
+        let (bw, bh) = bar_target_size(&state);
+        let _ = anim.bar_size(bw, bh);
+        // Expanding from tucked adopts the target bar size so `bar` does not compete with `retract`.
+        assert!(!anim.bar_is_animating());
+
+        let mut prev_w = HUD_NOTCH_W;
+        let mut prev_h = HUD_TUCKED_H;
+        let mut requested = resolve_ambient_window_size(
+            Some(tucked_size),
+            ambient_window_size(&state),
+            ambient_window_size_animated(&state, &anim),
+            anim.is_animating() || state.has_pending_notch_timer(),
+        );
+        let mut expand_mid_resizes = 0usize;
+        for _ in 0..40 {
+            let _ = anim.tick(
+                FRAME_120FPS_DT,
+                ambient_expanded(&state),
+                None,
+                None,
+                None,
+                false,
+                false,
+            );
+            let (w, h) = visible_bar_size(&state, &anim, true);
+            assert!(
+                w >= prev_w - 1e-4 && w <= HUD_TYPING_W + 1e-4,
+                "expand width must be strictly monotonic without overshoot: prev={prev_w}, cur={w}"
+            );
+            assert!(
+                h >= prev_h - 1e-4 && h <= HUD_TYPING_H + 1e-4,
+                "expand height must be strictly monotonic without overshoot: prev={prev_h}, cur={h}"
+            );
+            prev_w = w;
+            prev_h = h;
+            let (cur_bw, cur_bh) = anim.bar_size(bw, bh);
+            anim.record_rendered_bar(cur_bw, cur_bh);
+            let hold = anim.is_animating() || state.has_pending_notch_timer();
+            let next = resolve_ambient_window_size(
+                Some(requested),
+                ambient_window_size(&state),
+                ambient_window_size_animated(&state, &anim),
+                hold,
+            );
+            if hold && next != requested {
+                expand_mid_resizes += 1;
+            }
+            requested = next;
+            if !anim.is_animating() {
+                break;
+            }
+        }
+        assert!(!anim.is_animating());
+        assert_eq!(expand_mid_resizes, 0);
+        assert!((prev_w - HUD_TYPING_W).abs() < 1e-3);
+        assert!((prev_h - HUD_TYPING_H).abs() < 1e-3);
+
+        // 2. Click outside -> single fluid retract glide directly from 456x80 -> 185x36.
+        assert!(state.dismiss_hud_prompt_on_deactivate());
+        assert!(state.hud_retracted);
+        let _ = anim.sync_retract_from_state(&state, false);
+        let _ = anim.sync_targets(ambient_expanded(&state), None, None, None, false);
+        let (target_bw, target_bh) = bar_target_size(&state);
+        let _ = anim.bar_size(target_bw, target_bh);
+        assert!(
+            !anim.bar_is_animating(),
+            "bar must freeze its expanded endpoint during retract to avoid competing double-transforms"
+        );
+
+        let mut prev_w = HUD_TYPING_W;
+        let mut prev_h = HUD_TYPING_H;
+        let mut retract_mid_resizes = 0usize;
+        let mut settled_shrinks = 0usize;
+        let mut frames = 0usize;
+        for _ in 0..40 {
+            frames += 1;
+            let _ = anim.tick(
+                FRAME_120FPS_DT,
+                ambient_expanded(&state),
+                None,
+                None,
+                None,
+                false,
+                false,
+            );
+            let (w, h) = visible_bar_size(&state, &anim, true);
+            assert!(
+                w <= prev_w + 1e-4 && w >= HUD_NOTCH_W - 1e-4,
+                "retract width must be strictly monotonic without bounce/overshoot: prev={prev_w}, cur={w}"
+            );
+            assert!(
+                h <= prev_h + 1e-4 && h >= HUD_TUCKED_H - 1e-4,
+                "retract height must be strictly monotonic without bounce/overshoot: prev={prev_h}, cur={h}"
+            );
+            prev_w = w;
+            prev_h = h;
+            let hold = anim.is_animating() || state.has_pending_notch_timer();
+            let next = resolve_ambient_window_size(
+                Some(requested),
+                ambient_window_size(&state),
+                ambient_window_size_animated(&state, &anim),
+                hold,
+            );
+            if hold {
+                if next != requested {
+                    retract_mid_resizes += 1;
+                }
+            } else if next != requested {
+                settled_shrinks += 1;
+            }
+            requested = next;
+            if !anim.is_animating() {
+                break;
+            }
+        }
+        assert!(
+            (20..=30).contains(&frames),
+            "200ms silky retract at 120Hz should step smoothly in ~24 frames, got {frames}"
+        );
+        assert_eq!(retract_mid_resizes, 0);
+        assert_eq!(settled_shrinks, 1);
+        assert_eq!(requested, tucked_size);
+        assert!((prev_w - HUD_NOTCH_W).abs() < 1e-3);
+        assert!((prev_h - HUD_TUCKED_H).abs() < 1e-3);
+
+        // 3. Pending collapse-hold timer (e.g. Escape/dismiss while hovered, then leaving hover)
+        //    must also keep the window envelope completely stable until retract finishes.
+        let t0 = Instant::now();
+        state.prepare_type_mode();
+        state.notch_hovered = true;
+        let _ = anim.sync_retract_from_state(&state, false);
+        let _ = anim.sync_targets(ambient_expanded(&state), None, None, None, false);
+        for _ in 0..35 {
+            let _ = anim.tick(
+                FRAME_120FPS_DT,
+                ambient_expanded(&state),
+                None,
+                None,
+                None,
+                false,
+                false,
+            );
+        }
+        let typing_win = ambient_window_size(&state);
+        assert!(state.dismiss_hud_prompt_on_deactivate());
+        assert!(!state.hud_retracted);
+        // Cursor leaves hover -> 350ms collapse timer starts.
+        assert!(state.set_notch_hovered(false, t0));
+        assert!(state.has_pending_notch_timer());
+        let (rw, rh) = bar_target_size(&state);
+        let _ = anim.bar_size(rw, rh);
+        // Even after bar morph settles while the 350ms collapse timer is still pending,
+        // `hold_envelope` keeps the window at `typing_win` with ZERO mid-collapse resizes.
+        for _ in 0..30 {
+            let _ = anim.tick(
+                FRAME_120FPS_DT,
+                ambient_expanded(&state),
+                None,
+                None,
+                None,
+                false,
+                false,
+            );
+        }
+        assert!(!anim.is_animating());
+        assert!(state.has_pending_notch_timer());
+        let held = resolve_ambient_window_size(
+            Some(typing_win),
+            ambient_window_size(&state),
+            ambient_window_size_animated(&state, &anim),
+            anim.is_animating() || state.has_pending_notch_timer(),
+        );
+        assert_eq!(
+            held, typing_win,
+            "window must not shrink mid-collapse while retract timer is pending"
+        );
     }
 }

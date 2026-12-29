@@ -73,12 +73,12 @@ impl Timing {
     pub const OVERLAY_IN: f32 = 0.14;
     /// Pose morph, tilt blend and accessory crossfade (`morph`).
     pub const MORPH: f32 = 0.15;
-    /// Notch / drawer collapse (`notchRetract`).
-    pub const NOTCH_RETRACT: f32 = 0.15;
+    /// Notch / drawer collapse (`notchRetract`, 200 ms silky ease).
+    pub const NOTCH_RETRACT: f32 = 0.20;
     /// Panel entrance & default `softStart` duration (`panel`, 180 ms).
     pub const PANEL: f32 = 0.18;
-    /// Notch / drawer expansion (`notchExpand`).
-    pub const NOTCH_EXPAND: f32 = 0.20;
+    /// Notch / drawer expansion (`notchExpand`, 220 ms silky ease-out).
+    pub const NOTCH_EXPAND: f32 = 0.22;
     /// Global hard cap (`cap`, 250 ms).
     pub const CAP: f32 = 0.25;
     /// Standard Reduce Motion fade (`reduceMotionFade`, linear 100 ms).
@@ -128,6 +128,12 @@ impl CubicBezier {
     /// `cubic-bezier(0.25, 0.46, 0.45, 0.94)` — Swift `softStartTimingFunction`.
     /// Gentle start for stepped color/tint fades and idle breathing loops.
     pub const SOFT_START: Self = Self::new(0.25, 0.46, 0.45, 0.94);
+    /// `cubic-bezier(0.22, 1.0, 0.36, 1.0)` — silky critically-damped ease-out for notch / bar
+    /// expansion with smooth launch, velvety deceleration, and zero bounce or overshoot.
+    pub const SILK_OUT: Self = Self::new(0.22, 1.0, 0.36, 1.0);
+    /// `cubic-bezier(0.32, 0.0, 0.22, 1.0)` — silky ease-in-out for notch retraction / regress
+    /// with gentle departure, smooth landing into the notch, and zero abrupt brick-wall snap.
+    pub const SILK_RETRACT: Self = Self::new(0.32, 0.0, 0.22, 1.0);
 
     /// Builds a cubic-bezier curve from its two control points.
     pub const fn new(x1: f32, y1: f32, x2: f32, y2: f32) -> Self {
@@ -285,14 +291,22 @@ impl CueAnimation {
     // Swift call-site presets (exact direction / duration decisions)
     // -----------------------------------------------------------------------
 
-    /// Notch / drawer expansion: `adaptiveFastStart(Timing.notchExpand = 0.20)`.
+    /// Notch / drawer expansion: silky ease-out (`SILK_OUT`, 220 ms) or Reduce Motion linear fade.
     pub const fn notch_expand(reduce_motion: bool) -> Self {
-        Self::adaptive_fast_start(Timing::NOTCH_EXPAND, reduce_motion)
+        if reduce_motion {
+            Self::reduce_motion_fade()
+        } else {
+            Self::new(CubicBezier::SILK_OUT, Timing::NOTCH_EXPAND)
+        }
     }
 
-    /// Notch / drawer retraction: `adaptiveExit(Timing.notchRetract = 0.15)`.
+    /// Notch / drawer retraction: silky ease (`SILK_RETRACT`, 200 ms) or Reduce Motion linear fade.
     pub const fn notch_retract(reduce_motion: bool) -> Self {
-        Self::adaptive_exit(Timing::NOTCH_RETRACT, reduce_motion)
+        if reduce_motion {
+            Self::reduce_motion_fade()
+        } else {
+            Self::new(CubicBezier::SILK_RETRACT, Timing::NOTCH_RETRACT)
+        }
     }
 
     /// Bar presentation in: `adaptiveFastStart(Timing.panel = 0.18)` — the 180 ms headline glide.
@@ -300,9 +314,9 @@ impl CueAnimation {
         Self::adaptive_fast_start(Timing::PANEL, reduce_motion)
     }
 
-    /// Bar presentation out: `adaptiveExit(Timing.notchRetract = 0.15)`.
+    /// Bar presentation out: silky retract (`SILK_RETRACT`, 200 ms) or Reduce Motion linear fade.
     pub const fn panel_dismiss(reduce_motion: bool) -> Self {
-        Self::adaptive_exit(Timing::NOTCH_RETRACT, reduce_motion)
+        Self::notch_retract(reduce_motion)
     }
 
     /// Confirm Card slide-in: `fastStart` 180 ms (`Timing::PANEL`, [`FAST_START_MS`]).
@@ -316,12 +330,14 @@ impl CueAnimation {
     }
 
     /// Status-bar mode swap (`ready ↔ typing ↔ working ↔ paused ↔ undo`):
-    /// `adaptiveFastStart(typing ? notchExpand 0.20 : morph 0.15)`.
+    /// silky ease-out (`SILK_OUT`, 220 ms when opening typing, 150 ms morph otherwise).
     pub const fn state_switch(is_typing: bool, reduce_motion: bool) -> Self {
-        if is_typing {
-            Self::adaptive_fast_start(Timing::NOTCH_EXPAND, reduce_motion)
+        if reduce_motion {
+            Self::reduce_motion_fade()
+        } else if is_typing {
+            Self::new(CubicBezier::SILK_OUT, Timing::NOTCH_EXPAND)
         } else {
-            Self::adaptive_fast_start(Timing::MORPH, reduce_motion)
+            Self::new(CubicBezier::SILK_OUT, Timing::MORPH)
         }
     }
 
@@ -1420,9 +1436,9 @@ mod tests {
         assert_eq!(Timing::BAR_IN, 0.12);
         assert_eq!(Timing::OVERLAY_IN, 0.14);
         assert_eq!(Timing::MORPH, 0.15);
-        assert_eq!(Timing::NOTCH_RETRACT, 0.15);
+        assert_eq!(Timing::NOTCH_RETRACT, 0.20);
         assert_eq!(Timing::PANEL, 0.18);
-        assert_eq!(Timing::NOTCH_EXPAND, 0.20);
+        assert_eq!(Timing::NOTCH_EXPAND, 0.22);
         assert_eq!(Timing::CAP, 0.25);
         assert_eq!(Timing::REDUCE_MOTION_FADE, 0.10);
 
@@ -1542,10 +1558,13 @@ mod tests {
             CubicBezier::FAST_START,
             CubicBezier::EXIT,
             CubicBezier::SOFT_START,
+            CubicBezier::SILK_OUT,
+            CubicBezier::SILK_RETRACT,
         ] {
             let mut previous = 0.0;
             for i in 1..=100 {
                 let y = curve.sample(i as f32 / 100.0);
+                assert!((0.0..=1.0 + 1.0e-5).contains(&y), "overshoot at {i}: {y}");
                 assert!(
                     y >= previous - 1.0e-5,
                     "non-monotonic at {i}: {y} < {previous}"
@@ -1627,21 +1646,23 @@ mod tests {
 
     #[test]
     fn preset_animations_match_swift_call_sites() {
-        let (exit, fast_start, linear) = (
+        let (exit, fast_start, silk_out, silk_retract, linear) = (
             CubicBezier::EXIT,
             CubicBezier::FAST_START,
+            CubicBezier::SILK_OUT,
+            CubicBezier::SILK_RETRACT,
             CubicBezier::LINEAR,
         );
 
         let cases: [(CueAnimation, CubicBezier, f32); 13] = [
-            (CueAnimation::notch_expand(false), fast_start, 0.20),
-            (CueAnimation::notch_retract(false), exit, 0.15),
+            (CueAnimation::notch_expand(false), silk_out, 0.22),
+            (CueAnimation::notch_retract(false), silk_retract, 0.20),
             (CueAnimation::panel_present(false), fast_start, 0.18),
-            (CueAnimation::panel_dismiss(false), exit, 0.15),
+            (CueAnimation::panel_dismiss(false), silk_retract, 0.20),
             (CueAnimation::confirm_card_in(false), fast_start, 0.18),
             (CueAnimation::confirm_card_out(false), exit, 0.14),
-            (CueAnimation::state_switch(true, false), fast_start, 0.20),
-            (CueAnimation::state_switch(false, false), fast_start, 0.15),
+            (CueAnimation::state_switch(true, false), silk_out, 0.22),
+            (CueAnimation::state_switch(false, false), silk_out, 0.15),
             (CueAnimation::reply_in(false), fast_start, 0.14),
             (CueAnimation::reply_out(false), exit, 0.10),
             (CueAnimation::cursor_ripple(false), fast_start, 0.25),
@@ -1707,13 +1728,13 @@ mod tests {
             last = value;
             frames += 1;
         }
-        assert_eq!(frames, 12, "0.20 s at 60 fps must be exactly 12 frames");
+        assert_eq!(frames, 14, "0.22 s at 60 fps must settle in 14 frames");
         assert_eq!(t.value(), 1.0);
         assert_eq!(t.eased(), 1.0);
         assert_eq!(t.raw(), 1.0);
         assert_eq!(t.target(), 1.0);
         assert_eq!(t.start(), 0.0);
-        assert_eq!(t.duration(), 0.20);
+        assert_eq!(t.duration(), Timing::NOTCH_EXPAND);
         assert_eq!(
             t.animation(),
             CueAnimation::fast_start(Timing::NOTCH_EXPAND)
@@ -1888,19 +1909,24 @@ mod tests {
 
         notch.retarget_notch(true, false);
         assert_eq!(notch.animation(), CueAnimation::notch_expand(false));
-        assert_eq!(notch.animation().duration_ms(), 200.0);
+        assert_close(notch.animation().duration_ms(), 220.0, 1.0e-3);
 
-        // 6 frames = 0.10 s = halfway.
+        // 6 frames = 0.10 s of 0.22 s.
         for _ in 0..6 {
             notch.advance(FRAME_60FPS_DT);
         }
-        assert_close(notch.raw(), 0.5, 1.0e-4);
-        assert_close(notch.value(), CubicBezier::FAST_START.sample(0.5), 1.0e-4);
+        let expected_raw = 6.0 * FRAME_60FPS_DT / Timing::NOTCH_EXPAND;
+        assert_close(notch.raw(), expected_raw, 1.0e-4);
+        assert_close(
+            notch.value(),
+            CubicBezier::SILK_OUT.sample(expected_raw),
+            1.0e-4,
+        );
 
-        // Retract mid-expand: exit curve, 150 ms, continuous from current value.
+        // Retract mid-expand: silky curve, 200 ms, continuous from current value.
         let mid = notch.value();
         notch.retarget_notch(false, false);
-        assert_eq!(notch.animation().curve, CubicBezier::EXIT);
+        assert_eq!(notch.animation().curve, CubicBezier::SILK_RETRACT);
         assert_close(notch.duration(), Timing::NOTCH_RETRACT, 1.0e-7);
         assert_eq!(notch.start(), mid);
         let mut frames = 0;
@@ -1908,7 +1934,7 @@ mod tests {
             notch.advance(FRAME_60FPS_DT);
             frames += 1;
         }
-        assert_eq!(frames, 9, "0.15 s at 60 fps must be exactly 9 frames");
+        assert_eq!(frames, 12, "0.20 s at 60 fps must be exactly 12 frames");
         assert_eq!(notch.value(), 0.0);
     }
 
@@ -2036,7 +2062,7 @@ mod tests {
         for _ in 0..4 {
             assert!(fade.advance(FRAME_60FPS_DT));
         }
-        let eased = CubicBezier::FAST_START.sample(4.0 * FRAME_60FPS_DT / Timing::MORPH);
+        let eased = CubicBezier::SILK_OUT.sample(4.0 * FRAME_60FPS_DT / Timing::MORPH);
         assert_close(fade.progress(), eased, 1.0e-4);
         assert_close(fade.incoming_opacity(), eased, 1.0e-4);
         assert_close(fade.outgoing_opacity(), 1.0 - eased, 1.0e-4);
@@ -2607,11 +2633,11 @@ mod tests {
         assert_eq!(s120.value, 1.0);
         assert_eq!(s240.value, 1.0);
 
-        // TransitionProgress (notch expand 200ms) also matches identically across 60Hz/120Hz/240Hz.
+        // TransitionProgress (notch expand 220ms) also matches identically across 60Hz/120Hz/240Hz.
         let mut t60 = TransitionProgress::transition(0.0, 1.0, CueAnimation::notch_expand(false));
         let mut t120 = TransitionProgress::transition(0.0, 1.0, CueAnimation::notch_expand(false));
         let mut t240 = TransitionProgress::transition(0.0, 1.0, CueAnimation::notch_expand(false));
-        for _ in 1..=12 {
+        for _ in 1..=14 {
             t60.advance(FRAME_60FPS_DT);
             t120.advance(FRAME_120FPS_DT);
             t120.advance(FRAME_120FPS_DT);
@@ -2623,7 +2649,6 @@ mod tests {
         }
         assert!(!t60.is_active());
         assert!(!t120.is_active());
-        // 48 * (1/240 f32) can land 1e-7 below 0.20; one more tiny step settles it cleanly.
         t240.advance(frame_240_dt);
         assert!(!t240.is_active());
     }

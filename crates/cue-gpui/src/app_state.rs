@@ -1219,11 +1219,18 @@ impl CueAppState {
         self.prompt_last_len = 0;
     }
 
-    /// Cancels inline typing/steering (`Escape`): releases focus and collapses the HUD if idle.
+    /// Cancels inline typing/steering (`Escape`): releases focus and collapses the HUD cleanly
+    /// in a single glide (retracting directly into the notch when idle and not hovered).
     #[allow(dead_code)] // Consumed by main.rs keyboard handler (AG-4 integration) + unit tests.
     pub fn cancel_prompt_input(&mut self) {
         self.set_focused_input(None);
         self.collapse_hud_if_idle();
+        if !self.hud_needs_expanded() && !self.notch_hovered {
+            self.hud_retracted = true;
+            self.was_hud_active_expanded = false;
+            self.notch_hover_entered_at = None;
+            self.notch_collapse_scheduled_at = None;
+        }
     }
 
     /// Submits the current prompt (`Enter`): trims `prompt_input`, clears the field and focus,
@@ -2225,8 +2232,9 @@ pub const ANIMATION_TICK_INTERVAL_MS: u64 = 16;
 pub const HUD_HOVER_DWELL_MS: u64 = 80;
 /// Collapse hold after pointer exit or finishing active work (Swift `collapseDelayNanos = 350ms`).
 pub const HUD_COLLAPSE_DELAY_MS: u64 = 350;
-/// Largest frame delta (s) fed into the animation clock; longer stalls (sleep/wake) are clamped.
-pub const MAX_ANIMATION_DT: f32 = 0.05;
+/// Largest frame delta (s) fed into the animation clock (`1 / 30 s` = 33.3 ms); longer stalls
+/// (sleep/wake or OS hitches) are clamped so a transition never snaps or skips most of its curve.
+pub const MAX_ANIMATION_DT: f32 = 1.0 / 30.0;
 
 /// Whether `pose` carries a live looping mascot animation. `Resting` and `Paused` are settled/idle
 /// states that render their canonical static frame and never keep the 60 fps clock awake alone.
@@ -2334,6 +2342,9 @@ pub struct HudAnimationState {
     /// Pill `(width, height)` transition; replaces hard snaps when the row mode changes inside a
     /// settled notch (typing ↔ working, working ↔ paused).
     bar: Cell<BarTransition>,
+    /// True while `bar` has frozen its expanded endpoint during a notch retract so `retract`
+    /// alone drives a single fluid glide from the expanded bar directly into the tucked notch.
+    bar_frozen_for_retract: Cell<bool>,
 }
 
 impl Default for HudAnimationState {
@@ -2368,6 +2379,7 @@ impl HudAnimationState {
             rendered_bar_w: w,
             rendered_bar_h: h,
             bar: Cell::new(BarTransition::settled(w, h)),
+            bar_frozen_for_retract: Cell::new(false),
         }
     }
 
@@ -2686,15 +2698,59 @@ impl HudAnimationState {
     }
 
     /// Starts/retargets the pill's own size transition when the requested `(width, height)`
-    /// changes. It glides from the last painted bar size with the Swift mode animation
-    /// (`notchExpand` 0.20 s when opening typing, otherwise `morph` 0.15 s; 0.10 s linear fade
-    /// under Reduce Motion) so row changes inside a settled notch never snap.
+    /// changes. While the notch is actively retracting (`retract` heading to `0.0`), the bar
+    /// freezes its expanded endpoint so `retract` drives a single fluid, strictly monotonic glide
+    /// directly into the tucked notch with zero competing double-transforms. Similarly, when
+    /// expanding directly from tucked (`retract` starting from `0.0` -> `1.0`), the bar adopts
+    /// the target immediately so `retract` alone drives the expand curve without squared-curve
+    /// compounding.
     fn sync_bar_target(&self, target_w: f32, target_h: f32) {
         if !target_w.is_finite() || !target_h.is_finite() {
             return;
         }
         let mut bar = self.bar.get();
+        if self.retract.is_active() && self.retract.target() < 0.5 {
+            // Freeze expanded endpoint at current visible size while retracting into the notch.
+            if bar.is_active() {
+                let (cur_w, cur_h) = bar.value();
+                bar = BarTransition::settled(cur_w, cur_h);
+                self.bar.set(bar);
+            }
+            self.bar_frozen_for_retract.set(true);
+            return;
+        }
+        if self.bar_frozen_for_retract.get() {
+            self.bar_frozen_for_retract.set(false);
+            if !self.retract.is_active() && self.retract.value() < 0.05 {
+                // Retract just settled at tucked (0.0): reset bar silently to target with zero
+                // visual jump since `notch_retract_transform` renders tucked_size at p == 0.0.
+                bar.from_w = target_w;
+                bar.from_h = target_h;
+                bar.to_w = target_w;
+                bar.to_h = target_h;
+                bar.progress = TransitionProgress::settled(1.0);
+                bar.generation = bar.generation.wrapping_add(1);
+                self.bar.set(bar);
+                return;
+            }
+        }
         if (bar.to_w - target_w).abs() < 0.001 && (bar.to_h - target_h).abs() < 0.001 {
+            return;
+        }
+        let expanding_from_tucked = self.retract.is_active()
+            && self.retract.target() > 0.5
+            && self.retract.start() < 0.05
+            && self.retract.value() < 0.05;
+        if expanding_from_tucked {
+            // Starting an expand directly from tucked (p == 0.0): adopt target immediately so
+            // `retract` alone drives one clean silky glide from tucked -> expanded.
+            bar.from_w = target_w;
+            bar.from_h = target_h;
+            bar.to_w = target_w;
+            bar.to_h = target_h;
+            bar.progress = TransitionProgress::settled(1.0);
+            bar.generation = bar.generation.wrapping_add(1);
+            self.bar.set(bar);
             return;
         }
         let from_w = self.rendered_bar_w;
@@ -2864,28 +2920,28 @@ mod animation_tests {
         let mut anim = HudAnimationState::default();
         assert_eq!(anim.notch_progress(), 0.0);
 
-        // Expand: fastStart 0.20 s (Timing::NOTCH_EXPAND).
+        // Expand: silky ease-out 0.22 s (Timing::NOTCH_EXPAND).
         assert!(anim.tick(0.0, true, None, None, None, false, false));
         assert!(anim.notch.is_active());
         assert_eq!(anim.notch.animation().duration, Timing::NOTCH_EXPAND);
-        assert_eq!(anim.notch.animation().curve, CubicBezier::FAST_START);
-        for _ in 0..6 {
+        assert_eq!(anim.notch.animation().curve, CubicBezier::SILK_OUT);
+        for _ in 0..7 {
             anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
         }
         let mid = anim.notch_progress();
         assert!(mid > 0.4 && mid < 1.0, "mid-expand progress was {mid}");
-        for _ in 0..6 {
+        for _ in 0..7 {
             anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
         }
         assert_eq!(anim.notch_progress(), 1.0);
         assert!(!anim.notch.is_active());
 
-        // Retract: exit 0.15 s (Timing::NOTCH_RETRACT).
+        // Retract: silky ease 0.20 s (Timing::NOTCH_RETRACT).
         assert!(anim.tick(0.0, false, None, None, None, false, false));
         assert!(anim.notch.is_active());
         assert_eq!(anim.notch.animation().duration, Timing::NOTCH_RETRACT);
-        assert_eq!(anim.notch.animation().curve, CubicBezier::EXIT);
-        for _ in 0..8 {
+        assert_eq!(anim.notch.animation().curve, CubicBezier::SILK_RETRACT);
+        for _ in 0..11 {
             anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
         }
         assert!(anim.notch_progress() > 0.0);
@@ -3005,14 +3061,14 @@ mod animation_tests {
         let mut anim = HudAnimationState::default();
         anim.record_rendered_bar(264.0, 40.0);
 
-        // A target change starts the Swift mode transition from the painted bar (200 ms
-        // notchExpand fastStart when opening typing) instead of snapping to 456 × 48.
+        // A target change starts the silky mode transition from the painted bar (220 ms
+        // notchExpand SILK_OUT when opening typing) instead of snapping to 456 × 48.
         assert_eq!(anim.bar_size(456.0, 48.0), (264.0, 40.0));
         assert!(anim.bar_is_animating());
         assert_eq!(anim.bar_animation().duration, Timing::NOTCH_EXPAND);
-        assert_eq!(anim.bar_animation().curve, CubicBezier::FAST_START);
+        assert_eq!(anim.bar_animation().curve, CubicBezier::SILK_OUT);
 
-        for _ in 0..6 {
+        for _ in 0..7 {
             anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
             let (w, h) = anim.bar_size(456.0, 48.0);
             anim.record_rendered_bar(w, h);
@@ -3020,7 +3076,7 @@ mod animation_tests {
         let (w, h) = anim.bar_size(456.0, 48.0);
         assert!(w > 264.0 && w < 456.0, "mid-expand width was {w}");
         assert!(h > 40.0 && h < 48.0, "mid-expand height was {h}");
-        for _ in 0..6 {
+        for _ in 0..7 {
             anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
         }
         assert_eq!(anim.bar_size(456.0, 48.0), (456.0, 48.0));
@@ -3663,10 +3719,10 @@ mod hud_state_tests {
         assert_eq!(anim.retract_progress(), 0.0);
         assert!(!anim.wants_animation_clock(false));
 
-        // Expand out of notch: fastStart 0.20 s.
+        // Expand out of notch: silky ease-out 0.22 s.
         assert!(anim.sync_retract(false, false));
         assert!(anim.retract.is_active());
-        assert_eq!(anim.retract.animation().curve, CubicBezier::FAST_START);
+        assert_eq!(anim.retract.animation().curve, CubicBezier::SILK_OUT);
         assert_eq!(anim.retract.animation().duration, Timing::NOTCH_EXPAND);
         assert!(anim.wants_animation_clock(false));
         for _ in 0..14 {
@@ -3675,12 +3731,12 @@ mod hud_state_tests {
         assert_eq!(anim.retract_progress(), 1.0);
         assert!(!anim.retract.is_active());
 
-        // Retract back into notch: exit 0.15 s.
+        // Retract back into notch: silky ease 0.20 s.
         assert!(anim.sync_retract(true, false));
         assert!(anim.retract.is_active());
-        assert_eq!(anim.retract.animation().curve, CubicBezier::EXIT);
+        assert_eq!(anim.retract.animation().curve, CubicBezier::SILK_RETRACT);
         assert_eq!(anim.retract.animation().duration, Timing::NOTCH_RETRACT);
-        for _ in 0..10 {
+        for _ in 0..13 {
             anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
         }
         assert_eq!(anim.retract_progress(), 0.0);

@@ -3643,10 +3643,11 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("cue-darian-bin-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
         let helper = tmp.join("darian-clear");
-        // Emit 32 bytes of raw 24 kHz Int16 LE PCM when called with `--raw -- <text>`.
+        // Emit 16 bytes of raw 24 kHz Int16 LE PCM when called with `--raw -- <text>`.
+        // Use POSIX octal escapes (\000\020) so Ubuntu's dash /bin/sh emits binary bytes instead of literal \x escapes.
         std::fs::write(
             &helper,
-            "#!/bin/sh\nprintf '\\x00\\x10\\x00\\x10\\x00\\x10\\x00\\x10\\x00\\x10\\x00\\x10\\x00\\x10\\x00\\x10'\n",
+            "#!/bin/sh\nprintf '\\000\\020\\000\\020\\000\\020\\000\\020\\000\\020\\000\\020\\000\\020\\000\\020'\n",
         )
         .unwrap();
         let mut perms = std::fs::metadata(&helper).unwrap().permissions();

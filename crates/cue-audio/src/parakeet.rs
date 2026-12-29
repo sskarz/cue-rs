@@ -529,7 +529,9 @@ pub fn candidate_parakeet_cache_dirs(
         dirs.push((ParakeetCacheSource::AereCue, native));
     }
 
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
     if let Some(ref home) = home {
         // 1. macOS Swift Cue / FluidAudio CoreML cache
         let fluid_base = home

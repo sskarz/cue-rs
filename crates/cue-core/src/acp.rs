@@ -17,11 +17,11 @@
 //!   `claude-agent-acp`, runs `claude -p --output-format json --no-session-persistence --tools ""`
 //!   so Claude Code subscription users still work out of the box.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -32,6 +32,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
+use crate::config::resolve_codex_fast_mode_active;
 #[cfg(unix)]
 use crate::config::resolve_env_var;
 use crate::llm::{ImageAttachment, LlmMessage, LlmRole};
@@ -159,7 +160,11 @@ pub enum AcpTransportKind {
     AcpStdio,
     /// OpenAI Codex `codex app-server` JSON-RPC over newline-delimited stdio (no `jsonrpc` key).
     CodexAppServer,
-    /// Fallback for `claude` CLI without `claude-agent-acp` (`claude -p --output-format json`).
+    /// Persistent streaming JSON transport for `claude` CLI
+    /// (`claude -p --input-format stream-json --output-format stream-json --verbose --no-session-persistence --tools ""`).
+    ClaudeStreamJson,
+    /// Fallback for `claude` CLI without `claude-agent-acp` or `stream-json` support
+    /// (`claude -p --output-format json`).
     ClaudeCliPrint,
 }
 
@@ -170,6 +175,52 @@ pub struct AcpLaunchSpec {
     pub transport: AcpTransportKind,
     pub executable: PathBuf,
     pub arguments: Vec<String>,
+}
+
+impl AcpLaunchSpec {
+    /// Enables or disables Codex Fast mode (`--enable fast_mode -c service_tier="fast"`)
+    /// for this launch spec without modifying global Codex configuration.
+    pub fn with_codex_fast_mode(mut self, enabled: bool) -> Self {
+        if self.agent != AcpAgentKind::Codex || self.transport != AcpTransportKind::CodexAppServer {
+            return self;
+        }
+        // Strip any prior fast-mode flags so toggling is idempotent.
+        let mut cleaned = Vec::with_capacity(self.arguments.len());
+        let mut iter = self.arguments.into_iter().peekable();
+        while let Some(arg) = iter.next() {
+            if arg == "--enable" && iter.peek().map(String::as_str) == Some("fast_mode") {
+                let _ = iter.next();
+                continue;
+            }
+            if arg == "-c"
+                && iter
+                    .peek()
+                    .is_some_and(|v| v == "service_tier=\"fast\"" || v == "service_tier=fast")
+            {
+                let _ = iter.next();
+                continue;
+            }
+            cleaned.push(arg);
+        }
+        if enabled {
+            cleaned.push("--enable".to_string());
+            cleaned.push("fast_mode".to_string());
+            cleaned.push("-c".to_string());
+            cleaned.push("service_tier=\"fast\"".to_string());
+        }
+        self.arguments = cleaned;
+        self
+    }
+
+    /// Returns `true` when Codex Fast mode flags are active on this launch spec.
+    pub fn is_codex_fast_mode(&self) -> bool {
+        self.agent == AcpAgentKind::Codex
+            && self.transport == AcpTransportKind::CodexAppServer
+            && self
+                .arguments
+                .windows(2)
+                .any(|w| w[0] == "--enable" && w[1] == "fast_mode")
+    }
 }
 
 /// Discovery result for a single [`AcpAgentKind`].
@@ -276,7 +327,7 @@ fn candidates_for(agent: AcpAgentKind) -> &'static [CandidateBinary] {
             },
             CandidateBinary {
                 name: "claude",
-                transport: AcpTransportKind::ClaudeCliPrint,
+                transport: AcpTransportKind::ClaudeStreamJson,
             },
         ],
         AcpAgentKind::Codex => &[
@@ -313,6 +364,17 @@ fn launch_arguments_for(agent: AcpAgentKind, transport: AcpTransportKind) -> Vec
         (AcpAgentKind::ClaudeCode, AcpTransportKind::AcpStdio) => Vec::new(),
         (AcpAgentKind::Codex, AcpTransportKind::AcpStdio) => Vec::new(),
         (AcpAgentKind::Codex, AcpTransportKind::CodexAppServer) => vec!["app-server".to_string()],
+        (AcpAgentKind::ClaudeCode, AcpTransportKind::ClaudeStreamJson) => vec![
+            "-p".to_string(),
+            "--input-format".to_string(),
+            "stream-json".to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+            "--no-session-persistence".to_string(),
+            "--tools".to_string(),
+            String::new(),
+        ],
         (AcpAgentKind::ClaudeCode, AcpTransportKind::ClaudeCliPrint) => vec![
             "-p".to_string(),
             "--output-format".to_string(),
@@ -505,9 +567,24 @@ pub fn discover_all_agents() -> Vec<AcpDetectionStatus> {
         .collect()
 }
 
-/// Resolves a concrete [`AcpLaunchSpec`] for `agent` if installed.
+/// Resolves a concrete [`AcpLaunchSpec`] for `agent` if installed, applying
+/// Codex Fast mode when active via config or `CUE_CODEX_FAST_MODE`.
 pub fn resolve_launch_spec(agent: AcpAgentKind) -> Option<AcpLaunchSpec> {
-    discover_agent(agent).launch_spec()
+    let codex_fast = agent == AcpAgentKind::Codex && resolve_codex_fast_mode_active();
+    resolve_launch_spec_with_fast_mode(agent, codex_fast)
+}
+
+/// Resolves a concrete [`AcpLaunchSpec`] for `agent` with explicit Codex Fast mode control.
+pub fn resolve_launch_spec_with_fast_mode(
+    agent: AcpAgentKind,
+    codex_fast_mode: bool,
+) -> Option<AcpLaunchSpec> {
+    let spec = discover_agent(agent).launch_spec()?;
+    Some(if codex_fast_mode {
+        spec.with_codex_fast_mode(true)
+    } else {
+        spec
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -750,6 +827,9 @@ impl AcpSession {
             AcpTransportKind::CodexAppServer => {
                 Self::connect_codex_app_server(spec, cwd, init_timeout, request_timeout).await
             }
+            AcpTransportKind::ClaudeStreamJson => {
+                Self::connect_claude_stream_json(spec, cwd, request_timeout).await
+            }
             AcpTransportKind::ClaudeCliPrint => Ok(Self {
                 capabilities: AcpCapabilities {
                     agent_name: spec.agent.display_name().to_string(),
@@ -814,6 +894,10 @@ impl AcpSession {
             }
             AcpTransportKind::CodexAppServer => {
                 self.prompt_codex_app_server(input, turn_timeout, on_chunk)
+                    .await
+            }
+            AcpTransportKind::ClaudeStreamJson => {
+                self.prompt_claude_stream_json(input, turn_timeout, on_chunk)
                     .await
             }
             AcpTransportKind::ClaudeCliPrint => {
@@ -1397,6 +1481,219 @@ impl AcpSession {
     }
 
     // -----------------------------------------------------------------------
+    // Claude Code persistent stream-json transport (with print fallback)
+    // -----------------------------------------------------------------------
+
+    async fn connect_claude_stream_json(
+        spec: AcpLaunchSpec,
+        cwd: PathBuf,
+        request_timeout: Duration,
+    ) -> Result<Self, AcpError> {
+        let proc = LiveProcess::spawn(&spec, &cwd)?;
+        Ok(Self {
+            capabilities: AcpCapabilities {
+                agent_name: spec.agent.display_name().to_string(),
+                agent_version: None,
+                accepts_images: true,
+                accepts_embedded_context: false,
+            },
+            session_id: "claude-stream-json".to_string(),
+            spec,
+            cwd,
+            process: Some(proc),
+            request_timeout,
+        })
+    }
+
+    async fn prompt_claude_stream_json<F>(
+        &mut self,
+        input: AcpPromptInput,
+        turn_timeout: Duration,
+        mut on_chunk: F,
+    ) -> Result<AcpPromptOutput, AcpError>
+    where
+        F: FnMut(&str),
+    {
+        let agent_name = self.spec.agent.display_name();
+
+        let content_value = if input.images.is_empty() {
+            Value::String(input.text.clone())
+        } else {
+            let mut blocks = vec![json!({
+                "type": "text",
+                "text": input.text
+            })];
+            for img in &input.images {
+                blocks.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": img.media_type,
+                        "data": img.base64_data
+                    }
+                }));
+            }
+            Value::Array(blocks)
+        };
+
+        let user_msg = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": content_value
+            }
+        });
+
+        let proc = self.process.as_mut().ok_or_else(|| AcpError::Closed {
+            agent: agent_name,
+            detail: " (session closed)".to_string(),
+        })?;
+
+        if let Err(err) = proc.write_json(&user_msg).await {
+            let stderr_tail = read_stderr_tail(&proc.stderr_tail);
+            if claude_stream_json_unsupported(&stderr_tail) {
+                warn!(
+                    agent = agent_name,
+                    "Claude CLI does not support stream-json; falling back to single-shot claude -p"
+                );
+                self.downgrade_to_claude_cli_print().await;
+                return self
+                    .prompt_claude_cli_print(input, turn_timeout, on_chunk)
+                    .await;
+            }
+            return Err(err);
+        }
+
+        let mut streamed_text = String::new();
+        let mut assistant_text = String::new();
+        let mut new_session_id: Option<String> = None;
+
+        let read_fut = async {
+            loop {
+                let Some(msg) = proc.read_json_line(agent_name).await? else {
+                    let stderr_tail = read_stderr_tail(&proc.stderr_tail);
+                    if claude_stream_json_unsupported(&stderr_tail) {
+                        return Ok(None);
+                    }
+                    return Err(proc.closed_error(agent_name));
+                };
+
+                let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("");
+                if let Some(sid) = msg
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    new_session_id = Some(sid.to_string());
+                }
+
+                match msg_type {
+                    "stream_event" => {
+                        if let Some(delta) = extract_claude_stream_delta(&msg) {
+                            streamed_text.push_str(&delta);
+                            on_chunk(&delta);
+                        }
+                    }
+                    "assistant" => {
+                        if streamed_text.is_empty()
+                            && let Some(text) = extract_claude_assistant_text(&msg)
+                        {
+                            assistant_text.push_str(&text);
+                            on_chunk(&text);
+                        }
+                    }
+                    "result" => {
+                        if msg.get("is_error").and_then(Value::as_bool) == Some(true) {
+                            let err_msg = msg
+                                .get("result")
+                                .or_else(|| msg.get("error"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("Claude Code returned an error")
+                                .to_string();
+                            if looks_signed_out(&err_msg) {
+                                return Err(AcpError::NotSignedIn {
+                                    agent: agent_name,
+                                    detail: err_msg,
+                                });
+                            }
+                            return Err(AcpError::ProtocolError {
+                                agent: agent_name,
+                                detail: err_msg,
+                            });
+                        }
+
+                        let final_text = if !streamed_text.is_empty() {
+                            streamed_text.clone()
+                        } else if !assistant_text.is_empty() {
+                            assistant_text.clone()
+                        } else {
+                            let res_text = msg
+                                .get("result")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            if !res_text.is_empty() {
+                                on_chunk(&res_text);
+                            }
+                            res_text
+                        };
+
+                        let stop_reason = msg
+                            .get("stop_reason")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                            .or_else(|| Some("end_turn".to_string()));
+
+                        return Ok(Some(AcpPromptOutput {
+                            text: final_text,
+                            stop_reason,
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let result = timeout(turn_timeout, read_fut).await;
+        if let Some(sid) = new_session_id {
+            self.session_id = sid;
+        }
+
+        match result {
+            Ok(Ok(Some(out))) => Ok(out),
+            Ok(Ok(None)) => {
+                warn!(
+                    agent = agent_name,
+                    "Claude CLI exited with unsupported stream-json flags; falling back to single-shot claude -p"
+                );
+                self.downgrade_to_claude_cli_print().await;
+                self.prompt_claude_cli_print(input, turn_timeout, on_chunk)
+                    .await
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                self.close().await;
+                Err(AcpError::Timeout {
+                    agent: agent_name,
+                    stage: "claude stream-json",
+                    timeout_ms: turn_timeout.as_millis(),
+                })
+            }
+        }
+    }
+
+    async fn downgrade_to_claude_cli_print(&mut self) {
+        if let Some(mut proc) = self.process.take() {
+            proc.kill_now();
+            let _ = timeout(Duration::from_secs(1), proc.child.wait()).await;
+        }
+        self.spec.transport = AcpTransportKind::ClaudeCliPrint;
+        self.spec.arguments =
+            launch_arguments_for(AcpAgentKind::ClaudeCode, AcpTransportKind::ClaudeCliPrint);
+        self.session_id = "claude-cli-print".to_string();
+    }
+
+    // -----------------------------------------------------------------------
     // Claude Code CLI print fallback (`claude -p --output-format json`)
     // -----------------------------------------------------------------------
 
@@ -1499,6 +1796,43 @@ impl AcpSession {
     }
 }
 
+fn claude_stream_json_unsupported(stderr_tail: &str) -> bool {
+    let lower = stderr_tail.to_ascii_lowercase();
+    lower.contains("unknown option")
+        || lower.contains("unrecognized option")
+        || lower.contains("invalid option")
+        || lower.contains("unknown flag")
+        || lower.contains("unexpected argument")
+        || lower.contains("input-format")
+        || lower.contains("stream-json")
+}
+
+fn extract_claude_stream_delta(msg: &Value) -> Option<String> {
+    let event = msg.get("event")?.as_object()?;
+    if event.get("type").and_then(Value::as_str) != Some("content_block_delta") {
+        return None;
+    }
+    let delta = event.get("delta")?.as_object()?;
+    if delta.get("type").and_then(Value::as_str) != Some("text_delta") {
+        return None;
+    }
+    let text = delta.get("text").and_then(Value::as_str)?;
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn extract_claude_assistant_text(msg: &Value) -> Option<String> {
+    let blocks = msg.get("message")?.get("content")?.as_array()?;
+    let mut out = String::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("text")
+            && let Some(text) = block.get("text").and_then(Value::as_str)
+        {
+            out.push_str(text);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn extract_acp_message_chunk(msg: &Value, expected_session_id: &str) -> Option<String> {
     if msg.get("method").and_then(Value::as_str) != Some("session/update") {
         return None;
@@ -1595,15 +1929,271 @@ fn finish_codex_turn(
 }
 
 // ---------------------------------------------------------------------------
+// Persistent Warm ACP Session Pool
+// ---------------------------------------------------------------------------
+
+/// Default maximum idle warm sessions retained per [`AcpAgentKind`].
+///
+/// Capacity of 2 allows keeping a primary warm session plus 1 pre-warmed standby
+/// session (used by zero-stall background pre-compaction at turn 7 of 10).
+const DEFAULT_MAX_POOLED_PER_AGENT: usize = 2;
+
+/// Timing and reuse telemetry for a single ACP prompt turn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcpTurnMetrics {
+    /// `true` when an already-initialized live session was reused from the pool.
+    pub was_warm: bool,
+    /// Time spent acquiring/spawning the session before sending the prompt (ms).
+    pub acquire_ms: f64,
+    /// Total end-to-end turn latency including acquire + prompt (ms).
+    pub total_ms: f64,
+}
+
+/// Process-wide and isolated pool of warm, pre-initialized [`AcpSession`] instances
+/// keyed by [`AcpAgentKind`].
+///
+/// Eliminates cold-spawn + `initialize` + `session/new` / `thread/start` latency across
+/// both subsequent turns AND subsequent tasks.
+pub struct AcpSessionPool {
+    sessions: AsyncMutex<HashMap<AcpAgentKind, VecDeque<AcpSession>>>,
+    max_per_agent: usize,
+}
+
+impl Default for AcpSessionPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for AcpSessionPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcpSessionPool")
+            .field("max_per_agent", &self.max_per_agent)
+            .finish()
+    }
+}
+
+static GLOBAL_ACP_SESSION_POOL: OnceLock<Arc<AcpSessionPool>> = OnceLock::new();
+
+impl AcpSessionPool {
+    /// Returns the process-wide shared warm session pool used by [`AcpClient::for_agent`]
+    /// and [`prewarm`].
+    pub fn global() -> Arc<Self> {
+        Arc::clone(GLOBAL_ACP_SESSION_POOL.get_or_init(|| Arc::new(Self::new())))
+    }
+
+    /// Creates an isolated warm session pool (ideal for tests or custom lifecycles).
+    pub fn new() -> Self {
+        Self::with_capacity_per_agent(DEFAULT_MAX_POOLED_PER_AGENT)
+    }
+
+    /// Creates an isolated warm session pool with an explicit per-agent capacity.
+    pub fn with_capacity_per_agent(max_per_agent: usize) -> Self {
+        Self {
+            sessions: AsyncMutex::new(HashMap::new()),
+            max_per_agent: max_per_agent.max(1),
+        }
+    }
+
+    /// Acquires a warm, live [`AcpSession`] matching `spec` and `cwd` if available,
+    /// otherwise connects a fresh session. Returns `(session, was_warm)`.
+    pub async fn acquire(
+        &self,
+        spec: &AcpLaunchSpec,
+        cwd: Option<PathBuf>,
+    ) -> Result<(AcpSession, bool), AcpError> {
+        let resolved_cwd = cwd.unwrap_or_else(std::env::temp_dir);
+
+        // 1. Check pool for a compatible live warm session.
+        let mut stale_sessions = Vec::new();
+        let warm_candidate = {
+            let mut map = self.sessions.lock().await;
+            let mut found = None;
+            if let Some(queue) = map.get_mut(&spec.agent) {
+                let mut kept = VecDeque::with_capacity(queue.len());
+                while let Some(mut sess) = queue.pop_front() {
+                    if found.is_none()
+                        && sess.spec() == spec
+                        && sess.cwd == resolved_cwd
+                        && sess.is_alive()
+                    {
+                        found = Some(sess);
+                    } else if sess.is_alive() {
+                        kept.push_back(sess);
+                    } else {
+                        stale_sessions.push(sess);
+                    }
+                }
+                *queue = kept;
+            }
+            found
+        };
+
+        for mut dead in stale_sessions {
+            dead.close().await;
+        }
+
+        if let Some(sess) = warm_candidate {
+            debug!(
+                agent = spec.agent.display_name(),
+                session_id = %sess.session_id(),
+                "Reusing warm ACP session from pool (0 ms spawn)"
+            );
+            return Ok((sess, true));
+        }
+
+        // 2. Cold connect when no warm session is available.
+        let sess = AcpSession::connect(spec.clone(), Some(resolved_cwd)).await?;
+        Ok((sess, false))
+    }
+
+    /// Returns a live [`AcpSession`] back to the warm pool for reuse by future turns/tasks.
+    ///
+    /// Dead sessions or stateless print sessions are closed and discarded.
+    pub async fn release(&self, mut session: AcpSession) {
+        if session.spec().transport == AcpTransportKind::ClaudeCliPrint || !session.is_alive() {
+            session.close().await;
+            return;
+        }
+
+        let overflow = {
+            let mut map = self.sessions.lock().await;
+            let queue = map.entry(session.spec().agent).or_default();
+            // Push to front so the hottest session is reused first.
+            queue.push_front(session);
+            if queue.len() > self.max_per_agent {
+                queue.pop_back()
+            } else {
+                None
+            }
+        };
+
+        if let Some(mut evicted) = overflow {
+            evicted.close().await;
+        }
+    }
+
+    /// Pre-warms a session for `agent` if none is currently warm in the pool.
+    ///
+    /// Returns `Ok(true)` if a new session was spawned and initialized, or `Ok(false)`
+    /// if a compatible live session was already warm.
+    pub async fn prewarm(
+        &self,
+        agent: AcpAgentKind,
+        cwd: Option<PathBuf>,
+    ) -> Result<bool, AcpError> {
+        let spec = resolve_launch_spec(agent).ok_or_else(|| AcpError::NotInstalled {
+            agent: agent.display_name(),
+            hint: agent.install_hint(),
+        })?;
+        self.prewarm_spec(spec, cwd).await
+    }
+
+    /// Pre-warms a session for an explicit [`AcpLaunchSpec`] if none matching is already warm.
+    pub async fn prewarm_spec(
+        &self,
+        spec: AcpLaunchSpec,
+        cwd: Option<PathBuf>,
+    ) -> Result<bool, AcpError> {
+        if spec.transport == AcpTransportKind::ClaudeCliPrint {
+            return Ok(false);
+        }
+        let resolved_cwd = cwd.unwrap_or_else(std::env::temp_dir);
+        let already_warm = {
+            let mut map = self.sessions.lock().await;
+            if let Some(queue) = map.get_mut(&spec.agent) {
+                queue
+                    .iter_mut()
+                    .any(|s| s.spec() == &spec && s.cwd == resolved_cwd && s.is_alive())
+            } else {
+                false
+            }
+        };
+        if already_warm {
+            return Ok(false);
+        }
+
+        let sess = AcpSession::connect(spec, Some(resolved_cwd)).await?;
+        self.release(sess).await;
+        Ok(true)
+    }
+
+    /// Spawns a non-blocking background task to pre-warm `agent` in this pool.
+    pub fn spawn_prewarm(
+        self: &Arc<Self>,
+        agent: AcpAgentKind,
+        cwd: Option<PathBuf>,
+    ) -> tokio::task::JoinHandle<Result<bool, AcpError>> {
+        let pool = Arc::clone(self);
+        tokio::spawn(async move { pool.prewarm(agent, cwd).await })
+    }
+
+    /// Returns `true` if at least one live warm session is currently pooled for `agent`.
+    pub async fn has_warm_session(&self, agent: AcpAgentKind) -> bool {
+        self.warm_session_count(agent).await > 0
+    }
+
+    /// Returns the number of live warm sessions currently pooled for `agent`.
+    pub async fn warm_session_count(&self, agent: AcpAgentKind) -> usize {
+        let mut map = self.sessions.lock().await;
+        match map.get_mut(&agent) {
+            Some(queue) => {
+                let mut count = 0;
+                for sess in queue.iter_mut() {
+                    if sess.is_alive() {
+                        count += 1;
+                    }
+                }
+                count
+            }
+            None => 0,
+        }
+    }
+
+    /// Closes and removes all warm sessions for `agent`.
+    pub async fn close_agent(&self, agent: AcpAgentKind) {
+        let drained: Vec<AcpSession> = {
+            let mut map = self.sessions.lock().await;
+            map.remove(&agent)
+                .map(|q| q.into_iter().collect())
+                .unwrap_or_default()
+        };
+        for mut sess in drained {
+            sess.close().await;
+        }
+    }
+
+    /// Closes and removes all warm sessions across all agents.
+    pub async fn close_all(&self) {
+        let drained: Vec<AcpSession> = {
+            let mut map = self.sessions.lock().await;
+            map.drain().flat_map(|(_, q)| q.into_iter()).collect()
+        };
+        for mut sess in drained {
+            sess.close().await;
+        }
+    }
+}
+
+/// Non-blocking background pre-warm hook for app startup or idle periods.
+///
+/// Spawns a background task that initializes `agent` into [`AcpSessionPool::global`]
+/// so the first user turn hits an already-warm process (~0 ms spawn overhead).
+pub fn prewarm(agent: AcpAgentKind) -> tokio::task::JoinHandle<Result<bool, AcpError>> {
+    AcpSessionPool::global().spawn_prewarm(agent, None)
+}
+
+// ---------------------------------------------------------------------------
 // High-level reusable warm AcpClient
 // ---------------------------------------------------------------------------
 
-/// High-level ACP client that manages a warm reusable [`AcpSession`] across turns.
+/// High-level ACP client that manages warm reusable [`AcpSession`]s across turns and tasks
+/// via [`AcpSessionPool`].
 #[derive(Clone)]
 pub struct AcpClient {
     spec: AcpLaunchSpec,
     cwd: Option<PathBuf>,
-    session: Arc<AsyncMutex<Option<AcpSession>>>,
+    pool: Arc<AcpSessionPool>,
 }
 
 impl std::fmt::Debug for AcpClient {
@@ -1617,22 +2207,42 @@ impl std::fmt::Debug for AcpClient {
 }
 
 impl AcpClient {
-    /// Creates an [`AcpClient`] by discovering the installed binary for `agent`.
+    /// Creates an [`AcpClient`] by discovering the installed binary for `agent` and
+    /// attaching to the process-wide [`AcpSessionPool::global`] so warm sessions are
+    /// reused across both turns and tasks.
     pub fn for_agent(agent: AcpAgentKind) -> Result<Self, AcpError> {
         let spec = resolve_launch_spec(agent).ok_or_else(|| AcpError::NotInstalled {
             agent: agent.display_name(),
             hint: agent.install_hint(),
         })?;
-        Ok(Self::from_launch_spec(spec))
+        Ok(Self {
+            spec,
+            cwd: None,
+            pool: AcpSessionPool::global(),
+        })
     }
 
-    /// Creates an [`AcpClient`] from an explicit [`AcpLaunchSpec`].
+    /// Creates an [`AcpClient`] from an explicit [`AcpLaunchSpec`] with its own isolated
+    /// [`AcpSessionPool`]. Use [`Self::with_pool`] to share a pool across multiple clients/tasks.
     pub fn from_launch_spec(spec: AcpLaunchSpec) -> Self {
         Self {
             spec,
             cwd: None,
-            session: Arc::new(AsyncMutex::new(None)),
+            pool: Arc::new(AcpSessionPool::new()),
         }
+    }
+
+    /// Attaches this client to a shared [`AcpSessionPool`].
+    pub fn with_pool(mut self, pool: Arc<AcpSessionPool>) -> Self {
+        self.pool = pool;
+        self
+    }
+
+    /// Enables or disables Codex Fast mode on this client's launch spec without touching
+    /// global Codex config.
+    pub fn with_codex_fast_mode(mut self, enabled: bool) -> Self {
+        self.spec = self.spec.with_codex_fast_mode(enabled);
+        self
     }
 
     /// Sets the working directory used when spawning the agent process.
@@ -1646,44 +2256,74 @@ impl AcpClient {
         self.spec.agent
     }
 
-    /// Formats `LlmMessage`s into an [`AcpPromptInput`] and runs a turn on the warm session.
+    /// Returns the launch spec for this client.
+    pub fn spec(&self) -> &AcpLaunchSpec {
+        &self.spec
+    }
+
+    /// Returns the warm session pool backing this client.
+    pub fn pool(&self) -> &Arc<AcpSessionPool> {
+        &self.pool
+    }
+
+    /// Pre-warms a live session for this client's spec into its pool.
+    pub async fn prewarm(&self) -> Result<bool, AcpError> {
+        self.pool
+            .prewarm_spec(self.spec.clone(), self.cwd.clone())
+            .await
+    }
+
+    /// Formats `LlmMessage`s into an [`AcpPromptInput`] and runs a turn on a warm session.
     pub async fn prompt_messages(
         &self,
         messages: &[LlmMessage],
         turn_timeout: Duration,
     ) -> Result<AcpPromptOutput, AcpError> {
+        let (out, _metrics) = self
+            .prompt_messages_with_metrics(messages, turn_timeout)
+            .await?;
+        Ok(out)
+    }
+
+    /// Runs a turn on a warm session and returns both the output and acquire/turn timing metrics.
+    pub async fn prompt_messages_with_metrics(
+        &self,
+        messages: &[LlmMessage],
+        turn_timeout: Duration,
+    ) -> Result<(AcpPromptOutput, AcpTurnMetrics), AcpError> {
+        let started = Instant::now();
         let input = format_messages_for_acp(messages);
-        let mut guard = self.session.lock().await;
+        let (mut sess, was_warm) = self.pool.acquire(&self.spec, self.cwd.clone()).await?;
+        let acquire_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-        let needs_connect = match guard.as_mut() {
-            Some(sess) => !sess.is_alive(),
-            None => true,
-        };
-        if needs_connect {
-            let sess = AcpSession::connect(self.spec.clone(), self.cwd.clone()).await?;
-            *guard = Some(sess);
-        }
-
-        let sess = guard.as_mut().expect("session initialized above");
         match sess.prompt(input, turn_timeout).await {
-            Ok(out) => Ok(out),
+            Ok(out) => {
+                self.pool.release(sess).await;
+                let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                Ok((
+                    out,
+                    AcpTurnMetrics {
+                        was_warm,
+                        acquire_ms,
+                        total_ms,
+                    },
+                ))
+            }
             Err(err) => {
-                // Drop broken session so next turn reconnects cleanly.
-                if matches!(err, AcpError::Closed { .. } | AcpError::Timeout { .. })
-                    && let Some(mut dead) = guard.take()
-                {
-                    dead.close().await;
+                if matches!(err, AcpError::Closed { .. } | AcpError::Timeout { .. }) {
+                    sess.close().await;
+                } else {
+                    // Protocol/RPC errors don't necessarily kill the process; return if alive.
+                    self.pool.release(sess).await;
                 }
                 Err(err)
             }
         }
     }
 
-    /// Closes any warm session and terminates its child process.
+    /// Closes any warm sessions for this client's agent in its pool.
     pub async fn close(&self) {
-        if let Some(mut sess) = self.session.lock().await.take() {
-            sess.close().await;
-        }
+        self.pool.close_agent(self.spec.agent).await;
     }
 }
 
@@ -1799,7 +2439,11 @@ mod tests {
 
         let claude = discover_agent_in_dirs(AcpAgentKind::ClaudeCode, from_ref(&dir.path));
         assert!(claude.installed);
-        assert_eq!(claude.transport, Some(AcpTransportKind::ClaudeCliPrint));
+        assert_eq!(claude.transport, Some(AcpTransportKind::ClaudeStreamJson));
+        let claude_args = claude.launch_spec().unwrap().arguments;
+        assert!(claude_args.contains(&"--input-format".to_string()));
+        assert!(claude_args.contains(&"stream-json".to_string()));
+        assert!(claude_args.contains(&"--output-format".to_string()));
 
         let codex = discover_agent_in_dirs(AcpAgentKind::Codex, from_ref(&dir.path));
         assert!(codex.installed);
@@ -2046,6 +2690,342 @@ for line in sys.stdin:
         client.close().await;
     }
 
+    #[test]
+    fn codex_fast_mode_toggles_per_process_flags_idempotently() {
+        let base = AcpLaunchSpec {
+            agent: AcpAgentKind::Codex,
+            transport: AcpTransportKind::CodexAppServer,
+            executable: PathBuf::from("/usr/local/bin/codex"),
+            arguments: vec!["app-server".to_string()],
+        };
+        assert!(!base.is_codex_fast_mode());
+
+        let fast = base.clone().with_codex_fast_mode(true);
+        assert!(fast.is_codex_fast_mode());
+        assert_eq!(
+            fast.arguments,
+            vec![
+                "app-server",
+                "--enable",
+                "fast_mode",
+                "-c",
+                "service_tier=\"fast\"",
+            ]
+        );
+
+        // Idempotent when applied twice.
+        let fast_again = fast.clone().with_codex_fast_mode(true);
+        assert_eq!(fast_again.arguments, fast.arguments);
+
+        // Cleanly stripped when disabled.
+        let standard = fast.with_codex_fast_mode(false);
+        assert!(!standard.is_codex_fast_mode());
+        assert_eq!(standard.arguments, vec!["app-server"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_pool_reuses_session_across_turns_and_tasks_with_zero_spawn_overhead() {
+        if !python3_available() {
+            return;
+        }
+        let dir = TempDirGuard::new("warm-pool-bench");
+        // Mock ACP server with a realistic 120ms cold startup delay (simulating CLI boot + handshake).
+        let script = write_executable(
+            &dir.path,
+            "mock_slow_boot_acp.py",
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+# Simulate realistic CLI cold-start latency
+time.sleep(0.12)
+pid = os.getpid()
+turn = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(dict(obj, jsonrpc="2.0")) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"id": rid, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"promptCapabilities": {"image": False}},
+            "agentInfo": {"name": "mock-slow-acp", "version": "1.0"}
+        }})
+    elif method == "session/new":
+        send({"id": rid, "result": {"sessionId": f"sess-{pid}"}})
+    elif method == "session/prompt":
+        turn += 1
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        send({"method": "session/update", "params": {
+            "sessionId": f"sess-{pid}",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"pid={pid} turn={turn} {text}"}}
+        }})
+        send({"id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let pool = Arc::new(AcpSessionPool::new());
+        let spec = AcpLaunchSpec {
+            agent: AcpAgentKind::Antigravity,
+            transport: AcpTransportKind::AcpStdio,
+            executable: script,
+            arguments: vec!["acp".to_string()],
+        };
+
+        // Task 1, Turn 1 (cold start)
+        let client_task1 = AcpClient::from_launch_spec(spec.clone())
+            .with_cwd(dir.path.clone())
+            .with_pool(Arc::clone(&pool));
+        let (out1, m1) = client_task1
+            .prompt_messages_with_metrics(
+                &[LlmMessage::user("task1-turn1")],
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(!m1.was_warm, "Turn 1 should be cold");
+        assert!(
+            m1.acquire_ms >= 100.0,
+            "Cold acquire should include startup latency, got {:.2}ms",
+            m1.acquire_ms
+        );
+
+        // Task 1, Turn 2 (warm reuse)
+        let (out2, m2) = client_task1
+            .prompt_messages_with_metrics(
+                &[LlmMessage::user("task1-turn2")],
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(m2.was_warm, "Turn 2 should reuse warm session");
+        assert!(
+            m2.acquire_ms < 5.0,
+            "Warm acquire should be ~0ms, got {:.2}ms",
+            m2.acquire_ms
+        );
+
+        // Task 2: brand new AcpClient sharing the pool -> STILL reuses the exact same live PID!
+        let client_task2 = AcpClient::from_launch_spec(spec.clone())
+            .with_cwd(dir.path.clone())
+            .with_pool(Arc::clone(&pool));
+        let (out3, m3) = client_task2
+            .prompt_messages_with_metrics(
+                &[LlmMessage::user("task2-turn1")],
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(m3.was_warm, "Task 2 should reuse warm pooled session");
+        assert!(
+            m3.acquire_ms < 5.0,
+            "Cross-task warm acquire should be ~0ms, got {:.2}ms",
+            m3.acquire_ms
+        );
+
+        // Confirm all 3 turns hit the exact same process PID and incremented turn counter.
+        let pid1 = out1.text.split_whitespace().next().unwrap();
+        let pid2 = out2.text.split_whitespace().next().unwrap();
+        let pid3 = out3.text.split_whitespace().next().unwrap();
+        assert_eq!(pid1, pid2);
+        assert_eq!(pid2, pid3);
+        assert!(out1.text.contains("turn=1"));
+        assert!(out2.text.contains("turn=2"));
+        assert!(out3.text.contains("turn=3"));
+        assert!(
+            m1.acquire_ms > m2.acquire_ms * 10.0,
+            "Expected >10x acquire speedup: cold={:.2}ms vs warm={:.2}ms",
+            m1.acquire_ms,
+            m2.acquire_ms
+        );
+
+        pool.close_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prewarm_eliminates_turn_one_cold_start() {
+        if !python3_available() {
+            return;
+        }
+        let dir = TempDirGuard::new("prewarm-hook");
+        let script = write_mock_acp_script(&dir.path);
+        let pool = Arc::new(AcpSessionPool::new());
+        let spec = AcpLaunchSpec {
+            agent: AcpAgentKind::OpenCode,
+            transport: AcpTransportKind::AcpStdio,
+            executable: script,
+            arguments: vec!["acp".to_string()],
+        };
+
+        assert!(!pool.has_warm_session(AcpAgentKind::OpenCode).await);
+        assert!(
+            pool.prewarm_spec(spec.clone(), Some(dir.path.clone()))
+                .await
+                .unwrap()
+        );
+        // Calling prewarm again is a no-op when already warm.
+        assert!(
+            !pool
+                .prewarm_spec(spec.clone(), Some(dir.path.clone()))
+                .await
+                .unwrap()
+        );
+        assert!(pool.has_warm_session(AcpAgentKind::OpenCode).await);
+
+        let client = AcpClient::from_launch_spec(spec)
+            .with_cwd(dir.path.clone())
+            .with_pool(Arc::clone(&pool));
+        let (out, metrics) = client
+            .prompt_messages_with_metrics(
+                &[LlmMessage::user("first-after-prewarm")],
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(metrics.was_warm, "Turn 1 after prewarm should be warm");
+        assert!(metrics.acquire_ms < 5.0);
+        assert!(out.text.contains("turn=1"));
+
+        pool.close_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_stream_json_persistent_transport_and_print_fallback() {
+        if !python3_available() {
+            return;
+        }
+        let dir = TempDirGuard::new("claude-stream-json");
+
+        // 1. Mock `claude` supporting persistent stream-json across multiple turns.
+        let stream_script = write_executable(
+            &dir.path,
+            "mock_claude_stream.py",
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+pid = os.getpid()
+turn = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    turn += 1
+    content = msg.get("message", {}).get("content", "")
+    if turn == 1:
+        sys.stdout.write(json.dumps({"type": "system", "subtype": "init", "session_id": f"claude-sess-{pid}"}) + "\n")
+    reply = f"claude-pid={pid} turn={turn} msg={content}"
+    sys.stdout.write(json.dumps({
+        "type": "assistant",
+        "session_id": f"claude-sess-{pid}",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}
+    }) + "\n")
+    sys.stdout.write(json.dumps({
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "session_id": f"claude-sess-{pid}",
+        "stop_reason": "end_turn",
+        "result": reply
+    }) + "\n")
+    sys.stdout.flush()
+"#,
+        );
+
+        let client = AcpClient::from_launch_spec(AcpLaunchSpec {
+            agent: AcpAgentKind::ClaudeCode,
+            transport: AcpTransportKind::ClaudeStreamJson,
+            executable: stream_script,
+            arguments: launch_arguments_for(
+                AcpAgentKind::ClaudeCode,
+                AcpTransportKind::ClaudeStreamJson,
+            ),
+        })
+        .with_cwd(dir.path.clone());
+
+        let (r1, m1) = client
+            .prompt_messages_with_metrics(&[LlmMessage::user("hello")], Duration::from_secs(5))
+            .await
+            .unwrap();
+        let (r2, m2) = client
+            .prompt_messages_with_metrics(&[LlmMessage::user("again")], Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        assert!(!m1.was_warm);
+        assert!(
+            m2.was_warm,
+            "Claude stream-json turn 2 should reuse live process"
+        );
+        assert_eq!(
+            r1.text.split_whitespace().next(),
+            r2.text.split_whitespace().next(),
+            "Both turns must execute on the same persistent Claude process"
+        );
+        assert!(r1.text.contains("turn=1 msg=hello"));
+        assert!(r2.text.contains("turn=2 msg=again"));
+        client.close().await;
+
+        // 2. Mock legacy `claude` that rejects `--input-format stream-json` -> auto fallback to `claude -p`.
+        let legacy_script = write_executable(
+            &dir.path,
+            "mock_claude_legacy.py",
+            r#"#!/usr/bin/env python3
+import json, sys
+
+if "--input-format" in sys.argv:
+    sys.stderr.write("error: unknown option '--input-format'\n")
+    sys.exit(1)
+
+prompt = sys.stdin.read().strip()
+sys.stdout.write(json.dumps({"is_error": False, "result": f"fallback-print:{prompt}"}) + "\n")
+"#,
+        );
+
+        let mut legacy_session = AcpSession::connect(
+            AcpLaunchSpec {
+                agent: AcpAgentKind::ClaudeCode,
+                transport: AcpTransportKind::ClaudeStreamJson,
+                executable: legacy_script,
+                arguments: launch_arguments_for(
+                    AcpAgentKind::ClaudeCode,
+                    AcpTransportKind::ClaudeStreamJson,
+                ),
+            },
+            Some(dir.path.clone()),
+        )
+        .await
+        .unwrap();
+
+        let out = legacy_session
+            .prompt(
+                AcpPromptInput {
+                    text: "ping".to_string(),
+                    images: Vec::new(),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.text, "fallback-print:ping");
+        assert_eq!(
+            legacy_session.spec().transport,
+            AcpTransportKind::ClaudeCliPrint
+        );
+    }
+
     #[tokio::test]
     #[ignore = "live smoke test against locally installed ACP CLI agents"]
     async fn live_smoke_test_installed_agents() {
@@ -2065,28 +3045,76 @@ for line in sys.stdin:
                 status.transport,
                 status.executable_path.as_ref().unwrap().display()
             );
-            let client = AcpClient::for_agent(status.agent).expect("launch spec");
-            match client
-                .prompt_messages(
+            // Use an isolated pool so we cleanly measure cold turn 1 vs warm turn 2 (even across new AcpClient).
+            let pool = Arc::new(AcpSessionPool::new());
+            let spec = status.launch_spec().expect("launch spec");
+            let client1 = AcpClient::from_launch_spec(spec.clone()).with_pool(Arc::clone(&pool));
+            match client1
+                .prompt_messages_with_metrics(
                     &[LlmMessage::user(
                         "What is 2 + 2? Reply with just the number.",
                     )],
-                    Duration::from_secs(30),
+                    Duration::from_secs(45),
                 )
                 .await
             {
-                Ok(out) => {
+                Ok((out1, m1)) => {
                     println!(
-                        "[PASS] {} replied: {:?}",
+                        "[PASS T1 COLD] {} replied={:?} was_warm={} acquire_ms={:.2} total_ms={:.2}",
                         status.agent.display_name(),
-                        out.text.trim()
+                        out1.text.trim(),
+                        m1.was_warm,
+                        m1.acquire_ms,
+                        m1.total_ms
                     );
                     assert!(
-                        out.text.contains('4'),
+                        out1.text.contains('4'),
                         "{} reply did not contain 4: {:?}",
                         status.agent.display_name(),
-                        out.text
+                        out1.text
                     );
+
+                    // Turn 2 via a fresh AcpClient sharing the same pool (cross-task warm reuse!).
+                    let client2 = AcpClient::from_launch_spec(spec).with_pool(Arc::clone(&pool));
+                    match client2
+                        .prompt_messages_with_metrics(
+                            &[LlmMessage::user(
+                                "What is 3 + 3? Reply with just the number.",
+                            )],
+                            Duration::from_secs(45),
+                        )
+                        .await
+                    {
+                        Ok((out2, m2)) => {
+                            println!(
+                                "[PASS T2 WARM] {} replied={:?} was_warm={} acquire_ms={:.2} total_ms={:.2} (acquire_saved={:.2}ms, total_saved={:.2}ms)",
+                                status.agent.display_name(),
+                                out2.text.trim(),
+                                m2.was_warm,
+                                m2.acquire_ms,
+                                m2.total_ms,
+                                m1.acquire_ms - m2.acquire_ms,
+                                m1.total_ms - m2.total_ms
+                            );
+                            assert!(
+                                m2.was_warm,
+                                "{} turn 2 should reuse warm session",
+                                status.agent.display_name()
+                            );
+                            assert!(
+                                out2.text.contains('6'),
+                                "{} reply did not contain 6: {:?}",
+                                status.agent.display_name(),
+                                out2.text
+                            );
+                        }
+                        Err(err) => {
+                            println!(
+                                "[NOTE T2] {} returned error on warm turn: {err}",
+                                status.agent.display_name()
+                            );
+                        }
+                    }
                 }
                 Err(err) => {
                     println!(
@@ -2095,7 +3123,7 @@ for line in sys.stdin:
                     );
                 }
             }
-            client.close().await;
+            pool.close_all().await;
         }
     }
 }

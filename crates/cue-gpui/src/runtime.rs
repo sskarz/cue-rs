@@ -21,8 +21,9 @@ use cue_audio::stt::WhisperApiStt;
 use cue_core::{
     AUTO_CHECK_STARTUP_DELAY_SECS, AcpAgentKind, ActionKind, ActionPlanner, ActionStep,
     AppSettings, BoxFuture, ConfigStore, ConfirmationHandler, ConfirmationResponse, CuePose,
-    ImageAttachment, InstallContext, LlmClient, LlmError, LlmMessage, LlmProvider, LlmRequest,
-    Orchestrator, OrchestratorConfig, OrchestratorError, PlannerOutput, PreparedUpdate, SafetyRisk,
+    FrameDiffMetrics, ImageAttachment, InstallContext, LlmClient, LlmError, LlmMessage,
+    LlmProvider, LlmRequest, LumaFrame, Orchestrator, OrchestratorConfig, OrchestratorError,
+    PlannerOutput, PreparedUpdate, SafetyRisk, SettleConfig, SettleState, SettleWatcher,
     SpendingGuard, StepExecutor, StepOutcome, StepOutput, StepRecord, StreamEvent, ThemeMode,
     TokenUsage, UP_TO_DATE_AUTO_HIDE_SECS, UpdateCenter, UpdateChecker, UpdatePhase,
     UpdateSnapshot, WorldModel, WorldState, current_install_context, discover_agent,
@@ -906,8 +907,42 @@ fn strip_bundle_suffix(app: &str) -> &str {
     }
 }
 
+/// Resolves a safe allowlisted `folder:<Name>` target (`Downloads`, `Desktop`, `Documents`)
+/// into a platform-native folder open command without allowing arbitrary paths.
+fn open_folder_command_plan(folder_target: &str, os: TargetOs) -> Result<CommandPlan, String> {
+    let canonical = match folder_target.trim().to_ascii_lowercase().as_str() {
+        "downloads" => "Downloads",
+        "desktop" => "Desktop",
+        "documents" => "Documents",
+        other => {
+            return Err(format!(
+                "Unsupported local folder \"{other}\" (allowed: Downloads, Desktop, Documents)"
+            ));
+        }
+    };
+    let home = match os {
+        TargetOs::Windows => std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_else(|_| "C:\\Users\\Public".to_string()),
+        TargetOs::MacOs | TargetOs::Linux => std::env::var("HOME").unwrap_or_else(|_| "~".into()),
+    };
+    let path = PathBuf::from(home).join(canonical);
+    let path_str = path.to_string_lossy().into_owned();
+    Ok(match os {
+        TargetOs::MacOs => CommandPlan::new("open", &[&path_str]),
+        TargetOs::Windows => CommandPlan::new("explorer", &[&path_str]),
+        TargetOs::Linux => CommandPlan::new("xdg-open", &[&path_str]),
+    })
+}
+
 fn open_app_command_plans(app: &str, os: TargetOs) -> Result<Vec<CommandPlan>, String> {
     let app = validate_launch_name(app, "Application name")?;
+    if let Some(folder_name) = app
+        .strip_prefix("folder:")
+        .or_else(|| app.strip_prefix("FOLDER:"))
+    {
+        return Ok(vec![open_folder_command_plan(folder_name, os)?]);
+    }
     let app = strip_bundle_suffix(app);
     if app.is_empty() {
         return Err("Application name is empty".to_string());
@@ -2212,6 +2247,137 @@ struct WorldFingerprint {
     visible_controls: Vec<String>,
 }
 
+/// Internal target prefix for local semantic `wait_for` steps encoded inside `ActionKind::KeyCombo`.
+const SEMANTIC_WAIT_FOR_PREFIX: &str = "__cue_wait_for__:";
+/// Internal target prefix for local semantic `wait_gone` steps encoded inside `ActionKind::KeyCombo`.
+const SEMANTIC_WAIT_GONE_PREFIX: &str = "__cue_wait_gone__:";
+/// Polling cadence for local AX semantic waits (`wait_for` / `wait_gone`).
+const SEMANTIC_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Default timeout for `wait_for` / `wait_gone` when the planner omits `timeout_ms`.
+const DEFAULT_SEMANTIC_WAIT_TIMEOUT_MS: u64 = 5_000;
+/// Minimum allowed timeout for `wait_for` / `wait_gone`.
+const MIN_SEMANTIC_WAIT_TIMEOUT_MS: u64 = 50;
+/// Maximum allowed timeout for `wait_for` / `wait_gone`.
+const MAX_SEMANTIC_WAIT_TIMEOUT_MS: u64 = 30_000;
+/// Default scroll wheel delta (in logical points) for instant local scroll commands.
+const LOCAL_SCROLL_STEP_DELTA: f32 = 320.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SemanticWaitKind {
+    Appear,
+    Disappear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemanticWaitSpec {
+    kind: SemanticWaitKind,
+    pattern: String,
+    timeout: Duration,
+}
+
+fn encode_semantic_wait_step(
+    kind: SemanticWaitKind,
+    pattern: &str,
+    timeout_ms: Option<u64>,
+) -> Result<ActionStep, OrchestratorError> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err(OrchestratorError::PlannerError(
+            "wait_for / wait_gone requires a non-empty target pattern".into(),
+        ));
+    }
+    let clamped_ms = timeout_ms
+        .unwrap_or(DEFAULT_SEMANTIC_WAIT_TIMEOUT_MS)
+        .clamp(MIN_SEMANTIC_WAIT_TIMEOUT_MS, MAX_SEMANTIC_WAIT_TIMEOUT_MS);
+    let (prefix, op_label) = match kind {
+        SemanticWaitKind::Appear => (SEMANTIC_WAIT_FOR_PREFIX, "wait_for"),
+        SemanticWaitKind::Disappear => (SEMANTIC_WAIT_GONE_PREFIX, "wait_gone"),
+    };
+    Ok(ActionStep::new(
+        ActionKind::KeyCombo,
+        format!("{prefix}{clamped_ms}:{trimmed}"),
+    )
+    .with_label(format!("{op_label} {trimmed}")))
+}
+
+fn parse_semantic_wait_target(target: &str) -> Option<SemanticWaitSpec> {
+    let (kind, rest) = if let Some(rest) = target.strip_prefix(SEMANTIC_WAIT_FOR_PREFIX) {
+        (SemanticWaitKind::Appear, rest)
+    } else {
+        let rest = target.strip_prefix(SEMANTIC_WAIT_GONE_PREFIX)?;
+        (SemanticWaitKind::Disappear, rest)
+    };
+    let (ms_str, pattern) = rest.split_once(':')?;
+    let timeout_ms = ms_str
+        .parse::<u64>()
+        .unwrap_or(DEFAULT_SEMANTIC_WAIT_TIMEOUT_MS)
+        .clamp(MIN_SEMANTIC_WAIT_TIMEOUT_MS, MAX_SEMANTIC_WAIT_TIMEOUT_MS);
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return None;
+    }
+    Some(SemanticWaitSpec {
+        kind,
+        pattern: pattern.to_string(),
+        timeout: Duration::from_millis(timeout_ms),
+    })
+}
+
+/// Checks whether any pipe-separated case-insensitive needle matches the AX snapshot
+/// (window title, app name, browser URL, or any AX node title/value/role).
+fn snapshot_matches_pattern(snapshot: &AxSnapshot, pattern: &str) -> Option<String> {
+    let needles: Vec<String> = pattern
+        .split('|')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if needles.is_empty() {
+        return None;
+    }
+    let matches_any = |haystack: &str| -> Option<String> {
+        if haystack.is_empty() {
+            return None;
+        }
+        let lower = haystack.to_ascii_lowercase();
+        needles.iter().find(|n| lower.contains(n.as_str())).cloned()
+    };
+
+    if let Some(hit) = matches_any(&snapshot.window_title) {
+        return Some(hit);
+    }
+    if let Some(hit) = matches_any(&snapshot.app.name) {
+        return Some(hit);
+    }
+    if let Some(url) = snapshot.browser_url.as_deref()
+        && let Some(hit) = matches_any(url)
+    {
+        return Some(hit);
+    }
+    for node in &snapshot.nodes {
+        if let Some(hit) = matches_any(&node.title) {
+            return Some(hit);
+        }
+        if let Some(val) = node.value.as_deref()
+            && let Some(hit) = matches_any(val)
+        {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// Recognizes instant local scroll steps emitted by SWM-Lite (`Scroll down` / `Scroll up`).
+fn parse_local_scroll_step(step: &ActionStep) -> Option<(f32, f32)> {
+    if step.kind != ActionKind::KeyCombo {
+        return None;
+    }
+    match step.label.as_deref()?.trim() {
+        "Scroll down" => Some((0.0, -LOCAL_SCROLL_STEP_DELTA)),
+        "Scroll up" => Some((0.0, LOCAL_SCROLL_STEP_DELTA)),
+        _ => None,
+    }
+}
+
 /// Shared per-task vision state so `PlatformStepExecutor::observe` and
 /// `LlmActionPlanner::next_plan` agree on when screenshots can be skipped.
 #[derive(Debug, Default, Clone)]
@@ -2222,6 +2388,8 @@ struct VisionState {
     last_world_fingerprint: Option<WorldFingerprint>,
     stalled: bool,
     last_rich_app: Option<String>,
+    cv_watcher: SettleWatcher,
+    last_cv_metrics: Option<FrameDiffMetrics>,
 }
 
 type VisionStateSlot = Arc<Mutex<VisionState>>;
@@ -2316,6 +2484,13 @@ impl PlatformStepExecutor {
                 open_app_step(&step.target).await
             }
             ActionKind::KeyCombo => {
+                if let Some(spec) = parse_semantic_wait_target(&step.target) {
+                    return self.semantic_wait_step(&spec).await;
+                }
+                if let Some((dx, dy)) = parse_local_scroll_step(step) {
+                    let (sx, sy) = self.anchor_for_non_pointer_action();
+                    return self.scroll_at(sx, sy, dx, dy);
+                }
                 let (kx, ky) = self.anchor_for_non_pointer_action();
                 self.cursor.show_key_combo(kx, ky, &step.target);
                 press_keys_with_os(&*self.backend, &step.target, TargetOs::current())
@@ -2410,7 +2585,6 @@ impl PlatformStepExecutor {
     }
 
     /// Non-blocking scroll helper wired to `CursorDriver::show_scroll`.
-    #[allow(dead_code)]
     fn scroll_at(&self, x: f32, y: f32, dx: f32, dy: f32) -> Result<StepOutput, OrchestratorError> {
         self.cursor.show_scroll(x, y, dx, dy);
         self.backend
@@ -2419,6 +2593,106 @@ impl PlatformStepExecutor {
         Ok(StepOutput::ok(format!(
             "Scrolled ({dx:.0}, {dy:.0}) at ({x:.0}, {y:.0})"
         )))
+    }
+
+    /// Executes a local semantic `wait_for` / `wait_gone` step by polling the AX tree every
+    /// `50 ms` up to `spec.timeout`, returning immediately when the condition is satisfied
+    /// instead of burning a 2–4 s LLM polling turn.
+    async fn semantic_wait_step(
+        &self,
+        spec: &SemanticWaitSpec,
+    ) -> Result<StepOutput, OrchestratorError> {
+        let started = Instant::now();
+        let deadline = started + spec.timeout;
+        loop {
+            let backend = Arc::clone(&self.backend);
+            let snapshot =
+                tokio::task::spawn_blocking(move || backend.snapshot_tree(SNAPSHOT_DEPTH))
+                    .await
+                    .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?
+                    .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?;
+
+            let matched = snapshot_matches_pattern(&snapshot, &spec.pattern);
+            match (spec.kind, matched) {
+                (SemanticWaitKind::Appear, Some(hit)) => {
+                    self.store_snapshot(snapshot);
+                    let elapsed_ms = started.elapsed().as_millis();
+                    return Ok(StepOutput::ok(format!(
+                        "wait_for matched \"{hit}\" in {elapsed_ms} ms"
+                    )));
+                }
+                (SemanticWaitKind::Disappear, None) => {
+                    self.store_snapshot(snapshot);
+                    let elapsed_ms = started.elapsed().as_millis();
+                    return Ok(StepOutput::ok(format!(
+                        "wait_gone \"{}\" cleared in {elapsed_ms} ms",
+                        spec.pattern
+                    )));
+                }
+                _ => {}
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                let elapsed_ms = started.elapsed().as_millis();
+                let verb = match spec.kind {
+                    SemanticWaitKind::Appear => "appear",
+                    SemanticWaitKind::Disappear => "disappear",
+                };
+                return Ok(StepOutput::failed(format!(
+                    "Timed out after {elapsed_ms} ms waiting for \"{}\" to {verb}",
+                    spec.pattern
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(SEMANTIC_WAIT_POLL_INTERVAL.min(remaining)).await;
+        }
+    }
+
+    /// Polls tiny `96×54` 48-tile Sobel frame diffs via [`SettleWatcher`] until the UI settles
+    /// or `timeout` elapses, avoiding blind fixed sleeps after visual transitions.
+    #[allow(dead_code)]
+    async fn wait_for_ui_settle(
+        &self,
+        poll_interval: Duration,
+        timeout: Duration,
+    ) -> Option<FrameDiffMetrics> {
+        let started = Instant::now();
+        let deadline = started + timeout;
+        let mut watcher = SettleWatcher::new(SettleConfig::default());
+        let mut last_metrics = None;
+
+        loop {
+            let backend = Arc::clone(&self.backend);
+            let frame = tokio::task::spawn_blocking(move || {
+                backend.capture_active_window_or_primary().ok()
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if let Some(frame) = frame
+                && let Some(luma) = LumaFrame::from_image_bytes(&frame.png_bytes)
+            {
+                let (state, metrics) = watcher.push(luma);
+                if metrics.is_some() {
+                    last_metrics = metrics;
+                }
+                if state == SettleState::Settled {
+                    if let Ok(mut vs) = self.vision_state.lock() {
+                        vs.last_cv_metrics = last_metrics;
+                    }
+                    return last_metrics;
+                }
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                return last_metrics;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(poll_interval.min(remaining)).await;
+        }
     }
 
     /// Non-blocking drag helper wired to `CursorDriver::show_drag`.
@@ -2714,11 +2988,16 @@ impl StepExecutor for PlatformStepExecutor {
             let snapshot =
                 snapshot_res.map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?;
             this.store_snapshot(snapshot.clone());
-            if let Some((frame, mapping)) = screenshot_pair {
+            let observed_cv_luma = if let Some((frame, mapping)) = screenshot_pair {
+                let luma = LumaFrame::from_image_bytes(&frame.png_bytes);
                 this.store_screenshot(frame, mapping);
-            } else if let Ok(mut guard) = this.screenshot_cache.lock() {
-                *guard = None;
-            }
+                luma
+            } else {
+                if let Ok(mut guard) = this.screenshot_cache.lock() {
+                    *guard = None;
+                }
+                None
+            };
 
             let app_name = if !snapshot.app.name.trim().is_empty() {
                 snapshot.app.name.clone()
@@ -2742,6 +3021,10 @@ impl StepExecutor for PlatformStepExecutor {
             let focused_value = focused.and_then(|node| node.value.clone());
 
             if let Ok(mut vs) = this.vision_state.lock() {
+                if let Some(luma) = observed_cv_luma {
+                    let (_, metrics) = vs.cv_watcher.push(luma);
+                    vs.last_cv_metrics = metrics;
+                }
                 let fp = WorldFingerprint {
                     frontmost_app: app_name.clone(),
                     window_title: window_title.clone(),
@@ -3002,7 +3285,10 @@ const PLANNER_SYSTEM_PROMPT: &str = concat!(
     "type_text (put the words to type in \"text\"; include \"target\" only when the current screen state lists a field with that exact visible title; does not submit), ",
     "In a browser, focus the address bar with key \"Cmd+L\", then type_text the URL or search query with no target, then key \"Return\". ",
     "key (only keyboard chords such as Return, Tab, Escape, Cmd+K, Cmd+N; never an app or button name; Cmd maps to the platform modifier on Windows/Linux), ",
-    "open_app (target is the application name), open_url (url is the address). ",
+    "open_app (target is the application name), open_url (url is the address), ",
+    "wait_for (target is pipe-separated text like \"Save|Done\" to wait for locally; optional timeout_ms), ",
+    "wait_gone (target is pipe-separated text like \"Uploading|Loading\" to wait until it disappears locally; optional timeout_ms). ",
+    "Use wait_for or wait_gone inside a batch whenever waiting for a dialog, download, or page load instead of burning another turn. ",
     "To scroll, use key \"PageDown\"/\"PageUp\"/\"Down\"/\"Up\". ",
     "Every step must use one of those ops — never add a step with op \"done\"; to finish, return the done shape. ",
     "Prefer a tight, deterministic multi-step batch in a single response whenever the next steps do not depend on unknown screen state (for example: [{\"op\":\"open_app\",\"target\":\"Discord\"},{\"op\":\"key\",\"target\":\"Cmd+K\"},{\"op\":\"type_text\",\"text\":\"san-tics\"},{\"op\":\"key\",\"target\":\"Return\"}] instead of 4 separate turns). ",
@@ -3714,7 +4000,7 @@ fn plan_retry_correction(err: &OrchestratorError) -> String {
          (no prose, no markdown fences, no tool calls), either \
          {{\"status\":\"done\",\"summary\":\"concise result\"}} or \
          {{\"status\":\"steps\",\"steps\":[{{\"op\":\"press\",\"target\":\"exact visible control title\"}}]}}. \
-         Allowed ops are press, type_text, key, open_app, and open_url."
+         Allowed ops are press, type_text, key, open_app, open_url, wait_for, and wait_gone."
     )
 }
 
@@ -3754,6 +4040,20 @@ where
     })
 }
 
+fn de_opt_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(number)) => number
+            .as_u64()
+            .or_else(|| number.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64)),
+        Some(serde_json::Value::String(text)) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum RawPlannerJson {
@@ -3787,6 +4087,10 @@ struct RawStepJson {
     label: Option<String>,
     #[serde(default, deserialize_with = "de_opt_lossy_string")]
     app: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_lossy_string")]
+    pattern: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    timeout_ms: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_f32")]
     x: Option<f32>,
     #[serde(default, deserialize_with = "de_opt_f32")]
@@ -3872,6 +4176,26 @@ fn parse_plan_strict(
             // are dropped (the orchestrator already settles between steps).
             let mut parsed_steps = Vec::new();
             for raw_step in steps {
+                if let Some(wait_kind) =
+                    semantic_wait_kind_from_raw(raw_step.kind.as_deref(), raw_step.op.as_deref())
+                {
+                    let pattern = raw_step
+                        .pattern
+                        .as_deref()
+                        .or_else(|| {
+                            (!raw_step.target.trim().is_empty()).then_some(raw_step.target.as_str())
+                        })
+                        .or(raw_step.text.as_deref())
+                        .or(raw_step.value.as_deref())
+                        .or(raw_step.label.as_deref())
+                        .unwrap_or("");
+                    parsed_steps.push(encode_semantic_wait_step(
+                        wait_kind,
+                        pattern,
+                        raw_step.timeout_ms,
+                    )?);
+                    continue;
+                }
                 let Some(kind) =
                     parse_step_action(raw_step.kind.as_deref(), raw_step.op.as_deref())?
                 else {
@@ -3894,6 +4218,23 @@ fn parse_plan_strict(
 
 fn canonical_action_token(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace(['-', ' '], "_")
+}
+
+fn semantic_wait_kind_from_raw(kind: Option<&str>, op: Option<&str>) -> Option<SemanticWaitKind> {
+    for raw in [kind, op].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match canonical_action_token(trimmed).as_str() {
+            "wait_for" | "wait_until" => return Some(SemanticWaitKind::Appear),
+            "wait_gone" | "wait_until_gone" | "wait_disappear" => {
+                return Some(SemanticWaitKind::Disappear);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn action_kind_from_kind_name(token: &str) -> Option<ActionKind> {
@@ -7411,5 +7752,169 @@ mod tests {
         assert!(user_content.contains("No screenshot"), "{user_content}");
         assert!(screen_map.lock().unwrap().is_none());
         server.join();
+    }
+
+    #[test]
+    fn planner_parses_wait_for_and_wait_gone_and_prompt_documents_them() {
+        assert!(PLANNER_SYSTEM_PROMPT.contains("wait_for"));
+        assert!(PLANNER_SYSTEM_PROMPT.contains("wait_gone"));
+
+        let raw = r#"{
+            "status": "steps",
+            "steps": [
+                {"op": "press", "target": "Export"},
+                {"op": "wait_for", "target": "Save|Done", "timeout_ms": 2500},
+                {"op": "wait_gone", "pattern": "Uploading|Loading", "timeout_ms": 4000}
+            ]
+        }"#;
+        let parsed = parse_plan_strict(raw, None).expect("wait_for/wait_gone should parse");
+        let PlannerOutput::Steps { steps, .. } = parsed else {
+            panic!("expected steps");
+        };
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].kind, ActionKind::Click);
+
+        let wf = parse_semantic_wait_target(&steps[1].target).expect("wait_for spec");
+        assert_eq!(wf.kind, SemanticWaitKind::Appear);
+        assert_eq!(wf.pattern, "Save|Done");
+        assert_eq!(wf.timeout, Duration::from_millis(2500));
+
+        let wg = parse_semantic_wait_target(&steps[2].target).expect("wait_gone spec");
+        assert_eq!(wg.kind, SemanticWaitKind::Disappear);
+        assert_eq!(wg.pattern, "Uploading|Loading");
+        assert_eq!(wg.timeout, Duration::from_millis(4000));
+    }
+
+    #[test]
+    fn open_folder_command_plans_support_allowlisted_folders_and_reject_others() {
+        for folder in ["folder:Downloads", "folder:Desktop", "folder:Documents"] {
+            let mac = open_app_command_plans(folder, TargetOs::MacOs).unwrap();
+            assert_eq!(mac[0].program, "open");
+            assert_eq!(mac[0].args.len(), 1);
+            assert!(mac[0].args[0].ends_with(&folder["folder:".len()..]));
+
+            let win = open_app_command_plans(folder, TargetOs::Windows).unwrap();
+            assert_eq!(win[0].program, "explorer");
+
+            let lin = open_app_command_plans(folder, TargetOs::Linux).unwrap();
+            assert_eq!(lin[0].program, "xdg-open");
+        }
+        assert!(open_app_command_plans("folder:../etc", TargetOs::MacOs).is_err());
+        assert!(open_app_command_plans("folder:.ssh", TargetOs::MacOs).is_err());
+    }
+
+    #[tokio::test]
+    async fn semantic_wait_for_and_wait_gone_exit_early_in_milliseconds() {
+        let mock = Arc::new(MockPlatform::new());
+        mock.set_accessibility_permission(true);
+        mock.set_ax_nodes(vec![ax_node(
+            "AXStaticText",
+            "Uploading file...",
+            rect(40.0, 40.0, 200.0, 30.0),
+            false,
+            vec![],
+        )]);
+
+        let executor = test_executor(Arc::clone(&mock) as Arc<dyn PlatformBackend>, None);
+
+        // Spawn a background state flip after 65 ms: "Uploading" clears and "Save" appears.
+        let flipper = Arc::clone(&mock);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(65)).await;
+            flipper.set_ax_nodes(vec![ax_node(
+                "AXButton",
+                "Save",
+                rect(120.0, 220.0, 90.0, 32.0),
+                false,
+                vec![],
+            )]);
+        });
+
+        let wait_for_step =
+            encode_semantic_wait_step(SemanticWaitKind::Appear, "Save|Done", Some(3_000)).unwrap();
+        let t0 = Instant::now();
+        let out = executor.execute_step(&wait_for_step).await.unwrap();
+        let wait_for_ms = t0.elapsed().as_millis();
+        eprintln!(
+            "semantic wait_for early-exit: {wait_for_ms} ms ({})",
+            out.summary
+        );
+        assert!(out.succeeded, "{}", out.summary);
+        assert!(
+            wait_for_ms < 500,
+            "wait_for should exit early instead of burning a 3s turn, took {wait_for_ms} ms"
+        );
+
+        // Now test wait_gone: put "Loading" on screen and clear it after 65 ms.
+        mock.set_ax_nodes(vec![ax_node(
+            "AXStaticText",
+            "Loading results...",
+            rect(40.0, 40.0, 200.0, 30.0),
+            false,
+            vec![],
+        )]);
+        let clearer = Arc::clone(&mock);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(65)).await;
+            clearer.set_ax_nodes(vec![ax_node(
+                "AXButton",
+                "Ready",
+                rect(120.0, 220.0, 90.0, 32.0),
+                false,
+                vec![],
+            )]);
+        });
+
+        let wait_gone_step = encode_semantic_wait_step(
+            SemanticWaitKind::Disappear,
+            "Uploading|Loading",
+            Some(3_000),
+        )
+        .unwrap();
+        let t1 = Instant::now();
+        let out_gone = executor.execute_step(&wait_gone_step).await.unwrap();
+        let wait_gone_ms = t1.elapsed().as_millis();
+        eprintln!(
+            "semantic wait_gone early-exit: {wait_gone_ms} ms ({})",
+            out_gone.summary
+        );
+        assert!(out_gone.succeeded, "{}", out_gone.summary);
+        assert!(
+            wait_gone_ms < 500,
+            "wait_gone should exit early instead of burning a 3s turn, took {wait_gone_ms} ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_scroll_and_cv_settle_watcher_execute_fast() {
+        let mock = Arc::new(MockPlatform::new());
+        mock.set_accessibility_permission(true);
+        let executor = test_executor(Arc::clone(&mock) as Arc<dyn PlatformBackend>, None);
+
+        let scroll_step =
+            ActionStep::new(ActionKind::KeyCombo, "PageDown").with_label("Scroll down");
+        let t0 = Instant::now();
+        let out = executor.execute_step(&scroll_step).await.unwrap();
+        let scroll_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        eprintln!(
+            "local scroll down execution: {scroll_ms:.3} ms ({})",
+            out.summary
+        );
+        assert!(out.succeeded);
+        assert!(
+            scroll_ms < 20.0,
+            "expected <20 ms scroll, got {scroll_ms:.3} ms"
+        );
+
+        // CV settle check on identical static frames settles in 2 poll intervals.
+        let t1 = Instant::now();
+        let metrics = executor
+            .wait_for_ui_settle(Duration::from_millis(15), Duration::from_millis(500))
+            .await
+            .expect("should return CV diff metrics");
+        let settle_ms = t1.elapsed().as_millis();
+        eprintln!("cv_watch settle check: {settle_ms} ms (metrics={metrics:?})");
+        assert!(metrics.is_settled);
+        assert!(settle_ms < 250);
     }
 }

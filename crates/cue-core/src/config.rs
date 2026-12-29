@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
 use uuid::Uuid;
@@ -466,6 +467,40 @@ pub fn resolve_swm_lite_enabled(env_override: Option<&str>, saved_setting: Optio
     }
 }
 
+/// Backwards-compatible ACP provider preferences stored alongside [`AppSettings`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpConfig {
+    /// Enable Codex Fast mode (`service_tier="fast"` / `--enable fast_mode`) per process
+    /// without modifying the user's global Codex configuration.
+    #[serde(default)]
+    pub codex_fast_mode: bool,
+}
+
+/// Resolve the Codex Fast mode setting from an optional environment override and saved preference.
+///
+/// Defaults to `false` when neither is set.
+pub fn resolve_codex_fast_mode(env_override: Option<&str>, saved_setting: Option<bool>) -> bool {
+    match env_override {
+        Some(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on" | "fast"
+        ),
+        None => saved_setting.unwrap_or(false),
+    }
+}
+
+/// Resolves whether Codex Fast mode is active from `CUE_CODEX_FAST_MODE` or the default `ConfigStore`.
+pub fn resolve_codex_fast_mode_active() -> bool {
+    let env_val = resolve_env_var("CUE_CODEX_FAST_MODE");
+    if env_val.is_some() {
+        return resolve_codex_fast_mode(env_val.as_deref(), None);
+    }
+    let saved = ConfigStore::for_default_location()
+        .ok()
+        .and_then(|store| store.codex_fast_mode().ok().flatten());
+    resolve_codex_fast_mode(None, saved)
+}
+
 /// Resolves an optional `CUE_LLM_PROVIDER` environment override into an [`crate::acp::AcpAgentKind`]
 /// when the user targets one of the subscription CLI agents (`claude_code`, `codex`, `antigravity`, `opencode`).
 pub fn resolve_acp_provider_override() -> Option<crate::acp::AcpAgentKind> {
@@ -575,6 +610,54 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// Reads the optional `codex_fast_mode` preference without changing the existing settings schema.
+    pub fn codex_fast_mode(&self) -> Result<Option<bool>, ConfigError> {
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&self.path)?)?;
+        Ok(value
+            .get("codex_fast_mode")
+            .and_then(serde_json::Value::as_bool))
+    }
+
+    /// Set or clear the optional `codex_fast_mode` preference while preserving all other settings.
+    pub fn set_codex_fast_mode(&self, enabled: Option<bool>) -> Result<(), ConfigError> {
+        let mut value = if self.path.exists() {
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&self.path)?)?
+        } else {
+            serde_json::to_value(AppSettings::default())?
+        };
+        let object = value.as_object_mut().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "settings must be an object",
+            )
+        })?;
+        if let Some(enabled) = enabled {
+            object.insert("codex_fast_mode".into(), enabled.into());
+        } else {
+            object.remove("codex_fast_mode");
+        }
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!(".settings.{}.tmp", Uuid::new_v4()));
+        fs::write(&tmp, serde_json::to_vec_pretty(&value)?)?;
+        #[cfg(target_os = "windows")]
+        if self.path.exists() {
+            fs::remove_file(&self.path)?;
+        }
+        if let Err(err) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
     /// Loads [`AppSettings`] from disk, returning [`AppSettings::default()`] if the file
     /// does not yet exist.
     pub fn load(&self) -> Result<AppSettings, ConfigError> {
@@ -611,6 +694,9 @@ impl ConfigStore {
         let mut value = serde_json::to_value(settings)?;
         if let Some(enabled) = self.swm_lite_enabled()? {
             value["swm_lite_enabled"] = enabled.into();
+        }
+        if let Some(enabled) = self.codex_fast_mode()? {
+            value["codex_fast_mode"] = enabled.into();
         }
         let json = serde_json::to_string_pretty(&value)?;
         let file_name = self
@@ -859,5 +945,32 @@ mod tests {
         );
         assert_eq!(resolve_env_var_with_files("", None, &files), None);
         assert_eq!(resolve_env_var_with_files("1BAD", None, &files), None);
+    }
+
+    #[test]
+    fn codex_fast_mode_resolution_serde_default_and_round_trip() {
+        // Backwards-compatible serde(default) when key is absent in JSON.
+        let empty: AcpConfig = serde_json::from_str("{}").unwrap();
+        assert!(!empty.codex_fast_mode);
+        let enabled: AcpConfig = serde_json::from_str(r#"{"codex_fast_mode": true}"#).unwrap();
+        assert!(enabled.codex_fast_mode);
+
+        assert!(!resolve_codex_fast_mode(None, None));
+        assert!(resolve_codex_fast_mode(None, Some(true)));
+        for v in ["1", "true", "yes", "on", "fast", " TRUE "] {
+            assert!(resolve_codex_fast_mode(Some(v), Some(false)));
+        }
+        for v in ["0", "false", "no", "off"] {
+            assert!(!resolve_codex_fast_mode(Some(v), Some(true)));
+        }
+
+        let dir = TempDirGuard::new("codex-fast-mode");
+        let store = ConfigStore::new(dir.path.join("settings.json"));
+        assert_eq!(store.codex_fast_mode().unwrap(), None);
+        store.set_codex_fast_mode(Some(true)).unwrap();
+        store.save(&store.load().unwrap()).unwrap();
+        assert_eq!(store.codex_fast_mode().unwrap(), Some(true));
+        store.set_codex_fast_mode(None).unwrap();
+        assert_eq!(store.codex_fast_mode().unwrap(), None);
     }
 }

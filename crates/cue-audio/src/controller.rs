@@ -1,9 +1,10 @@
 //! Poll-driven voice controller. The owner drives `step` while capture is active.
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::{
-    AudioCaptureSource, AudioFrame, SttConfig, SttProvider, VadEvent, VoiceActivityDetector,
-    strip_wake_word,
+    AudioCaptureSource, AudioFrame, SteerEmission, SteererConfig, StreamingSteerer, SttConfig,
+    SttProvider, VadEvent, VoiceActivityDetector, strip_wake_word,
 };
 
 /// Duration after a bare wake word during which the next spoken turn is treated as a command.
@@ -33,6 +34,8 @@ pub struct VoiceController<C, S> {
     speech: bool,
     wake_deadline: Option<Instant>,
     turn_started: Option<Instant>,
+    steerer: StreamingSteerer,
+    steer_emissions: VecDeque<SteerEmission>,
 }
 
 impl<C: AudioCaptureSource, S: SttProvider> VoiceController<C, S> {
@@ -46,7 +49,72 @@ impl<C: AudioCaptureSource, S: SttProvider> VoiceController<C, S> {
             speech: false,
             wake_deadline: None,
             turn_started: None,
+            steerer: StreamingSteerer::default(),
+            steer_emissions: VecDeque::new(),
         }
+    }
+    /// Configure the embedded [`StreamingSteerer`] used for mid-speech steering emissions.
+    pub fn with_steerer_config(mut self, config: SteererConfig) -> Self {
+        self.steerer = StreamingSteerer::new(config);
+        self
+    }
+    /// Borrow the embedded [`StreamingSteerer`].
+    pub fn steerer(&self) -> &StreamingSteerer {
+        &self.steerer
+    }
+    /// Mutably borrow the embedded [`StreamingSteerer`].
+    pub fn steerer_mut(&mut self) -> &mut StreamingSteerer {
+        &mut self.steerer
+    }
+    /// Pop the next queued [`SteerEmission`] produced by completed turns.
+    pub fn next_steer_emission(&mut self) -> Option<SteerEmission> {
+        self.steer_emissions.pop_front()
+    }
+    /// Drain all queued [`SteerEmission`]s in FIFO order.
+    pub fn drain_steer_emissions(&mut self) -> Vec<SteerEmission> {
+        self.steer_emissions.drain(..).collect()
+    }
+    /// Feed a streaming partial transcript while listening and return any immediate
+    /// [`SteerEmission`] (`EarlyLaunch`, `SteerUpdate`, or `Cancel`).
+    ///
+    /// In [`ListeningMode::WakeWord`], partials are gated by the configured wake word or an
+    /// active follow-up window just like final transcripts.
+    pub fn feed_partial_transcript(&mut self, partial: &str) -> Option<SteerEmission> {
+        self.step_partial(partial).1
+    }
+    /// Feed a streaming partial transcript while listening, returning both the UI
+    /// [`ControllerEvent::PartialTranscript`] (if wake-qualified) and any [`SteerEmission`].
+    pub fn step_partial(
+        &mut self,
+        partial: &str,
+    ) -> (Option<ControllerEvent>, Option<SteerEmission>) {
+        let Some(mode) = self.mode else {
+            return (None, None);
+        };
+        let cleaned = match mode {
+            ListeningMode::PushToTalk => partial.trim().to_owned(),
+            ListeningMode::WakeWord => {
+                let (text, matched) = strip_wake_word(partial, &self.steerer.config().wake_words);
+                let now = Instant::now();
+                let armed = match self.wake_deadline {
+                    Some(deadline) if now <= deadline => true,
+                    Some(_) => {
+                        self.wake_deadline = None;
+                        false
+                    }
+                    None => false,
+                };
+                if !matched && !armed {
+                    return (None, None);
+                }
+                text
+            }
+        };
+        if cleaned.is_empty() {
+            return (None, None);
+        }
+        let emission = self.steerer.feed_partial(&cleaned);
+        (Some(ControllerEvent::PartialTranscript(cleaned)), emission)
     }
     pub fn start(&mut self, mode: ListeningMode) -> ControllerEvent {
         if self.mode.is_some() {
@@ -57,6 +125,8 @@ impl<C: AudioCaptureSource, S: SttProvider> VoiceController<C, S> {
         self.speech = false;
         self.wake_deadline = None;
         self.turn_started = None;
+        self.steerer.reset();
+        self.steer_emissions.clear();
         match self.capture.start() {
             Ok(()) => {
                 self.mode = Some(mode);
@@ -83,20 +153,29 @@ impl<C: AudioCaptureSource, S: SttProvider> VoiceController<C, S> {
             Ok(chunk) => {
                 if mode == ListeningMode::WakeWord {
                     let (text, matched) =
-                        strip_wake_word(&chunk.text, &["hey cue".into(), "cue".into()]);
+                        strip_wake_word(&chunk.text, &self.steerer.config().wake_words);
                     // Every transcription here corresponds to a completed VAD turn, so the
                     // result is final even if a provider flags its chunk as non-final.
-                    return self.handle_wake_transcript(
+                    let event = self.handle_wake_transcript(
                         text,
                         matched,
                         true,
                         started.unwrap_or_else(Instant::now),
                     );
+                    if let Some(ControllerEvent::FinalTranscript { ref text, .. }) = event
+                        && let Some(emission) = self.steerer.finish_with(text)
+                    {
+                        self.steer_emissions.push_back(emission);
+                    }
+                    return event;
                 }
                 let text = chunk.text.trim().to_owned();
                 if text.is_empty() {
                     None
                 } else {
+                    if let Some(emission) = self.steerer.finish_with(&text) {
+                        self.steer_emissions.push_back(emission);
+                    }
                     Some(ControllerEvent::FinalTranscript {
                         text,
                         via_wake_word: false,
@@ -186,6 +265,8 @@ impl<C: AudioCaptureSource, S: SttProvider> VoiceController<C, S> {
         self.speech = false;
         self.wake_deadline = None;
         self.turn_started = None;
+        self.steerer.reset();
+        self.steer_emissions.clear();
         self.vad.reset();
         events.push(ControllerEvent::Stopped);
         events
@@ -242,6 +323,7 @@ impl<C: AudioCaptureSource, S: SttProvider> VoiceController<C, S> {
         self.speech = false;
         self.wake_deadline = None;
         self.turn_started = None;
+        self.steerer.reset();
         self.vad.reset();
         events.push(ControllerEvent::Stopped);
         events
@@ -564,5 +646,85 @@ mod tests {
         assert!(!c.is_listening());
         assert!(!c.speech);
         assert!(c.pcm.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ptt_streaming_partials_emit_early_launch_steer_and_final() {
+        let mut c = controller("Open YouTube and find a Rust ownership tutorial");
+        assert_eq!(
+            c.start(ListeningMode::PushToTalk),
+            ControllerEvent::Listening
+        );
+
+        // Incomplete lead-in is held.
+        assert_eq!(c.feed_partial_transcript("Can you open"), None);
+
+        // Reset via a fresh partial with actionable destination.
+        c.steerer_mut().reset();
+        assert_eq!(
+            c.step_partial("Open YouTube and"),
+            (
+                Some(ControllerEvent::PartialTranscript(
+                    "Open YouTube and".into()
+                )),
+                Some(SteerEmission::EarlyLaunch("Open YouTube".into()))
+            )
+        );
+        assert_eq!(
+            c.feed_partial_transcript("Open YouTube and find a Rust"),
+            Some(SteerEmission::SteerUpdate(
+                "Open YouTube and find a Rust".into()
+            ))
+        );
+
+        while c.capture.remaining_frames() > 0 {
+            c.step().await;
+        }
+        let events = c.stop().await;
+        assert_eq!(
+            events,
+            vec![
+                ControllerEvent::FinalTranscript {
+                    text: "Open YouTube and find a Rust ownership tutorial".into(),
+                    via_wake_word: false,
+                },
+                ControllerEvent::Stopped,
+            ]
+        );
+        assert_eq!(
+            c.drain_steer_emissions(),
+            vec![SteerEmission::Final(
+                "Open YouTube and find a Rust ownership tutorial".into()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn wake_mode_gates_streaming_partials_by_wake_word_and_cancel() {
+        let mut c = controller("Cue, scratch that");
+        c.start(ListeningMode::WakeWord);
+
+        // Without wake word or armed follow-up window, partial is ignored.
+        assert_eq!(c.step_partial("Open YouTube and"), (None, None));
+
+        // With wake word, partial strips "Cue," and emits EarlyLaunch immediately.
+        assert_eq!(
+            c.step_partial("Cue, Open YouTube and"),
+            (
+                Some(ControllerEvent::PartialTranscript(
+                    "Open YouTube and".into()
+                )),
+                Some(SteerEmission::EarlyLaunch("Open YouTube".into()))
+            )
+        );
+
+        // Instant cancel mid-speech emits Cancel immediately.
+        assert_eq!(
+            c.feed_partial_transcript("Cue, scratch that"),
+            Some(SteerEmission::Cancel {
+                intent: crate::CancelIntent::ScratchActive,
+                raw: "scratch that".into(),
+            })
+        );
     }
 }

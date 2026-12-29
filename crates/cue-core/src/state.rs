@@ -2,6 +2,16 @@
 
 use serde::{Deserialize, Serialize};
 
+/// In-memory interruptible task stack (LIFO agenda) for mid-flight steering and nested interrupts.
+#[path = "agenda.rs"]
+pub mod agenda;
+
+pub use agenda::{
+    AgendaTask, CancelAllOutcome, CompleteOutcome, DEFAULT_DOUBLE_ESCAPE_WINDOW,
+    DoubleEscapeDetector, ScratchOutcome, StartOutcome, TaskAgenda, TaskContext, TaskId,
+    TaskStatus,
+};
+
 /// The 8 canonical visual & behavioral poses of the Aere Cue mascot.
 ///
 /// Design invariants (Aere Browser canonical Cue):

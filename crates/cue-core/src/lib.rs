@@ -10,6 +10,7 @@
 pub mod acp;
 pub mod browser_bridge;
 pub mod config;
+pub mod cv_watch;
 pub mod llm;
 pub mod mcp;
 pub mod orchestrator;
@@ -31,6 +32,10 @@ pub use browser_bridge::{
     write_native_message_async,
 };
 pub use config::{ConfigError, ConfigStore};
+pub use cv_watch::{
+    FrameDiffMetrics, GRID_HEIGHT, GRID_PIXELS, GRID_WIDTH, LumaFrame, SettleConfig, SettleState,
+    SettleWatcher, TILE_COLS, TILE_COUNT, TILE_ROWS, TileStats, diff_frames,
+};
 pub use llm::{
     ImageAttachment, LlmClient, LlmError, LlmEventStream, LlmMessage, LlmProvider, LlmRequest,
     LlmRole, RawSseEvent, SseParser, StreamEvent, parse_anthropic_sse_event,

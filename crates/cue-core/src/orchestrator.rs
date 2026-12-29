@@ -8,8 +8,10 @@
 //! checkout/payment safeguards and hard blocks), bounded by [`SpendingGuard`], and
 //! optionally accelerated via the fail-closed SWM-Lite fast-path.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -143,6 +145,281 @@ pub trait ActionPlanner: Send + Sync {
     ) -> BoxFuture<'a, Result<PlannerOutput, OrchestratorError>>;
 }
 
+/// Rolling window length (in planning turns) for zero-stall background pre-compaction.
+pub const COMPACTION_WINDOW_TURNS: usize = 10;
+/// Turn within the rolling window at which background compaction + standby prewarm starts.
+pub const COMPACTION_TRIGGER_TURN: usize = 7;
+/// Synthetic [`ActionStep::target`] used for the pre-compacted digest record passed to planners.
+pub const CONTEXT_DIGEST_TARGET: &str = "__context_digest__";
+
+/// Configuration for zero-stall background pre-compaction on long multi-turn runs.
+///
+/// Short runs (turns `1..trigger_turn`, default `1..=6`) pay zero overhead and spawn
+/// no background tasks. At `trigger_turn` (default 7 of 10), compaction of turns `1..7`
+/// and optional standby session pre-warming run off the critical path while turns `8..10`
+/// continue uninterrupted; at `window_turns` (default 10), the pre-compacted digest +
+/// verbatim delta (`8..10`) swaps in non-blockingly in <1 ms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionConfig {
+    pub enabled: bool,
+    pub window_turns: usize,
+    pub trigger_turn: usize,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            window_turns: COMPACTION_WINDOW_TURNS,
+            trigger_turn: COMPACTION_TRIGGER_TURN,
+        }
+    }
+}
+
+/// Telemetry recorded by [`Orchestrator`] for background pre-compaction during a run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactionMetrics {
+    /// Number of background compaction tasks spawned (always `0` for 1–6 turn runs).
+    pub background_spawns: usize,
+    /// Number of non-blocking standby session pre-warms spawned.
+    pub standby_prewarms: usize,
+    /// Number of zero-stall digest swaps performed at window boundaries.
+    pub compaction_swaps: usize,
+    /// Latency (in microseconds) of the most recent digest swap.
+    pub last_swap_latency_us: Option<u128>,
+}
+
+/// Async summarizer that compacts earlier turns into a concise state digest off the critical path.
+pub trait HistoryCompactor: Send + Sync {
+    fn compact(
+        &self,
+        goal: String,
+        prior_summary: Option<String>,
+        records: Vec<StepRecord>,
+    ) -> BoxFuture<'static, Result<String, String>>;
+}
+
+/// Zero-cost deterministic structured compactor used by default when no custom LLM
+/// compactor is configured. Preserves prior digest facts plus every compacted step's
+/// action, target, value, and outcome in a dense single-block state digest.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StructuredDigestCompactor;
+
+impl HistoryCompactor for StructuredDigestCompactor {
+    fn compact(
+        &self,
+        goal: String,
+        prior_summary: Option<String>,
+        records: Vec<StepRecord>,
+    ) -> BoxFuture<'static, Result<String, String>> {
+        Box::pin(async move {
+            let mut lines = Vec::new();
+            if let Some(prev) = prior_summary
+                && !prev.trim().is_empty()
+            {
+                lines.push(prev.trim().to_string());
+            } else {
+                lines.push(format!("[Compacted state digest for goal: {goal}]"));
+            }
+            for (idx, rec) in records.iter().enumerate() {
+                let label_part = rec
+                    .step
+                    .label
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| format!(" [{v}]"))
+                    .unwrap_or_default();
+                let status = match &rec.outcome {
+                    StepOutcome::Executed(out) if out.succeeded => {
+                        format!("ok({})", out.summary)
+                    }
+                    StepOutcome::Executed(out) => format!("failed({})", out.summary),
+                    StepOutcome::Denied { reason } => format!("denied({reason})"),
+                    StepOutcome::HardBlocked { reason } => format!("blocked({reason})"),
+                };
+                lines.push(format!(
+                    "- step {}: {:?}({}{}) -> {}",
+                    idx + 1,
+                    rec.step.kind,
+                    rec.step.target,
+                    label_part,
+                    status
+                ));
+            }
+            Ok(lines.join("\n"))
+        })
+    }
+}
+
+/// Non-blocking callback used at turn 7 of 10 to pre-warm a standby ACP session in parallel.
+pub type StandbyPrewarmer = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+struct PendingCompaction {
+    compacted_up_to_idx: usize,
+    handle: tokio::task::JoinHandle<Result<String, String>>,
+}
+
+struct RollingCompactionState {
+    config: CompactionConfig,
+    compactor: Arc<dyn HistoryCompactor>,
+    standby_prewarmer: Option<StandbyPrewarmer>,
+    window_turn: usize,
+    window_start_idx: usize,
+    active_summary: Option<String>,
+    pending: Option<PendingCompaction>,
+    standby_handle: Option<tokio::task::JoinHandle<()>>,
+    metrics: CompactionMetrics,
+}
+
+impl RollingCompactionState {
+    fn new(
+        config: CompactionConfig,
+        compactor: Arc<dyn HistoryCompactor>,
+        standby_prewarmer: Option<StandbyPrewarmer>,
+    ) -> Self {
+        Self {
+            config,
+            compactor,
+            standby_prewarmer,
+            window_turn: 0,
+            window_start_idx: 0,
+            active_summary: None,
+            pending: None,
+            standby_handle: None,
+            metrics: CompactionMetrics::default(),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.config.enabled
+            && self.config.window_turns >= 2
+            && self.config.trigger_turn >= 1
+            && self.config.trigger_turn < self.config.window_turns
+    }
+
+    /// Called at the start of each LLM planning turn. At turn `window_turns` (default 10),
+    /// performs a non-blocking 0 ms swap if the background compaction started at turn 7
+    /// has finished; never blocks if compaction is still in flight.
+    async fn before_plan_turn(&mut self) {
+        if !self.is_active() {
+            return;
+        }
+        self.window_turn += 1;
+
+        if self.window_turn >= self.config.window_turns
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.handle.is_finished())
+        {
+            let swap_started = Instant::now();
+            if let Some(pending) = self.pending.take() {
+                match pending.handle.await {
+                    Ok(Ok(digest)) => {
+                        self.active_summary = Some(digest);
+                        self.window_start_idx = pending.compacted_up_to_idx;
+                        let delta_turns = self
+                            .config
+                            .window_turns
+                            .saturating_sub(self.config.trigger_turn);
+                        self.window_turn = delta_turns;
+                        self.metrics.compaction_swaps += 1;
+                        self.metrics.last_swap_latency_us =
+                            Some(swap_started.elapsed().as_micros());
+                        debug!(
+                            swaps = self.metrics.compaction_swaps,
+                            swap_us = self.metrics.last_swap_latency_us.unwrap_or(0),
+                            window_start_idx = self.window_start_idx,
+                            "Swapped in pre-compacted history digest with zero stall"
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        warn!(error = %err, "Background pre-compaction failed; keeping verbatim history");
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Background pre-compaction task panicked/cancelled");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Builds the history slice passed to [`ActionPlanner::next_plan`].
+    ///
+    /// On short runs (no compacted digest yet), borrows `history` directly with zero allocation.
+    /// After a swap, returns `[synthetic digest StepRecord] + history[window_start_idx..]`.
+    fn planner_history<'a>(&self, history: &'a [StepRecord]) -> Cow<'a, [StepRecord]> {
+        let Some(summary) = &self.active_summary else {
+            return Cow::Borrowed(history);
+        };
+        let delta_start = self.window_start_idx.min(history.len());
+        let delta = &history[delta_start..];
+        let mut compacted = Vec::with_capacity(1 + delta.len());
+        compacted.push(StepRecord {
+            step: ActionStep::new(ActionKind::MenuAction, CONTEXT_DIGEST_TARGET)
+                .with_label(summary.clone()),
+            outcome: StepOutcome::Executed(StepOutput::ok(summary.clone())),
+        });
+        compacted.extend_from_slice(delta);
+        Cow::Owned(compacted)
+    }
+
+    /// Called after executing a turn's steps. At `trigger_turn` (default turn 7 of 10),
+    /// spawns non-blocking background compaction of turns `1..7` and optional standby
+    /// session pre-warming while turns `8..10` execute uninterrupted.
+    fn after_turn_executed(&mut self, goal: &str, history: &[StepRecord]) {
+        if !self.is_active() {
+            return;
+        }
+        if self.window_turn == self.config.trigger_turn
+            && self.pending.is_none()
+            && history.len() > self.window_start_idx
+        {
+            let records = history[self.window_start_idx..].to_vec();
+            let compacted_up_to_idx = history.len();
+            let prior = self.active_summary.clone();
+            let compactor = Arc::clone(&self.compactor);
+            let goal_owned = goal.to_string();
+
+            let handle =
+                tokio::spawn(async move { compactor.compact(goal_owned, prior, records).await });
+            self.pending = Some(PendingCompaction {
+                compacted_up_to_idx,
+                handle,
+            });
+            self.metrics.background_spawns += 1;
+
+            if let Some(prewarmer) = &self.standby_prewarmer {
+                let prewarmer = Arc::clone(prewarmer);
+                self.standby_handle = Some(tokio::spawn(async move {
+                    (prewarmer)().await;
+                }));
+                self.metrics.standby_prewarms += 1;
+            }
+            debug!(
+                window_turn = self.window_turn,
+                compacted_up_to_idx,
+                "Spawned non-blocking background pre-compaction and standby prewarm"
+            );
+        }
+    }
+
+    fn abort_pending(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.handle.abort();
+        }
+        if let Some(handle) = self.standby_handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for RollingCompactionState {
+    fn drop(&mut self) {
+        self.abort_pending();
+    }
+}
+
 /// Tunable limits for [`Orchestrator`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OrchestratorConfig {
@@ -178,6 +455,10 @@ pub struct Orchestrator<E, C, P> {
     spending: SpendingGuard,
     world_model: WorldModel,
     config: OrchestratorConfig,
+    compaction_config: CompactionConfig,
+    compactor: Arc<dyn HistoryCompactor>,
+    standby_prewarmer: Option<StandbyPrewarmer>,
+    last_compaction_metrics: CompactionMetrics,
     executor: E,
     confirmer: C,
     planner: P,
@@ -203,6 +484,10 @@ where
             spending,
             world_model,
             config: OrchestratorConfig::default(),
+            compaction_config: CompactionConfig::default(),
+            compactor: Arc::new(StructuredDigestCompactor),
+            standby_prewarmer: None,
+            last_compaction_metrics: CompactionMetrics::default(),
             executor,
             confirmer,
             planner,
@@ -213,6 +498,29 @@ where
     pub fn with_config(mut self, config: OrchestratorConfig) -> Self {
         self.config = config;
         self
+    }
+
+    /// Configures zero-stall background pre-compaction window parameters.
+    pub fn with_compaction_config(mut self, config: CompactionConfig) -> Self {
+        self.compaction_config = config;
+        self
+    }
+
+    /// Supplies a custom async [`HistoryCompactor`] for background turn summarization.
+    pub fn with_compactor(mut self, compactor: Arc<dyn HistoryCompactor>) -> Self {
+        self.compactor = compactor;
+        self
+    }
+
+    /// Supplies a non-blocking standby session prewarmer invoked at turn 7 of 10.
+    pub fn with_standby_prewarmer(mut self, prewarmer: StandbyPrewarmer) -> Self {
+        self.standby_prewarmer = Some(prewarmer);
+        self
+    }
+
+    /// Returns compaction telemetry from the most recent [`Self::run_goal`] call.
+    pub fn compaction_metrics(&self) -> CompactionMetrics {
+        self.last_compaction_metrics
     }
 
     pub fn pose(&self) -> CuePose {
@@ -383,6 +691,12 @@ where
 
         let initial_llm_state = state.clone();
         let mut executed_trace: Vec<(ActionStep, WorldState)> = Vec::new();
+        let mut compaction = RollingCompactionState::new(
+            self.compaction_config,
+            Arc::clone(&self.compactor),
+            self.standby_prewarmer.clone(),
+        );
+        self.last_compaction_metrics = CompactionMetrics::default();
 
         // 2. Main LLM planning & guarded execution loop.
         for _iteration in 0..self.config.max_steps {
@@ -392,13 +706,24 @@ where
                 .spending
                 .check_budget_now(self.config.estimated_step_cost_usd)
             {
+                self.last_compaction_metrics = compaction.metrics;
                 self.set_pose(CuePose::Error, &mut pose_transitions);
                 return Err(OrchestratorError::SpendingCapExceeded(err));
             }
 
-            let plan = match self.planner.next_plan(goal, &state, &history).await {
+            // At turn 10 of 10, swap in the pre-compacted summary (turns 1..7) +
+            // verbatim delta (turns 8..10) in 0 ms without ever blocking.
+            compaction.before_plan_turn().await;
+            let planner_history = compaction.planner_history(&history);
+
+            let plan = match self
+                .planner
+                .next_plan(goal, &state, planner_history.as_ref())
+                .await
+            {
                 Ok(p) => p,
                 Err(err) => {
+                    self.last_compaction_metrics = compaction.metrics;
                     self.set_pose(CuePose::Error, &mut pose_transitions);
                     return Err(err);
                 }
@@ -421,6 +746,7 @@ where
                             "Recorded/updated learned SWM-Lite skill"
                         );
                     }
+                    self.last_compaction_metrics = compaction.metrics;
                     self.set_pose(CuePose::Done, &mut pose_transitions);
                     return Ok(RunResult {
                         run_id,
@@ -439,6 +765,7 @@ where
                     let total_steps = steps.len();
                     for (idx, step) in steps.into_iter().enumerate() {
                         if steps_executed >= self.config.max_steps {
+                            self.last_compaction_metrics = compaction.metrics;
                             self.set_pose(CuePose::Error, &mut pose_transitions);
                             return Err(OrchestratorError::MaxStepsExceeded(self.config.max_steps));
                         }
@@ -454,11 +781,13 @@ where
                         {
                             Ok(output) => output,
                             Err(err) => {
+                                self.last_compaction_metrics = compaction.metrics;
                                 self.set_pose(CuePose::Error, &mut pose_transitions);
                                 return Err(err);
                             }
                         };
                         if !output.succeeded {
+                            self.last_compaction_metrics = compaction.metrics;
                             self.set_pose(CuePose::Error, &mut pose_transitions);
                             return Err(OrchestratorError::ExecutorError(output.summary));
                         }
@@ -475,6 +804,7 @@ where
                             match self.executor.observe_light().await {
                                 Ok(s) => s,
                                 Err(err) => {
+                                    self.last_compaction_metrics = compaction.metrics;
                                     self.set_pose(CuePose::Error, &mut pose_transitions);
                                     return Err(err);
                                 }
@@ -483,16 +813,21 @@ where
                             match observe_settled(&self.executor, &step, &state).await {
                                 Ok(s) => s,
                                 Err(err) => {
+                                    self.last_compaction_metrics = compaction.metrics;
                                     self.set_pose(CuePose::Error, &mut pose_transitions);
                                     return Err(err);
                                 }
                             }
                         };
                     }
+                    // At turn 7 of 10, spawn non-blocking background pre-compaction +
+                    // standby session prewarm while turns 8..10 run uninterrupted.
+                    compaction.after_turn_executed(goal, &history);
                 }
             }
         }
 
+        self.last_compaction_metrics = compaction.metrics;
         self.set_pose(CuePose::Error, &mut pose_transitions);
         Err(OrchestratorError::MaxStepsExceeded(self.config.max_steps))
     }
@@ -1866,5 +2201,258 @@ mod tests {
         );
         assert_eq!(orch.world_model().skills()[0].verified_runs, 2);
         assert!(orch.world_model().is_dirty());
+    }
+
+    struct RecordingStepPlanner {
+        total_step_turns: usize,
+        seen_histories: Mutex<Vec<Vec<StepRecord>>>,
+        turn_times_us: Mutex<Vec<u128>>,
+        last_turn_mark: Mutex<Option<Instant>>,
+    }
+
+    impl RecordingStepPlanner {
+        fn new(total_step_turns: usize) -> Self {
+            Self {
+                total_step_turns,
+                seen_histories: Mutex::new(Vec::new()),
+                turn_times_us: Mutex::new(Vec::new()),
+                last_turn_mark: Mutex::new(None),
+            }
+        }
+    }
+
+    impl ActionPlanner for RecordingStepPlanner {
+        fn next_plan<'a>(
+            &'a self,
+            _goal: &'a str,
+            _state: &'a WorldState,
+            history: &'a [StepRecord],
+        ) -> BoxFuture<'a, Result<PlannerOutput, OrchestratorError>> {
+            let now = Instant::now();
+            if let Some(prev) = self.last_turn_mark.lock().unwrap().replace(now) {
+                self.turn_times_us
+                    .lock()
+                    .unwrap()
+                    .push(now.duration_since(prev).as_micros());
+            }
+            let mut seen = self.seen_histories.lock().unwrap();
+            let turn_idx = seen.len() + 1;
+            seen.push(history.to_vec());
+            let out = if turn_idx <= self.total_step_turns {
+                PlannerOutput::Steps {
+                    steps: vec![
+                        ActionStep::new(ActionKind::Click, format!("step-{turn_idx}"))
+                            .with_label(format!("fact-{turn_idx}")),
+                    ],
+                    usage: None,
+                }
+            } else {
+                PlannerOutput::Done {
+                    summary: format!("Finished {} steps", self.total_step_turns),
+                    usage: None,
+                }
+            };
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    #[tokio::test]
+    async fn short_six_turn_run_pays_zero_compaction_overhead() {
+        let executor = MockExecutor::new(default_world());
+        let planner = RecordingStepPlanner::new(5); // 5 step turns + 1 done turn = 6 turns total
+        let standby_calls = Arc::new(AtomicUsize::new(0));
+        let standby_counter = Arc::clone(&standby_calls);
+
+        let mut world_model = WorldModel::new();
+        world_model.set_enabled(false);
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            world_model,
+            executor,
+            MockConfirmer::approving(),
+            planner,
+        )
+        .with_standby_prewarmer(Arc::new(move || {
+            let c = Arc::clone(&standby_counter);
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+            })
+        }));
+
+        let res = orch.run_goal("short 6-turn task").await.unwrap();
+        assert_eq!(res.steps_executed, 5);
+        assert_eq!(res.history.len(), 5);
+
+        let metrics = orch.compaction_metrics();
+        assert_eq!(metrics.background_spawns, 0);
+        assert_eq!(metrics.standby_prewarms, 0);
+        assert_eq!(metrics.compaction_swaps, 0);
+        assert_eq!(metrics.last_swap_latency_us, None);
+        assert_eq!(standby_calls.load(Ordering::SeqCst), 0);
+
+        // No digest record was ever injected on turns 1..=6.
+        let seen = orch.planner.seen_histories.lock().unwrap();
+        assert_eq!(seen.len(), 6);
+        assert!(
+            seen.iter()
+                .all(|h| h.iter().all(|r| r.step.target != CONTEXT_DIGEST_TARGET))
+        );
+    }
+
+    #[tokio::test]
+    async fn background_pre_compaction_swaps_at_turn_ten_in_under_1ms_and_preserves_early_facts_and_deltas()
+     {
+        let executor = MockExecutor::new(default_world());
+        // 10 step turns + 1 final Done turn = 11 planning turns total.
+        let planner = RecordingStepPlanner::new(10);
+        let standby_calls = Arc::new(AtomicUsize::new(0));
+        let standby_counter = Arc::clone(&standby_calls);
+
+        let mut world_model = WorldModel::new();
+        world_model.set_enabled(false);
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            world_model,
+            executor,
+            MockConfirmer::approving(),
+            planner,
+        )
+        .with_config(OrchestratorConfig {
+            max_steps: 20,
+            estimated_step_cost_usd: 0.0,
+        })
+        .with_standby_prewarmer(Arc::new(move || {
+            let c = Arc::clone(&standby_counter);
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+            })
+        }));
+
+        let res = orch
+            .run_goal("long multi-turn desktop workflow")
+            .await
+            .unwrap();
+        assert_eq!(res.steps_executed, 10);
+        // Full audit history is never truncated.
+        assert_eq!(res.history.len(), 10);
+
+        let metrics = orch.compaction_metrics();
+        assert_eq!(metrics.background_spawns, 1, "should spawn once at turn 7");
+        assert_eq!(
+            metrics.standby_prewarms, 1,
+            "should prewarm standby once at turn 7"
+        );
+        assert_eq!(metrics.compaction_swaps, 1, "should swap once at turn 10");
+        let swap_us = metrics.last_swap_latency_us.expect("swap latency recorded");
+        assert!(
+            swap_us < 1_000,
+            "zero-stall swap at turn 10 must be <1ms (1000us), got {swap_us}us"
+        );
+        assert_eq!(standby_calls.load(Ordering::SeqCst), 1);
+
+        let seen = orch.planner.seen_histories.lock().unwrap();
+        assert_eq!(seen.len(), 11);
+
+        // Turns 1..=9 see verbatim history (no digest yet).
+        for turn in 0..9 {
+            assert_eq!(seen[turn].len(), turn);
+            assert!(
+                seen[turn]
+                    .iter()
+                    .all(|r| r.step.target != CONTEXT_DIGEST_TARGET)
+            );
+        }
+
+        // Turn 10 (index 9): swapped in [digest(turns 1..=7)] + verbatim delta [step-8, step-9].
+        let turn10_hist = &seen[9];
+        assert_eq!(turn10_hist.len(), 3);
+        assert_eq!(turn10_hist[0].step.target, CONTEXT_DIGEST_TARGET);
+        let digest = turn10_hist[0].step.label.as_deref().unwrap();
+        for early in 1..=7 {
+            assert!(
+                digest.contains(&format!("step-{early}")),
+                "digest missing early step-{early}: {digest}"
+            );
+            assert!(
+                digest.contains(&format!("fact-{early}")),
+                "digest missing early fact-{early}: {digest}"
+            );
+        }
+        assert_eq!(turn10_hist[1].step.target, "step-8");
+        assert_eq!(turn10_hist[2].step.target, "step-9");
+
+        // Turn 11 (index 10): [digest(turns 1..=7)] + verbatim delta [step-8, step-9, step-10].
+        let turn11_hist = &seen[10];
+        assert_eq!(turn11_hist.len(), 4);
+        assert_eq!(turn11_hist[0].step.target, CONTEXT_DIGEST_TARGET);
+        assert_eq!(turn11_hist[1].step.target, "step-8");
+        assert_eq!(turn11_hist[2].step.target, "step-9");
+        assert_eq!(turn11_hist[3].step.target, "step-10");
+    }
+
+    struct SlowCompactor {
+        delay: Duration,
+    }
+
+    impl HistoryCompactor for SlowCompactor {
+        fn compact(
+            &self,
+            _goal: String,
+            _prior_summary: Option<String>,
+            _records: Vec<StepRecord>,
+        ) -> BoxFuture<'static, Result<String, String>> {
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok("late-digest".to_string())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn background_pre_compaction_never_blocks_if_still_running_at_turn_ten() {
+        let executor = MockExecutor::new(default_world());
+        let planner = RecordingStepPlanner::new(10);
+
+        let mut world_model = WorldModel::new();
+        world_model.set_enabled(false);
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            world_model,
+            executor,
+            MockConfirmer::approving(),
+            planner,
+        )
+        .with_config(OrchestratorConfig {
+            max_steps: 20,
+            estimated_step_cost_usd: 0.0,
+        })
+        .with_compactor(Arc::new(SlowCompactor {
+            delay: Duration::from_secs(10),
+        }));
+
+        let started = Instant::now();
+        let res = orch
+            .run_goal("non-blocking slow compactor test")
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(res.steps_executed, 10);
+        // 10 steps * 150ms settle_delay ≈ 1.5s; must NOT wait for the 10s compactor!
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "Orchestrator stalled waiting for slow compactor: {:?}",
+            elapsed
+        );
+        let metrics = orch.compaction_metrics();
+        assert_eq!(metrics.background_spawns, 1);
+        assert_eq!(metrics.compaction_swaps, 0);
     }
 }

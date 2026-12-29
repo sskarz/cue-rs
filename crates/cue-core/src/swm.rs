@@ -464,8 +464,92 @@ fn builtin_open_url(goal: &str) -> Option<Skill> {
     })
 }
 
+/// Platform-native chord for closing the active tab (`cmd+w` on macOS, `ctrl+w` elsewhere).
+#[cfg(target_os = "macos")]
+const CLOSE_TAB_CHORD: &str = "cmd+w";
+#[cfg(not(target_os = "macos"))]
+const CLOSE_TAB_CHORD: &str = "ctrl+w";
+
+/// Platform-native chord for opening a new tab (`cmd+t` on macOS, `ctrl+t` elsewhere).
+#[cfg(target_os = "macos")]
+const NEW_TAB_CHORD: &str = "cmd+t";
+#[cfg(not(target_os = "macos"))]
+const NEW_TAB_CHORD: &str = "ctrl+t";
+
+/// Platform-native chord for navigating back (`cmd+[` on macOS, `alt+left` elsewhere).
+#[cfg(target_os = "macos")]
+const GO_BACK_CHORD: &str = "cmd+[";
+#[cfg(not(target_os = "macos"))]
+const GO_BACK_CHORD: &str = "alt+left";
+
+/// Built-in zero-LLM fast path for strictly single-intent local commands:
+/// - `"scroll down"` / `"scroll up"` (and `"page down"` / `"page up"`)
+/// - `"open downloads"` / `"open desktop"` / `"open documents"`
+/// - `"close tab"`, `"new tab"`, `"go back"`
+///
+/// Uses exact normalized equality so multi-step prompts (e.g. `"close tab and open Safari"`)
+/// always fail closed to the LLM planner.
+fn builtin_local_command(goal: &str) -> Option<Skill> {
+    let normalized = normalize_goal_trigger(goal);
+    let (id, name, step) = match normalized.as_str() {
+        "scroll down" | "page down" => (
+            "builtin.scroll_down",
+            "Scroll down",
+            ActionStep::new(ActionKind::KeyCombo, "PageDown").with_label("Scroll down"),
+        ),
+        "scroll up" | "page up" => (
+            "builtin.scroll_up",
+            "Scroll up",
+            ActionStep::new(ActionKind::KeyCombo, "PageUp").with_label("Scroll up"),
+        ),
+        "open downloads" | "open downloads folder" => (
+            "builtin.open_folder",
+            "Open Downloads",
+            ActionStep::new(ActionKind::OpenApp, "folder:Downloads").with_label("Open Downloads"),
+        ),
+        "open desktop" | "open desktop folder" => (
+            "builtin.open_folder",
+            "Open Desktop",
+            ActionStep::new(ActionKind::OpenApp, "folder:Desktop").with_label("Open Desktop"),
+        ),
+        "open documents" | "open documents folder" => (
+            "builtin.open_folder",
+            "Open Documents",
+            ActionStep::new(ActionKind::OpenApp, "folder:Documents").with_label("Open Documents"),
+        ),
+        "close tab" | "close this tab" | "close the tab" | "close current tab" => (
+            "builtin.close_tab",
+            "Close tab",
+            ActionStep::new(ActionKind::KeyCombo, CLOSE_TAB_CHORD).with_label("Close tab"),
+        ),
+        "new tab" | "open new tab" | "open a new tab" => (
+            "builtin.new_tab",
+            "New tab",
+            ActionStep::new(ActionKind::KeyCombo, NEW_TAB_CHORD).with_label("New tab"),
+        ),
+        "go back" | "navigate back" => (
+            "builtin.go_back",
+            "Go back",
+            ActionStep::new(ActionKind::KeyCombo, GO_BACK_CHORD).with_label("Go back"),
+        ),
+        _ => return None,
+    };
+
+    Some(Skill {
+        id: id.into(),
+        name: name.into(),
+        intent_patterns: vec![normalized],
+        precondition: StatePredicate::default(),
+        steps: vec![step],
+        confidence: 0.96,
+        verified_runs: 0,
+        failed_runs: 0,
+    })
+}
+
 fn builtin_skill(goal: &str) -> Option<Skill> {
-    builtin_search(goal)
+    builtin_local_command(goal)
+        .or_else(|| builtin_search(goal))
         .or_else(|| builtin_open_url(goal))
         .or_else(|| builtin_open_app(goal))
 }
@@ -1566,5 +1650,104 @@ mod tests {
         }
         assert!(!model.is_dirty());
         assert_eq!(model.skills().len(), 1);
+    }
+
+    #[test]
+    fn builtin_local_commands_dispatch_instantly_and_reject_multistep_prompts() {
+        let model = WorldModel::new();
+        let state = safari_state();
+        let settings = AppSettings::default();
+
+        let cases = [
+            (
+                "scroll down",
+                "builtin.scroll_down",
+                ActionKind::KeyCombo,
+                "PageDown",
+            ),
+            (
+                "Please scroll up",
+                "builtin.scroll_up",
+                ActionKind::KeyCombo,
+                "PageUp",
+            ),
+            (
+                "open downloads",
+                "builtin.open_folder",
+                ActionKind::OpenApp,
+                "folder:Downloads",
+            ),
+            (
+                "Open Desktop",
+                "builtin.open_folder",
+                ActionKind::OpenApp,
+                "folder:Desktop",
+            ),
+            (
+                "please open documents folder",
+                "builtin.open_folder",
+                ActionKind::OpenApp,
+                "folder:Documents",
+            ),
+            (
+                "close tab",
+                "builtin.close_tab",
+                ActionKind::KeyCombo,
+                CLOSE_TAB_CHORD,
+            ),
+            (
+                "new tab",
+                "builtin.new_tab",
+                ActionKind::KeyCombo,
+                NEW_TAB_CHORD,
+            ),
+            (
+                "go back",
+                "builtin.go_back",
+                ActionKind::KeyCombo,
+                GO_BACK_CHORD,
+            ),
+        ];
+
+        let started = std::time::Instant::now();
+        for &(goal, expected_id, ref expected_kind, expected_target) in &cases {
+            match SkillComposer::compose(&model, goal, &state, &settings) {
+                ComposerOutcome::Ready { skill_id, steps } => {
+                    assert_eq!(skill_id, expected_id, "goal={goal}");
+                    assert_eq!(steps.len(), 1, "goal={goal}");
+                    assert_eq!(&steps[0].kind, expected_kind, "goal={goal}");
+                    assert_eq!(steps[0].target, expected_target, "goal={goal}");
+                }
+                other => panic!("expected Ready for '{goal}', got {other:?}"),
+            }
+        }
+        let elapsed = started.elapsed();
+        eprintln!(
+            "SWM-Lite instant local commands ({} goals): {:.3} ms total ({:.2} µs/cmd)",
+            cases.len(),
+            elapsed.as_secs_f64() * 1_000.0,
+            elapsed.as_secs_f64() * 1e6 / cases.len() as f64
+        );
+        assert!(elapsed < std::time::Duration::from_millis(50));
+
+        // Strictly reject multi-step or ambiguous prompts.
+        for rejected in [
+            "scroll down and click submit",
+            "scroll up then close tab",
+            "open downloads and delete old files",
+            "open desktop then click Notes",
+            "open documents, find invoice.pdf",
+            "close tab and open Safari",
+            "new tab and go to https://github.com",
+            "go back and refresh",
+            "open /etc/passwd",
+            "open ~/Downloads",
+        ] {
+            let outcome = SkillComposer::compose(&model, rejected, &state, &settings);
+            assert!(
+                matches!(outcome, ComposerOutcome::FallbackToLlm { .. }),
+                "expected FallbackToLlm for '{rejected}', got {outcome:?}"
+            );
+        }
     }
 }

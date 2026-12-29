@@ -112,4 +112,10 @@ mod tests {
 }
 
 pub mod controller;
+pub mod steerer;
+
 pub use controller::{ControllerEvent, ListeningMode, VoiceController, WAKE_FOLLOW_UP_WINDOW};
+pub use steerer::{
+    CancelIntent, DEFAULT_MIN_LAUNCH_WORDS, DEFAULT_STEER_WORD_STRIDE, SteerEmission,
+    SteererConfig, StreamingSteerer, detect_cancel_intent,
+};

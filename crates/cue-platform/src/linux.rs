@@ -1,16 +1,17 @@
-//! Linux platform backend supporting X11 and Wayland (`grim`/`scrot`, `xdotool`/`ydotool`,
-//! AT-SPI2 / window queries, and `secret-tool` Freedesktop Secret Service).
+//! Linux platform backend supporting X11 and Wayland (`grim`/`scrot`, `xdotool`/`xprop`/`ydotool`,
+//! bounded window inspection, and `secret-tool` Freedesktop Secret Service).
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use cue_core::CuePose;
 
 use crate::{
-    ACTIVE_WINDOW_CAPTURE_MAX_WIDTH, AccessibilityProvider, AppInfo, AxSnapshot,
+    ACTIVE_WINDOW_CAPTURE_MAX_WIDTH, AccessibilityProvider, AppInfo, AxNode, AxSnapshot,
     DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds, HUD_WINDOW_TITLE, InputInjector, MouseButton,
     OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult, PngFrame,
     RectF, ScreenCapture, SecretStore, SystemTray, WindowOverlay, compute_active_window_crop_rect,
@@ -23,7 +24,61 @@ const LINUX_CAPTURE_JPEG_QUALITY: u8 = 65;
 /// Secret Service attribute namespace for Aere Cue on Linux.
 pub const SECRET_SERVICE_NAME: &str = "com.aere.cue";
 
+/// Brief TTL for cached display bounds so consecutive capture/placement calls don't re-spawn
+/// `xrandr` or `wlr-randr`.
+const DISPLAY_BOUNDS_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Hard node cap for Linux accessibility / window snapshots (matches macOS/Windows 250-node cap).
+const MAX_LINUX_AX_NODES: usize = 250;
+
+/// Wall-clock time budget for Linux `snapshot_tree` inspection.
+const LINUX_INSPECT_TIME_BUDGET: Duration = Duration::from_millis(120);
+
+/// Default subprocess timeout for lightweight Linux X11/Wayland queries (`xprop`, `xrandr`, etc.).
+const LINUX_QUERY_CMD_TIMEOUT: Duration = Duration::from_millis(500);
+
 static CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Bounded node and wall-clock time budget for Linux inspection so hung X11/Wayland queries never
+/// stall `snapshot_tree`.
+#[derive(Debug, Clone)]
+struct LinuxInspectBudget {
+    remaining_nodes: usize,
+    deadline: Instant,
+}
+
+impl LinuxInspectBudget {
+    fn new(max_nodes: usize, time_budget: Duration) -> Self {
+        Self {
+            remaining_nodes: max_nodes.min(MAX_LINUX_AX_NODES),
+            deadline: Instant::now() + time_budget,
+        }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.remaining_nodes == 0 || Instant::now() >= self.deadline
+    }
+
+    fn remaining_time(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    fn consume_node(&mut self) -> bool {
+        if self.remaining_nodes == 0 || Instant::now() >= self.deadline {
+            return false;
+        }
+        self.remaining_nodes -= 1;
+        true
+    }
+}
+
+/// Parsed active-window metadata from a single `xprop` call on X11.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct X11WindowInfo {
+    pid: Option<u32>,
+    class_name: Option<String>,
+    title: Option<String>,
+}
 
 #[derive(Debug)]
 struct LinuxState {
@@ -31,6 +86,7 @@ struct LinuxState {
     tooltip: String,
     overlay_hints: OverlayHints,
     floating_hud_enabled: bool,
+    cached_display_bounds: Option<(Instant, DisplayBounds)>,
 }
 
 impl Default for LinuxState {
@@ -40,6 +96,7 @@ impl Default for LinuxState {
             tooltip: "Aere Cue".to_string(),
             overlay_hints: OverlayHints::default(),
             floating_hud_enabled: false,
+            cached_display_bounds: None,
         }
     }
 }
@@ -88,30 +145,292 @@ impl LinuxPlatform {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
+    fn run_cmd_with_timeout(
+        program: &str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> PlatformResult<String> {
+        if timeout.is_zero() {
+            return Err(PlatformError::CommandFailed {
+                command: program.into(),
+                details: "inspection time budget exhausted".into(),
+            });
+        }
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait()? {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(PlatformError::CommandFailed {
+                        command: program.into(),
+                        details: format!("timed out after {}ms", timeout.as_millis()),
+                    });
+                }
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+
+        let stdout = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        if !status.success() {
+            return Err(PlatformError::CommandFailed {
+                command: program.into(),
+                details: String::from_utf8_lossy(&stderr).trim().to_string(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+    }
+
     fn parse_xrandr_primary(output: &str) -> Option<RectF> {
+        let mut fallback: Option<RectF> = None;
         for line in output.lines() {
-            if line.contains(" connected") && line.contains("primary") {
-                for token in line.split_whitespace() {
-                    if let Some((wh, xy)) = token.split_once('+')
-                        && let Some((w_str, h_str)) = wh.split_once('x')
-                    {
-                        let mut xy_parts = xy.split('+');
-                        if let (Ok(w), Ok(h), Some(x_s), Some(y_s)) = (
-                            w_str.parse::<f32>(),
-                            h_str.parse::<f32>(),
-                            xy_parts.next(),
-                            xy_parts.next(),
-                        ) {
-                            let x = x_s.parse::<f32>().unwrap_or(0.0);
-                            let y = y_s.parse::<f32>().unwrap_or(0.0);
-                            return Some(RectF::new(x, y, w, h));
+            if !line.contains(" connected") {
+                continue;
+            }
+            for token in line.split_whitespace() {
+                if let Some((wh, xy)) = token.split_once('+')
+                    && let Some((w_str, h_str)) = wh.split_once('x')
+                {
+                    let mut xy_parts = xy.split('+');
+                    if let (Ok(w), Ok(h), Some(x_s), Some(y_s)) = (
+                        w_str.parse::<f32>(),
+                        h_str.parse::<f32>(),
+                        xy_parts.next(),
+                        xy_parts.next(),
+                    ) {
+                        let x = x_s.parse::<f32>().unwrap_or(0.0);
+                        let y = y_s.parse::<f32>().unwrap_or(0.0);
+                        let rect = RectF::new(x, y, w, h);
+                        if line.contains("primary") {
+                            return Some(rect);
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(rect);
                         }
                     }
                 }
             }
         }
+        fallback
+    }
+
+    /// Parses active display bounds from `wlr-randr` output on wlroots Wayland compositors.
+    fn parse_wlr_randr_primary(output: &str) -> Option<DisplayBounds> {
+        let mut width: Option<f32> = None;
+        let mut height: Option<f32> = None;
+        let mut pos_x: f32 = 0.0;
+        let mut pos_y: f32 = 0.0;
+        let mut scale: f32 = 1.0;
+        let mut in_output = false;
+
+        for line in output.lines() {
+            if !line.starts_with(' ') && !line.starts_with('\t') && !line.trim().is_empty() {
+                if let (Some(w), Some(h)) = (width, height) {
+                    return Some(DisplayBounds::new(
+                        RectF::new(pos_x, pos_y, w / scale, h / scale),
+                        scale,
+                    ));
+                }
+                in_output = true;
+                width = None;
+                height = None;
+                pos_x = 0.0;
+                pos_y = 0.0;
+                scale = 1.0;
+                continue;
+            }
+            if !in_output {
+                continue;
+            }
+            let trimmed = line.trim();
+            if trimmed.contains("current")
+                && let Some(res) = trimmed.split_whitespace().next()
+                && let Some((w_str, h_str)) = res.split_once('x')
+                && let (Ok(w), Ok(h)) = (w_str.parse::<f32>(), h_str.parse::<f32>())
+            {
+                width = Some(w);
+                height = Some(h);
+            } else if let Some(rest) = trimmed.strip_prefix("Position:")
+                && let Some((x_s, y_s)) = rest.trim().split_once(',')
+                && let (Ok(x), Ok(y)) = (x_s.trim().parse::<f32>(), y_s.trim().parse::<f32>())
+            {
+                pos_x = x;
+                pos_y = y;
+            } else if let Some(rest) = trimmed.strip_prefix("Scale:")
+                && let Ok(s) = rest.trim().parse::<f32>()
+                && s.is_finite()
+                && s > 0.0
+            {
+                scale = s;
+            }
+        }
+        if let (Some(w), Some(h)) = (width, height) {
+            return Some(DisplayBounds::new(
+                RectF::new(pos_x, pos_y, w / scale, h / scale),
+                scale,
+            ));
+        }
         None
     }
+
+    /// Parses `xprop -root _NET_ACTIVE_WINDOW` output into a hex window ID (e.g. `"0x2800007"`).
+    fn parse_xprop_active_window_id(output: &str) -> Option<String> {
+        let raw = output.rsplit('#').next()?.trim();
+        let token = raw.split([',', ' ', '\t', '\r', '\n']).next()?.trim();
+        if !token.starts_with("0x") && !token.starts_with("0X") {
+            return None;
+        }
+        let parsed = u64::from_str_radix(&token[2..], 16).ok()?;
+        (parsed != 0).then(|| token.to_string())
+    }
+
+    /// Parses a combined `xprop -id <wid> _NET_WM_PID WM_CLASS _NET_WM_NAME WM_NAME` response in
+    /// one shot to avoid spawning 3–4 separate `xdotool` subprocesses on X11.
+    fn parse_xprop_window_info(output: &str) -> X11WindowInfo {
+        let mut info = X11WindowInfo::default();
+        let mut legacy_title: Option<String> = None;
+
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("_NET_WM_PID")
+                && let Some((_, val)) = rest.split_once('=')
+                && let Ok(pid) = val.trim().parse::<u32>()
+            {
+                info.pid = Some(pid);
+            } else if let Some(rest) = trimmed.strip_prefix("WM_CLASS")
+                && let Some((_, val)) = rest.split_once('=')
+            {
+                let quoted = extract_xprop_quoted_strings(val);
+                // X11 WM_CLASS is (instance, class); prefer the capitalized class name when present.
+                info.class_name = quoted.last().or_else(|| quoted.first()).cloned();
+            } else if let Some(rest) = trimmed.strip_prefix("_NET_WM_NAME")
+                && let Some((_, val)) = rest.split_once('=')
+                && let Some(title) = extract_xprop_quoted_strings(val).into_iter().next()
+            {
+                info.title = Some(title);
+            } else if let Some(rest) = trimmed.strip_prefix("WM_NAME")
+                && let Some((_, val)) = rest.split_once('=')
+                && let Some(title) = extract_xprop_quoted_strings(val).into_iter().next()
+            {
+                legacy_title = Some(title);
+            }
+        }
+
+        if info.title.is_none() {
+            info.title = legacy_title;
+        }
+        info
+    }
+
+    /// Queries the active X11 window's PID, class name, and title using a fast `xprop` path with
+    /// `xdotool` fallback, bounded by `timeout`.
+    fn query_x11_active_window_info(timeout: Duration) -> PlatformResult<X11WindowInfo> {
+        let start = Instant::now();
+        if let Ok(root_out) =
+            Self::run_cmd_with_timeout("xprop", &["-root", "_NET_ACTIVE_WINDOW"], timeout)
+            && let Some(wid) = Self::parse_xprop_active_window_id(&root_out)
+        {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if let Ok(prop_out) = Self::run_cmd_with_timeout(
+                "xprop",
+                &[
+                    "-id",
+                    &wid,
+                    "_NET_WM_PID",
+                    "WM_CLASS",
+                    "_NET_WM_NAME",
+                    "WM_NAME",
+                ],
+                remaining,
+            ) {
+                return Ok(Self::parse_xprop_window_info(&prop_out));
+            }
+        }
+
+        // Fallback to xdotool when xprop is unavailable.
+        let remaining = timeout.saturating_sub(start.elapsed());
+        let wid = Self::run_cmd_with_timeout("xdotool", &["getactivewindow"], remaining)?;
+        let pid = Self::run_cmd_with_timeout(
+            "xdotool",
+            &["getwindowpid", &wid],
+            timeout.saturating_sub(start.elapsed()),
+        )
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok());
+        let class_name = Self::run_cmd_with_timeout(
+            "xdotool",
+            &["getwindowclassname", &wid],
+            timeout.saturating_sub(start.elapsed()),
+        )
+        .ok();
+        let title = Self::run_cmd_with_timeout(
+            "xdotool",
+            &["getwindowname", &wid],
+            timeout.saturating_sub(start.elapsed()),
+        )
+        .ok();
+        Ok(X11WindowInfo {
+            pid,
+            class_name,
+            title,
+        })
+    }
+
+    /// Formats crisp, actionable Wayland guidance when `grim` or `ydotool` is missing or fails.
+    fn format_wayland_tool_error(
+        tool: &str,
+        capability: &str,
+        err: PlatformError,
+    ) -> PlatformError {
+        let hint = match tool {
+            "grim" => {
+                "Install `grim` for Wayland screen capture (requires a wlroots compositor exposing zwlr_screencopy_manager_v1, or switch to an X11 session)."
+            }
+            "ydotool" => {
+                "Install `ydotool`, ensure the `ydotoold` daemon is running, and verify `/dev/uinput` permissions for Wayland input injection."
+            }
+            _ => "Ensure the required Wayland desktop helper is installed and running.",
+        };
+        PlatformError::Backend(format!(
+            "Wayland {capability} failed via `{tool}`: {err}. {hint}"
+        ))
+    }
+
     /// Builds `grim` arguments for fast Wayland JPEG capture, adding `-s` when the display
     /// exceeds `max_width`.
     fn build_wayland_grim_args(
@@ -176,6 +495,34 @@ impl LinuxPlatform {
         ]
     }
 
+    /// Builds a single-invocation `xdotool` command line for moving and scrolling on X11.
+    fn build_x11_scroll_args(x: f32, y: f32, delta_x: i32, delta_y: i32) -> Vec<String> {
+        let mut args = vec![
+            "mousemove".to_string(),
+            (x.round() as i32).to_string(),
+            (y.round() as i32).to_string(),
+        ];
+        if delta_y != 0 {
+            let btn = if delta_y > 0 { "4" } else { "5" };
+            args.extend([
+                "click".to_string(),
+                "--repeat".to_string(),
+                delta_y.unsigned_abs().to_string(),
+                btn.to_string(),
+            ]);
+        }
+        if delta_x != 0 {
+            let btn = if delta_x < 0 { "6" } else { "7" };
+            args.extend([
+                "click".to_string(),
+                "--repeat".to_string(),
+                delta_x.unsigned_abs().to_string(),
+                btn.to_string(),
+            ]);
+        }
+        args
+    }
+
     /// Parses `xdotool getactivewindow getwindowgeometry` output into a logical [`RectF`].
     fn parse_xdotool_window_geometry(output: &str) -> Option<RectF> {
         let mut pos: Option<(f32, f32)> = None;
@@ -200,6 +547,40 @@ impl LinuxPlatform {
         (x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
             .then_some(RectF::new(x, y, w, h))
     }
+
+    fn cached_display_bounds(&self) -> Option<DisplayBounds> {
+        let state = self.state.lock().unwrap();
+        let (captured_at, bounds) = state.cached_display_bounds?;
+        (captured_at.elapsed() < DISPLAY_BOUNDS_CACHE_TTL).then_some(bounds)
+    }
+
+    fn store_display_bounds(&self, bounds: DisplayBounds) {
+        self.state.lock().unwrap().cached_display_bounds = Some((Instant::now(), bounds));
+    }
+}
+
+fn extract_xprop_quoted_strings(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '"' {
+            continue;
+        }
+        let mut item = String::new();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(escaped) = chars.next() {
+                    item.push(escaped);
+                }
+            } else if c == '"' {
+                break;
+            } else {
+                item.push(c);
+            }
+        }
+        out.push(item);
+    }
+    out
 }
 
 impl ScreenCapture for LinuxPlatform {
@@ -221,6 +602,7 @@ impl ScreenCapture for LinuxPlatform {
             let grim_refs: Vec<&str> = grim_args.iter().map(String::as_str).collect();
             Self::run_cmd("grim", &grim_refs)
                 .or_else(|_| Self::run_cmd("grim", &["-t", "jpeg", "-q", &quality_str, &path_str]))
+                .map_err(|err| Self::format_wayland_tool_error("grim", "screen capture", err))
         } else {
             let import_args = Self::build_x11_import_args(
                 DEFAULT_CAPTURE_MAX_WIDTH,
@@ -251,8 +633,11 @@ impl ScreenCapture for LinuxPlatform {
     fn capture_active_window_or_primary(&self) -> PlatformResult<PngFrame> {
         if !Self::is_wayland()
             && let Ok(display) = self.display_bounds()
-            && let Ok(geom_out) =
-                Self::run_cmd("xdotool", &["getactivewindow", "getwindowgeometry"])
+            && let Ok(geom_out) = Self::run_cmd_with_timeout(
+                "xdotool",
+                &["getactivewindow", "getwindowgeometry"],
+                LINUX_QUERY_CMD_TIMEOUT,
+            )
             && let Some(win_rect) = Self::parse_xdotool_window_geometry(&geom_out)
             && let Some(crop) = compute_active_window_crop_rect(&[win_rect], display.bounds)
         {
@@ -289,31 +674,47 @@ impl ScreenCapture for LinuxPlatform {
     }
 
     fn display_bounds(&self) -> PlatformResult<DisplayBounds> {
-        if let Ok(out) = Self::run_cmd("xrandr", &["--current"])
-            && let Some(rect) = Self::parse_xrandr_primary(&out)
-        {
-            return Ok(DisplayBounds::new(rect, 1.0));
+        if let Some(cached) = self.cached_display_bounds() {
+            return Ok(cached);
         }
-        Ok(DisplayBounds::new(
-            RectF::new(0.0, 0.0, 1920.0, 1080.0),
-            1.0,
-        ))
+
+        let resolved = if Self::is_wayland() {
+            Self::run_cmd_with_timeout("wlr-randr", &[], LINUX_QUERY_CMD_TIMEOUT)
+                .ok()
+                .and_then(|out| Self::parse_wlr_randr_primary(&out))
+                .or_else(|| {
+                    std::env::var_os("DISPLAY").and_then(|_| {
+                        Self::run_cmd_with_timeout(
+                            "xrandr",
+                            &["--current"],
+                            LINUX_QUERY_CMD_TIMEOUT,
+                        )
+                        .ok()
+                        .and_then(|out| Self::parse_xrandr_primary(&out))
+                        .map(|rect| DisplayBounds::new(rect, 1.0))
+                    })
+                })
+        } else {
+            Self::run_cmd_with_timeout("xrandr", &["--current"], LINUX_QUERY_CMD_TIMEOUT)
+                .ok()
+                .and_then(|out| Self::parse_xrandr_primary(&out))
+                .map(|rect| DisplayBounds::new(rect, 1.0))
+        }
+        .unwrap_or_else(|| DisplayBounds::new(RectF::new(0.0, 0.0, 1920.0, 1080.0), 1.0));
+
+        self.store_display_bounds(resolved);
+        Ok(resolved)
     }
 }
 
 impl AccessibilityProvider for LinuxPlatform {
     fn frontmost_app(&self) -> PlatformResult<AppInfo> {
         if !Self::is_wayland() {
-            let wid = Self::run_cmd("xdotool", &["getactivewindow"])?;
-            let pid = Self::run_cmd("xdotool", &["getwindowpid", &wid])
-                .ok()
-                .and_then(|s| s.parse::<u32>().ok());
-            let name = Self::run_cmd("xdotool", &["getwindowclassname", &wid])
-                .unwrap_or_else(|_| "Unknown".to_string());
+            let info = Self::query_x11_active_window_info(LINUX_QUERY_CMD_TIMEOUT)?;
             return Ok(AppInfo {
-                name,
+                name: info.class_name.unwrap_or_else(|| "Unknown".to_string()),
                 bundle_id: None,
-                pid,
+                pid: info.pid,
             });
         }
         Ok(AppInfo {
@@ -325,7 +726,8 @@ impl AccessibilityProvider for LinuxPlatform {
 
     fn focused_window_title(&self) -> PlatformResult<String> {
         if !Self::is_wayland() {
-            return Self::run_cmd("xdotool", &["getactivewindow", "getwindowname"]);
+            let info = Self::query_x11_active_window_info(LINUX_QUERY_CMD_TIMEOUT)?;
+            return Ok(info.title.unwrap_or_default());
         }
         Ok(String::new())
     }
@@ -333,20 +735,77 @@ impl AccessibilityProvider for LinuxPlatform {
     fn focused_browser_url(&self) -> PlatformResult<Option<String>> {
         // Best effort: no AT-SPI client yet, so only a URL the browser puts in its window title
         // is reported. Domains are never guessed from page titles.
-        let app = self.frontmost_app()?;
-        let title = self.focused_window_title()?;
-        Ok(browser_url_from_title(&app.name, &title))
+        if Self::is_wayland() {
+            return Ok(None);
+        }
+        let info = Self::query_x11_active_window_info(LINUX_QUERY_CMD_TIMEOUT)?;
+        let app_name = info.class_name.as_deref().unwrap_or("Unknown");
+        let title = info.title.as_deref().unwrap_or("");
+        Ok(browser_url_from_title(app_name, title))
     }
 
-    fn snapshot_tree(&self, _max_depth: usize) -> PlatformResult<AxSnapshot> {
-        let app = self.frontmost_app()?;
-        let window_title = self.focused_window_title().unwrap_or_default();
-        let browser_url = self.focused_browser_url().ok().flatten();
+    fn snapshot_tree(&self, max_depth: usize) -> PlatformResult<AxSnapshot> {
+        let mut budget = LinuxInspectBudget::new(MAX_LINUX_AX_NODES, LINUX_INSPECT_TIME_BUDGET);
+
+        if Self::is_wayland() {
+            return Ok(AxSnapshot {
+                app: AppInfo {
+                    name: "WaylandSession".to_string(),
+                    bundle_id: None,
+                    pid: None,
+                },
+                window_title: String::new(),
+                browser_url: None,
+                nodes: Vec::new(),
+            });
+        }
+
+        // Single-shot X11 active-window query avoids repeating xdotool spawns across
+        // frontmost_app + focused_window_title + focused_browser_url.
+        let info = Self::query_x11_active_window_info(budget.remaining_time())?;
+        let app_name = info.class_name.unwrap_or_else(|| "Unknown".to_string());
+        let window_title = info.title.unwrap_or_default();
+        let browser_url = browser_url_from_title(&app_name, &window_title);
+        let app = AppInfo {
+            name: app_name,
+            bundle_id: None,
+            pid: info.pid,
+        };
+
+        let mut nodes = Vec::new();
+        if max_depth > 0 && !budget.is_exhausted() {
+            let bounds = Self::run_cmd_with_timeout(
+                "xdotool",
+                &["getactivewindow", "getwindowgeometry"],
+                budget.remaining_time(),
+            )
+            .ok()
+            .and_then(|out| Self::parse_xdotool_window_geometry(&out))
+            .unwrap_or_else(|| RectF::new(0.0, 0.0, 0.0, 0.0));
+            if budget.consume_node() {
+                nodes.push(AxNode {
+                    id: 1,
+                    role: "AXWindow".to_string(),
+                    subrole: None,
+                    title: window_title.clone(),
+                    value: None,
+                    placeholder: None,
+                    url: browser_url.clone(),
+                    dom_id: None,
+                    bounds,
+                    enabled: true,
+                    focused: true,
+                    actions: Vec::new(),
+                    children: Vec::new(),
+                });
+            }
+        }
+
         Ok(AxSnapshot {
             app,
             window_title,
             browser_url,
-            nodes: Vec::new(),
+            nodes,
         })
     }
 
@@ -368,8 +827,10 @@ impl InputInjector for LinuxPlatform {
             Self::run_cmd(
                 "ydotool",
                 &["mousemove", "--absolute", "-x", &xi, "-y", &yi],
-            )?;
-            Self::run_cmd("ydotool", &["click", btn_code])?;
+            )
+            .map_err(|err| Self::format_wayland_tool_error("ydotool", "mouse move", err))?;
+            Self::run_cmd("ydotool", &["click", btn_code])
+                .map_err(|err| Self::format_wayland_tool_error("ydotool", "mouse click", err))?;
         } else {
             let btn_num = match button {
                 MouseButton::Left => "1",
@@ -408,7 +869,8 @@ impl InputInjector for LinuxPlatform {
             Self::run_cmd(
                 "ydotool",
                 &["mousemove", "--absolute", "-x", &xi, "-y", &yi],
-            )?;
+            )
+            .map_err(|err| Self::format_wayland_tool_error("ydotool", "mouse move", err))?;
         } else {
             Self::run_cmd("xdotool", &["mousemove", &xi, &yi])?;
         }
@@ -416,8 +878,12 @@ impl InputInjector for LinuxPlatform {
     }
 
     fn type_text(&self, text: &str) -> PlatformResult<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
         if Self::is_wayland() {
-            Self::run_cmd("ydotool", &["type", text])?;
+            Self::run_cmd("ydotool", &["type", text])
+                .map_err(|err| Self::format_wayland_tool_error("ydotool", "text typing", err))?;
         } else {
             Self::run_cmd("xdotool", &["type", "--clearmodifiers", "--", text])?;
         }
@@ -428,25 +894,28 @@ impl InputInjector for LinuxPlatform {
         let parsed = parse_key_chord(chord)?;
         let xdo = parsed.to_xdotool_chord();
         if Self::is_wayland() {
-            Self::run_cmd("ydotool", &["key", &xdo])?;
+            Self::run_cmd("ydotool", &["key", &xdo])
+                .map_err(|err| Self::format_wayland_tool_error("ydotool", "key chord", err))?;
         } else {
             Self::run_cmd("xdotool", &["key", "--clearmodifiers", &xdo])?;
         }
         Ok(())
     }
 
-    fn scroll(&self, x: f32, y: f32, _delta_x: i32, delta_y: i32) -> PlatformResult<()> {
-        self.move_mouse(x, y)?;
-        if delta_y == 0 {
-            return Ok(());
-        }
-        let steps = delta_y.unsigned_abs().to_string();
+    fn scroll(&self, x: f32, y: f32, delta_x: i32, delta_y: i32) -> PlatformResult<()> {
         if Self::is_wayland() {
+            self.move_mouse(x, y)?;
+            if delta_x == 0 && delta_y == 0 {
+                return Ok(());
+            }
+            let dx = delta_x.to_string();
             let dy = delta_y.to_string();
-            Self::run_cmd("ydotool", &["mousemove", "-w", "--", "0", &dy])?;
+            Self::run_cmd("ydotool", &["mousemove", "-w", "--", &dx, &dy])
+                .map_err(|err| Self::format_wayland_tool_error("ydotool", "scroll", err))?;
         } else {
-            let btn = if delta_y > 0 { "4" } else { "5" };
-            Self::run_cmd("xdotool", &["click", "--repeat", &steps, btn])?;
+            let args = Self::build_x11_scroll_args(x, y, delta_x, delta_y);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            Self::run_cmd("xdotool", &refs)?;
         }
         Ok(())
     }
@@ -789,5 +1258,131 @@ mod tests {
             LinuxPlatform::parse_xdotool_window_geometry("Window 1\n  Position: bad\n"),
             None
         );
+    }
+
+    #[test]
+    fn xprop_active_window_and_metadata_parsing() {
+        assert_eq!(
+            LinuxPlatform::parse_xprop_active_window_id(
+                "_NET_ACTIVE_WINDOW(WINDOW): window id # 0x2800007"
+            ),
+            Some("0x2800007".to_string())
+        );
+        assert_eq!(
+            LinuxPlatform::parse_xprop_active_window_id(
+                "_NET_ACTIVE_WINDOW(WINDOW): window id # 0x0"
+            ),
+            None
+        );
+
+        let xprop_out = r#"
+_NET_WM_PID(CARDINAL) = 4242
+WM_CLASS(STRING) = "google-chrome", "Google-chrome"
+_NET_WM_NAME(UTF8_STRING) = "https://example.com/docs — \"Quotes\" — Google Chrome"
+WM_NAME(STRING) = "Legacy Title"
+"#;
+        let info = LinuxPlatform::parse_xprop_window_info(xprop_out);
+        assert_eq!(
+            info,
+            X11WindowInfo {
+                pid: Some(4242),
+                class_name: Some("Google-chrome".to_string()),
+                title: Some("https://example.com/docs — \"Quotes\" — Google Chrome".to_string()),
+            }
+        );
+
+        // Falls back to WM_NAME when _NET_WM_NAME is absent.
+        let legacy_only = r#"
+_NET_WM_PID(CARDINAL) = 99
+WM_CLASS(STRING) = "xterm", "XTerm"
+WM_NAME(STRING) = "bash"
+"#;
+        let legacy_info = LinuxPlatform::parse_xprop_window_info(legacy_only);
+        assert_eq!(legacy_info.title.as_deref(), Some("bash"));
+        assert_eq!(legacy_info.class_name.as_deref(), Some("XTerm"));
+    }
+
+    #[test]
+    fn xrandr_and_wlr_randr_display_bounds_and_cache() {
+        let xrandr = "Screen 0: minimum 320 x 200, current 3840 x 1080\n\
+                      DP-1 connected primary 2560x1440+0+0 (normal left) 600mm x 340mm\n\
+                      HDMI-1 connected 1920x1080+2560+0 (normal left)\n";
+        assert_eq!(
+            LinuxPlatform::parse_xrandr_primary(xrandr),
+            Some(RectF::new(0.0, 0.0, 2560.0, 1440.0))
+        );
+
+        let wlr = "eDP-1 \"Built-in Display\"\n\
+                   \x20 Enabled: yes\n\
+                   \x20 Modes:\n\
+                   \x20   2880x1800 px, 60.000000 Hz (preferred, current)\n\
+                   \x20 Position: 0,0\n\
+                   \x20 Scale: 2.000000\n";
+        assert_eq!(
+            LinuxPlatform::parse_wlr_randr_primary(wlr),
+            Some(DisplayBounds::new(RectF::new(0.0, 0.0, 1440.0, 900.0), 2.0))
+        );
+
+        let platform = LinuxPlatform::new();
+        let expected = DisplayBounds::new(RectF::new(0.0, 0.0, 1440.0, 900.0), 2.0);
+        platform.store_display_bounds(expected);
+        assert_eq!(platform.cached_display_bounds(), Some(expected));
+    }
+
+    #[test]
+    fn x11_scroll_combines_move_and_wheel_and_wayland_errors_are_actionable() {
+        assert_eq!(
+            LinuxPlatform::build_x11_scroll_args(400.4, 300.6, -2, 3),
+            vec![
+                "mousemove",
+                "400",
+                "301",
+                "click",
+                "--repeat",
+                "3",
+                "4",
+                "click",
+                "--repeat",
+                "2",
+                "6"
+            ]
+        );
+
+        let grim_err = LinuxPlatform::format_wayland_tool_error(
+            "grim",
+            "screen capture",
+            PlatformError::CommandFailed {
+                command: "grim".into(),
+                details: "not found".into(),
+            },
+        );
+        assert!(grim_err.to_string().contains("Install `grim`"));
+
+        let ydotool_err = LinuxPlatform::format_wayland_tool_error(
+            "ydotool",
+            "mouse click",
+            PlatformError::CommandFailed {
+                command: "ydotool".into(),
+                details: "ydotoold unavailable".into(),
+            },
+        );
+        let msg = ydotool_err.to_string();
+        assert!(msg.contains("ydotoold"));
+        assert!(msg.contains("/dev/uinput"));
+    }
+
+    #[test]
+    fn linux_inspect_budget_caps_nodes_and_time() {
+        let mut budget = LinuxInspectBudget::new(500, Duration::from_secs(1));
+        assert_eq!(budget.remaining_nodes, MAX_LINUX_AX_NODES);
+        assert!(!budget.is_exhausted());
+        for _ in 0..MAX_LINUX_AX_NODES {
+            assert!(budget.consume_node());
+        }
+        assert!(!budget.consume_node());
+        assert!(budget.is_exhausted());
+
+        let expired = LinuxInspectBudget::new(10, Duration::ZERO);
+        assert!(expired.is_exhausted());
     }
 }

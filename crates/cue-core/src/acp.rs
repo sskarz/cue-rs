@@ -32,6 +32,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
+#[cfg(unix)]
 use crate::config::resolve_env_var;
 use crate::llm::{ImageAttachment, LlmMessage, LlmRole};
 
@@ -412,17 +413,17 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
+        if !meta.is_file() {
+            return false;
+        }
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 

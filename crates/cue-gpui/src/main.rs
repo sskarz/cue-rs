@@ -263,6 +263,15 @@ fn build_voice_controller() -> Result<LiveVoiceController, String> {
     let native_and_cloud = FallbackSttProvider::new(native_os, cloud);
     let whisper_and_rest = HybridSttProvider::new(local_whisper, native_and_cloud);
     let stt = ParakeetHybridStt::new(parakeet, whisper_and_rest);
+    cue_core::diagnostics::log_info(
+        "stt",
+        format!(
+            "initialized voice controller active_stt={} parakeet_backend={} parakeet_available={}",
+            cue_audio::SttProvider::name(&stt),
+            stt.parakeet().backend_label(),
+            stt.parakeet().is_available()
+        ),
+    );
     Ok(VoiceController::new(
         CpalAudioCapture::new(),
         VoiceActivityDetector::with_default_config(),

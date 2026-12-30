@@ -287,10 +287,11 @@ pub use parakeet::{
     ParakeetLocalStt, ParakeetModelChoice, ParakeetOnnxBundle, Sha256Hasher, SttProviderMode,
     TranscriptionOutcome, VoicePackArtifact, VoicePackDownloadState, VoicePackError,
     VoicePackManager, VoicePackManifest, VoicePackProgress, build_sherpa_parakeet_args,
-    candidate_parakeet_cache_dirs, compute_robust_gain, default_parakeet_cache_dir,
-    detect_onnx_bundle, discover_cached_parakeet_in_roots, discover_cached_parakeet_model,
-    discover_parakeet_runtime, discover_parakeet_runtime_in, extract_vocabulary_strings,
-    extract_window_title_terms, normalize_pcm16k_for_stt, parse_parakeet_stdout, pcm16_to_float,
+    candidate_parakeet_cache_dirs, compute_robust_gain, decode_wav_to_pcm16_16k_mono,
+    default_parakeet_cache_dir, detect_onnx_bundle, discover_cached_parakeet_in_roots,
+    discover_cached_parakeet_model, discover_parakeet_runtime, discover_parakeet_runtime_in,
+    extract_vocabulary_strings, extract_window_title_terms, has_runnable_coreml_parakeet_bundle,
+    normalize_pcm16k_for_stt, parse_parakeet_stdout, pcm16_to_16k_mono, pcm16_to_float,
     progress_label, select_best_refined_transcript, sha256_hex, soft_clip,
 };
 pub use silero_vad::{

@@ -6441,11 +6441,16 @@ fn render_voice_keys_page(
     let parakeet_error = stt
         .parakeet_download
         .error_for(selected_parakeet.model_id());
+    let parakeet_backend = stt.parakeet_backend(selected_parakeet);
     let parakeet_detail = if parakeet_installed {
-        format!(
-            "{} installed locally. Private on-device transcription.",
-            selected_parakeet.short_name()
-        )
+        if let Some(backend) = parakeet_backend {
+            format!("Parakeet TDT 0.6B · Ready ({backend}). Private on-device transcription.")
+        } else {
+            format!(
+                "{} cached locally. Private on-device transcription.",
+                selected_parakeet.short_name()
+            )
+        }
     } else if stt.local_available {
         "Local Whisper fallback active until Parakeet is downloaded.".to_string()
     } else {
@@ -6486,8 +6491,11 @@ fn render_voice_keys_page(
             }),
         )));
     } else if parakeet_installed {
+        let pill_label = parakeet_backend
+            .map(|backend| format!("Ready ({backend})"))
+            .unwrap_or_else(|| "Installed".to_string());
         parakeet_trailing.push(status_pill(
-            "Installed",
+            pill_label,
             palette.emerald,
             palette.emerald_soft,
             true,

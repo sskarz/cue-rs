@@ -20,7 +20,7 @@ use cue_audio::local_stt::{HybridSttProvider, LocalWhisperStt, default_models_di
 use cue_audio::native_stt::{FallbackSttProvider, NativeOsStt};
 use cue_audio::parakeet::{
     ParakeetHybridStt, ParakeetLocalStt, ParakeetModelChoice, VoicePackError, VoicePackManager,
-    VoicePackManifest, discover_cached_parakeet_model,
+    VoicePackManifest,
 };
 use cue_audio::silero_vad::SileroVadController;
 use cue_audio::stt::{SttConfig, SttProvider, WhisperApiStt};
@@ -113,6 +113,8 @@ pub struct LocalSttStatus {
     pub models_dir: Option<String>,
     pub parakeet_v2_installed: bool,
     pub parakeet_ultra_installed: bool,
+    pub parakeet_v2_backend: Option<String>,
+    pub parakeet_ultra_backend: Option<String>,
     pub parakeet_download: SpeechDownloadStatus,
     pub silero_vad_cached: bool,
     pub silero_vad_ready: bool,
@@ -127,10 +129,16 @@ impl LocalSttStatus {
         let local = LocalWhisperStt::auto_discover();
         let hybrid = HybridSttProvider::new(local, WhisperApiStt::new(""));
         let mut status = Self::from_hybrid(&hybrid, default_models_dir());
-        status.parakeet_v2_installed =
-            discover_cached_parakeet_model(ParakeetModelChoice::EnglishV2).is_some();
-        status.parakeet_ultra_installed =
-            discover_cached_parakeet_model(ParakeetModelChoice::MultilingualUltra).is_some();
+        let v2_stt = ParakeetLocalStt::auto_discover(ParakeetModelChoice::EnglishV2);
+        let ultra_stt = ParakeetLocalStt::auto_discover(ParakeetModelChoice::MultilingualUltra);
+        status.parakeet_v2_installed = v2_stt.is_model_downloaded();
+        status.parakeet_ultra_installed = ultra_stt.is_model_downloaded();
+        status.parakeet_v2_backend = v2_stt
+            .is_available()
+            .then(|| v2_stt.backend_label().to_string());
+        status.parakeet_ultra_backend = ultra_stt
+            .is_available()
+            .then(|| ultra_stt.backend_label().to_string());
         status.silero_vad_cached = SileroVadController::find_cached_model_in(None).is_some();
         status.silero_vad_ready = status.silero_vad_cached;
         status.installed_reply_voices = vec![CueVoiceChoice::Off, CueVoiceChoice::System];
@@ -149,6 +157,8 @@ impl LocalSttStatus {
             models_dir: models_dir.map(|p| p.to_string_lossy().into_owned()),
             parakeet_v2_installed: false,
             parakeet_ultra_installed: false,
+            parakeet_v2_backend: None,
+            parakeet_ultra_backend: None,
             parakeet_download: SpeechDownloadStatus::Idle,
             silero_vad_cached: false,
             silero_vad_ready: false,
@@ -163,6 +173,14 @@ impl LocalSttStatus {
         match choice {
             ParakeetModelChoice::EnglishV2 => self.parakeet_v2_installed,
             ParakeetModelChoice::MultilingualUltra => self.parakeet_ultra_installed,
+        }
+    }
+
+    /// Returns the active execution backend label (`"CoreML"` or `"ONNX"`) when runnable.
+    pub fn parakeet_backend(&self, choice: ParakeetModelChoice) -> Option<&str> {
+        match choice {
+            ParakeetModelChoice::EnglishV2 => self.parakeet_v2_backend.as_deref(),
+            ParakeetModelChoice::MultilingualUltra => self.parakeet_ultra_backend.as_deref(),
         }
     }
 
@@ -1610,10 +1628,16 @@ impl VoiceRuntime {
     /// Current snapshot of Parakeet, Whisper, Silero VAD, and neural reply voice readiness.
     pub fn snapshot(&self) -> LocalSttStatus {
         let mut status = LocalSttStatus::from_hybrid(self.stt.fallback(), default_models_dir());
-        status.parakeet_v2_installed =
-            discover_cached_parakeet_model(ParakeetModelChoice::EnglishV2).is_some();
-        status.parakeet_ultra_installed =
-            discover_cached_parakeet_model(ParakeetModelChoice::MultilingualUltra).is_some();
+        let v2_stt = ParakeetLocalStt::auto_discover(ParakeetModelChoice::EnglishV2);
+        let ultra_stt = ParakeetLocalStt::auto_discover(ParakeetModelChoice::MultilingualUltra);
+        status.parakeet_v2_installed = v2_stt.is_model_downloaded();
+        status.parakeet_ultra_installed = ultra_stt.is_model_downloaded();
+        status.parakeet_v2_backend = v2_stt
+            .is_available()
+            .then(|| v2_stt.backend_label().to_string());
+        status.parakeet_ultra_backend = ultra_stt
+            .is_available()
+            .then(|| ultra_stt.backend_label().to_string());
         status.parakeet_download = self
             .parakeet_download
             .lock()

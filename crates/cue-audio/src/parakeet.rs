@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::process::Command;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::local_stt::default_models_dir;
@@ -513,6 +513,22 @@ fn has_coreml_parakeet_bundle(dir: &Path) -> bool {
         dir.join("JointDecision.mlmodelc").join("coremldata.bin"),
     ];
     markers.iter().any(|p| p.is_file())
+}
+
+/// Returns `true` when `dir` contains a complete, runnable CoreML Parakeet TDT 0.6B bundle
+/// (`Preprocessor`, `Encoder`, `Decoder`, `JointDecision` `.mlmodelc` + `parakeet_vocab.json`).
+pub fn has_runnable_coreml_parakeet_bundle(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let required_dirs = [
+        "Preprocessor.mlmodelc",
+        "Encoder.mlmodelc",
+        "Decoder.mlmodelc",
+        "JointDecision.mlmodelc",
+    ];
+    required_dirs.iter().all(|name| dir.join(name).is_dir())
+        && dir.join("parakeet_vocab.json").is_file()
 }
 
 /// Default Aere Cue cache directory for a given [`ParakeetModelChoice`].
@@ -1606,6 +1622,210 @@ pub fn select_best_refined_transcript(primary: &str, refined: &str) -> (String, 
 }
 
 // ---------------------------------------------------------------------------
+// macOS Native CoreML Parakeet TDT 0.6B FFI Bridge
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+mod macos_parakeet_ffi {
+    use std::ffi::{CStr, CString, c_char, c_int};
+    use std::path::Path;
+
+    unsafe extern "C" {
+        fn cue_macos_parakeet_is_bundle_valid(model_dir: *const c_char) -> c_int;
+        fn cue_macos_parakeet_warm_load(
+            model_dir: *const c_char,
+            out_err: *mut *mut c_char,
+        ) -> c_int;
+        fn cue_macos_parakeet_unload();
+        fn cue_macos_parakeet_transcribe_f32(
+            model_dir: *const c_char,
+            samples: *const f32,
+            sample_count: usize,
+            out_text: *mut *mut c_char,
+            out_err: *mut *mut c_char,
+        ) -> c_int;
+        fn cue_macos_parakeet_free_string(ptr: *mut c_char);
+    }
+
+    fn take_c_string(ptr: *mut c_char) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` was allocated with `strdup` in `macos_parakeet.m` and is freed below.
+        let s = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { cue_macos_parakeet_free_string(ptr) };
+        Some(s)
+    }
+
+    fn path_to_cstring(path: &Path) -> Result<CString, String> {
+        CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| "Parakeet model path contains an interior NUL byte".to_string())
+    }
+
+    pub(super) fn is_bundle_valid(model_dir: &Path) -> bool {
+        let Ok(c_dir) = path_to_cstring(model_dir) else {
+            return false;
+        };
+        // SAFETY: `c_dir` is a valid NUL-terminated C string.
+        unsafe { cue_macos_parakeet_is_bundle_valid(c_dir.as_ptr()) != 0 }
+    }
+
+    pub(super) fn warm_load(model_dir: &Path) -> Result<(), String> {
+        let c_dir = path_to_cstring(model_dir)?;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `c_dir` is valid and `err_ptr` is a valid out-pointer.
+        let code = unsafe { cue_macos_parakeet_warm_load(c_dir.as_ptr(), &mut err_ptr) };
+        let err = take_c_string(err_ptr);
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(err.unwrap_or_else(|| format!("Parakeet CoreML warm_load failed (code {code})")))
+        }
+    }
+
+    pub(super) fn unload() {
+        // SAFETY: Thread-safe Objective-C singleton release.
+        unsafe { cue_macos_parakeet_unload() };
+    }
+
+    pub(super) fn transcribe_f32(model_dir: &Path, samples: &[f32]) -> Result<String, String> {
+        let c_dir = path_to_cstring(model_dir)?;
+        let mut text_ptr: *mut c_char = std::ptr::null_mut();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `c_dir` and `samples` remain valid for the duration of the FFI call.
+        let code = unsafe {
+            cue_macos_parakeet_transcribe_f32(
+                c_dir.as_ptr(),
+                samples.as_ptr(),
+                samples.len(),
+                &mut text_ptr,
+                &mut err_ptr,
+            )
+        };
+        let text = take_c_string(text_ptr);
+        let err = take_c_string(err_ptr);
+        if code == 0 {
+            Ok(text.unwrap_or_default())
+        } else {
+            Err(err.unwrap_or_else(|| format!("Parakeet CoreML inference failed (code {code})")))
+        }
+    }
+}
+
+/// Convert signed 16-bit PCM of arbitrary sample rate and channel count into 16 kHz mono PCM16.
+pub fn pcm16_to_16k_mono(
+    samples: &[i16],
+    sample_rate: u32,
+    channels: u16,
+) -> Result<Vec<i16>, SttError> {
+    if sample_rate == 0 || channels == 0 {
+        return Err(SttError::InvalidAudio(
+            "sample_rate and channels must be non-zero".into(),
+        ));
+    }
+    if samples.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ch = usize::from(channels);
+    let mono: Vec<i16> = if ch == 1 {
+        samples.to_vec()
+    } else {
+        samples
+            .chunks_exact(ch)
+            .map(|frame| {
+                let sum: i32 = frame.iter().map(|&s| i32::from(s)).sum();
+                (sum / ch as i32).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+            })
+            .collect()
+    };
+
+    if sample_rate == 16_000 || mono.len() < 2 {
+        return Ok(mono);
+    }
+
+    let ratio = f64::from(sample_rate) / 16_000.0;
+    let out_len = ((mono.len() as f64) / ratio).round().max(1.0) as usize;
+    let mut resampled = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src_pos = (i as f64) * ratio;
+        let idx = src_pos.floor() as usize;
+        let frac = src_pos - (idx as f64);
+        let s0 = f64::from(mono[idx.min(mono.len() - 1)]);
+        let s1 = f64::from(mono[(idx + 1).min(mono.len() - 1)]);
+        let interp = s0 + (s1 - s0) * frac;
+        resampled.push(interp.round().clamp(-32_768.0, 32_767.0) as i16);
+    }
+    Ok(resampled)
+}
+
+/// Decode a RIFF/WAVE 16-bit PCM payload into 16 kHz mono PCM16 samples.
+pub fn decode_wav_to_pcm16_16k_mono(wav_bytes: &[u8]) -> Result<Vec<i16>, SttError> {
+    if wav_bytes.len() < 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+        return Err(SttError::InvalidAudio(
+            "expected RIFF/WAVE audio payload".into(),
+        ));
+    }
+
+    let mut pos = 12usize;
+    let mut audio_format: Option<u16> = None;
+    let mut channels: Option<u16> = None;
+    let mut sample_rate: Option<u32> = None;
+    let mut bits_per_sample: Option<u16> = None;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= wav_bytes.len() {
+        let chunk_id = &wav_bytes[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes([
+            wav_bytes[pos + 4],
+            wav_bytes[pos + 5],
+            wav_bytes[pos + 6],
+            wav_bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        let end = pos.saturating_add(chunk_size).min(wav_bytes.len());
+        let chunk = &wav_bytes[pos..end];
+
+        if chunk_id == b"fmt " && chunk.len() >= 16 {
+            audio_format = Some(u16::from_le_bytes([chunk[0], chunk[1]]));
+            channels = Some(u16::from_le_bytes([chunk[2], chunk[3]]));
+            sample_rate = Some(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+            bits_per_sample = Some(u16::from_le_bytes([chunk[14], chunk[15]]));
+        } else if chunk_id == b"data" {
+            data_slice = Some(chunk);
+            break;
+        }
+
+        pos = end;
+        if chunk_size % 2 == 1 && pos < wav_bytes.len() {
+            pos += 1;
+        }
+    }
+
+    let fmt = audio_format.ok_or_else(|| SttError::InvalidAudio("WAV missing fmt chunk".into()))?;
+    let ch = channels.ok_or_else(|| SttError::InvalidAudio("WAV missing channels".into()))?;
+    let sr = sample_rate.ok_or_else(|| SttError::InvalidAudio("WAV missing sample rate".into()))?;
+    let bps = bits_per_sample
+        .ok_or_else(|| SttError::InvalidAudio("WAV missing bits_per_sample".into()))?;
+    let data = data_slice.ok_or_else(|| SttError::InvalidAudio("WAV missing data chunk".into()))?;
+
+    if fmt != 1 || bps != 16 {
+        return Err(SttError::InvalidAudio(format!(
+            "unsupported WAV format={fmt} bits_per_sample={bps} (expected 16-bit PCM)"
+        )));
+    }
+
+    let samples: Vec<i16> = data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| i16::from_le_bytes(b))
+        .collect();
+    pcm16_to_16k_mono(&samples, sr, ch)
+}
+
+// ---------------------------------------------------------------------------
 // ParakeetLocalStt (SttProvider implementation with local runtime + fallback)
 // ---------------------------------------------------------------------------
 
@@ -1748,6 +1968,7 @@ pub struct ParakeetLocalStt {
     choice: Mutex<ParakeetModelChoice>,
     runtime_binary: Option<PathBuf>,
     cache_override: Option<ParakeetCacheLocation>,
+    force_unavailable: bool,
     timeout: Duration,
     normalize_domain_terms: bool,
 }
@@ -1759,6 +1980,7 @@ impl ParakeetLocalStt {
             choice: Mutex::new(choice),
             runtime_binary: discover_parakeet_runtime(),
             cache_override: None,
+            force_unavailable: false,
             timeout: DEFAULT_PARAKEET_TIMEOUT,
             normalize_domain_terms: true,
         }
@@ -1774,6 +1996,7 @@ impl ParakeetLocalStt {
             choice: Mutex::new(choice),
             runtime_binary,
             cache_override,
+            force_unavailable: false,
             timeout: DEFAULT_PARAKEET_TIMEOUT,
             normalize_domain_terms: true,
         }
@@ -1781,11 +2004,24 @@ impl ParakeetLocalStt {
 
     /// Create an explicitly unavailable instance (forces [`crate::local_stt::HybridSttProvider`] fallback).
     pub fn unavailable(choice: ParakeetModelChoice) -> Self {
-        Self::with_runtime_and_cache(choice, None, None)
+        Self {
+            choice: Mutex::new(choice),
+            runtime_binary: None,
+            cache_override: None,
+            force_unavailable: true,
+            timeout: DEFAULT_PARAKEET_TIMEOUT,
+            normalize_domain_terms: true,
+        }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Enable or disable built-in `VoiceLexicon` normalization on transcribed output.
+    pub fn with_domain_normalization(mut self, enabled: bool) -> Self {
+        self.normalize_domain_terms = enabled;
         self
     }
 
@@ -1805,6 +2041,9 @@ impl ParakeetLocalStt {
 
     /// Resolve the cached model location for the active [`ParakeetModelChoice`].
     pub fn resolved_cache(&self) -> Option<ParakeetCacheLocation> {
+        if self.force_unavailable {
+            return None;
+        }
         let choice = self.active_choice();
         if let Some(ref over) = self.cache_override {
             return (over.choice == choice).then(|| over.clone());
@@ -1817,12 +2056,145 @@ impl ParakeetLocalStt {
         self.resolved_cache().is_some()
     }
 
-    /// Returns `true` when both an executable local runtime AND an ONNX model bundle are available.
+    /// Returns `true` on macOS when the active Parakeet cache can execute directly in-process via CoreML.
+    pub fn uses_native_coreml(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.resolved_cache().is_some_and(|c| {
+                has_runnable_coreml_parakeet_bundle(&c.root_dir)
+                    && macos_parakeet_ffi::is_bundle_valid(&c.root_dir)
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Human-readable active execution backend (`"CoreML"`, `"ONNX"`, or `"Unavailable"`).
+    pub fn backend_label(&self) -> &'static str {
+        if self.uses_native_coreml() {
+            "CoreML"
+        } else if self
+            .runtime_binary
+            .as_deref()
+            .is_some_and(is_executable_file)
+            && self.resolved_cache().and_then(|c| c.onnx_bundle).is_some()
+        {
+            "ONNX"
+        } else {
+            "Unavailable"
+        }
+    }
+
+    /// Returns `true` when native CoreML (macOS) OR an executable ONNX runtime + bundle is available.
     pub fn is_available(&self) -> bool {
+        if self.uses_native_coreml() {
+            return true;
+        }
         self.runtime_binary
             .as_deref()
             .is_some_and(is_executable_file)
             && self.resolved_cache().and_then(|c| c.onnx_bundle).is_some()
+    }
+
+    /// Pre-load the native CoreML Parakeet models into memory on macOS (no-op on other platforms).
+    pub fn warm_load(&self) -> Result<(), SttError> {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(cache) = self.resolved_cache() else {
+                return Err(SttError::Unavailable("Parakeet model not cached".into()));
+            };
+            if !has_runnable_coreml_parakeet_bundle(&cache.root_dir) {
+                return Err(SttError::Unavailable(format!(
+                    "No runnable CoreML Parakeet bundle at {}",
+                    cache.root_dir.display()
+                )));
+            }
+            macos_parakeet_ffi::warm_load(&cache.root_dir).map_err(SttError::ProcessFailed)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(())
+        }
+    }
+
+    /// Release any cached in-process CoreML Parakeet models from memory (no-op on other platforms).
+    pub fn unload_cached_models() {
+        #[cfg(target_os = "macos")]
+        macos_parakeet_ffi::unload();
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn transcribe_pcm16k_coreml(
+        &self,
+        model_dir: PathBuf,
+        choice: ParakeetModelChoice,
+        pcm_16k_mono: Vec<i16>,
+        config: &SttConfig,
+    ) -> Result<TranscriptChunk, SttError> {
+        if pcm_16k_mono.is_empty() {
+            return Ok(TranscriptChunk {
+                text: String::new(),
+                is_final: true,
+                language: config.language.clone().or_else(|| {
+                    (choice == ParakeetModelChoice::EnglishV2).then(|| "en".to_string())
+                }),
+                confidence: None,
+                duration_ms: Some(0),
+            });
+        }
+        let audio_duration_ms = ((pcm_16k_mono.len() as f64) / 16.0).round() as u64;
+        let floats = pcm16_to_float(&pcm_16k_mono, 18_400, 1_600, MAX_RECOGNITION_SAMPLES);
+        let started = Instant::now();
+        let model_dir_for_task = model_dir.clone();
+        let raw_text = tokio::task::spawn_blocking(move || {
+            macos_parakeet_ffi::transcribe_f32(&model_dir_for_task, &floats)
+        })
+        .await
+        .map_err(|err| SttError::ProcessFailed(format!("Parakeet CoreML worker panicked: {err}")))?
+        .map_err(SttError::ProcessFailed)?;
+
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let rtf = if audio_duration_ms > 0 {
+            (latency_ms as f64) / (audio_duration_ms as f64)
+        } else {
+            0.0
+        };
+        let mut text = raw_text.trim().to_string();
+        if self.normalize_domain_terms && !text.is_empty() {
+            text = normalize_stt_transcript(&text);
+        }
+
+        info!(
+            stt_backend = "parakeet-coreml",
+            model = choice.model_id(),
+            model_dir = %model_dir.display(),
+            audio_ms = audio_duration_ms,
+            latency_ms,
+            rtf = format_args!("{rtf:.3}"),
+            chars = text.len(),
+            "STT transcription completed"
+        );
+        cue_core::diagnostics::log_info(
+            "stt",
+            format!(
+                "backend=parakeet-coreml model={} audio_ms={audio_duration_ms} latency_ms={latency_ms} rtf={rtf:.3} chars={}",
+                choice.model_id(),
+                text.len()
+            ),
+        );
+
+        Ok(TranscriptChunk {
+            text,
+            is_final: true,
+            language: config
+                .language
+                .clone()
+                .or_else(|| (choice == ParakeetModelChoice::EnglishV2).then(|| "en".to_string())),
+            confidence: None,
+            duration_ms: Some(audio_duration_ms),
+        })
     }
 
     /// Tri-state transcription outcome (1:1 with Swift `ParakeetLocalSTT.transcribeOutcome`).
@@ -1852,7 +2224,37 @@ impl ParakeetLocalStt {
 
 impl SttProvider for ParakeetLocalStt {
     fn name(&self) -> &str {
-        "parakeet-local"
+        if self.uses_native_coreml() {
+            "parakeet-coreml"
+        } else {
+            "parakeet-local"
+        }
+    }
+
+    fn transcribe_pcm<'a>(
+        &'a self,
+        samples: &'a [i16],
+        sample_rate: u32,
+        channels: u16,
+        config: &'a SttConfig,
+    ) -> SttFuture<'a, TranscriptChunk> {
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                let choice = self.active_choice();
+                if let Some(cache) = self.resolved_cache()
+                    && has_runnable_coreml_parakeet_bundle(&cache.root_dir)
+                    && macos_parakeet_ffi::is_bundle_valid(&cache.root_dir)
+                {
+                    let pcm_16k = pcm16_to_16k_mono(samples, sample_rate, channels)?;
+                    return self
+                        .transcribe_pcm16k_coreml(cache.root_dir, choice, pcm_16k, config)
+                        .await;
+                }
+            }
+            let wav = crate::stt::encode_pcm16_to_wav(samples, sample_rate, channels)?;
+            self.transcribe_wav(&wav, config).await
+        })
     }
 
     fn transcribe_wav<'a>(
@@ -1865,6 +2267,18 @@ impl SttProvider for ParakeetLocalStt {
                 return Err(SttError::InvalidAudio("WAV payload is empty".into()));
             }
             let choice = self.active_choice();
+
+            #[cfg(target_os = "macos")]
+            if let Some(cache) = self.resolved_cache()
+                && has_runnable_coreml_parakeet_bundle(&cache.root_dir)
+                && macos_parakeet_ffi::is_bundle_valid(&cache.root_dir)
+            {
+                let pcm_16k = decode_wav_to_pcm16_16k_mono(wav_bytes)?;
+                return self
+                    .transcribe_pcm16k_coreml(cache.root_dir, choice, pcm_16k, config)
+                    .await;
+            }
+
             let runtime = self.runtime_binary.as_deref().ok_or_else(|| {
                 SttError::Unavailable(format!(
                     "{} runtime binary (sherpa-onnx-offline / parakeet-cli) not installed",
@@ -1892,6 +2306,7 @@ impl SttProvider for ParakeetLocalStt {
                 ))
             })?;
 
+            let started = Instant::now();
             let tmp_path =
                 std::env::temp_dir().join(format!("cue-parakeet-{}.wav", Uuid::new_v4().simple()));
             let _guard = TempWavGuard(tmp_path.clone());
@@ -1929,6 +2344,23 @@ impl SttProvider for ParakeetLocalStt {
             if self.normalize_domain_terms && !text.is_empty() {
                 text = normalize_stt_transcript(&text);
             }
+
+            let latency_ms = started.elapsed().as_millis() as u64;
+            info!(
+                stt_backend = "parakeet-onnx",
+                model = choice.model_id(),
+                latency_ms,
+                chars = text.len(),
+                "STT transcription completed"
+            );
+            cue_core::diagnostics::log_info(
+                "stt",
+                format!(
+                    "backend=parakeet-onnx model={} latency_ms={latency_ms} chars={}",
+                    choice.model_id(),
+                    text.len()
+                ),
+            );
 
             Ok(TranscriptChunk {
                 text,
@@ -1969,10 +2401,60 @@ impl<F> ParakeetHybridStt<F> {
 impl<F: SttProvider> SttProvider for ParakeetHybridStt<F> {
     fn name(&self) -> &str {
         if self.parakeet.is_available() {
-            "parakeet-local"
+            self.parakeet.name()
         } else {
             self.fallback.name()
         }
+    }
+
+    fn transcribe_pcm<'a>(
+        &'a self,
+        samples: &'a [i16],
+        sample_rate: u32,
+        channels: u16,
+        config: &'a SttConfig,
+    ) -> SttFuture<'a, TranscriptChunk> {
+        Box::pin(async move {
+            if self.parakeet.is_available() {
+                match self
+                    .parakeet
+                    .transcribe_pcm(samples, sample_rate, channels, config)
+                    .await
+                {
+                    Ok(chunk) => return Ok(chunk),
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            fallback = self.fallback.name(),
+                            "Parakeet local STT failed; falling back to secondary provider"
+                        );
+                    }
+                }
+            }
+            let started = Instant::now();
+            let res = self
+                .fallback
+                .transcribe_pcm(samples, sample_rate, channels, config)
+                .await;
+            if let Ok(ref chunk) = res {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                info!(
+                    stt_backend = self.fallback.name(),
+                    latency_ms,
+                    chars = chunk.text.len(),
+                    "STT transcription completed via fallback"
+                );
+                cue_core::diagnostics::log_info(
+                    "stt",
+                    format!(
+                        "backend={} latency_ms={latency_ms} chars={}",
+                        self.fallback.name(),
+                        chunk.text.len()
+                    ),
+                );
+            }
+            res
+        })
     }
 
     fn transcribe_wav<'a>(
@@ -1993,7 +2475,26 @@ impl<F: SttProvider> SttProvider for ParakeetHybridStt<F> {
                     }
                 }
             }
-            self.fallback.transcribe_wav(wav_bytes, config).await
+            let started = Instant::now();
+            let res = self.fallback.transcribe_wav(wav_bytes, config).await;
+            if let Ok(ref chunk) = res {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                info!(
+                    stt_backend = self.fallback.name(),
+                    latency_ms,
+                    chars = chunk.text.len(),
+                    "STT transcription completed via fallback"
+                );
+                cue_core::diagnostics::log_info(
+                    "stt",
+                    format!(
+                        "backend={} latency_ms={latency_ms} chars={}",
+                        self.fallback.name(),
+                        chunk.text.len()
+                    ),
+                );
+            }
+            res
         })
     }
 }
@@ -2361,6 +2862,43 @@ mod tests {
         };
         let err = mgr.download_pack(&manifest, |_| {}).await.unwrap_err();
         assert!(matches!(err, VoicePackError::InvalidUrl(_)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wav_decode_and_pcm16_resample_round_trip() {
+        let samples = vec![100i16, -200, 300, -400, 500, -600];
+        let wav = encode_pcm16_to_wav(&samples, 16_000, 1).unwrap();
+        let decoded = decode_wav_to_pcm16_16k_mono(&wav).unwrap();
+        assert_eq!(decoded, samples);
+
+        // Stereo downmix to mono
+        let stereo = vec![1000i16, 3000, -2000, -4000];
+        let mono = pcm16_to_16k_mono(&stereo, 16_000, 2).unwrap();
+        assert_eq!(mono, vec![2000, -3000]);
+
+        // 48 kHz -> 16 kHz linear resample shrinks by 3x
+        let hi_rate = vec![1000i16; 480];
+        let down = pcm16_to_16k_mono(&hi_rate, 48_000, 1).unwrap();
+        assert_eq!(down.len(), 160);
+        assert!(down.iter().all(|&s| s == 1000));
+    }
+
+    #[test]
+    fn runnable_coreml_bundle_requires_all_four_models_and_vocab() {
+        let root = temp_dir("coreml-check");
+        assert!(!has_runnable_coreml_parakeet_bundle(&root));
+        for dir in [
+            "Preprocessor.mlmodelc",
+            "Encoder.mlmodelc",
+            "Decoder.mlmodelc",
+            "JointDecision.mlmodelc",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        assert!(!has_runnable_coreml_parakeet_bundle(&root));
+        std::fs::write(root.join("parakeet_vocab.json"), b"{}").unwrap();
+        assert!(has_runnable_coreml_parakeet_bundle(&root));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

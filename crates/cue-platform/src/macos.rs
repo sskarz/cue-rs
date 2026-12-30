@@ -283,6 +283,11 @@ unsafe extern "C" {
         attribute: CFTypeRef,
         value: CFTypeRef,
     ) -> AXError;
+    fn AXUIElementIsAttributeSettable(
+        element: AXUIElementRef,
+        attribute: CFTypeRef,
+        settable: *mut u8,
+    ) -> AXError;
     fn AXUIElementCopyActionNames(element: AXUIElementRef, names: *mut CFTypeRef) -> AXError;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
@@ -756,8 +761,20 @@ fn ax_attr_cgsize(elem: AXUIElementRef, attr: &'static str) -> Option<CGSize> {
     }
 }
 
+fn ax_attr_is_settable(elem: AXUIElementRef, attr: &'static str) -> bool {
+    if elem.is_null() {
+        return false;
+    }
+    let Some(attr_cf) = ax_attr_name_cf(attr) else {
+        return false;
+    };
+    let mut settable: u8 = 0;
+    let err = unsafe { AXUIElementIsAttributeSettable(elem, attr_cf, &mut settable) };
+    err == K_AX_ERROR_SUCCESS && settable != 0
+}
+
 /// Accessibility attributes read for every visited node (order matters for the batched fetch).
-const AX_NODE_ATTRIBUTES: [&str; 13] = [
+const AX_NODE_ATTRIBUTES: [&str; 14] = [
     "AXRole",
     "AXSubrole",
     "AXTitle",
@@ -771,6 +788,7 @@ const AX_NODE_ATTRIBUTES: [&str; 13] = [
     "AXFocused",
     "AXPosition",
     "AXSize",
+    "AXHelp",
 ];
 
 /// Raw accessibility attributes for a single element, already converted into plain Rust values.
@@ -779,6 +797,7 @@ struct AxElementAttrs {
     role: String,
     subrole: Option<String>,
     title: String,
+    help: Option<String>,
     value: Option<String>,
     placeholder: Option<String>,
     url: Option<String>,
@@ -885,10 +904,15 @@ fn ax_attrs_from_values(f: impl Fn(usize) -> CFTypeRef) -> AxElementAttrs {
         width: 0.0,
         height: 0.0,
     });
+    let help = cf_string_or_url_to_rust(f(13))
+        .map(|s| crate::sanitize_ax_label_text(&s))
+        .filter(|v| !v.is_empty())
+        .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
     AxElementAttrs {
         role,
         subrole,
         title,
+        help,
         value,
         placeholder,
         url,
@@ -992,10 +1016,15 @@ fn ax_read_element_attrs_individual(elem: AXUIElementRef) -> AxElementAttrs {
         width: 0.0,
         height: 0.0,
     });
+    let help = ax_attr_string(elem, "AXHelp")
+        .map(|s| crate::sanitize_ax_label_text(&s))
+        .filter(|v| !v.is_empty())
+        .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
     AxElementAttrs {
         role,
         subrole,
         title,
+        help,
         value,
         placeholder,
         url,
@@ -1520,6 +1549,30 @@ fn resolve_datetime_segment_title(
     clean_role_desc
 }
 
+/// Returns `true` when an `AXDateTimeArea` child segment's current title is missing, generic,
+/// or simply duplicates its numeric/meridiem value so enriching it with a semantic segment label
+/// (`month`, `day`, `year`, `hour`, `minute`, `AM/PM`) improves targetability.
+fn should_enrich_datetime_segment_title(title: &str, value: Option<&str>) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "text field" | "group" | "unknown" | "static text"
+    ) {
+        return true;
+    }
+    value.is_some_and(|v| trimmed.eq_ignore_ascii_case(v.trim()))
+}
+
+fn is_generic_datetime_segment_label(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "text field" | "group" | "unknown" | "static text"
+    )
+}
+
 /// Walks every child of `elem`, holding back one node per not-yet-visited sibling so a deep or
 /// wide early subtree cannot consume the whole budget before later siblings are reached.
 fn ax_walk_children(
@@ -1630,40 +1683,65 @@ fn walk_ax_element(
     // hour/minute/AM-PM sub-segments always carry their semantic title alongside their exact
     // individual bounding rect and value (even when wrapped inside transparent AXGroups).
     if in_datetime_area
-        && candidate.title.is_empty()
         && !crate::is_transparent_container_role(&candidate.role)
+        && should_enrich_datetime_segment_title(&candidate.title, candidate.value.as_deref())
     {
         let role_desc = ax_attr_string(elem, "AXRoleDescription");
-        let help = ax_attr_string(elem, "AXHelp");
-        if let Some(seg_title) = resolve_datetime_segment_title(
+        let resolved = resolve_datetime_segment_title(
             role_desc.as_deref(),
-            help.as_deref(),
+            attrs.help.as_deref(),
             candidate.subrole.as_deref(),
-        ) {
+        );
+        if let Some(seg_title) = resolved
+            .as_ref()
+            .filter(|s| !is_generic_datetime_segment_label(s))
+        {
+            candidate.title = truncate_chars(seg_title.clone(), MAX_AX_VALUE_CHARS);
+        } else if candidate
+            .value
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("am") || v.eq_ignore_ascii_case("pm"))
+        {
+            candidate.title = "AM/PM".to_string();
+        } else if candidate.title.is_empty()
+            && let Some(seg_title) = resolved
+        {
             candidate.title = truncate_chars(seg_title, MAX_AX_VALUE_CHARS);
         }
     }
 
-    // Retain unlabeled interactive inputs (AXTextField, AXTextArea, AXSearchField, AXSlider,
-    // AXComboBox, AXPopUpButton, AXCheckBox, AXRadioButton, AXDateTimeArea) with valid on-screen
-    // bounds by resolving AXHelp / AXRoleDescription or a clean role fallback when no label is
-    // exposed.
-    if crate::should_retain_unlabeled_interactive_node(&candidate) && candidate.title.is_empty() {
-        if let Some(help) = ax_attr_string(elem, "AXHelp")
-            .map(|s| crate::sanitize_ax_label_text(&s))
-            .filter(|s| !s.is_empty())
-        {
-            candidate.title = truncate_chars(help, MAX_AX_VALUE_CHARS);
-        } else if candidate.placeholder.is_none() && candidate.value.is_none() {
-            if let Some(desc) = ax_attr_string(elem, "AXRoleDescription")
-                .map(|s| crate::sanitize_ax_label_text(&s))
-                .filter(|s| !s.is_empty())
-            {
-                candidate.title = truncate_chars(desc, MAX_AX_VALUE_CHARS);
-            } else if let Some(fallback) =
-                crate::unlabeled_interactive_fallback_label(&candidate.role)
-            {
-                candidate.title = fallback.to_string();
+    // Retain unlabeled interactive controls (buttons, links, menu/pop-up buttons, checkboxes,
+    // radio buttons, switches, text fields, sliders, date/time areas) when they have valid
+    // on-screen bounds (w >= 8 && h >= 8, or major axis >= 8 for sliders), resolving AXHelp /
+    // AXRoleDescription or a clean role fallback when AXTitle and AXDescription are empty.
+    if crate::is_unlabeled_interactive_input_role(&candidate.role) && candidate.title.is_empty() {
+        if let Some(help) = attrs.help.as_ref().filter(|s| !s.is_empty()) {
+            candidate.title = help.clone();
+        } else {
+            let has_other_metadata = candidate.placeholder.is_some()
+                || candidate.value.is_some()
+                || candidate.url.is_some()
+                || candidate.dom_id.is_some()
+                || candidate.focused;
+            let visible_window = (!node_in_popup).then_some(ctx.window_bounds).flatten();
+            let retain_unlabeled = crate::should_retain_unlabeled_interactive_node_in_bounds(
+                &candidate,
+                visible_window,
+            );
+            if !has_other_metadata {
+                if !retain_unlabeled {
+                    return Vec::new();
+                }
+                if let Some(desc) = ax_attr_string(elem, "AXRoleDescription")
+                    .map(|s| crate::sanitize_ax_label_text(&s))
+                    .filter(|s| !s.is_empty())
+                {
+                    candidate.title = truncate_chars(desc, MAX_AX_VALUE_CHARS);
+                } else if let Some(fallback) =
+                    crate::unlabeled_interactive_fallback_label(&candidate.role)
+                {
+                    candidate.title = fallback.to_string();
+                }
             }
         }
     }
@@ -5404,8 +5482,9 @@ end tell
                         )
                     };
                 }
-                if let (Some(attr_cf), Some(val_cf)) =
-                    (cf_string_from_str("AXValue"), cf_string_from_str(&value))
+                if ax_attr_is_settable(elem.as_ptr(), "AXValue")
+                    && let (Some(attr_cf), Some(val_cf)) =
+                        (cf_string_from_str("AXValue"), cf_string_from_str(&value))
                 {
                     let err = unsafe {
                         AXUIElementSetAttributeValue(
@@ -5415,7 +5494,17 @@ end tell
                         )
                     };
                     if err == K_AX_ERROR_SUCCESS {
-                        return Ok(());
+                        let role = ax_attr_string(elem.as_ptr(), "AXRole");
+                        let subrole = ax_attr_string(elem.as_ptr(), "AXSubrole");
+                        let readback = ax_attr_value_text(elem.as_ptr(), "AXValue");
+                        if crate::verify_ax_set_value_readback(
+                            &value,
+                            readback.as_deref(),
+                            role.as_deref(),
+                            subrole.as_deref(),
+                        ) {
+                            return Ok(());
+                        }
                     }
                 }
                 // SetValue replaces the field; the fallback must do the same.
@@ -7740,5 +7829,18 @@ mod popover_anchor_tests {
             Some("text field")
         );
         assert_eq!(resolve_datetime_segment_title(None, None, None), None);
+    }
+
+    #[test]
+    fn should_enrich_datetime_segment_title_detects_missing_generic_and_duplicate_values() {
+        assert!(should_enrich_datetime_segment_title("", Some("12")));
+        assert!(should_enrich_datetime_segment_title(
+            "text field",
+            Some("12")
+        ));
+        assert!(should_enrich_datetime_segment_title("12", Some("12")));
+        assert!(should_enrich_datetime_segment_title("PM", Some("pm")));
+        assert!(!should_enrich_datetime_segment_title("hour", Some("12")));
+        assert!(!should_enrich_datetime_segment_title("AM/PM", Some("PM")));
     }
 }

@@ -1096,7 +1096,10 @@ while ($queue.Count -gt 0 -and $emitted -lt {capped_nodes} -and $sw.ElapsedMilli
     try {{
         $r = $el.Current.BoundingRectangle
         $role = ($el.Current.ControlType.ProgrammaticName -replace "[\r\n\t]", " ")
-        $name = ($el.Current.Name -replace "[\r\n\t]", " ")
+        $name = ($el.Current.Name -replace "[\r\n\t]", " ").Trim()
+        if ([string]::IsNullOrWhiteSpace($name)) {{
+            $name = ($el.Current.HelpText -replace "[\r\n\t]", " ").Trim()
+        }}
         $isFocused = if ($el.Current.HasKeyboardFocus) {{ "1" }} else {{ "0" }}
         $isEnabled = if ($el.Current.IsEnabled) {{ "1" }} else {{ "0" }}
         Write-Output "$role`t$name`t$($r.X)`t$($r.Y)`t$($r.Width)`t$($r.Height)`t$isEnabled`t$isFocused"
@@ -1137,11 +1140,11 @@ fn parse_uia_snapshot_lines(raw: &str, max_nodes: usize) -> Vec<AxNode> {
         };
         let enabled = cols.get(6).map(|v| v.trim() != "0").unwrap_or(true);
         let focused = cols.get(7).map(|v| v.trim() == "1").unwrap_or(false);
-        out_nodes.push(AxNode {
+        let mut node = AxNode {
             id: (out_nodes.len() + 1) as u32,
             role: cols[0].trim().to_string(),
             subrole: None,
-            title: cols[1].trim().to_string(),
+            title: crate::sanitize_ax_label_text(cols[1]),
             value: None,
             placeholder: None,
             url: None,
@@ -1152,7 +1155,17 @@ fn parse_uia_snapshot_lines(raw: &str, max_nodes: usize) -> Vec<AxNode> {
             in_popup: false,
             actions: Vec::new(),
             children: Vec::new(),
-        });
+        };
+        if node.title.is_empty() && crate::is_unlabeled_interactive_input_role(&node.role) {
+            if crate::should_retain_unlabeled_interactive_node(&node) {
+                if let Some(fallback) = crate::unlabeled_interactive_fallback_label(&node.role) {
+                    node.title = fallback.to_string();
+                }
+            } else if !node.focused {
+                continue;
+            }
+        }
+        out_nodes.push(node);
     }
     out_nodes
 }
@@ -2446,6 +2459,18 @@ mod tests {
         assert_eq!(parsed[0].title, "Btn 0");
         assert!(parsed[0].focused);
         assert!(!parsed[1].focused);
+        assert!(script.contains("HelpText"));
+
+        // Unlabeled interactive icon buttons with valid bounds (>= 8x8) get a clean fallback
+        // label, while tiny (< 8x8) unfocused unlabeled controls are filtered out.
+        let unlabeled_raw = "\
+ControlType.Button\t\t10\t20\t24\t24\t1\t0\n\
+ControlType.Button\t\t10\t20\t4\t4\t1\t0\n\
+ControlType.Hyperlink\t\t40\t20\t16\t16\t1\t0\n";
+        let unlabeled_parsed = parse_uia_snapshot_lines(unlabeled_raw, 50);
+        assert_eq!(unlabeled_parsed.len(), 2);
+        assert_eq!(unlabeled_parsed[0].title, "button");
+        assert_eq!(unlabeled_parsed[1].title, "link");
     }
 
     #[test]

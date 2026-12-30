@@ -985,9 +985,22 @@ pub fn format_datetime_area_summary(children: &[AxNode]) -> Option<String> {
     }
 }
 
-/// Returns `true` when `role` is an interactive input/value control that should be retained in
-/// accessibility snapshots whenever it has valid on-screen bounds, even if it has no explicit
-/// title or placeholder.
+/// Minimum width and height (in logical points/pixels) for an unlabeled interactive control
+/// (such as an icon-only button or link) to be retained in AX snapshots.
+pub const MIN_UNLABELED_INTERACTIVE_SIZE: f32 = 8.0;
+
+fn rects_intersect_valid(a: RectF, b: RectF) -> bool {
+    rect_is_valid(a)
+        && rect_is_valid(b)
+        && a.x < b.right()
+        && a.right() > b.x
+        && a.y < b.bottom()
+        && a.bottom() > b.y
+}
+
+/// Returns `true` when `role` is an interactive control (input, slider, button, link, menu,
+/// toggle, or date/time picker) that should be retained in accessibility snapshots whenever it
+/// has valid on-screen bounds, even if it has no explicit title or placeholder.
 pub fn is_unlabeled_interactive_input_role(role: &str) -> bool {
     matches!(
         role,
@@ -1000,32 +1013,132 @@ pub fn is_unlabeled_interactive_input_role(role: &str) -> bool {
             | "AXCheckBox"
             | "AXRadioButton"
             | "AXDateTimeArea"
+            | "AXButton"
+            | "AXLink"
+            | "AXMenuButton"
+            | "AXSwitch"
+            | "ControlType.Button"
+            | "Button"
+            | "ControlType.Hyperlink"
+            | "Hyperlink"
+            | "ControlType.SplitButton"
+            | "SplitButton"
+            | "ControlType.MenuItem"
+            | "ControlType.CheckBox"
+            | "CheckBox"
+            | "ControlType.RadioButton"
+            | "RadioButton"
+            | "ControlType.ComboBox"
+            | "ComboBox"
+            | "ControlType.Edit"
+            | "Edit"
+            | "ControlType.Slider"
+            | "Slider"
+            | "push button"
+            | "toggle button"
+            | "menu button"
+            | "link"
+            | "check box"
+            | "radio button"
+            | "combo box"
+            | "slider"
+            | "text"
+            | "entry"
+            | "password text"
     )
 }
 
-/// Returns `true` when `node` is an interactive input/value control with valid on-screen bounds
-/// that must be retained in snapshots and semantic web projections even when unlabeled.
-pub fn should_retain_unlabeled_interactive_node(node: &AxNode) -> bool {
-    is_unlabeled_interactive_input_role(&node.role)
-        && !node.bounds.is_empty()
-        && rect_is_valid(node.bounds)
+fn is_slider_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXSlider" | "ControlType.Slider" | "Slider" | "slider"
+    )
 }
 
-/// Returns a clean, generic fallback title for an unlabeled interactive input role when the OS
+/// Returns `true` when `node` is an interactive control with valid on-screen bounds
+/// (`width >= 8.0 && height >= 8.0`, or major axis `>= 8.0` for thin slider tracks)
+/// that must be retained in snapshots and semantic web projections even when unlabeled.
+pub fn should_retain_unlabeled_interactive_node(node: &AxNode) -> bool {
+    if !is_unlabeled_interactive_input_role(&node.role)
+        || node.bounds.is_empty()
+        || !rect_is_valid(node.bounds)
+    {
+        return false;
+    }
+    if is_slider_role(&node.role) {
+        node.bounds.width.max(node.bounds.height) >= MIN_UNLABELED_INTERACTIVE_SIZE
+    } else {
+        node.bounds.width >= MIN_UNLABELED_INTERACTIVE_SIZE
+            && node.bounds.height >= MIN_UNLABELED_INTERACTIVE_SIZE
+    }
+}
+
+/// Like [`should_retain_unlabeled_interactive_node`], and also requires `node.bounds` to
+/// intersect `container_bounds` when a valid visible window/screen rect is provided.
+pub fn should_retain_unlabeled_interactive_node_in_bounds(
+    node: &AxNode,
+    container_bounds: Option<RectF>,
+) -> bool {
+    if !should_retain_unlabeled_interactive_node(node) {
+        return false;
+    }
+    match container_bounds {
+        Some(bounds) if rect_is_valid(bounds) => rects_intersect_valid(node.bounds, bounds),
+        _ => true,
+    }
+}
+
+/// Returns a clean, generic fallback title for an unlabeled interactive role when the OS
 /// provides no `AXTitle`, `AXDescription`, `AXHelp`, `AXPlaceholderValue`, `AXValue`, or
 /// `AXRoleDescription`.
 pub fn unlabeled_interactive_fallback_label(role: &str) -> Option<&'static str> {
     match role {
-        "AXTextField" => Some("text field"),
+        "AXTextField" | "ControlType.Edit" | "Edit" | "text" | "entry" | "password text" => {
+            Some("text field")
+        }
         "AXTextArea" => Some("text area"),
         "AXSearchField" => Some("search field"),
-        "AXSlider" => Some("slider"),
-        "AXComboBox" => Some("combo box"),
+        "AXSlider" | "ControlType.Slider" | "Slider" | "slider" => Some("slider"),
+        "AXComboBox" | "ControlType.ComboBox" | "ComboBox" | "combo box" => Some("combo box"),
         "AXPopUpButton" => Some("pop-up button"),
-        "AXCheckBox" => Some("check box"),
-        "AXRadioButton" => Some("radio button"),
+        "AXCheckBox" | "ControlType.CheckBox" | "CheckBox" | "check box" => Some("check box"),
+        "AXRadioButton" | "ControlType.RadioButton" | "RadioButton" | "radio button" => {
+            Some("radio button")
+        }
         "AXDateTimeArea" => Some("date time"),
+        "AXButton" | "ControlType.Button" | "Button" | "push button" | "toggle button" => {
+            Some("button")
+        }
+        "AXLink" | "ControlType.Hyperlink" | "Hyperlink" | "link" => Some("link"),
+        "AXMenuButton" | "ControlType.SplitButton" | "SplitButton" | "menu button" => {
+            Some("menu button")
+        }
+        "ControlType.MenuItem" => Some("menu item"),
+        "AXSwitch" => Some("switch"),
         _ => None,
+    }
+}
+
+/// Verifies whether an `AxAction::SetValue` write actually took effect by checking the immediate
+/// `AXValue` readback. Returns `false` when a non-empty write produced a missing or mismatched
+/// readback so callers fall back to focus + select-all + keyboard typing.
+///
+/// Masked password fields (`AXSecureTextField`) are exempt because the OS intentionally hides or
+/// masks their `AXValue` on readback.
+pub fn verify_ax_set_value_readback(
+    expected: &str,
+    readback: Option<&str>,
+    role: Option<&str>,
+    subrole: Option<&str>,
+) -> bool {
+    let is_secure = role.is_some_and(|r| r.eq_ignore_ascii_case("AXSecureTextField"))
+        || subrole.is_some_and(|s| s.eq_ignore_ascii_case("AXSecureTextField"));
+    if is_secure || expected.is_empty() {
+        return true;
+    }
+    match readback {
+        Some(actual) => actual == expected || actual.contains(expected),
+        None => false,
     }
 }
 
@@ -1861,6 +1974,14 @@ fn is_semantic_web_node(node: &AxNode) -> bool {
     }
     if should_retain_unlabeled_interactive_node(node) {
         return true;
+    }
+    let has_label_or_meta = !node.title.trim().is_empty()
+        || node.value.as_deref().is_some_and(|v| !v.trim().is_empty())
+        || node.placeholder.is_some()
+        || node.url.is_some()
+        || node.dom_id.is_some();
+    if is_unlabeled_interactive_input_role(&node.role) && !has_label_or_meta && !node.focused {
+        return false;
     }
     if node.focused
         || node.url.is_some()
@@ -4040,5 +4161,234 @@ mod tests {
 
         // Regular AXButton does NOT false-match partial prefix queries.
         assert_eq!(find_ax_node_by_label(&tree, "Date time"), None);
+    }
+
+    #[test]
+    fn unlabeled_interactive_buttons_retained_and_tiny_or_offscreen_filtered() {
+        let icon_bounds = RectF::new(320.0, 48.0, 24.0, 24.0);
+        let min_bounds = RectF::new(10.0, 10.0, 8.0, 8.0);
+        let tiny_width = RectF::new(10.0, 10.0, 7.5, 24.0);
+        let tiny_height = RectF::new(10.0, 10.0, 24.0, 6.0);
+        let window_bounds = RectF::new(0.0, 0.0, 1280.0, 800.0);
+        let offscreen_bounds = RectF::new(1400.0, 900.0, 24.0, 24.0);
+
+        for role in [
+            "AXButton",
+            "AXLink",
+            "AXMenuButton",
+            "AXPopUpButton",
+            "AXCheckBox",
+            "AXRadioButton",
+            "AXSwitch",
+            "ControlType.Button",
+            "ControlType.Hyperlink",
+            "ControlType.SplitButton",
+            "push button",
+            "link",
+            "menu button",
+        ] {
+            assert!(is_unlabeled_interactive_input_role(role));
+            assert!(unlabeled_interactive_fallback_label(role).is_some());
+
+            let make = |bounds: RectF| AxNode {
+                id: 1,
+                role: role.to_string(),
+                subrole: None,
+                title: String::new(),
+                value: None,
+                placeholder: None,
+                url: None,
+                dom_id: None,
+                bounds,
+                enabled: true,
+                focused: false,
+                in_popup: false,
+                actions: vec!["AXPress".to_string()],
+                children: Vec::new(),
+            };
+
+            let visible = make(icon_bounds);
+            let min_ok = make(min_bounds);
+            let narrow = make(tiny_width);
+            let short = make(tiny_height);
+            let offscreen = make(offscreen_bounds);
+
+            assert!(should_retain_unlabeled_interactive_node(&visible));
+            assert!(should_retain_unlabeled_interactive_node(&min_ok));
+            assert!(!should_retain_unlabeled_interactive_node(&narrow));
+            assert!(!should_retain_unlabeled_interactive_node(&short));
+            assert!(should_retain_unlabeled_interactive_node_in_bounds(
+                &visible,
+                Some(window_bounds)
+            ));
+            assert!(!should_retain_unlabeled_interactive_node_in_bounds(
+                &offscreen,
+                Some(window_bounds)
+            ));
+
+            // Semantic web flattening keeps valid unlabeled icon buttons and drops < 8px ones.
+            let flat = flatten_semantic_web_nodes(&[visible, narrow, short], 16);
+            assert_eq!(flat.len(), 1);
+            assert_eq!(flat[0].bounds, icon_bounds);
+        }
+
+        // Thin slider tracks (e.g. 180x4) are retained while degenerate 4x4 sliders are rejected.
+        let thin_slider = AxNode {
+            id: 2,
+            role: "AXSlider".to_string(),
+            subrole: None,
+            title: String::new(),
+            value: format_slider_value(Some("50"), Some("0"), Some("100")),
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(100.0, 200.0, 180.0, 4.0),
+            enabled: true,
+            focused: false,
+            in_popup: false,
+            actions: Vec::new(),
+            children: Vec::new(),
+        };
+        assert!(should_retain_unlabeled_interactive_node(&thin_slider));
+        assert_eq!(
+            thin_slider.value.as_deref(),
+            Some("val=50 (min=0, max=100)")
+        );
+        let tiny_slider = AxNode {
+            bounds: RectF::new(100.0, 200.0, 4.0, 4.0),
+            ..thin_slider
+        };
+        assert!(!should_retain_unlabeled_interactive_node(&tiny_slider));
+    }
+
+    #[test]
+    fn verify_ax_set_value_readback_detects_silent_noops_and_exempts_secure_fields() {
+        // Exact match and substring match succeed.
+        assert!(verify_ax_set_value_readback(
+            "echo hello",
+            Some("echo hello"),
+            Some("AXTextField"),
+            None
+        ));
+        assert!(verify_ax_set_value_readback(
+            "echo hello",
+            Some("echo hello\n"),
+            Some("AXTextArea"),
+            None
+        ));
+
+        // Silent no-op: None or stale/mismatched readback triggers fallback.
+        assert!(!verify_ax_set_value_readback(
+            "echo hello",
+            None,
+            Some("AXTextArea"),
+            None
+        ));
+        assert!(!verify_ax_set_value_readback(
+            "echo hello",
+            Some("user@host ~ % "),
+            Some("AXTextArea"),
+            None
+        ));
+        assert!(!verify_ax_set_value_readback(
+            "echo hello",
+            Some(""),
+            Some("AXTextField"),
+            None
+        ));
+
+        // Clearing a field with empty value succeeds without keyboard fallback.
+        assert!(verify_ax_set_value_readback(
+            "",
+            Some(""),
+            Some("AXTextField"),
+            None
+        ));
+        assert!(verify_ax_set_value_readback(
+            "",
+            None,
+            Some("AXTextField"),
+            None
+        ));
+
+        // Masked password fields (AXSecureTextField) are exempt from readback verification.
+        assert!(verify_ax_set_value_readback(
+            "s3cr3t!",
+            None,
+            Some("AXTextField"),
+            Some("AXSecureTextField")
+        ));
+        assert!(verify_ax_set_value_readback(
+            "s3cr3t!",
+            Some("*******"),
+            Some("AXSecureTextField"),
+            None
+        ));
+    }
+
+    #[test]
+    fn datetime_area_segments_preserve_distinct_bounds_and_labels() {
+        let make_seg = |id: u32, title: &str, val: &str, x: f32, w: f32| AxNode {
+            id,
+            role: "AXTextField".to_string(),
+            subrole: None,
+            title: title.to_string(),
+            value: Some(val.to_string()),
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(x, 120.0, w, 22.0),
+            enabled: true,
+            focused: false,
+            in_popup: false,
+            actions: Vec::new(),
+            children: Vec::new(),
+        };
+
+        let segments = vec![
+            make_seg(11, "month", "12", 100.0, 24.0),
+            make_seg(12, "day", "30", 130.0, 24.0),
+            make_seg(13, "year", "2026", 160.0, 42.0),
+            make_seg(14, "hour", "09", 210.0, 22.0),
+            make_seg(15, "minute", "45", 238.0, 22.0),
+            make_seg(16, "AM/PM", "PM", 266.0, 28.0),
+        ];
+
+        let summary = format_datetime_area_summary(&segments).unwrap();
+        assert_eq!(
+            summary,
+            "month=12, day=30, year=2026, hour=09, minute=45, AM/PM=PM"
+        );
+
+        let dt_area = vec![AxNode {
+            id: 10,
+            role: "AXDateTimeArea".to_string(),
+            subrole: None,
+            title: "Start".to_string(),
+            value: Some(summary),
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(100.0, 120.0, 194.0, 22.0),
+            enabled: true,
+            focused: false,
+            in_popup: false,
+            actions: Vec::new(),
+            children: segments,
+        }];
+
+        for (label, expected_id, expected_x) in [
+            ("month", 11, 100.0),
+            ("day", 12, 130.0),
+            ("year", 13, 160.0),
+            ("hour", 14, 210.0),
+            ("minute", 15, 238.0),
+            ("AM/PM", 16, 266.0),
+        ] {
+            let found = find_ax_node_by_label(&dt_area, label).unwrap();
+            assert_eq!(found.id, expected_id);
+            assert_eq!(found.bounds.x, expected_x);
+            assert!(found.bounds.width >= MIN_UNLABELED_INTERACTIVE_SIZE);
+        }
     }
 }

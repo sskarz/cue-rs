@@ -828,7 +828,7 @@ impl AccessibilityProvider for LinuxPlatform {
             .and_then(|out| Self::parse_xdotool_window_geometry(&out))
             .unwrap_or_else(|| RectF::new(0.0, 0.0, 0.0, 0.0));
             if budget.consume_node() {
-                nodes.push(AxNode {
+                let win_node = AxNode {
                     id: 1,
                     role: "AXWindow".to_string(),
                     subrole: None,
@@ -843,7 +843,10 @@ impl AccessibilityProvider for LinuxPlatform {
                     in_popup: false,
                     actions: Vec::new(),
                     children: Vec::new(),
-                });
+                };
+                if let Some(normalized) = normalize_linux_ax_node(win_node, None, None) {
+                    nodes.push(normalized);
+                }
             }
         }
 
@@ -862,6 +865,37 @@ impl AccessibilityProvider for LinuxPlatform {
     fn ensure_frontmost_window_focused(&self) -> PlatformResult<bool> {
         ensure_frontmost_window_focused()
     }
+}
+
+/// Normalizes a Linux accessibility node by falling back to `description` (such as AT-SPI
+/// accessible description/tooltip) or a generic interactive role label when `title` is empty,
+/// while filtering out tiny (`< 8x8`) or off-screen unlabeled interactive controls.
+fn normalize_linux_ax_node(
+    mut node: AxNode,
+    description: Option<&str>,
+    window_bounds: Option<RectF>,
+) -> Option<AxNode> {
+    node.title = crate::sanitize_ax_label_text(&node.title);
+    if node.title.is_empty() && crate::is_unlabeled_interactive_input_role(&node.role) {
+        if let Some(desc) = description
+            .map(crate::sanitize_ax_label_text)
+            .filter(|s| !s.is_empty())
+        {
+            node.title = desc;
+        } else if crate::should_retain_unlabeled_interactive_node_in_bounds(&node, window_bounds) {
+            if let Some(fallback) = crate::unlabeled_interactive_fallback_label(&node.role) {
+                node.title = fallback.to_string();
+            }
+        } else if !node.focused
+            && node.value.is_none()
+            && node.placeholder.is_none()
+            && node.url.is_none()
+            && node.dom_id.is_none()
+        {
+            return None;
+        }
+    }
+    Some(node)
 }
 
 impl InputInjector for LinuxPlatform {
@@ -1550,6 +1584,59 @@ WM_NAME(STRING) = "bash"
 
         let expired = LinuxInspectBudget::new(10, Duration::ZERO);
         assert!(expired.is_exhausted());
+    }
+
+    #[test]
+    fn normalize_linux_ax_node_retains_valid_unlabeled_buttons_and_filters_tiny_or_offscreen() {
+        let win = RectF::new(0.0, 0.0, 1280.0, 800.0);
+        let make_btn = |bounds: RectF| AxNode {
+            id: 1,
+            role: "push button".to_string(),
+            subrole: None,
+            title: String::new(),
+            value: None,
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds,
+            enabled: true,
+            focused: false,
+            in_popup: false,
+            actions: Vec::new(),
+            children: Vec::new(),
+        };
+
+        // Description/tooltip populates missing title.
+        let with_desc = normalize_linux_ax_node(
+            make_btn(RectF::new(20.0, 20.0, 24.0, 24.0)),
+            Some("Send"),
+            Some(win),
+        )
+        .expect("retain with description");
+        assert_eq!(with_desc.title, "Send");
+
+        // Unlabeled on-screen icon button (>= 8x8) gets fallback label.
+        let icon_only = normalize_linux_ax_node(
+            make_btn(RectF::new(20.0, 20.0, 20.0, 20.0)),
+            None,
+            Some(win),
+        )
+        .expect("retain unlabeled icon button");
+        assert_eq!(icon_only.title, "button");
+
+        // Tiny (< 8x8) or off-screen unlabeled buttons are filtered out.
+        assert!(
+            normalize_linux_ax_node(make_btn(RectF::new(20.0, 20.0, 6.0, 6.0)), None, Some(win))
+                .is_none()
+        );
+        assert!(
+            normalize_linux_ax_node(
+                make_btn(RectF::new(2000.0, 20.0, 24.0, 24.0)),
+                None,
+                Some(win)
+            )
+            .is_none()
+        );
     }
 
     #[test]

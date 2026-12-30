@@ -3410,10 +3410,44 @@ fn compute_active_window_bounds(nodes: &[AxNode]) -> Option<RectF> {
     Some(RectF::new(min_x, min_y, max_x - min_x, max_y - min_y))
 }
 
+/// Returns the largest visible web document bounds (`AXWebArea` / `Document`) in `nodes`, used
+/// to scope browser OCR fallback to webpage content rather than sidebar or toolbar chrome.
+fn compute_web_area_bounds(nodes: &[AxNode]) -> Option<RectF> {
+    fn walk(nodes: &[AxNode], best: &mut Option<(f32, RectF)>) {
+        for node in nodes {
+            let is_web_area = matches!(
+                node.role.as_str(),
+                "AXWebArea" | "Document" | "WebArea" | "document"
+            );
+            if is_web_area
+                && !node.bounds.is_empty()
+                && node.bounds.width >= 100.0
+                && node.bounds.height >= 100.0
+            {
+                let area = node.bounds.width * node.bounds.height;
+                if best.is_none_or(|(best_area, _)| area > best_area) {
+                    *best = Some((area, node.bounds));
+                }
+            }
+            walk(&node.children, best);
+        }
+    }
+
+    let mut best = None;
+    walk(nodes, &mut best);
+    best.map(|(_, rect)| rect)
+}
+
 /// Returns the preferred OCR search rect for `snapshot`: active popup/sheet/popover bounds when
-/// present, falling back to active window bounds when no popup is open.
+/// present, then browser webpage content (`AXWebArea`) bounds when inside a web browser, falling
+/// back to active window bounds otherwise.
 fn ocr_search_bounds_for_snapshot(snapshot: &AxSnapshot) -> Option<RectF> {
     compute_popup_union_bounds(&snapshot.nodes)
+        .or_else(|| {
+            is_known_browser(&snapshot.app.name)
+                .then(|| compute_web_area_bounds(&snapshot.nodes))
+                .flatten()
+        })
         .or_else(|| compute_active_window_bounds(&snapshot.nodes))
 }
 

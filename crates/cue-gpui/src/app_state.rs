@@ -18,7 +18,7 @@ use cue_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::motion::{CueAnimation, TransitionProgress};
-use crate::runtime::{LocalSttStatus, UiPreferences};
+use crate::runtime::{LocalSttStatus, PersistedEffort, UiPreferences};
 
 /// File name of the tiny first-run marker persisted next to `ConfigStore::default_settings_path()`.
 pub const ONBOARDING_MARKER_FILE: &str = "onboarding_completed";
@@ -312,7 +312,7 @@ impl DemoAction {
                     ActionStep::new(ActionKind::Click, "Place order").with_label("Place order");
                 let ctx = SafetyOutboundContext {
                     frontmost_app: "Aere Browser".into(),
-                    window_title: "Checkout — Stripe".into(),
+                    window_title: "Checkout: Stripe".into(),
                     page_host: "checkout.stripe.com".into(),
                     page_url: "https://checkout.stripe.com/c/pay/cs_live_demo".into(),
                     dialog_text: None,
@@ -323,7 +323,7 @@ impl DemoAction {
                 let step = ActionStep::new(ActionKind::Click, "Pay $49.99");
                 let ctx = SafetyOutboundContext {
                     frontmost_app: "Aere Browser".into(),
-                    window_title: "Order Summary — Checkout".into(),
+                    window_title: "Order Summary: Checkout".into(),
                     page_host: "checkout.stripe.com".into(),
                     page_url: "https://checkout.stripe.com/c/pay/cs_live_4999".into(),
                     dialog_text: None,
@@ -888,6 +888,11 @@ impl CueAppState {
             reply_voice: self.reply_voice,
             reply_voice_speed: self.reply_voice_speed,
             always_on_top_hud: self.always_on_top_hud,
+            effort: match self.effort {
+                EffortLevel::Fast => PersistedEffort::Fast,
+                EffortLevel::Balanced => PersistedEffort::Balanced,
+                EffortLevel::Thorough => PersistedEffort::Thorough,
+            },
             auto_check_updates: self.update.auto_check_updates,
             last_checked_at: self.update.last_checked_at,
         }
@@ -931,6 +936,11 @@ impl CueAppState {
         self.reply_voice = prefs.reply_voice;
         self.reply_voice_speed = prefs.reply_voice_speed;
         self.always_on_top_hud = prefs.always_on_top_hud;
+        self.effort = match prefs.effort {
+            PersistedEffort::Fast => EffortLevel::Fast,
+            PersistedEffort::Balanced => EffortLevel::Balanced,
+            PersistedEffort::Thorough => EffortLevel::Thorough,
+        };
         self.api_key_configured = api_key_configured;
         self.perm_accessibility = has_accessibility;
         self.stt_status = stt_status;
@@ -1288,7 +1298,6 @@ impl CueAppState {
         }
         !(msg == "Ready when you are"
             || msg == "All set!"
-            || msg.starts_with("Ready —")
             || msg.starts_with("Ready:")
             || msg.starts_with("Voice unavailable")
             || msg.starts_with("Stopped.")
@@ -2168,7 +2177,7 @@ impl CueAppState {
     pub fn finish_onboarding(&mut self) {
         self.onboarding_completed = true;
         self.settings.pose = CuePose::Done;
-        self.status_message = "Onboarding complete — Aere Cue is ready!".to_string();
+        self.status_message = "Onboarding complete. Aere Cue is ready!".to_string();
         self.active_view = AppView::Hud;
     }
 
@@ -3338,6 +3347,17 @@ mod popover_state_tests {
         assert_eq!(state.effort, EffortLevel::Balanced);
         state.set_effort(EffortLevel::Thorough);
         assert_eq!(state.effort, EffortLevel::Thorough);
+        let prefs = state.ui_preferences();
+        assert_eq!(prefs.effort, PersistedEffort::Thorough);
+        let mut reloaded = CueAppState::default();
+        reloaded.apply_loaded_config(
+            cue_core::AppSettings::default(),
+            prefs,
+            false,
+            false,
+            LocalSttStatus::default(),
+        );
+        assert_eq!(reloaded.effort, EffortLevel::Thorough);
     }
 
     #[test]

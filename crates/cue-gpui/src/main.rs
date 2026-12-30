@@ -1978,13 +1978,22 @@ impl ScribbleApp {
         cx.notify();
     }
 
+    /// Sets the reasoning effort from Settings or the popover and persists it across launches.
+    pub fn set_effort(&mut self, effort: EffortLevel) {
+        if self.state.effort == effort {
+            return;
+        }
+        self.state.set_effort(effort);
+        self.persist_config();
+    }
+
     /// Popover effort pill click (`Fast` | `Balanced` | `Thorough`).
     pub fn menu_popover_set_effort(&mut self, effort: EffortLevel, cx: &mut Context<Self>) {
         if self.state.effort == effort {
             return;
         }
         let before = popover_window_size_for_state(&self.state);
-        self.state.set_effort(effort);
+        self.set_effort(effort);
         let after = popover_window_size_for_state(&self.state);
         if (before.1 - after.1).abs() > 0.5 {
             self.pending_popover_resize = true;
@@ -2046,6 +2055,7 @@ impl ScribbleApp {
         cx: &mut Context<Self>,
     ) {
         crate::settings::open_settings_destination(&mut self.state, destination);
+        self.persist_config();
         self.open_settings_window(cx);
     }
 

@@ -3160,6 +3160,8 @@ fn coach_step_row(num: &'static str, text: &'static str, palette: ScribblePalett
         )
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .text_size(px(11.5))
                 .line_height(px(15.5))
                 .text_color(palette.ink)
@@ -4360,6 +4362,23 @@ mod mac_permissions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_coach_copy_wraps_without_em_or_en_dashes() {
+        for kind in PermissionKind::ALL {
+            for text in [kind.title(), kind.short_desc(), kind.coach_step_one()] {
+                assert!(!text.trim().is_empty());
+                assert!(
+                    !text.contains('\u{2014}') && !text.contains('\u{2013}'),
+                    "permission copy must not contain em or en dashes: {text:?}"
+                );
+            }
+        }
+        assert_eq!(
+            PermissionKind::InputMonitoring.coach_step_one(),
+            "Open Privacy & Security > Input Monitoring"
+        );
+    }
 
     #[test]
     fn four_step_navigation_and_state_mapping_work() {

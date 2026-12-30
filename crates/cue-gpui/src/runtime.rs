@@ -202,6 +202,18 @@ impl LocalSttStatus {
     }
 }
 
+/// Wire representation of the popover / Settings reasoning-effort choice (`ui_prefs.json`).
+///
+/// Kept local to `runtime.rs` so the standalone `cue-core` `run_task` example (which embeds
+/// this module with a minimal `app_state` shim) compiles without the full GPUI state module.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PersistedEffort {
+    Fast,
+    #[default]
+    Balanced,
+    Thorough,
+}
+
 /// Additional UI preferences persisted alongside `ConfigStore`'s `settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPreferences {
@@ -225,6 +237,9 @@ pub struct UiPreferences {
     #[serde(default)]
     pub reply_voice_speed: ReplyVoiceSpeed,
     pub always_on_top_hud: bool,
+    /// Selected thinking effort pill in the menu bar popover (persisted across launches).
+    #[serde(default)]
+    pub effort: PersistedEffort,
     /// Check GitHub Releases automatically in the background (Settings → General → Updates).
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
@@ -262,6 +277,7 @@ impl Default for UiPreferences {
             reply_voice: CueVoiceChoice::System,
             reply_voice_speed: ReplyVoiceSpeed::Normal,
             always_on_top_hud: false,
+            effort: PersistedEffort::Balanced,
             auto_check_updates: true,
             last_checked_at: None,
         }
@@ -3633,7 +3649,7 @@ impl StepExecutor for PlatformStepExecutor {
                     if window_title.is_empty() {
                         String::new()
                     } else {
-                        format!(" — {window_title}")
+                        format!(": {window_title}")
                     }
                 ),
             });
@@ -3859,7 +3875,7 @@ impl Drop for PendingConfirmCleanup {
 /// OpenRouter ephemeral prompt caching (`cache_control: {"type": "ephemeral"}`) hits cleanly.
 const PLANNER_SYSTEM_PROMPT: &str = concat!(
     "You are Aere Cue, a fast, careful desktop & browser assistant. ",
-    "Reply with ONE raw JSON object only — no prose, no markdown fences, no tool or function calls. ",
+    "Reply with ONE raw JSON object only, with no prose, no markdown fences, and no tool or function calls. ",
     "Shapes:\n",
     "1) {\"status\":\"done\",\"summary\":\"concise result for the user\"}\n",
     "2) {\"status\":\"steps\",\"steps\":[{\"op\":\"press\",\"target\":\"exact visible control title\"}]}\n",
@@ -3872,7 +3888,7 @@ const PLANNER_SYSTEM_PROMPT: &str = concat!(
     "wait_gone (target is pipe-separated text like \"Uploading|Loading\" to wait until it disappears locally; optional timeout_ms). ",
     "Use wait_for or wait_gone inside a batch whenever waiting for a dialog, download, or page load instead of burning another turn. ",
     "To scroll, use key \"PageDown\"/\"PageUp\"/\"Down\"/\"Up\". ",
-    "Every step must use one of those ops — never add a step with op \"done\"; to finish, return the done shape. ",
+    "Every step must use one of those ops. Never add a step with op \"done\"; to finish, return the done shape. ",
     "Prefer a tight, deterministic multi-step batch in a single response whenever the next steps do not depend on unknown screen state (for example: [{\"op\":\"open_app\",\"target\":\"Discord\"},{\"op\":\"key\",\"target\":\"Cmd+K\"},{\"op\":\"type_text\",\"text\":\"san-tics\"},{\"op\":\"key\",\"target\":\"Return\"}] instead of 4 separate turns). ",
     "Only stop a batch when you genuinely need to inspect the resulting screen before choosing the next action. Each step runs in order and is safety-checked. ",
     "Check the observed history before repeating an action that already succeeded. ",
@@ -4303,7 +4319,7 @@ fn is_launch_intent_for_other_app(goal: &str, frontmost_app: &str, page_url: &st
     let mut end = rest.len();
     for delim in [
         " and ", " then ", " to ", " go ", " in ", " on ", " for ", ",", ";", ".", " - ", " -> ",
-        " — ",
+        " : ",
     ] {
         if let Some(pos) = rest.find(delim) {
             end = end.min(pos);
@@ -7954,8 +7970,8 @@ mod tests {
 
         // Electron / visual canvas / PDF apps always attach even with 4+ buttons.
         for (app, title) in [
-            ("Discord", "#san-tics — Discord"),
-            ("Slack", "Workspace — Slack"),
+            ("Discord", "#san-tics: Discord"),
+            ("Slack", "Workspace: Slack"),
             ("Figma", "Design.fig"),
             ("Preview", "quarterly-report.pdf"),
             ("Safari", "spec.pdf"),
@@ -8522,12 +8538,14 @@ mod tests {
         assert!(legacy.silero_vad_enabled);
         assert_eq!(legacy.reply_voice, CueVoiceChoice::System);
         assert_eq!(legacy.reply_voice_speed, ReplyVoiceSpeed::Normal);
+        assert_eq!(legacy.effort, PersistedEffort::Balanced);
 
         let custom = UiPreferences {
             parakeet_model: ParakeetModelChoice::MultilingualUltra,
             silero_vad_enabled: false,
             reply_voice: CueVoiceChoice::ParadeeIsabella,
             reply_voice_speed: ReplyVoiceSpeed::Slower,
+            effort: PersistedEffort::Thorough,
             ..UiPreferences::default()
         };
         let dir = std::env::temp_dir().join(format!(
@@ -8547,6 +8565,7 @@ mod tests {
         assert!(!reloaded.silero_vad_enabled);
         assert_eq!(reloaded.reply_voice, CueVoiceChoice::ParadeeIsabella);
         assert_eq!(reloaded.reply_voice_speed, ReplyVoiceSpeed::Slower);
+        assert_eq!(reloaded.effort, PersistedEffort::Thorough);
         let _ = fs::remove_dir_all(&dir);
     }
 

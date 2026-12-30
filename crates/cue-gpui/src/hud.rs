@@ -534,18 +534,60 @@ fn error_label(state: &CueAppState) -> Option<String> {
         if trimmed.is_empty() || trimmed == CuePose::Error.status_line() {
             return Some("Error".to_string());
         }
-        if trimmed.to_uppercase().starts_with("HARD BLOCKED") {
-            return Some("Blocked".to_string());
-        }
-        let label: String = trimmed.chars().take(24).collect();
-        let label = label.trim();
-        return Some(if label.is_empty() {
-            "Error".to_string()
-        } else {
-            label.to_string()
-        });
+        return Some(short_error_label(trimmed));
     }
     None
+}
+
+/// Maximum glyph width of the single-line HUD error label (fits `HUD_ERROR_W`).
+const ERROR_LABEL_MAX_CHARS: usize = 24;
+
+/// Converts a verbose failure message into a calm, human-readable HUD label.
+///
+/// Known safety outcomes use dedicated short labels ("Blocked", "Action denied",
+/// "Confirmation needed") instead of leaking mid-word prefixes such as
+/// "Task failed: action hard". Everything else is clipped with a single ellipsis so the label
+/// always reads as intentional copy and never as a broken sentence.
+fn short_error_label(message: &str) -> String {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return "Error".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("hard blocked") || (lower.contains("hard") && lower.contains("block")) {
+        return "Blocked".to_string();
+    }
+    if lower.starts_with("action denied") || lower.starts_with("denied") {
+        return "Action denied".to_string();
+    }
+    let detail = if trimmed.len() > 11
+        && trimmed.is_char_boundary(11)
+        && trimmed[..11].eq_ignore_ascii_case("task failed")
+        && trimmed.as_bytes().get(11) == Some(&b':')
+    {
+        let rest = trimmed[12..].trim();
+        if rest.is_empty() { trimmed } else { rest }
+    } else {
+        trimmed
+    };
+    let detail_lower = detail.to_ascii_lowercase();
+    if detail_lower.contains("hard") && detail_lower.contains("block") {
+        return "Blocked".to_string();
+    }
+    if detail_lower.starts_with("action requires confirmation") {
+        return "Confirmation needed".to_string();
+    }
+    if detail.chars().count() <= ERROR_LABEL_MAX_CHARS {
+        return detail.to_string();
+    }
+    let clipped: String = detail.chars().take(ERROR_LABEL_MAX_CHARS - 1).collect();
+    let mut out = clipped.trim_end().to_string();
+    if out.is_empty() {
+        "Error".to_string()
+    } else {
+        out.push('…');
+        out
+    }
 }
 
 /// Swift `allowedActingLabels`.
@@ -673,7 +715,6 @@ fn reply_text(state: &CueAppState) -> Option<String> {
     }
     let idle_message = msg == "Ready when you are"
         || msg == "All set!"
-        || msg.starts_with("Ready —")
         || msg.starts_with("Ready:")
         || msg.starts_with("Stopped.")
         || msg.starts_with("Type a task")
@@ -2815,7 +2856,7 @@ mod tests {
         state.settings.pose = CuePose::Error;
         state.status_message =
             "A very long error label that exceeds twenty four characters".to_string();
-        assert_eq!(resolved_status_title(&state), "A very long error label");
+        assert_eq!(resolved_status_title(&state), "A very long error label…");
 
         state.status_message = "HARD BLOCKED: Forbidden shell command".to_string();
         assert_eq!(resolved_status_title(&state), "Blocked");
@@ -3453,9 +3494,18 @@ mod tests {
         state.status_message = "Network\nunavailable while opening YouTube".to_string();
         assert_eq!(
             error_label(&state).as_deref(),
-            Some("Network unavailable whil")
+            Some("Network unavailable whi…")
         );
-        assert_eq!(resolved_status_title(&state), "Network unavailable whil");
+        assert_eq!(resolved_status_title(&state), "Network unavailable whi…");
+
+        // Safety outcomes read as intentional short labels, never mid-word prefixes.
+        state.status_message =
+            "Task failed: action hard-blocked: security find-generic-password".to_string();
+        assert_eq!(error_label(&state).as_deref(), Some("Blocked"));
+        state.status_message = "Task failed: action requires confirmation: echo hi".to_string();
+        assert_eq!(error_label(&state).as_deref(), Some("Confirmation needed"));
+        state.status_message = "Action denied: Denied by user on Confirm Card".to_string();
+        assert_eq!(error_label(&state).as_deref(), Some("Action denied"));
 
         // 8. Done with reply: expands automatically, Ready row + reply overlay.
         state.task_running = false;

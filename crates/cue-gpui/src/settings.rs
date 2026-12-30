@@ -258,7 +258,7 @@ impl VoiceShortcutPreview {
     fn caption(self, ptt_shortcut: &str) -> String {
         match self {
             Self::TalkType => {
-                format!("Hold {ptt_shortcut} to speak — double-tap to type instead.")
+                format!("Hold {ptt_shortcut} to speak. Double-tap to type instead.")
             }
             Self::ToggleCue => {
                 "Toggles Cue on or off completely, including the microphone.".to_string()
@@ -679,12 +679,12 @@ pub(crate) fn blur_text_targets() {
 /// text, starts the blinking caret timer, and moves window focus to it.
 pub(crate) fn focus_text_target(
     target: TextTarget,
+    api_key_len: usize,
     window: &mut Window,
     cx: &mut Context<ScribbleApp>,
 ) {
     apply_saved_reduce_motion(cx);
-    let api_key_len = cx.entity().read(cx).state.api_key_input.chars().count();
-    TEXT_UI.with(|t| {
+    let focus_handle = TEXT_UI.with(|t| {
         let mut ui = t.borrow_mut();
         let idx = target.index();
         if ui.focus_handles[idx].is_none() {
@@ -702,10 +702,11 @@ pub(crate) fn focus_text_target(
             cursor: len,
             selection_anchor: None,
         };
-        if let Some(handle) = ui.focus_handles[idx].as_ref() {
-            window.focus(handle, cx);
-        }
+        ui.focus_handles[idx].clone()
     });
+    if let Some(handle) = focus_handle.as_ref() {
+        window.focus(handle, cx);
+    }
     ensure_caret_blink_timer(cx);
     cx.notify();
 }
@@ -2917,7 +2918,7 @@ pub(crate) fn text_field(
         .line_height(px(spec.height - 2.0))
         .on_click(actions.click(move |this, window, cx| {
             this.state.set_focused_input(None);
-            focus_text_target(target, window, cx);
+            focus_text_target(target, 0, window, cx);
         }))
         .child(content);
     field = match spec.width {
@@ -3582,6 +3583,23 @@ pub fn open_settings_destination(state: &mut CueAppState, destination: SettingsD
         SettingsDestination::Voice => (SettingsPage::VoiceKeys, None),
         SettingsDestination::Safety => (SettingsPage::Safety, None),
     };
+    // The API Keys page must never mix a cloud provider header with a local / ACP key row.
+    // When the deep link lands there from Local or a subscription agent, align the provider
+    // with the page's brain mode first so the next render is internally consistent.
+    if destination == SettingsDestination::Activity
+        && !matches!(
+            state.provider,
+            ModelProvider::OpenRouter
+                | ModelProvider::Anthropic
+                | ModelProvider::OpenAi
+                | ModelProvider::Google
+        )
+    {
+        state.api_key_input.clear();
+        state.show_api_key = false;
+        state.api_key_status = None;
+        state.select_provider(ModelProvider::OpenRouter);
+    }
     state.set_settings_tab(page_to_tab(page));
     SETTINGS_UI.with(|s| {
         let mut ui = s.borrow_mut();
@@ -4335,7 +4353,12 @@ fn api_key_rows(state: &CueAppState, palette: ScribblePalette, actions: &AppActi
                     SETTINGS_UI.with(|s| s.borrow_mut().override_env_key = true);
                     this.state
                         .set_focused_input(Some(InputField::SettingsApiKey));
-                    focus_text_target(TextTarget::ApiKey, window, cx);
+                    focus_text_target(
+                        TextTarget::ApiKey,
+                        this.state.api_key_input.chars().count(),
+                        window,
+                        cx,
+                    );
                     cx.notify();
                 }),
             ));
@@ -4515,7 +4538,7 @@ fn render_notch_preview_card(
     };
 
     let caption = if expanded {
-        "Glides open from the notch — type or speak directly, then press Return."
+        "Glides open from the notch. Type or speak directly, then press Return."
     } else if bar_mode {
         "Compact command bar stays visible at the top of your screen while Cue is idle."
     } else {
@@ -5009,7 +5032,12 @@ fn api_key_field(
         .on_click(actions.click(|this, window, cx| {
             this.state
                 .set_focused_input(Some(InputField::SettingsApiKey));
-            focus_text_target(TextTarget::ApiKey, window, cx);
+            focus_text_target(
+                TextTarget::ApiKey,
+                this.state.api_key_input.chars().count(),
+                window,
+                cx,
+            );
         }))
         .child(render_editable_text(
             &display_text,
@@ -5518,7 +5546,7 @@ fn render_ai_subscriptions_section(
                     state.effort == level,
                     palette,
                     actions.click(move |this, _window, _cx| {
-                        this.state.set_effort(level);
+                        this.set_effort(level);
                     }),
                 )
             })
@@ -7764,6 +7792,60 @@ mod tests {
     }
 
     #[test]
+    fn ui_copy_never_uses_em_or_en_dashes() {
+        fn assert_clean(context: &str, text: &str) {
+            assert!(
+                !text.contains('\u{2014}') && !text.contains('\u{2013}'),
+                "{context} must not contain an em or en dash: {text:?}"
+            );
+        }
+        for page in SettingsPage::ALL {
+            assert_clean("settings tab label", page.tab_label());
+            assert_clean("settings page title", page.page_title());
+            assert_clean("settings summary", page.summary());
+        }
+        for preview in [
+            VoiceShortcutPreview::TalkType,
+            VoiceShortcutPreview::ToggleCue,
+            VoiceShortcutPreview::MuteMic,
+            VoiceShortcutPreview::EmergencyStop,
+        ] {
+            assert_clean("voice shortcut caption", &preview.caption("⌥ Space"));
+        }
+        for level in EffortLevel::ALL {
+            assert_clean("effort label", level.label());
+            assert_clean("effort detail", level.detail());
+        }
+        for provider in ModelProvider::ALL_WITH_ACP {
+            assert_clean("provider label", provider.label());
+            for model in provider.models() {
+                assert_clean("model preset", model);
+            }
+        }
+        for step in crate::app_state::OnboardingStep::ALL {
+            assert_clean("onboarding step title", step.title());
+        }
+        // `CuePose::status_line()` lives in cue-core (outside cue-gpui ownership); every
+        // cue-gpui surface renders its own dash-free labels for those poses.
+        for pose in CuePose::ALL {
+            assert_clean("pose label", pose.label());
+        }
+        let mut state = CueAppState::default();
+        state.finish_onboarding();
+        assert_clean("onboarding completion status", &state.status_message);
+        state.skip_onboarding();
+        assert_clean("onboarding skip status", &state.status_message);
+        assert_clean(
+            "voice shortcut note",
+            "Hold ⌥ Space to speak. Double-tap to type instead.",
+        );
+        assert_clean(
+            "notch preview caption",
+            "Glides open from the notch. Type or speak directly, then press Return.",
+        );
+    }
+
+    #[test]
     fn top_tab_icons_match_a29_v2_symbols() {
         let icons: Vec<Icon> = SettingsPage::ALL.into_iter().map(|p| p.icon()).collect();
         assert_eq!(
@@ -7811,6 +7893,14 @@ mod tests {
                 expected_brain
             );
         }
+        // Deep-linking to Activity from a Local / ACP provider must align the provider with
+        // the API Keys page instead of mixing OpenRouter with a Local key field.
+        let mut local = CueAppState::default();
+        local.select_provider(ModelProvider::LocalOllama);
+        open_settings_destination(&mut local, SettingsDestination::Activity);
+        assert_eq!(local.provider, ModelProvider::OpenRouter);
+        assert_eq!(local.selected_model, ModelProvider::OpenRouter.models()[0]);
+        assert_eq!(resolve_ai_brain_mode(local.provider), AiBrainMode::ApiKeys);
         reset_thread_state();
     }
 

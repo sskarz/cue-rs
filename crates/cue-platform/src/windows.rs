@@ -556,6 +556,28 @@ impl InputInjector for WindowsPlatform {
         }
     }
 
+    fn drag(
+        &self,
+        from_x: f32,
+        from_y: f32,
+        to_x: f32,
+        to_y: f32,
+        duration_ms: u64,
+    ) -> PlatformResult<()> {
+        #[cfg(target_os = "windows")]
+        {
+            win32::drag(from_x, from_y, to_x, to_y, duration_ms)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (from_x, from_y, to_x, to_y, duration_ms);
+            Err(PlatformError::NotImplemented {
+                os: "windows",
+                capability: "drag (requires Windows host)",
+            })
+        }
+    }
+
     fn type_text(&self, text: &str) -> PlatformResult<()> {
         if text.is_empty() {
             return Ok(());
@@ -1647,6 +1669,50 @@ mod win32 {
             ),
         ];
         send_inputs(&events)
+    }
+
+    pub(super) fn drag(
+        from_x: f32,
+        from_y: f32,
+        to_x: f32,
+        to_y: f32,
+        duration_ms: u64,
+    ) -> PlatformResult<()> {
+        let bounds = virtual_desktop_bounds();
+        let (fnx, fny) = normalize_virtual_desktop_coords(from_x, from_y, bounds);
+        let (tnx, tny) = normalize_virtual_desktop_coords(to_x, to_y, bounds);
+        let duration = if duration_ms == 0 {
+            180
+        } else {
+            duration_ms.min(10_000)
+        };
+        let steps = ((duration / 12) as usize).clamp(4, 60);
+        let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        send_inputs(&[
+            mouse_input(fnx, fny, 0, move_flags),
+            mouse_input(
+                fnx,
+                fny,
+                0,
+                MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            ),
+        ])?;
+        let step_delay = std::time::Duration::from_millis((duration / steps as u64).max(1));
+        for step in 1..=steps {
+            let progress = step as f64 / steps as f64;
+            let nx = (f64::from(fnx) + (f64::from(tnx) - f64::from(fnx)) * progress).round() as i32;
+            let ny = (f64::from(fny) + (f64::from(tny) - f64::from(fny)) * progress).round() as i32;
+            send_inputs(&[mouse_input(nx, ny, 0, move_flags)])?;
+            if step < steps {
+                std::thread::sleep(step_delay);
+            }
+        }
+        send_inputs(&[mouse_input(
+            tnx,
+            tny,
+            0,
+            MOUSEEVENTF_LEFTUP | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        )])
     }
 
     pub(super) fn double_click(x: f32, y: f32, button: MouseButton) -> PlatformResult<()> {

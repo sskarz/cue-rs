@@ -1291,6 +1291,85 @@ mod tests {
     }
 
     #[test]
+    fn mcp_stdio_session_handles_realistic_safety_payloads_and_preserves_ids() {
+        let settings = AppSettings {
+            live_dangerously: true,
+            confirm_risky_actions: false,
+            ..Default::default()
+        };
+        let mut server = McpServer::new(settings);
+        let requests = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cue-test","version":"1.0"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":"status","method":"tools/call","params":{"name":"cue_status"}}),
+            // Scoped temp cleanup is allowed in live-dangerously mode.
+            json!({"jsonrpc":"2.0","id":"cleanup","method":"tools/call","params":{"name":"cue_evaluate_safety","arguments":{"kind":"run_shell","target":"rm -rf /private/tmp/oc4-cleanup"}}}),
+            // Destructive root delete is still hard-blocked.
+            json!({"jsonrpc":"2.0","id":"wipe","method":"tools/call","params":{"name":"cue_evaluate_safety","arguments":{"kind":"run_shell","target":"echo ok && rm -rf /"}}}),
+            // Checkout button with a non-ASCII label stays an absolute checkout safeguard.
+            json!({"jsonrpc":"2.0","id":"pay","method":"tools/call","params":{"name":"cue_evaluate_safety","arguments":{"kind":"click","target":"Pay $19.99","label":"Pagar ahora — café","page_host":"shop.example.com","window_title":"Checkout"}}}),
+            // Safe navigation inside checkout stays allowed.
+            json!({"jsonrpc":"2.0","id":"cancel","method":"tools/call","params":{"name":"cue_evaluate_safety","arguments":{"kind":"click","target":"Continue shopping","page_host":"shop.example.com","window_title":"Checkout"}}}),
+        ];
+        let mut input = String::new();
+        for request in &requests {
+            input.push_str(&request.to_string());
+            input.push('\n');
+        }
+        let mut out = Vec::new();
+        server
+            .run_stdio(Cursor::new(input.into_bytes()), &mut out)
+            .unwrap();
+        let output = String::from_utf8(out).unwrap();
+        let responses: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // Notification produces no line.
+        assert_eq!(responses.len(), requests.len() - 1);
+        assert_eq!(responses[0]["id"], 1);
+        assert_eq!(responses[1]["id"], "status");
+        let status: AppSettings = serde_json::from_str(
+            responses[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(status.live_dangerously);
+
+        let decision = |index: usize| -> (SafetyDecision, bool) {
+            let resp = &responses[index];
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            (
+                serde_json::from_str::<SafetyDecision>(text).unwrap(),
+                resp["result"]["isError"].as_bool().unwrap(),
+            )
+        };
+
+        assert_eq!(responses[2]["id"], "cleanup");
+        let (cleanup, cleanup_err) = decision(2);
+        assert_eq!(cleanup, SafetyDecision::Allow);
+        assert!(!cleanup_err);
+
+        assert_eq!(responses[3]["id"], "wipe");
+        let (wipe, wipe_err) = decision(3);
+        assert!(matches!(wipe, SafetyDecision::HardBlock(_)));
+        assert!(wipe_err);
+
+        assert_eq!(responses[4]["id"], "pay");
+        let (pay, pay_err) = decision(4);
+        assert!(
+            matches!(pay, SafetyDecision::RequireConfirmation(risk) if risk.is_absolute_checkout_safeguard)
+        );
+        assert!(!pay_err);
+
+        assert_eq!(responses[5]["id"], "cancel");
+        let (cancel, cancel_err) = decision(5);
+        assert_eq!(cancel, SafetyDecision::Allow);
+        assert!(!cancel_err);
+    }
+
+    #[test]
     fn mcp_rejects_oversized_batch_requests() {
         let mut server = McpServer::default();
         let batch: Vec<Value> = (0..=MAX_BATCH_SIZE)

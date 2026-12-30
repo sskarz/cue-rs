@@ -40,6 +40,13 @@ pub enum RecordedInput {
         x: f32,
         y: f32,
     },
+    Drag {
+        from_x: f32,
+        from_y: f32,
+        to_x: f32,
+        to_y: f32,
+        duration_ms: u64,
+    },
     TypeText(String),
     PressKeys(KeyChord),
     Scroll {
@@ -332,6 +339,30 @@ impl InputInjector for MockPlatform {
             ));
         }
         guard.inputs.push(RecordedInput::TypeText(text.to_string()));
+        Ok(())
+    }
+
+    fn drag(
+        &self,
+        from_x: f32,
+        from_y: f32,
+        to_x: f32,
+        to_y: f32,
+        duration_ms: u64,
+    ) -> PlatformResult<()> {
+        let mut guard = self.state.lock().unwrap();
+        if !guard.accessibility_granted {
+            return Err(PlatformError::PermissionDenied(
+                "mock accessibility permission denied".into(),
+            ));
+        }
+        guard.inputs.push(RecordedInput::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            duration_ms,
+        });
         Ok(())
     }
 

@@ -802,6 +802,24 @@ pub trait InputInjector: Send + Sync {
     fn type_text(&self, text: &str) -> PlatformResult<()>;
     fn press_keys(&self, chord: &str) -> PlatformResult<()>;
     fn scroll(&self, x: f32, y: f32, delta_x: i32, delta_y: i32) -> PlatformResult<()>;
+
+    /// Presses the primary mouse button at `(from_x, from_y)`, drags through interpolated
+    /// positions, and releases at `(to_x, to_y)` over roughly `duration_ms` (a backend default
+    /// applies when `duration_ms` is `0`).
+    fn drag(
+        &self,
+        from_x: f32,
+        from_y: f32,
+        to_x: f32,
+        to_y: f32,
+        duration_ms: u64,
+    ) -> PlatformResult<()> {
+        let _ = (from_x, from_y, to_x, to_y, duration_ms);
+        Err(PlatformError::NotImplemented {
+            os: crate::current_os_name(),
+            capability: "drag",
+        })
+    }
 }
 
 /// Stores and retrieves sensitive credentials (such as provider API keys) in the OS keychain/vault.

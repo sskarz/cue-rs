@@ -909,6 +909,76 @@ impl InputInjector for LinuxPlatform {
         Ok(())
     }
 
+    fn drag(
+        &self,
+        from_x: f32,
+        from_y: f32,
+        to_x: f32,
+        to_y: f32,
+        duration_ms: u64,
+    ) -> PlatformResult<()> {
+        let fx = from_x.round() as i32;
+        let fy = from_y.round() as i32;
+        let tx = to_x.round() as i32;
+        let ty = to_y.round() as i32;
+        let duration = if duration_ms == 0 {
+            180
+        } else {
+            duration_ms.min(10_000)
+        };
+        if Self::is_wayland() {
+            let fxs = fx.to_string();
+            let fys = fy.to_string();
+            Self::run_cmd(
+                "ydotool",
+                &["mousemove", "--absolute", "-x", &fxs, "-y", &fys],
+            )
+            .map_err(|err| Self::format_wayland_tool_error("ydotool", "mouse move", err))?;
+            Self::run_cmd("ydotool", &["mousedown", "0xC0"])
+                .map_err(|err| Self::format_wayland_tool_error("ydotool", "mouse down", err))?;
+            let steps: i32 = 8;
+            let step_delay = std::time::Duration::from_millis((duration / steps as u64).max(1));
+            for step in 1..=steps {
+                let x = fx + (tx - fx) * step / steps;
+                let y = fy + (ty - fy) * step / steps;
+                let xs = x.to_string();
+                let ys = y.to_string();
+                let moved = Self::run_cmd(
+                    "ydotool",
+                    &["mousemove", "--absolute", "-x", &xs, "-y", &ys],
+                );
+                if step < steps {
+                    std::thread::sleep(step_delay);
+                }
+                moved
+                    .map_err(|err| Self::format_wayland_tool_error("ydotool", "mouse move", err))?;
+            }
+            Self::run_cmd("ydotool", &["mouseup", "0xC0"])
+                .map_err(|err| Self::format_wayland_tool_error("ydotool", "mouse up", err))?;
+        } else {
+            let fxs = fx.to_string();
+            let fys = fy.to_string();
+            let txs = tx.to_string();
+            let tys = ty.to_string();
+            Self::run_cmd(
+                "xdotool",
+                &[
+                    "mousemove",
+                    &fxs,
+                    &fys,
+                    "mousedown",
+                    "1",
+                    "mousemove",
+                    &txs,
+                    &tys,
+                    "mouseup",
+                    "1",
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     fn type_text(&self, text: &str) -> PlatformResult<()> {
         if text.is_empty() {
             return Ok(());

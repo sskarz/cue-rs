@@ -107,10 +107,22 @@ const MAX_RAW_AX_DEPTH: usize = 32;
 const MAX_AX_NODES: usize = 250;
 const MAX_AX_RAW_VISITS: usize = 800;
 const MAX_AX_CHILDREN_PER_NODE: usize = 64;
+/// Larger per-node child cap for table/outline/list containers so visible rows remain reachable
+/// even when the list is scrolled far down (offscreen rows are pruned cheaply before descending).
+const MAX_AX_TABLE_CHILDREN_PER_NODE: usize = 200;
 const MAX_AX_VALUE_CHARS: usize = 512;
 const AX_SNAPSHOT_TIME_BUDGET: Duration = Duration::from_millis(60);
 const AX_BROWSER_URL_TIME_BUDGET: Duration = Duration::from_millis(20);
 const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.05;
+/// Slack (logical points) around the focused window bounds when pruning offscreen list rows.
+const AX_OFFSCREEN_ROW_MARGIN: f32 = 4.0;
+/// Short strings are posted one character per event so apps that handle `keyDown:` per character
+/// (e.g. Calculator) receive every keystroke; longer strings use 20-unit UTF-16 chunks.
+const SHORT_TEXT_PER_CHAR_LIMIT: usize = 64;
+/// Pacing between per-character events for short strings.
+const PER_CHAR_TYPE_GAP: Duration = Duration::from_millis(3);
+/// Default drag duration when the caller passes `0`.
+const DEFAULT_DRAG_DURATION_MS: u64 = 180;
 
 /// Native in-memory screen capture JPEG quality (`0.0..=1.0`).
 const MACOS_CAPTURE_JPEG_QUALITY: f64 = 0.65;
@@ -125,6 +137,7 @@ const K_CG_EVENT_LEFT_MOUSE_UP: CGEventType = 2;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: CGEventType = 3;
 const K_CG_EVENT_RIGHT_MOUSE_UP: CGEventType = 4;
 const K_CG_EVENT_MOUSE_MOVED: CGEventType = 5;
+const K_CG_EVENT_LEFT_MOUSE_DRAGGED: CGEventType = 6;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: CGEventType = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: CGEventType = 26;
 
@@ -249,6 +262,12 @@ unsafe extern "C" {
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
     fn AXUIElementPerformAction(element: AXUIElementRef, action: CFTypeRef) -> AXError;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32) -> AXError;
+    fn AXUIElementCopyMultipleAttributeValues(
+        element: AXUIElementRef,
+        attributes: CFTypeRef,
+        options: u32,
+        values: *mut CFTypeRef,
+    ) -> AXError;
     fn AXUIElementGetTypeID() -> CFTypeID;
     fn AXValueGetTypeID() -> CFTypeID;
     fn AXValueGetValue(value: AXValueRef, value_type: AXValueType, value_ptr: *mut c_void) -> bool;
@@ -269,6 +288,11 @@ unsafe extern "C" {
     fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
     fn CGDisplayCreateImage(display: CGDirectDisplayID) -> CFTypeRef;
     fn CGDisplayCreateImageForRect(display: CGDirectDisplayID, rect: CGRect) -> CFTypeRef;
+    fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CFTypeRef;
+    fn CGDisplayModeGetWidth(mode: CFTypeRef) -> usize;
+    fn CGDisplayModeGetHeight(mode: CFTypeRef) -> usize;
+    fn CGDisplayModeGetPixelWidth(mode: CFTypeRef) -> usize;
+    fn CGDisplayModeGetPixelHeight(mode: CFTypeRef) -> usize;
     fn CGWindowListCopyWindowInfo(
         option: CGWindowListOption,
         relative_to_window: CGWindowID,
@@ -385,6 +409,7 @@ unsafe extern "C" {
     static kCFBooleanTrue: CFTypeRef;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
+    static kCFTypeArrayCallBacks: c_void;
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
@@ -410,8 +435,14 @@ unsafe extern "C" {
     fn CFNumberCreate(allocator: CFTypeRef, the_type: i32, value_ptr: *const c_void) -> CFTypeRef;
     fn CFNumberGetValue(number: CFTypeRef, the_type: i32, value_ptr: *mut c_void) -> bool;
     fn CFArrayGetTypeID() -> CFTypeID;
+    fn CFArrayCreate(
+        allocator: CFTypeRef,
+        values: *const CFTypeRef,
+        num_values: CFIndex,
+        call_backs: *const c_void,
+    ) -> CFTypeRef;
     fn CFArrayGetCount(the_array: CFTypeRef) -> CFIndex;
-    fn CFArrayGetValueAtIndex(the_array: CFTypeRef, idx: CFIndex) -> *const c_void;
+    fn CFArrayGetValueAtIndex(the_array: CFTypeRef, idx: CFIndex) -> CFTypeRef;
     fn CFURLGetTypeID() -> CFTypeID;
     fn CFURLGetString(an_url: CFTypeRef) -> CFTypeRef;
     fn CFDataCreateMutable(allocator: CFTypeRef, capacity: CFIndex) -> *mut c_void;
@@ -696,6 +727,231 @@ fn ax_attr_cgsize(elem: AXUIElementRef, attr: &'static str) -> Option<CGSize> {
     }
 }
 
+/// Accessibility attributes read for every visited node (order matters for the batched fetch).
+const AX_NODE_ATTRIBUTES: [&str; 13] = [
+    "AXRole",
+    "AXSubrole",
+    "AXTitle",
+    "AXDescription",
+    "AXValue",
+    "AXPlaceholderValue",
+    "AXURL",
+    "AXDocument",
+    "AXDOMIdentifier",
+    "AXEnabled",
+    "AXFocused",
+    "AXPosition",
+    "AXSize",
+];
+
+/// Raw accessibility attributes for a single element, already converted into plain Rust values.
+#[derive(Debug, Clone, PartialEq)]
+struct AxElementAttrs {
+    role: String,
+    subrole: Option<String>,
+    title: String,
+    value: Option<String>,
+    placeholder: Option<String>,
+    url: Option<String>,
+    dom_id: Option<String>,
+    enabled: bool,
+    focused: bool,
+    pos: CGPoint,
+    size: CGSize,
+}
+
+impl PartialEq for CGPoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.x == other.x && self.y == other.y
+    }
+}
+
+impl PartialEq for CGSize {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height
+    }
+}
+
+fn ax_attr_point_value(value: CFTypeRef) -> Option<CGPoint> {
+    unsafe {
+        if value.is_null() || CFGetTypeID(value) != AXValueGetTypeID() {
+            return None;
+        }
+        let mut pt = CGPoint { x: 0.0, y: 0.0 };
+        AXValueGetValue(
+            value,
+            K_AX_VALUE_TYPE_CG_POINT,
+            (&mut pt as *mut CGPoint).cast::<c_void>(),
+        )
+        .then_some(pt)
+    }
+}
+
+fn ax_attr_size_value(value: CFTypeRef) -> Option<CGSize> {
+    unsafe {
+        if value.is_null() || CFGetTypeID(value) != AXValueGetTypeID() {
+            return None;
+        }
+        let mut sz = CGSize {
+            width: 0.0,
+            height: 0.0,
+        };
+        AXValueGetValue(
+            value,
+            K_AX_VALUE_TYPE_CG_SIZE,
+            (&mut sz as *mut CGSize).cast::<c_void>(),
+        )
+        .then_some(sz)
+    }
+}
+
+fn ax_attrs_from_values(f: impl Fn(usize) -> CFTypeRef) -> AxElementAttrs {
+    let role = cf_string_or_url_to_rust(f(0)).unwrap_or_default();
+    let subrole = cf_string_or_url_to_rust(f(1)).filter(|s| !s.is_empty());
+    let mut title = cf_string_or_url_to_rust(f(2)).unwrap_or_default();
+    if title.is_empty() {
+        title = cf_string_or_url_to_rust(f(3)).unwrap_or_default();
+    }
+    let value = cf_number_to_string(f(4))
+        .or_else(|| cf_string_or_url_to_rust(f(4)))
+        .filter(|v| !v.is_empty())
+        .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
+    let placeholder = cf_string_or_url_to_rust(f(5))
+        .filter(|v| !v.is_empty())
+        .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
+    let url = cf_string_or_url_to_rust(f(6))
+        .and_then(|u| normalize_browser_url(&u))
+        .or_else(|| {
+            if role == "AXWebArea" {
+                cf_string_or_url_to_rust(f(7)).and_then(|u| normalize_browser_url(&u))
+            } else {
+                None
+            }
+        });
+    let dom_id = cf_string_or_url_to_rust(f(8)).filter(|v| !v.is_empty());
+    let enabled = unsafe {
+        let raw = f(9);
+        raw.is_null() || CFGetTypeID(raw) != CFBooleanGetTypeID() || CFBooleanGetValue(raw)
+    };
+    let focused = unsafe {
+        let raw = f(10);
+        !raw.is_null() && CFGetTypeID(raw) == CFBooleanGetTypeID() && CFBooleanGetValue(raw)
+    };
+    let pos = ax_attr_point_value(f(11)).unwrap_or(CGPoint { x: 0.0, y: 0.0 });
+    let size = ax_attr_size_value(f(12)).unwrap_or(CGSize {
+        width: 0.0,
+        height: 0.0,
+    });
+    AxElementAttrs {
+        role,
+        subrole,
+        title,
+        value,
+        placeholder,
+        url,
+        dom_id,
+        enabled,
+        focused,
+        pos,
+        size,
+    }
+}
+
+/// Reads every accessibility attribute for a node in one IPC using
+/// `AXUIElementCopyMultipleAttributeValues`, falling back to individual reads if the batched call
+/// is unavailable or returns an incomplete array. This cuts per-node AX round trips from ~13 to 1.
+fn ax_read_element_attrs(elem: AXUIElementRef) -> AxElementAttrs {
+    if elem.is_null() {
+        return ax_read_element_attrs_individual(elem);
+    }
+    unsafe {
+        let mut names: [CFTypeRef; AX_NODE_ATTRIBUTES.len()] =
+            [std::ptr::null(); AX_NODE_ATTRIBUTES.len()];
+        let mut all_interned = true;
+        for (slot, name) in names.iter_mut().zip(AX_NODE_ATTRIBUTES.iter()) {
+            match ax_attr_name_cf(name) {
+                Some(cf) => *slot = cf,
+                None => {
+                    all_interned = false;
+                    break;
+                }
+            }
+        }
+        if all_interned
+            && let Some(attr_array) = CfRef::from_owned(CFArrayCreate(
+                std::ptr::null(),
+                names.as_ptr(),
+                names.len() as CFIndex,
+                &raw const kCFTypeArrayCallBacks,
+            ))
+        {
+            let mut out: CFTypeRef = std::ptr::null();
+            let err =
+                AXUIElementCopyMultipleAttributeValues(elem, attr_array.as_ptr(), 0, &mut out);
+            let values = CfRef::from_owned(out);
+            if err == K_AX_ERROR_SUCCESS
+                && let Some(values) = values
+                && CFGetTypeID(values.as_ptr()) == CFArrayGetTypeID()
+                && CFArrayGetCount(values.as_ptr()) as usize == AX_NODE_ATTRIBUTES.len()
+            {
+                return ax_attrs_from_values(|i| {
+                    CFArrayGetValueAtIndex(values.as_ptr(), i as CFIndex)
+                });
+            }
+        }
+    }
+    ax_read_element_attrs_individual(elem)
+}
+
+/// Reads each accessibility attribute individually (used when the batched call fails).
+fn ax_read_element_attrs_individual(elem: AXUIElementRef) -> AxElementAttrs {
+    if elem.is_null() {
+        return ax_attrs_from_values(|_| std::ptr::null());
+    }
+    let role = ax_attr_string(elem, "AXRole").unwrap_or_default();
+    let subrole = ax_attr_string(elem, "AXSubrole").filter(|s| !s.is_empty());
+    let mut title = ax_attr_string(elem, "AXTitle").unwrap_or_default();
+    if title.is_empty() {
+        title = ax_attr_string(elem, "AXDescription").unwrap_or_default();
+    }
+    let value = ax_attr_value_text(elem, "AXValue")
+        .filter(|v| !v.is_empty())
+        .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
+    let placeholder = ax_attr_string(elem, "AXPlaceholderValue")
+        .filter(|v| !v.is_empty())
+        .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
+    let url = ax_attr_string(elem, "AXURL")
+        .and_then(|u| normalize_browser_url(&u))
+        .or_else(|| {
+            if role == "AXWebArea" {
+                ax_attr_string(elem, "AXDocument").and_then(|u| normalize_browser_url(&u))
+            } else {
+                None
+            }
+        });
+    let dom_id = ax_attr_string(elem, "AXDOMIdentifier").filter(|v| !v.is_empty());
+    let enabled = ax_attr_bool(elem, "AXEnabled").unwrap_or(true);
+    let focused = ax_attr_bool(elem, "AXFocused").unwrap_or(false);
+    let pos = ax_attr_cgpoint(elem, "AXPosition").unwrap_or(CGPoint { x: 0.0, y: 0.0 });
+    let size = ax_attr_cgsize(elem, "AXSize").unwrap_or(CGSize {
+        width: 0.0,
+        height: 0.0,
+    });
+    AxElementAttrs {
+        role,
+        subrole,
+        title,
+        value,
+        placeholder,
+        url,
+        dom_id,
+        enabled,
+        focused,
+        pos,
+        size,
+    }
+}
+
 fn ax_children(elem: AXUIElementRef, max_children: usize) -> Vec<CfRef> {
     let Some(arr) = ax_copy_attr(elem, "AXChildren") else {
         return Vec::new();
@@ -847,6 +1103,9 @@ struct AxWalkBudget {
     remaining_nodes: usize,
     remaining_raw_visits: usize,
     deadline: Instant,
+    /// Nodes held back for siblings that have not been visited yet, so one huge early child
+    /// (for example a long note/file table) can never starve later siblings such as an editor.
+    reserved_nodes: usize,
 }
 
 impl AxWalkBudget {
@@ -855,11 +1114,12 @@ impl AxWalkBudget {
             remaining_nodes: max_nodes,
             remaining_raw_visits: max_raw_visits,
             deadline: Instant::now() + time_budget,
+            reserved_nodes: 0,
         }
     }
 
     fn is_exhausted(&self) -> bool {
-        self.remaining_nodes == 0
+        self.remaining_nodes <= self.reserved_nodes
             || self.remaining_raw_visits == 0
             || Instant::now() >= self.deadline
     }
@@ -881,7 +1141,121 @@ struct AxWalkContext<'a> {
     max_depth: usize,
     budget: AxWalkBudget,
     next_id: u32,
+    /// Bounds of the root window being walked, used to prune offscreen list rows.
+    window_bounds: Option<RectF>,
     cache: &'a mut HashMap<u32, CachedAxElement>,
+}
+
+/// Roles that represent a row/cell inside a list, table, or outline.
+fn ax_is_row_like_role(role: &str) -> bool {
+    matches!(role, "AXRow" | "AXCell" | "AXOutlineRow" | "AXTableRow")
+}
+
+fn ax_rects_intersect(a: RectF, b: RectF) -> bool {
+    a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
+}
+
+/// Returns `true` when a list/table row lies completely outside the visible window bounds, so
+/// descending into it would only burn node/time budget on content the user cannot see.
+fn ax_row_is_offscreen(
+    role: &str,
+    bounds: RectF,
+    focused: bool,
+    window_bounds: Option<RectF>,
+) -> bool {
+    if focused || !ax_is_row_like_role(role) {
+        return false;
+    }
+    let Some(win) = window_bounds else {
+        return false;
+    };
+    let valid = |r: RectF| {
+        r.x.is_finite()
+            && r.y.is_finite()
+            && r.width.is_finite()
+            && r.height.is_finite()
+            && r.width > 0.0
+            && r.height > 0.0
+    };
+    if !valid(win) || !valid(bounds) {
+        return false;
+    }
+    let expanded = RectF::new(
+        win.x - AX_OFFSCREEN_ROW_MARGIN,
+        win.y - AX_OFFSCREEN_ROW_MARGIN,
+        win.width + AX_OFFSCREEN_ROW_MARGIN * 2.0,
+        win.height + AX_OFFSCREEN_ROW_MARGIN * 2.0,
+    );
+    !ax_rects_intersect(bounds, expanded)
+}
+
+/// Clamps `bounds` to the visible portion inside `window_bounds`.
+///
+/// AppKit reports document-sized frames for views hosted in a scroll area (for example a multi-page
+/// `AXTextArea` in TextEdit), so the raw bounds center can sit far offscreen. When a node partially
+/// intersects the window, returning the intersection keeps its center clickable; nodes wholly
+/// outside the window keep their raw bounds so offscreen scrolling targets remain identifiable.
+fn clamp_bounds_to_window(bounds: RectF, window_bounds: Option<RectF>) -> RectF {
+    let valid = |r: RectF| {
+        r.x.is_finite()
+            && r.y.is_finite()
+            && r.width.is_finite()
+            && r.height.is_finite()
+            && r.width > 0.0
+            && r.height > 0.0
+    };
+    let Some(window) = window_bounds.filter(|w| valid(*w)) else {
+        return bounds;
+    };
+    if !valid(bounds) {
+        return bounds;
+    }
+    let min_x = bounds.x.max(window.x);
+    let min_y = bounds.y.max(window.y);
+    let max_x = bounds.right().min(window.right());
+    let max_y = bounds.bottom().min(window.bottom());
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    if width > 0.0 && height > 0.0 {
+        RectF::new(min_x, min_y, width, height)
+    } else {
+        bounds
+    }
+}
+
+/// Child fetch cap per container role. Table/outline/list containers may hold hundreds of rows;
+/// the larger cap keeps visible rows reachable when the list is scrolled down.
+fn ax_child_limit_for_role(role: &str) -> usize {
+    match role {
+        "AXTable" | "AXOutline" | "AXList" => MAX_AX_TABLE_CHILDREN_PER_NODE,
+        _ => MAX_AX_CHILDREN_PER_NODE,
+    }
+}
+
+/// Walks every child of `elem`, holding back one node per not-yet-visited sibling so a deep or
+/// wide early subtree cannot consume the whole budget before later siblings are reached.
+fn ax_walk_children(
+    elem: AXUIElementRef,
+    parent_role: &str,
+    child_semantic_depth: usize,
+    raw_depth: usize,
+    ctx: &mut AxWalkContext<'_>,
+) -> Vec<AxNode> {
+    let children = ax_children(elem, ax_child_limit_for_role(parent_role));
+    let total = children.len();
+    let mut out = Vec::new();
+    for (index, child) in children.iter().enumerate() {
+        if ctx.budget.is_exhausted() {
+            break;
+        }
+        let later_siblings = total - index - 1;
+        let saved_reserve = ctx.budget.reserved_nodes;
+        ctx.budget.reserved_nodes = saved_reserve.saturating_add(later_siblings);
+        let walked = walk_ax_element(child.as_ptr(), child_semantic_depth, raw_depth + 1, ctx);
+        ctx.budget.reserved_nodes = saved_reserve;
+        out.extend(walked);
+    }
+    out
 }
 
 fn walk_ax_element(
@@ -894,56 +1268,33 @@ fn walk_ax_element(
         return Vec::new();
     }
 
-    let role = ax_attr_string(elem, "AXRole").unwrap_or_default();
-    let subrole = ax_attr_string(elem, "AXSubrole").filter(|s| !s.is_empty());
-    let mut title = ax_attr_string(elem, "AXTitle").unwrap_or_default();
-    if title.is_empty() {
-        title = ax_attr_string(elem, "AXDescription").unwrap_or_default();
-    }
-    let value = ax_attr_value_text(elem, "AXValue")
-        .filter(|v| !v.is_empty())
-        .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
-    let placeholder = ax_attr_string(elem, "AXPlaceholderValue")
-        .filter(|v| !v.is_empty())
-        .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
-    let url = ax_attr_string(elem, "AXURL")
-        .and_then(|u| normalize_browser_url(&u))
-        .or_else(|| {
-            if role == "AXWebArea" {
-                ax_attr_string(elem, "AXDocument").and_then(|u| normalize_browser_url(&u))
-            } else {
-                None
-            }
-        });
-    let dom_id = ax_attr_string(elem, "AXDOMIdentifier").filter(|v| !v.is_empty());
-    let enabled = ax_attr_bool(elem, "AXEnabled").unwrap_or(true);
-    let focused = ax_attr_bool(elem, "AXFocused").unwrap_or(false);
-    let actions = ax_action_names(elem);
-
-    let pos = ax_attr_cgpoint(elem, "AXPosition").unwrap_or(CGPoint { x: 0.0, y: 0.0 });
-    let size = ax_attr_cgsize(elem, "AXSize").unwrap_or(CGSize {
-        width: 0.0,
-        height: 0.0,
-    });
+    let attrs = ax_read_element_attrs(elem);
     let bounds = RectF::new(
-        pos.x as f32,
-        pos.y as f32,
-        size.width as f32,
-        size.height as f32,
+        attrs.pos.x as f32,
+        attrs.pos.y as f32,
+        attrs.size.width as f32,
+        attrs.size.height as f32,
     );
+    if ax_row_is_offscreen(&attrs.role, bounds, attrs.focused, ctx.window_bounds) {
+        return Vec::new();
+    }
+    // Keep reported bounds clickable: views inside a scroll area (e.g. long `AXTextArea`) can
+    // extend far past the window; clamp them to the visible window region.
+    let bounds = clamp_bounds_to_window(bounds, ctx.window_bounds);
+    let actions = ax_action_names(elem);
 
     let candidate = AxNode {
         id: 0,
-        role,
-        subrole,
-        title,
-        value,
-        placeholder,
-        url,
-        dom_id,
+        role: attrs.role,
+        subrole: attrs.subrole,
+        title: attrs.title,
+        value: attrs.value,
+        placeholder: attrs.placeholder,
+        url: attrs.url,
+        dom_id: attrs.dom_id,
         bounds,
-        enabled,
-        focused,
+        enabled: attrs.enabled,
+        focused: attrs.focused,
         actions,
         children: Vec::new(),
     };
@@ -957,19 +1308,8 @@ fn walk_ax_element(
         {
             return Vec::new();
         }
-        let mut promoted = Vec::new();
-        for child in ax_children(elem, MAX_AX_CHILDREN_PER_NODE) {
-            if ctx.budget.is_exhausted() {
-                break;
-            }
-            promoted.extend(walk_ax_element(
-                child.as_ptr(),
-                semantic_depth,
-                raw_depth + 1,
-                ctx,
-            ));
-        }
-        return promoted;
+        let parent_role = candidate.role.clone();
+        return ax_walk_children(elem, &parent_role, semantic_depth, raw_depth, ctx);
     }
 
     ctx.budget.consume_node();
@@ -987,17 +1327,8 @@ fn walk_ax_element(
 
     let mut children = Vec::new();
     if semantic_depth < ctx.max_depth && !ctx.budget.is_exhausted() {
-        for child in ax_children(elem, MAX_AX_CHILDREN_PER_NODE) {
-            if ctx.budget.is_exhausted() {
-                break;
-            }
-            children.extend(walk_ax_element(
-                child.as_ptr(),
-                semantic_depth + 1,
-                raw_depth + 1,
-                ctx,
-            ));
-        }
+        let parent_role = candidate.role.clone();
+        children = ax_walk_children(elem, &parent_role, semantic_depth + 1, raw_depth, ctx);
     }
 
     let mut node = candidate;
@@ -3803,6 +4134,45 @@ fn resolve_capture_scale(display: &DisplayBounds, width: u32, height: u32) -> f3
     compute_capture_scale_factor(display, width, height)
 }
 
+/// Dimensions reported by the active `CGDisplayMode` (points and backing pixels).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DisplayModeMetrics {
+    width: usize,
+    height: usize,
+    pixel_width: usize,
+    pixel_height: usize,
+}
+
+/// Resolves a display's backing scale factor (pixels per logical point).
+///
+/// Prefers the active display mode's pixel dimensions (`CGDisplayModeGetPixelWidth/Height`), then
+/// falls back to `CGDisplayPixelsWide/High` against the logical bounds, and finally to `1.0`.
+fn resolve_display_scale_factor(
+    logical_w: f32,
+    logical_h: f32,
+    pixels_w: usize,
+    pixels_h: usize,
+    mode: DisplayModeMetrics,
+) -> f32 {
+    let ratio = |w: f32, h: f32, px_w: usize, px_h: usize| -> Option<f32> {
+        let from_w = (w > 0.0 && w.is_finite() && px_w > 0).then_some(px_w as f32 / w);
+        let from_h = (h > 0.0 && h.is_finite() && px_h > 0).then_some(px_h as f32 / h);
+        match (from_w, from_h) {
+            (Some(a), Some(b)) => Some(((a + b) * 0.5).max(1.0)),
+            (Some(s), None) | (None, Some(s)) => Some(s.max(1.0)),
+            (None, None) => None,
+        }
+    };
+    ratio(
+        mode.width as f32,
+        mode.height as f32,
+        mode.pixel_width,
+        mode.pixel_height,
+    )
+    .or_else(|| ratio(logical_w, logical_h, pixels_w, pixels_h))
+    .unwrap_or(1.0)
+}
+
 /// Downscales `src_image` to `(dst_w, dst_h)` in memory using a CoreGraphics bitmap context.
 /// Returns `None` if CoreGraphics fails to allocate the bitmap context or output image.
 fn downscale_cg_image(src_image: CFTypeRef, dst_w: u32, dst_h: u32) -> Option<CfRef> {
@@ -4129,18 +4499,28 @@ impl ScreenCapture for MacOsPlatform {
             let rect = CGDisplayBounds(display_id);
             let pixels_w = CGDisplayPixelsWide(display_id);
             let pixels_h = CGDisplayPixelsHigh(display_id);
-
             let logical_w = rect.size.width as f32;
             let logical_h = rect.size.height as f32;
-            let scale_from_w =
-                (logical_w > 0.0 && pixels_w > 0).then_some(pixels_w as f32 / logical_w);
-            let scale_from_h =
-                (logical_h > 0.0 && pixels_h > 0).then_some(pixels_h as f32 / logical_h);
-            let scale_factor = match (scale_from_w, scale_from_h) {
-                (Some(w), Some(h)) => ((w + h) * 0.5).max(1.0),
-                (Some(s), None) | (None, Some(s)) => s.max(1.0),
-                (None, None) => 1.0,
+
+            // `CGDisplayPixelsWide/High` report logical points on recent macOS versions running
+            // scaled HiDPI modes; the active `CGDisplayMode` exposes the true backing pixel size.
+            let mode = CfRef::from_owned(CGDisplayCopyDisplayMode(display_id));
+            let mode_metrics = match mode.as_ref() {
+                Some(mode) => DisplayModeMetrics {
+                    width: CGDisplayModeGetWidth(mode.as_ptr()),
+                    height: CGDisplayModeGetHeight(mode.as_ptr()),
+                    pixel_width: CGDisplayModeGetPixelWidth(mode.as_ptr()),
+                    pixel_height: CGDisplayModeGetPixelHeight(mode.as_ptr()),
+                },
+                None => DisplayModeMetrics::default(),
             };
+            let scale_factor = resolve_display_scale_factor(
+                logical_w,
+                logical_h,
+                pixels_w,
+                pixels_h,
+                mode_metrics,
+            );
 
             let mut bounds = DisplayBounds::new(
                 RectF::new(
@@ -4256,10 +4636,21 @@ end tell
         let mut nodes = Vec::new();
 
         if let Some(root) = window.as_ref() {
+            let window_bounds = ax_attr_cgpoint(root.as_ptr(), "AXPosition").and_then(|pos| {
+                ax_attr_cgsize(root.as_ptr(), "AXSize").map(|size| {
+                    RectF::new(
+                        pos.x as f32,
+                        pos.y as f32,
+                        size.width as f32,
+                        size.height as f32,
+                    )
+                })
+            });
             let mut ctx = AxWalkContext {
                 max_depth: bounded_depth,
                 budget: AxWalkBudget::new(MAX_AX_NODES, MAX_AX_RAW_VISITS, AX_SNAPSHOT_TIME_BUDGET),
                 next_id: 1,
+                window_bounds,
                 cache: &mut new_cache,
             };
             nodes = walk_ax_element(root.as_ptr(), 0, 0, &mut ctx);
@@ -4409,8 +4800,81 @@ end tell
     }
 }
 
+/// macOS virtual keycode for the Return key.
+const MACOS_VIRTUAL_KEY_RETURN: u16 = 0x24;
+
+/// Number of interpolated `mouseDragged` events used for a drag lasting `duration`.
+fn drag_step_count(duration: Duration) -> usize {
+    ((duration.as_millis() / 12) as usize).clamp(4, 60)
+}
+
+/// One synthesized event produced by [`plan_type_text_events`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TextEvent {
+    /// A `CGEventKeyboardSetUnicodeString` payload (at most `MAX_UNICODE_CHUNK_UNITS` units).
+    Unicode(Vec<u16>),
+    /// A physical key press (down + up) identified by macOS virtual keycode.
+    Key(u16),
+}
+
+/// Plans the event sequence for long text typed via [`InputInjector::type_text`].
+///
+/// * Line breaks (`\n`, `\r`, `\r\n`) become real Return key presses so Terminal, editors, and
+///   web inputs treat them exactly like pressing Return.
+/// * Every other control character (tab, etc.) is posted as its own isolated one-character event.
+///   AppKit treats an event whose unicode string *starts* with a control character (for example
+///   `"\nLine two is here now"`) as that single key and silently drops the rest of the string, so
+///   chunking must never place a control character at the start of a multi-character payload.
+/// * Plain text is packed into maximum-size 20 UTF-16-unit chunks (never splitting surrogate
+///   pairs) for throughput.
+fn plan_type_text_events(text: &str) -> Vec<TextEvent> {
+    let mut events = Vec::new();
+    let mut current: Vec<u16> = Vec::new();
+    fn flush(current: &mut Vec<u16>, events: &mut Vec<TextEvent>) {
+        if !current.is_empty() {
+            events.push(TextEvent::Unicode(std::mem::take(current)));
+        }
+    }
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                flush(&mut current, &mut events);
+                events.push(TextEvent::Key(MACOS_VIRTUAL_KEY_RETURN));
+            }
+            '\n' => {
+                flush(&mut current, &mut events);
+                events.push(TextEvent::Key(MACOS_VIRTUAL_KEY_RETURN));
+            }
+            _ if ch.is_control() => {
+                flush(&mut current, &mut events);
+                let mut buf = [0u16; 2];
+                let units = ch.encode_utf16(&mut buf);
+                events.push(TextEvent::Unicode(units.to_vec()));
+            }
+            _ => {
+                let mut buf = [0u16; 2];
+                let encoded = ch.encode_utf16(&mut buf);
+                if !current.is_empty() && current.len() + encoded.len() > MAX_UNICODE_CHUNK_UNITS {
+                    flush(&mut current, &mut events);
+                }
+                current.extend_from_slice(encoded);
+                if current.len() >= MAX_UNICODE_CHUNK_UNITS {
+                    flush(&mut current, &mut events);
+                }
+            }
+        }
+    }
+    flush(&mut current, &mut events);
+    events
+}
+
 /// Splits `text` into UTF-16 chunks of at most `max_units` code units without ever splitting a
 /// surrogate pair (emoji / other non-BMP scalars).
+#[cfg(test)]
 fn utf16_chunks(text: &str, max_units: usize) -> Vec<Vec<u16>> {
     let max_units = max_units.max(2);
     let mut chunks = Vec::new();
@@ -4573,12 +5037,90 @@ impl InputInjector for MacOsPlatform {
         Self::post_mouse_event(K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT, None)
     }
 
+    fn drag(
+        &self,
+        from_x: f32,
+        from_y: f32,
+        to_x: f32,
+        to_y: f32,
+        duration_ms: u64,
+    ) -> PlatformResult<()> {
+        self.ensure_accessibility()?;
+        let from = Self::validated_point(from_x, from_y)?;
+        let to = Self::validated_point(to_x, to_y)?;
+        let duration = Duration::from_millis(if duration_ms == 0 {
+            DEFAULT_DRAG_DURATION_MS
+        } else {
+            duration_ms.min(10_000)
+        });
+        let steps = drag_step_count(duration).max(1);
+        // Warm hover/first-mouse state, then press at the origin.
+        Self::post_mouse_event(K_CG_EVENT_MOUSE_MOVED, from, K_CG_MOUSE_BUTTON_LEFT, None)?;
+        Self::post_mouse_event(
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            from,
+            K_CG_MOUSE_BUTTON_LEFT,
+            Some(1),
+        )?;
+        let started = Instant::now();
+        for step in 1..=steps {
+            let progress = step as f64 / steps as f64;
+            // Pace each dragged event against absolute elapsed time so timer coalescing on
+            // `sleep` does not stretch the drag far past the requested duration.
+            let target = duration.mul_f64(progress);
+            let elapsed = started.elapsed();
+            if target > elapsed {
+                std::thread::sleep(target - elapsed);
+            }
+            let pt = CGPoint {
+                x: from.x + (to.x - from.x) * progress,
+                y: from.y + (to.y - from.y) * progress,
+            };
+            Self::post_mouse_event(
+                K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                pt,
+                K_CG_MOUSE_BUTTON_LEFT,
+                None,
+            )?;
+        }
+        // Always release the button at the destination, even if a dragged event failed above.
+        Self::post_mouse_event(
+            K_CG_EVENT_LEFT_MOUSE_UP,
+            to,
+            K_CG_MOUSE_BUTTON_LEFT,
+            Some(1),
+        )
+    }
+
     fn type_text(&self, text: &str) -> PlatformResult<()> {
         self.ensure_accessibility()?;
-        // Short inputs (<= 64 chars, e.g. Calculator expressions, search queries, form fields)
-        // are posted one character per CGEvent so AppKit apps that handle `keyDown:` per-character
-        // (such as Calculator) receive every keystroke reliably. Longer bulk text uses 20-unit
-        // UTF-16 chunks (`CGEventKeyboardSetUnicodeString` maximum) for throughput.
+        if text.is_empty() {
+            return Ok(());
+        }
+        let post_key = |keycode: u16| -> PlatformResult<()> {
+            unsafe {
+                let down = CGEventCreateKeyboardEvent(std::ptr::null(), keycode, true);
+                let up = CGEventCreateKeyboardEvent(std::ptr::null(), keycode, false);
+                if down.is_null() || up.is_null() {
+                    if !down.is_null() {
+                        CFRelease(down as *const c_void);
+                    }
+                    if !up.is_null() {
+                        CFRelease(up as *const c_void);
+                    }
+                    return Err(PlatformError::Backend(
+                        "CGEventCreateKeyboardEvent returned null".into(),
+                    ));
+                }
+                CGEventSetFlags(down, 0);
+                CGEventSetFlags(up, 0);
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                CGEventPost(K_CG_HID_EVENT_TAP, up);
+                CFRelease(down as *const c_void);
+                CFRelease(up as *const c_void);
+            }
+            Ok(())
+        };
         let post_utf16 = |units: &[u16]| -> PlatformResult<()> {
             unsafe {
                 let down = CGEventCreateKeyboardEvent(std::ptr::null(), 0, true);
@@ -4607,16 +5149,34 @@ impl InputInjector for MacOsPlatform {
             Ok(())
         };
 
-        if text.chars().count() <= 64 {
+        // Short inputs (<= 64 chars, e.g. Calculator expressions, search queries, form fields)
+        // are posted one character per CGEvent so AppKit apps that handle `keyDown:` per-character
+        // (such as Calculator) receive every keystroke reliably.
+        if text.chars().count() <= SHORT_TEXT_PER_CHAR_LIMIT {
             let mut buf = [0u16; 2];
-            for ch in text.chars() {
-                let units = ch.encode_utf16(&mut buf);
-                post_utf16(units)?;
-                std::thread::sleep(Duration::from_millis(3));
+            let mut chars = text.chars().peekable();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '\r' => {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                        post_key(MACOS_VIRTUAL_KEY_RETURN)?;
+                    }
+                    '\n' => post_key(MACOS_VIRTUAL_KEY_RETURN)?,
+                    _ => post_utf16(ch.encode_utf16(&mut buf))?,
+                }
+                std::thread::sleep(PER_CHAR_TYPE_GAP);
             }
         } else {
-            for chunk in utf16_chunks(text, MAX_UNICODE_CHUNK_UNITS) {
-                post_utf16(&chunk)?;
+            // Longer bulk text is packed into 20-unit UTF-16 chunks for throughput, with line
+            // breaks sent as real Return presses and control characters isolated into their own
+            // events (see `plan_type_text_events`).
+            for event in plan_type_text_events(text) {
+                match event {
+                    TextEvent::Unicode(units) => post_utf16(&units)?,
+                    TextEvent::Key(keycode) => post_key(keycode)?,
+                }
             }
         }
         Ok(())
@@ -5642,6 +6202,259 @@ mod tests {
         // Wall-clock time cap.
         let expired_budget = AxWalkBudget::new(250, 800, Duration::ZERO);
         assert!(expired_budget.is_exhausted());
+    }
+
+    #[test]
+    fn ax_walk_budget_reserves_nodes_for_unvisited_siblings() {
+        let mut budget = AxWalkBudget::new(5, 100, Duration::from_secs(5));
+        budget.reserved_nodes = 2;
+        assert!(!budget.is_exhausted());
+        budget.consume_node();
+        budget.consume_node();
+        budget.consume_node();
+        // Two nodes remain but both are reserved for later siblings, so descent must stop.
+        assert!(budget.is_exhausted());
+        assert!(!budget.try_consume_raw());
+        budget.reserved_nodes = 0;
+        assert!(!budget.is_exhausted());
+    }
+
+    #[test]
+    fn ax_row_is_offscreen_prunes_only_unfocused_rows_outside_window() {
+        let window = RectF::new(864.0, 33.0, 864.0, 542.0); // bottom = 575
+        let visible_row = RectF::new(864.0, 135.0, 238.0, 56.0);
+        let far_row = RectF::new(864.0, 4391.0, 238.0, 56.0);
+        let margin_row = RectF::new(864.0, 577.0, 238.0, 40.0); // starts within 4pt margin
+
+        assert!(ax_row_is_offscreen("AXRow", far_row, false, Some(window)));
+        assert!(ax_row_is_offscreen("AXCell", far_row, false, Some(window)));
+        assert!(ax_row_is_offscreen(
+            "AXOutlineRow",
+            far_row,
+            false,
+            Some(window)
+        ));
+        assert!(!ax_row_is_offscreen(
+            "AXRow",
+            visible_row,
+            false,
+            Some(window)
+        ));
+        assert!(!ax_row_is_offscreen(
+            "AXRow",
+            margin_row,
+            false,
+            Some(window)
+        ));
+        // Focused rows, non-row roles, unknown bounds, and missing window context are kept.
+        assert!(!ax_row_is_offscreen("AXRow", far_row, true, Some(window)));
+        assert!(!ax_row_is_offscreen(
+            "AXStaticText",
+            far_row,
+            false,
+            Some(window)
+        ));
+        assert!(!ax_row_is_offscreen(
+            "AXRow",
+            RectF::new(0.0, 0.0, 0.0, 0.0),
+            false,
+            Some(window)
+        ));
+        assert!(!ax_row_is_offscreen("AXRow", far_row, false, None));
+    }
+
+    #[test]
+    fn ax_child_limit_gives_tables_a_larger_cap_than_generic_containers() {
+        assert_eq!(
+            ax_child_limit_for_role("AXWindow"),
+            MAX_AX_CHILDREN_PER_NODE
+        );
+        assert_eq!(ax_child_limit_for_role("AXGroup"), MAX_AX_CHILDREN_PER_NODE);
+        assert_eq!(
+            ax_child_limit_for_role("AXTable"),
+            MAX_AX_TABLE_CHILDREN_PER_NODE
+        );
+        assert_eq!(
+            ax_child_limit_for_role("AXOutline"),
+            MAX_AX_TABLE_CHILDREN_PER_NODE
+        );
+        assert_eq!(
+            ax_child_limit_for_role("AXList"),
+            MAX_AX_TABLE_CHILDREN_PER_NODE
+        );
+        const { assert!(MAX_AX_TABLE_CHILDREN_PER_NODE > MAX_AX_CHILDREN_PER_NODE) };
+    }
+
+    #[test]
+    fn plan_type_text_events_sends_newlines_as_return_and_never_leads_a_chunk_with_a_control() {
+        let line20 = "Line one is here now\nLine two is here now\nLine three is here now";
+        let events = plan_type_text_events(line20);
+        assert_eq!(
+            events,
+            vec![
+                TextEvent::Unicode("Line one is here now".encode_utf16().collect()),
+                TextEvent::Key(MACOS_VIRTUAL_KEY_RETURN),
+                TextEvent::Unicode("Line two is here now".encode_utf16().collect()),
+                TextEvent::Key(MACOS_VIRTUAL_KEY_RETURN),
+                TextEvent::Unicode("Line three is here n".encode_utf16().collect()),
+                TextEvent::Unicode("ow".encode_utf16().collect()),
+            ]
+        );
+
+        // A newline at a 20-unit chunk boundary used to produce an event "\nLine two ..." whose
+        // trailing text AppKit discarded. It must now be a standalone Return key press.
+        let boundary = "abcdefghijklmnopqrst\nLine two is here now";
+        let events = plan_type_text_events(boundary);
+        assert_eq!(
+            events,
+            vec![
+                TextEvent::Unicode("abcdefghijklmnopqrst".encode_utf16().collect()),
+                TextEvent::Key(MACOS_VIRTUAL_KEY_RETURN),
+                TextEvent::Unicode("Line two is here now".encode_utf16().collect()),
+            ]
+        );
+
+        // CRLF and lone CR collapse into a single Return.
+        assert_eq!(
+            plan_type_text_events("a\r\nb\rc"),
+            vec![
+                TextEvent::Unicode(vec![u16::from(b'a')]),
+                TextEvent::Key(MACOS_VIRTUAL_KEY_RETURN),
+                TextEvent::Unicode(vec![u16::from(b'b')]),
+                TextEvent::Key(MACOS_VIRTUAL_KEY_RETURN),
+                TextEvent::Unicode(vec![u16::from(b'c')]),
+            ]
+        );
+
+        // Leading and embedded tabs are isolated into their own one-character events.
+        assert_eq!(
+            plan_type_text_events("\tab"),
+            vec![
+                TextEvent::Unicode(vec![9]),
+                TextEvent::Unicode(vec![97, 98])
+            ]
+        );
+        let tabbed = "alpha beta\tsecond column here\tthird";
+        let events = plan_type_text_events(tabbed);
+        assert_eq!(
+            events.first(),
+            Some(&TextEvent::Unicode("alpha beta".encode_utf16().collect()))
+        );
+        assert_eq!(events.get(1), Some(&TextEvent::Unicode(vec![9])));
+        assert_eq!(
+            events.get(2),
+            Some(&TextEvent::Unicode(
+                "second column here".encode_utf16().collect()
+            ))
+        );
+        assert_eq!(events.get(3), Some(&TextEvent::Unicode(vec![9])));
+        assert_eq!(
+            events.get(4),
+            Some(&TextEvent::Unicode("third".encode_utf16().collect()))
+        );
+    }
+
+    #[test]
+    fn plan_type_text_events_chunks_at_20_utf16_units_without_splitting_surrogates() {
+        let text = format!("{}😀{}", "a".repeat(19), "b".repeat(15));
+        let events = plan_type_text_events(&text);
+        for event in &events {
+            if let TextEvent::Unicode(units) = event {
+                assert!(!units.is_empty());
+                assert!(units.len() <= MAX_UNICODE_CHUNK_UNITS, "{units:?}");
+                assert_ne!(units.first().copied(), Some(u16::from(b'\n')));
+                assert!(String::from_utf16(units).is_ok(), "surrogate pair split");
+            }
+        }
+        let mut reassembled: Vec<u16> = Vec::new();
+        for event in &events {
+            if let TextEvent::Unicode(units) = event {
+                reassembled.extend_from_slice(units);
+            }
+        }
+        assert_eq!(reassembled, text.encode_utf16().collect::<Vec<_>>());
+        // 19 ASCII + 2-unit emoji exceed 20 units, so the emoji starts a fresh chunk.
+        match &events[0] {
+            TextEvent::Unicode(units) => assert_eq!(units.len(), 19),
+            other => panic!("expected unicode chunk, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clamp_bounds_to_window_keeps_scroll_view_children_clickable() {
+        let window = Some(RectF::new(649.0, 547.0, 656.0, 422.0));
+        // Multi-page AXTextArea extending below the window keeps only its visible portion.
+        let tall = RectF::new(656.0, 578.0, 649.0, 2400.0);
+        let clamped = clamp_bounds_to_window(tall, window);
+        assert_eq!(clamped, RectF::new(656.0, 578.0, 649.0, 391.0));
+        let (_cx, cy) = clamped.center();
+        assert!(
+            cy < 969.0 && cy > 578.0,
+            "center {cy} must fall inside the visible window"
+        );
+        // Nodes wholly inside are untouched.
+        let inside = RectF::new(700.0, 600.0, 100.0, 40.0);
+        assert_eq!(clamp_bounds_to_window(inside, window), inside);
+        // Nodes wholly outside keep their raw bounds (offscreen scroll targets stay addressable).
+        let far = RectF::new(656.0, 3000.0, 649.0, 100.0);
+        assert_eq!(clamp_bounds_to_window(far, window), far);
+        // Degenerate inputs are returned unchanged.
+        assert_eq!(clamp_bounds_to_window(inside, None), inside);
+        let zero = RectF::new(0.0, 0.0, 0.0, 0.0);
+        assert_eq!(clamp_bounds_to_window(zero, window), zero);
+    }
+
+    #[test]
+    fn drag_step_count_stays_smooth_and_bounded() {
+        assert_eq!(drag_step_count(Duration::from_millis(0)), 4);
+        assert_eq!(drag_step_count(Duration::from_millis(180)), 15);
+        assert_eq!(drag_step_count(Duration::from_millis(1200)), 60);
+        assert_eq!(drag_step_count(Duration::from_secs(10)), 60);
+    }
+
+    #[test]
+    fn display_scale_factor_prefers_display_mode_pixels_over_logical_pixel_getters() {
+        // This Mac reports CGDisplayPixelsWide == 1728 (logical) while the active mode is 3456 px.
+        let retina_mode = DisplayModeMetrics {
+            width: 1728,
+            height: 1117,
+            pixel_width: 3456,
+            pixel_height: 2234,
+        };
+        assert_eq!(
+            resolve_display_scale_factor(1728.0, 1117.0, 1728, 1117, retina_mode),
+            2.0
+        );
+        // Falls back to CGDisplayPixelsWide/High when no display mode is available.
+        assert_eq!(
+            resolve_display_scale_factor(1728.0, 1117.0, 3456, 2234, DisplayModeMetrics::default()),
+            2.0
+        );
+        // Degenerate inputs fall back to 1.0 instead of dividing by zero.
+        assert_eq!(
+            resolve_display_scale_factor(0.0, 0.0, 0, 0, DisplayModeMetrics::default()),
+            1.0
+        );
+        assert_eq!(
+            resolve_display_scale_factor(f32::NAN, 0.0, 100, 100, DisplayModeMetrics::default()),
+            1.0
+        );
+        // Non-Retina 1x display mode.
+        assert_eq!(
+            resolve_display_scale_factor(
+                1920.0,
+                1080.0,
+                1920,
+                1080,
+                DisplayModeMetrics {
+                    width: 1920,
+                    height: 1080,
+                    pixel_width: 1920,
+                    pixel_height: 1080,
+                }
+            ),
+            1.0
+        );
     }
 
     #[test]

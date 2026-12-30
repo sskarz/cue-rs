@@ -1426,6 +1426,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn large_unicode_bridge_frames_round_trip_sync_and_async_within_limit() {
+        let script = format!(
+            "const note = '{}'; document.title = note;",
+            "café 日本語 🚀 ".repeat(20_000)
+        );
+        let request = BridgeRequest::new("big-1", BrowserCommand::EvalScript { script });
+        let payload_len = serde_json::to_vec(&request).unwrap().len();
+        assert!(payload_len > 256 * 1024 && payload_len < MAX_HOST_TO_EXTENSION_BYTES);
+
+        // Sync framing round trip at the exact payload size.
+        let frame = encode_frame_with_limit(&request, payload_len).unwrap();
+        assert_eq!(frame.len(), payload_len + 4);
+        let (decoded, consumed): (BridgeRequest, usize) =
+            decode_frame_with_limit(&frame, payload_len).unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(decoded, request);
+
+        // Sync stream reader round trip.
+        let mut cursor = Cursor::new(frame.clone());
+        let from_stream: BridgeRequest = read_native_message_with_limit(&mut cursor, payload_len)
+            .unwrap()
+            .unwrap();
+        assert_eq!(from_stream, request);
+
+        // Async reader round trip on the same large frame.
+        let mut slice: &[u8] = &frame;
+        let async_decoded: Option<BridgeRequest> =
+            read_native_message_async_with_limit(&mut slice, payload_len)
+                .await
+                .unwrap();
+        assert_eq!(async_decoded, Some(request.clone()));
+        assert_eq!(slice.len(), 0);
+
+        // One byte below the payload size is rejected on both encode and decode paths.
+        assert!(matches!(
+            encode_frame_with_limit(&request, payload_len - 1),
+            Err(BridgeError::MessageTooLarge { len, max }) if len == payload_len && max == payload_len - 1
+        ));
+        assert!(matches!(
+            decode_frame_with_limit::<BridgeRequest>(&frame, payload_len - 1),
+            Err(BridgeError::MessageTooLarge { len, max }) if len == payload_len && max == payload_len - 1
+        ));
+    }
+
+    #[tokio::test]
     async fn truncated_large_length_prefix_fails_with_unexpected_eof() {
         // Claims a full 64 MiB frame but provides only 4 bytes of payload.
         let mut raw = Vec::new();

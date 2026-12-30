@@ -565,6 +565,10 @@ const CHECKOUT_SCRIPT_SIGNALS: &[&str] = &[
     "payment_method",
 ];
 
+/// Substrings that are always forbidden in shell commands (credential theft, disk formatting).
+/// Destructive `rm` commands are analyzed structurally by [`is_destructive_rm_segment`] instead
+/// of by substring so `rm -rf /private/tmp/x` is allowed while `rm -rf /` and `rm -fr /*` are
+/// hard-blocked.
 const HARD_BLOCKED_SHELL_PATTERNS: &[&str] = &[
     "security find-generic-password",
     "security find-internet-password",
@@ -574,9 +578,23 @@ const HARD_BLOCKED_SHELL_PATTERNS: &[&str] = &[
     "~/.ssh/id_",
     "/.ssh/id_",
     "/.password-store/",
-    "rm -rf /",
-    "rm -rf ~",
     "mkfs.",
+];
+
+/// System directories whose recursive deletion is treated as catastrophic (exact target or `/*`).
+const PROTECTED_RM_ROOTS: &[&str] = &[
+    "/users",
+    "/system",
+    "/library",
+    "/applications",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/etc",
+    "/var",
+    "/private",
+    "/dev",
+    "/boot",
 ];
 
 /// Privacy Shield apps whose UI is never read or driven: password managers, authenticators,
@@ -916,6 +934,324 @@ fn contains_whole_phrase(phrase: &str, haystack: &str) -> bool {
             return true;
         }
         start = abs_start + phrase.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Splits a shell command line into simple commands at unquoted `;`, `&`, `&&`, `|`, `||`, and
+/// newlines. Quoting and backslash escapes are respected so separators inside strings stay put.
+fn shell_command_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut chars = command.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(c) = chars.next() {
+        if c == '\\' && !in_single {
+            current.push(c);
+            if let Some(next) = chars.next() {
+                current.push(next);
+            }
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            current.push(c);
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            current.push(c);
+            continue;
+        }
+        if !in_single && !in_double && matches!(c, ';' | '&' | '|' | '\n' | '\r' | '(' | ')') {
+            if (c == '&' || c == '|') && chars.peek() == Some(&c) {
+                chars.next();
+            }
+            segments.push(std::mem::take(&mut current));
+            continue;
+        }
+        current.push(c);
+    }
+    segments.push(current);
+    segments
+}
+
+/// Tokenizes one simple shell command into words, stripping simple quoting and backslash escapes.
+fn shell_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut chars = segment.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                current.push(c);
+            }
+            continue;
+        }
+        if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            } else {
+                current.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            '\\' => {
+                has_token = true;
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            c if c.is_whitespace() => {
+                if has_token {
+                    words.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            _ => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        words.push(current);
+    }
+    words
+}
+
+/// Collapses repeated slashes and trims whitespace/quotes and trailing slashes (except root).
+fn normalize_rm_target(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut collapsed = String::with_capacity(trimmed.len());
+    let mut prev_slash = false;
+    for ch in trimmed.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    if collapsed.chars().all(|c| c == '/') {
+        return "/".to_string();
+    }
+    collapsed.trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Returns `true` when `raw` names the filesystem root, the user's home directory itself, a
+/// wildcard over either (`/*`, `/.*`, `~/*`, `$HOME/*`), or a protected system folder.
+fn is_catastrophic_delete_target(raw: &str) -> bool {
+    let target = normalize_rm_target(raw);
+    if target.is_empty() {
+        return false;
+    }
+    let root = target == "/" || target == "/." || target == "/..";
+    let root_wildcard = matches!(target.as_str(), "/*" | "/.*");
+    let home = matches!(
+        target.as_str(),
+        "~" | "$home" | "${home}" | "~root" | "/root"
+    );
+    let home_wildcard = matches!(
+        target.as_str(),
+        "~/*" | "~/.*" | "$home/*" | "${home}/*" | "$home/.*" | "${home}/.*"
+    );
+    if root || root_wildcard || home || home_wildcard {
+        return true;
+    }
+    if let Some(stripped) = target.strip_prefix('/') {
+        let first = stripped.split('/').next().unwrap_or("");
+        let protected = PROTECTED_RM_ROOTS
+            .iter()
+            .any(|p| p.trim_start_matches('/') == first);
+        if protected && (target == format!("/{first}") || target == format!("/{first}/*")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn shell_word_basename(word: &str) -> String {
+    word.rsplit('/').next().unwrap_or(word).to_ascii_lowercase()
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Detects a destructive recursive `rm` aimed at root, home, or a protected system folder within
+/// one simple command (handling `sudo`/`env`/`nohup`-style wrappers, combined short flags like
+/// `-fr`, separated flags like `-r -f`, and `--`).
+fn is_destructive_rm_segment(segment: &str) -> bool {
+    let words = shell_words(segment);
+    let mut index = 0usize;
+    loop {
+        while index < words.len() && is_env_assignment(&words[index]) {
+            index += 1;
+        }
+        if index >= words.len() {
+            return false;
+        }
+        let base = shell_word_basename(&words[index]);
+        if matches!(
+            base.as_str(),
+            "sudo" | "doas" | "command" | "builtin" | "exec" | "nohup" | "time" | "env" | "nice"
+        ) {
+            let wrapper = base;
+            index += 1;
+            while index < words.len() && words[index].starts_with('-') {
+                let flag = words[index].clone();
+                index += 1;
+                // Wrapper flags that take a following argument (e.g. `sudo -u root rm ...`,
+                // `nice -n 10 rm ...`).
+                let takes_argument = (wrapper == "sudo"
+                    && matches!(
+                        flag.as_str(),
+                        "-u" | "-g" | "-C" | "-U" | "-r" | "-t" | "-T" | "-p"
+                    ))
+                    || (wrapper == "nice"
+                        && flag == "-n"
+                        && index < words.len()
+                        && words[index].chars().all(|c| c.is_ascii_digit() || c == '-'));
+                if takes_argument && index < words.len() {
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        if base != "rm" {
+            return false;
+        }
+        break;
+    }
+
+    let mut recursive = false;
+    let mut after_separator = false;
+    for word in &words[index + 1..] {
+        if !after_separator && word == "--" {
+            after_separator = true;
+            continue;
+        }
+        if !after_separator && word.starts_with("--") {
+            if word == "--recursive" {
+                recursive = true;
+            }
+            continue;
+        }
+        if !after_separator && word.starts_with('-') && word.len() > 1 {
+            if word[1..].chars().any(|c| c == 'r' || c == 'R') {
+                recursive = true;
+            }
+            continue;
+        }
+        if recursive && is_catastrophic_delete_target(word) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts the nested command string passed to `sh -c`, `bash -lc`, `zsh -c`, or `eval` in one
+/// simple command so it can be analyzed recursively.
+fn shell_nested_command(segment: &str) -> Option<String> {
+    let words = shell_words(segment);
+    let mut index = 0usize;
+    loop {
+        while index < words.len() && is_env_assignment(&words[index]) {
+            index += 1;
+        }
+        let word = words.get(index)?;
+        let base = shell_word_basename(word);
+        if matches!(
+            base.as_str(),
+            "sudo" | "doas" | "command" | "builtin" | "exec" | "nohup" | "time" | "env" | "nice"
+        ) {
+            index += 1;
+            while index < words.len() && words[index].starts_with('-') {
+                index += 1;
+            }
+            continue;
+        }
+        if base == "eval" {
+            return (index + 1 < words.len()).then(|| words[index + 1..].join(" "));
+        }
+        if matches!(base.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh") {
+            let mut flag_index = index + 1;
+            while let Some(word) = words.get(flag_index) {
+                if !word.starts_with('-') || word == "--" {
+                    return None;
+                }
+                if word == "-c" || word[1..].contains('c') {
+                    return words.get(flag_index + 1).cloned();
+                }
+                flag_index += 1;
+            }
+            return None;
+        }
+        return None;
+    }
+}
+
+/// Returns `true` when `command` should be hard-blocked regardless of settings.
+fn is_hard_blocked_shell_command(command: &str) -> bool {
+    is_hard_blocked_shell_command_at_depth(command, 0)
+}
+
+fn is_hard_blocked_shell_command_at_depth(command: &str, depth: usize) -> bool {
+    const MAX_NESTED_SHELL_DEPTH: usize = 4;
+    let stripped = strip_format_characters(command);
+    let low = stripped.to_ascii_lowercase();
+    if HARD_BLOCKED_SHELL_PATTERNS
+        .iter()
+        .any(|pattern| low.contains(pattern))
+    {
+        return true;
+    }
+    if depth >= MAX_NESTED_SHELL_DEPTH {
+        return false;
+    }
+    for segment in shell_command_segments(&stripped) {
+        if is_destructive_rm_segment(&segment) {
+            return true;
+        }
+        if let Some(nested) = shell_nested_command(&segment)
+            && is_hard_blocked_shell_command_at_depth(&nested, depth + 1)
+        {
+            return true;
+        }
     }
     false
 }
@@ -1634,8 +1970,7 @@ impl SafetyGate {
             }
 
             ActionKind::RunShell => {
-                let low = strip_format_characters(&step.target).to_ascii_lowercase();
-                if HARD_BLOCKED_SHELL_PATTERNS.iter().any(|p| low.contains(p)) {
+                if is_hard_blocked_shell_command(&step.target) {
                     return Some(SafetyRisk::hard_block(
                         "Blocked destructive or credential-stealing shell command.",
                         "Forbidden shell command",
@@ -1669,10 +2004,20 @@ impl SafetyGate {
                 .with_ignores_global_toggle(step.web_tainted),
             ),
 
-            ActionKind::DeleteFile => Some(
-                SafetyRisk::new("Deleting a file or folder.", "Delete file", &step.target)
-                    .with_ignores_global_toggle(step.web_tainted),
-            ),
+            ActionKind::DeleteFile => {
+                let normalized = normalize_rm_target(&strip_format_characters(&step.target));
+                if matches!(normalized.as_str(), "/" | "~" | "$home" | "${home}") {
+                    return Some(SafetyRisk::hard_block(
+                        "Blocked deleting the filesystem root or home directory.",
+                        "Forbidden delete target",
+                        &step.target,
+                    ));
+                }
+                Some(
+                    SafetyRisk::new("Deleting a file or folder.", "Delete file", &step.target)
+                        .with_ignores_global_toggle(step.web_tainted),
+                )
+            }
         }
     }
 
@@ -2397,6 +2742,132 @@ mod tests {
                     SafetyDecision::RequireConfirmation(r) if r.is_absolute_checkout_safeguard
                 ),
                 "expected checkout safeguard for percent-encoded URL {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn destructive_rm_hard_blocks_root_home_and_system_roots_without_false_positives() {
+        let settings = live_dangerously_settings();
+        let ctx = SafetyOutboundContext::default();
+
+        for command in [
+            "rm -rf /",
+            "rm -fr /",
+            "rm -r -f /",
+            "rm --recursive --force /",
+            "rm -rf /*",
+            "rm -rf /.",
+            "rm -rf //",
+            "rm -rf ~",
+            "rm -rf ~/",
+            "rm -rf ~/*",
+            "rm -rf $HOME",
+            "rm -rf \"${HOME}\"",
+            "sudo rm -rf /",
+            "sudo -u root rm -rf /",
+            "echo ok && rm -rf /",
+            "echo ok; rm -fr ~",
+            "rm -rf /System",
+            "rm -rf /Users",
+            "rm -rf /private/*",
+            "rm -rf /Library",
+            "/bin/rm -rf /",
+            "bash -c 'rm -rf /'",
+            "sh -lc \"rm -fr ~\"",
+            "zsh -c 'echo ok; rm -rf /*'",
+            "eval 'rm -rf /'",
+            "sudo sh -c 'rm -rf /'",
+        ] {
+            let step = ActionStep::new(ActionKind::RunShell, command);
+            assert!(
+                matches!(
+                    SafetyGate::evaluate_decision(&step, &ctx, &settings),
+                    SafetyDecision::HardBlock(_)
+                ),
+                "expected hard block for destructive command: {command}"
+            );
+        }
+
+        // Scoped cleanup under temp/home/system subdirectories, quoted `rm -rf` text, and
+        // ordinary commands must not be hard-blocked in live-dangerously mode.
+        for command in [
+            "rm -rf /private/tmp/oc4-test",
+            "rm -rf /Users/Shared/oc4-test",
+            "rm -rf ~/Downloads/old.zip",
+            "rm -rf \"$CUE_STAGE_DIR\"",
+            "rm -rf ./build",
+            "rm -rf /tmp/foo",
+            "echo rm -rf /",
+            "echo \"rm -rf /\"",
+            "grep -r 'rm -rf /' docs/",
+            "ls -la /",
+            "rm file.txt",
+            "rm -d /private/tmp/emptydir",
+            "bash -c 'rm -rf /private/tmp/oc4-test'",
+            "sh -c 'echo rm -rf /'",
+            "eval 'echo ok'",
+        ] {
+            let step = ActionStep::new(ActionKind::RunShell, command);
+            assert!(
+                matches!(
+                    SafetyGate::evaluate_decision(&step, &ctx, &settings),
+                    SafetyDecision::Allow
+                ),
+                "did not expect a hard block for scoped command: {command}"
+            );
+        }
+
+        // Credential theft stays hard-blocked regardless of shell parsing.
+        for command in [
+            "security find-generic-password -ga wifi",
+            "cat ~/.ssh/id_ed25519",
+            "cat /home/me/.password-store/github.gpg",
+        ] {
+            let step = ActionStep::new(ActionKind::RunShell, command);
+            assert!(
+                matches!(
+                    SafetyGate::evaluate_decision(&step, &ctx, &settings),
+                    SafetyDecision::HardBlock(_)
+                ),
+                "expected hard block for credential command: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_shell_commands_still_require_confirmation_in_default_mode() {
+        let settings = default_settings();
+        let step = ActionStep::new(ActionKind::RunShell, "rm -rf /private/tmp/oc4-test");
+        assert!(matches!(
+            SafetyGate::evaluate_decision(&step, &SafetyOutboundContext::default(), &settings),
+            SafetyDecision::RequireConfirmation(risk) if !risk.hard_blocked
+        ));
+    }
+
+    #[test]
+    fn deleting_filesystem_root_or_home_is_hard_blocked() {
+        let settings = live_dangerously_settings();
+        for target in ["/", "//", "~", "~/", "$HOME", "${HOME}"] {
+            let step = ActionStep::new(ActionKind::DeleteFile, target);
+            assert!(
+                matches!(
+                    SafetyGate::evaluate_decision(
+                        &step,
+                        &SafetyOutboundContext::default(),
+                        &settings
+                    ),
+                    SafetyDecision::HardBlock(_)
+                ),
+                "expected hard block deleting {target:?}"
+            );
+        }
+        for target in ["/private/tmp/oc4-test", "~/Downloads/old.zip", "report.dmg"] {
+            let step = ActionStep::new(ActionKind::DeleteFile, target);
+            assert_eq!(
+                SafetyGate::evaluate_decision(&step, &SafetyOutboundContext::default(), &settings),
+                SafetyDecision::Allow,
+                "scoped delete should stay allowed in dangerous mode: {target}"
             );
         }
     }

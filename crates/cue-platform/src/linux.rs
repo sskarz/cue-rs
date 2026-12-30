@@ -12,11 +12,11 @@ use cue_core::CuePose;
 
 use crate::{
     ACTIVE_WINDOW_CAPTURE_MAX_WIDTH, AccessibilityProvider, AppInfo, AxNode, AxSnapshot,
-    DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds, HUD_WINDOW_TITLE, InputInjector, MouseButton,
-    OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult, PngFrame,
-    RectF, ScreenCapture, SecretStore, SystemTray, WindowOverlay, compute_active_window_crop_rect,
-    compute_capture_scale_factor, compute_overlay_placement, compute_rect_scale_factor,
-    normalize_browser_url, parse_key_chord, parse_png_dimensions,
+    AxSnapshotCache, DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds, HUD_WINDOW_TITLE, InputInjector,
+    MouseButton, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult,
+    PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, WindowOverlay,
+    compute_active_window_crop_rect, compute_capture_scale_factor, compute_overlay_placement,
+    compute_rect_scale_factor, normalize_browser_url, parse_key_chord, parse_png_dimensions,
 };
 
 const LINUX_CAPTURE_JPEG_QUALITY: u8 = 65;
@@ -106,6 +106,7 @@ impl Default for LinuxState {
 pub struct LinuxPlatform {
     secret_service: String,
     state: Mutex<LinuxState>,
+    ax_snapshot_cache: Mutex<AxSnapshotCache>,
 }
 
 impl Default for LinuxPlatform {
@@ -119,7 +120,15 @@ impl LinuxPlatform {
         Self {
             secret_service: SECRET_SERVICE_NAME.to_string(),
             state: Mutex::new(LinuxState::default()),
+            ax_snapshot_cache: Mutex::new(AxSnapshotCache::default()),
         }
+    }
+
+    fn invalidate_ax_cache(&self) {
+        self.ax_snapshot_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .invalidate();
     }
 
     pub fn is_floating_hud_enabled(&self) -> bool {
@@ -790,7 +799,15 @@ impl AccessibilityProvider for LinuxPlatform {
     }
 
     fn snapshot_tree(&self, max_depth: usize) -> PlatformResult<AxSnapshot> {
-        let mut budget = LinuxInspectBudget::new(MAX_LINUX_AX_NODES, LINUX_INSPECT_TIME_BUDGET);
+        self.snapshot_tree_with_budget(max_depth, LINUX_INSPECT_TIME_BUDGET)
+    }
+
+    fn snapshot_tree_with_budget(
+        &self,
+        max_depth: usize,
+        time_budget: Duration,
+    ) -> PlatformResult<AxSnapshot> {
+        let mut budget = LinuxInspectBudget::new(MAX_LINUX_AX_NODES, time_budget);
 
         if Self::is_wayland() {
             return Ok(AxSnapshot {
@@ -816,6 +833,17 @@ impl AccessibilityProvider for LinuxPlatform {
             bundle_id: None,
             pid: info.pid,
         };
+
+        let now = Instant::now();
+        if max_depth > 0
+            && let Some(cached) = self
+                .ax_snapshot_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_fresh(&app, &window_title, max_depth, now)
+        {
+            return Ok(cached);
+        }
 
         let mut nodes = Vec::new();
         if max_depth > 0 && !budget.is_exhausted() {
@@ -850,12 +878,28 @@ impl AccessibilityProvider for LinuxPlatform {
             }
         }
 
-        Ok(AxSnapshot {
+        if nodes.is_empty()
+            && budget.is_exhausted()
+            && let Some(fallback) = self
+                .ax_snapshot_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_stale_fallback(&app, &window_title, Instant::now())
+        {
+            return Ok(fallback);
+        }
+
+        let snapshot = AxSnapshot {
             app,
             window_title,
             browser_url,
             nodes,
-        })
+        };
+        self.ax_snapshot_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .store(snapshot.clone(), max_depth, Instant::now());
+        Ok(snapshot)
     }
 
     fn has_accessibility_permission(&self) -> bool {
@@ -900,6 +944,7 @@ fn normalize_linux_ax_node(
 
 impl InputInjector for LinuxPlatform {
     fn click(&self, x: f32, y: f32, button: MouseButton) -> PlatformResult<()> {
+        self.invalidate_ax_cache();
         let xi = (x.round() as i32).to_string();
         let yi = (y.round() as i32).to_string();
         if Self::is_wayland() {
@@ -927,6 +972,7 @@ impl InputInjector for LinuxPlatform {
     }
 
     fn double_click(&self, x: f32, y: f32, button: MouseButton) -> PlatformResult<()> {
+        self.invalidate_ax_cache();
         if Self::is_wayland() {
             self.click(x, y, button)?;
             self.click(x, y, button)
@@ -969,6 +1015,7 @@ impl InputInjector for LinuxPlatform {
         to_y: f32,
         duration_ms: u64,
     ) -> PlatformResult<()> {
+        self.invalidate_ax_cache();
         let fx = from_x.round() as i32;
         let fy = from_y.round() as i32;
         let tx = to_x.round() as i32;
@@ -1035,6 +1082,7 @@ impl InputInjector for LinuxPlatform {
         if text.is_empty() {
             return Ok(());
         }
+        self.invalidate_ax_cache();
         if Self::is_wayland() {
             // Terminate option parsing so text beginning with `-` (e.g. `-f /etc/passwd`) is typed literally.
             Self::run_cmd("ydotool", &["type", "--", text])
@@ -1046,6 +1094,7 @@ impl InputInjector for LinuxPlatform {
     }
 
     fn press_keys(&self, chord: &str) -> PlatformResult<()> {
+        self.invalidate_ax_cache();
         let parsed = parse_key_chord(chord)?;
         let xdo = parsed.to_xdotool_chord();
         if Self::is_wayland() {
@@ -1058,6 +1107,7 @@ impl InputInjector for LinuxPlatform {
     }
 
     fn scroll(&self, x: f32, y: f32, delta_x: i32, delta_y: i32) -> PlatformResult<()> {
+        self.invalidate_ax_cache();
         if Self::is_wayland() {
             self.move_mouse(x, y)?;
             if delta_x == 0 && delta_y == 0 {

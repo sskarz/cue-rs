@@ -13,9 +13,9 @@ use cue_core::CuePose;
 
 use crate::{
     ACTIVE_WINDOW_CAPTURE_MAX_WIDTH, AccessibilityProvider, AppInfo, AxNode, AxSnapshot,
-    DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds, InputInjector, KeyChord, KeyCode, Modifier,
-    MouseButton, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult,
-    PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, WindowOverlay,
+    AxSnapshotCache, DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds, InputInjector, KeyChord, KeyCode,
+    Modifier, MouseButton, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError,
+    PlatformResult, PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, WindowOverlay,
     compute_active_window_crop_rect, compute_overlay_placement, compute_rect_scale_factor,
     parse_key_chord, parse_png_dimensions,
 };
@@ -62,6 +62,7 @@ impl Default for WindowsState {
 pub struct WindowsPlatform {
     secrets_dir: PathBuf,
     state: Mutex<WindowsState>,
+    ax_snapshot_cache: Mutex<AxSnapshotCache>,
 }
 
 impl Default for WindowsPlatform {
@@ -78,7 +79,15 @@ impl WindowsPlatform {
         Self {
             secrets_dir: base.join("AereCue").join("secrets"),
             state: Mutex::new(WindowsState::default()),
+            ax_snapshot_cache: Mutex::new(AxSnapshotCache::default()),
         }
+    }
+
+    fn invalidate_ax_cache(&self) {
+        self.ax_snapshot_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .invalidate();
     }
 
     pub fn is_floating_hud_enabled(&self) -> bool {
@@ -499,33 +508,75 @@ if ($root -ne $null) {
     }
 
     fn snapshot_tree(&self, max_depth: usize) -> PlatformResult<AxSnapshot> {
+        self.snapshot_tree_with_budget(max_depth, WINDOWS_AX_SNAPSHOT_TIMEOUT)
+    }
+
+    fn snapshot_tree_with_budget(
+        &self,
+        max_depth: usize,
+        time_budget: Duration,
+    ) -> PlatformResult<AxSnapshot> {
         let app = self.frontmost_app()?;
         let window_title = self.focused_window_title().unwrap_or_default();
+        let now = Instant::now();
+        if max_depth > 0
+            && let Some(cached) = self
+                .ax_snapshot_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_fresh(&app, &window_title, max_depth, now)
+        {
+            return Ok(cached);
+        }
+
         let browser_url = if is_windows_browser_process(&app.name) {
             self.focused_browser_url().ok().flatten()
         } else {
             None
         };
+        let mut timed_out = false;
         let nodes = if max_depth == 0 {
             Vec::new()
         } else {
-            let script = build_uia_snapshot_script(
-                max_depth,
-                MAX_WINDOWS_AX_NODES,
-                WINDOWS_AX_INNER_BUDGET_MS,
-            );
-            match Self::run_powershell_with_timeout(&script, WINDOWS_AX_SNAPSHOT_TIMEOUT) {
+            let effective_timeout =
+                time_budget.clamp(Duration::from_millis(50), WINDOWS_AX_SNAPSHOT_TIMEOUT);
+            let inner_budget_ms = (effective_timeout.as_millis() as u64)
+                .saturating_mul(3)
+                .saturating_div(4)
+                .clamp(25, WINDOWS_AX_INNER_BUDGET_MS);
+            let script =
+                build_uia_snapshot_script(max_depth, MAX_WINDOWS_AX_NODES, inner_budget_ms);
+            match Self::run_powershell_with_timeout(&script, effective_timeout) {
                 Ok(raw) => parse_uia_snapshot_lines(&raw, MAX_WINDOWS_AX_NODES),
-                Err(_) => Vec::new(),
+                Err(_) => {
+                    timed_out = true;
+                    Vec::new()
+                }
             }
         };
 
-        Ok(AxSnapshot {
+        if nodes.is_empty()
+            && timed_out
+            && let Some(fallback) = self
+                .ax_snapshot_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_stale_fallback(&app, &window_title, Instant::now())
+        {
+            return Ok(fallback);
+        }
+
+        let snapshot = AxSnapshot {
             app,
             window_title,
             browser_url,
             nodes,
-        })
+        };
+        self.ax_snapshot_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .store(snapshot.clone(), max_depth, Instant::now());
+        Ok(snapshot)
     }
 
     fn has_accessibility_permission(&self) -> bool {
@@ -539,6 +590,7 @@ if ($root -ne $null) {
 
 impl InputInjector for WindowsPlatform {
     fn click(&self, x: f32, y: f32, button: MouseButton) -> PlatformResult<()> {
+        self.invalidate_ax_cache();
         #[cfg(target_os = "windows")]
         {
             win32::click(x, y, button)
@@ -554,6 +606,7 @@ impl InputInjector for WindowsPlatform {
     }
 
     fn double_click(&self, x: f32, y: f32, button: MouseButton) -> PlatformResult<()> {
+        self.invalidate_ax_cache();
         #[cfg(target_os = "windows")]
         {
             win32::double_click(x, y, button)
@@ -591,6 +644,7 @@ impl InputInjector for WindowsPlatform {
         to_y: f32,
         duration_ms: u64,
     ) -> PlatformResult<()> {
+        self.invalidate_ax_cache();
         #[cfg(target_os = "windows")]
         {
             win32::drag(from_x, from_y, to_x, to_y, duration_ms)
@@ -609,6 +663,7 @@ impl InputInjector for WindowsPlatform {
         if text.is_empty() {
             return Ok(());
         }
+        self.invalidate_ax_cache();
         #[cfg(target_os = "windows")]
         {
             win32::type_text(text)
@@ -623,6 +678,7 @@ impl InputInjector for WindowsPlatform {
     }
 
     fn press_keys(&self, chord: &str) -> PlatformResult<()> {
+        self.invalidate_ax_cache();
         let parsed = parse_key_chord(chord)?;
         let resolved = resolve_win32_vk_chord(&parsed)?;
         #[cfg(target_os = "windows")]
@@ -640,6 +696,7 @@ impl InputInjector for WindowsPlatform {
     }
 
     fn scroll(&self, x: f32, y: f32, delta_x: i32, delta_y: i32) -> PlatformResult<()> {
+        self.invalidate_ax_cache();
         #[cfg(target_os = "windows")]
         {
             win32::scroll(x, y, delta_x, delta_y)

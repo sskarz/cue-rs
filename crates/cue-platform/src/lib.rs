@@ -2236,6 +2236,147 @@ pub struct AxSnapshot {
     pub nodes: Vec<AxNode>,
 }
 
+/// Default TTL during which rapid back-to-back `snapshot_tree` calls on an unchanged window
+/// (with no intervening input injection) may reuse the cached AX snapshot directly.
+pub const DEFAULT_AX_SNAPSHOT_CACHE_TTL: std::time::Duration =
+    std::time::Duration::from_millis(250);
+
+/// Default TTL during which a timed-out/empty AX walk on an unchanged window may preserve the
+/// most recent matching controls instead of collapsing to zero controls.
+pub const DEFAULT_AX_STALE_FALLBACK_TTL: std::time::Duration =
+    std::time::Duration::from_millis(1500);
+
+#[derive(Debug, Clone)]
+struct CachedAxSnapshotEntry {
+    captured_at: std::time::Instant,
+    max_depth: usize,
+    snapshot: AxSnapshot,
+}
+
+/// Short-lived accessibility snapshot cache shared across platform backends.
+///
+/// Prevents rapid back-to-back observes on an unchanged window from repeatedly blocking a busy
+/// application's main thread with synchronous accessibility IPC, and preserves the most recent
+/// matching controls if a subsequent live walk hits its wall-clock deadline with zero nodes.
+///
+/// Backends must call [`Self::invalidate`] whenever input is injected or an AX action mutates UI
+/// state so post-action observes always read fresh state.
+#[derive(Debug, Clone)]
+pub struct AxSnapshotCache {
+    entry: Option<CachedAxSnapshotEntry>,
+    fresh_ttl: std::time::Duration,
+    stale_fallback_ttl: std::time::Duration,
+}
+
+impl Default for AxSnapshotCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_AX_SNAPSHOT_CACHE_TTL, DEFAULT_AX_STALE_FALLBACK_TTL)
+    }
+}
+
+impl AxSnapshotCache {
+    pub fn new(fresh_ttl: std::time::Duration, stale_fallback_ttl: std::time::Duration) -> Self {
+        Self {
+            entry: None,
+            fresh_ttl,
+            stale_fallback_ttl,
+        }
+    }
+
+    /// Clears the cached snapshot (for example after injecting mouse/keyboard input or
+    /// performing an accessibility action).
+    pub fn invalidate(&mut self) {
+        self.entry = None;
+    }
+
+    fn same_window_context(cached: &AxSnapshot, app: &AppInfo, window_title: &str) -> bool {
+        if let (Some(a), Some(b)) = (cached.app.pid, app.pid)
+            && a != b
+        {
+            return false;
+        }
+        cached.app.name.eq_ignore_ascii_case(&app.name) && cached.window_title == window_title
+    }
+
+    /// Returns a fresh cached snapshot if it is within `fresh_ttl`, matches `(app, window_title)`,
+    /// has non-empty nodes, and was captured at depth `>= max_depth`.
+    pub fn get_fresh(
+        &self,
+        app: &AppInfo,
+        window_title: &str,
+        max_depth: usize,
+        now: std::time::Instant,
+    ) -> Option<AxSnapshot> {
+        let entry = self.entry.as_ref()?;
+        if entry.snapshot.nodes.is_empty() || max_depth > entry.max_depth {
+            return None;
+        }
+        if now.saturating_duration_since(entry.captured_at) > self.fresh_ttl {
+            return None;
+        }
+        if !Self::same_window_context(&entry.snapshot, app, window_title) {
+            return None;
+        }
+        Some(entry.snapshot.clone())
+    }
+
+    /// Returns the most recent matching snapshot within `stale_fallback_ttl` so a walk that hits
+    /// its soft wall-clock deadline with zero collected nodes does not discard known controls.
+    pub fn get_stale_fallback(
+        &self,
+        app: &AppInfo,
+        window_title: &str,
+        now: std::time::Instant,
+    ) -> Option<AxSnapshot> {
+        let entry = self.entry.as_ref()?;
+        if entry.snapshot.nodes.is_empty() {
+            return None;
+        }
+        if now.saturating_duration_since(entry.captured_at) > self.stale_fallback_ttl {
+            return None;
+        }
+        if !Self::same_window_context(&entry.snapshot, app, window_title) {
+            return None;
+        }
+        Some(entry.snapshot.clone())
+    }
+
+    /// Returns a cached browser URL for `(app, window_title)` within `max_age` so concurrent or
+    /// follow-up URL queries do not re-walk a busy browser's accessibility tree.
+    pub fn get_cached_browser_url(
+        &self,
+        app: &AppInfo,
+        window_title: &str,
+        max_age: std::time::Duration,
+        now: std::time::Instant,
+    ) -> Option<String> {
+        let entry = self.entry.as_ref()?;
+        if now.saturating_duration_since(entry.captured_at) > max_age {
+            return None;
+        }
+        if !Self::same_window_context(&entry.snapshot, app, window_title) {
+            return None;
+        }
+        entry
+            .snapshot
+            .browser_url
+            .clone()
+            .filter(|url| !url.trim().is_empty())
+    }
+
+    /// Records a newly collected non-empty snapshot.
+    pub fn store(&mut self, snapshot: AxSnapshot, max_depth: usize, now: std::time::Instant) {
+        if snapshot.nodes.is_empty() {
+            return;
+        }
+        self.entry = Some(CachedAxSnapshotEntry {
+            captured_at: now,
+            max_depth,
+            snapshot,
+        });
+    }
+}
+
 /// Mouse button for synthesized clicks.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MouseButton {
@@ -2306,6 +2447,15 @@ pub trait ScreenCapture: Send + Sync {
         self.capture_primary_png()
     }
 
+    /// Captures a fast visual-only primary display frame (`1280px` / q65) without querying
+    /// accessibility trees, window-crop geometry, or compositing calibration crosshairs.
+    ///
+    /// Intended for lightweight visual settle checks and continuous-motion observation where
+    /// synchronous accessibility IPC would hitch the target application's render thread.
+    fn capture_screen_fast_visual_only(&self) -> PlatformResult<PngFrame> {
+        self.capture_primary_with_max_dim(DEFAULT_CAPTURE_MAX_WIDTH, DEFAULT_CAPTURE_JPEG_QUALITY)
+    }
+
     /// Returns the most recent pre-compression `96x54` grayscale luma thumbnail computed from
     /// raw captured pixels, when supported by the backend.
     fn latest_luma_thumb_96x54(&self) -> Option<Vec<u8>> {
@@ -2321,6 +2471,20 @@ pub trait AccessibilityProvider: Send + Sync {
     fn focused_browser_url(&self) -> PlatformResult<Option<String>>;
     fn snapshot_tree(&self, max_depth: usize) -> PlatformResult<AxSnapshot>;
     fn has_accessibility_permission(&self) -> bool;
+
+    /// Captures a bounded accessibility tree snapshot with an explicit wall-clock soft deadline.
+    /// When the deadline is reached mid-walk, implementations return all controls already
+    /// collected rather than discarding them.
+    ///
+    /// Backends that do not override this fall back to [`Self::snapshot_tree`].
+    fn snapshot_tree_with_budget(
+        &self,
+        max_depth: usize,
+        time_budget: std::time::Duration,
+    ) -> PlatformResult<AxSnapshot> {
+        let _ = time_budget;
+        self.snapshot_tree(max_depth)
+    }
 
     /// Executes a native accessibility action against a node from the most recent snapshot.
     fn perform_ax_action(&self, node_id: u32, action: AxAction) -> PlatformResult<()> {
@@ -5113,5 +5277,151 @@ mod tests {
         );
         // Fewer than 2 points is rejected cleanly.
         assert!(mock.stroke(&[(10.0, 20.0)], 100).is_err());
+    }
+
+    #[test]
+    fn ax_snapshot_cache_reuses_fresh_snapshot_preserves_stale_fallback_and_invalidates() {
+        let mut cache = AxSnapshotCache::new(
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_millis(1500),
+        );
+        let app = AppInfo {
+            name: "Browser".to_string(),
+            bundle_id: Some("com.example.browser".to_string()),
+            pid: Some(4242),
+        };
+        let node = AxNode {
+            id: 1,
+            role: "AXButton".to_string(),
+            subrole: None,
+            title: "Continue".to_string(),
+            value: None,
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(10.0, 20.0, 80.0, 30.0),
+            enabled: true,
+            focused: false,
+            in_popup: false,
+            actions: vec!["AXPress".to_string()],
+            children: Vec::new(),
+        };
+        let snapshot = AxSnapshot {
+            app: app.clone(),
+            window_title: "Interactive Canvas".to_string(),
+            browser_url: Some("https://example.com/app".to_string()),
+            nodes: vec![node],
+        };
+
+        let t0 = std::time::Instant::now();
+        cache.store(snapshot.clone(), 6, t0);
+
+        // Fresh hit within TTL for same window and <= stored depth.
+        let fresh = cache.get_fresh(
+            &app,
+            "Interactive Canvas",
+            6,
+            t0 + std::time::Duration::from_millis(100),
+        );
+        assert_eq!(fresh, Some(snapshot.clone()));
+
+        // Deeper request misses fresh cache.
+        assert!(
+            cache
+                .get_fresh(
+                    &app,
+                    "Interactive Canvas",
+                    8,
+                    t0 + std::time::Duration::from_millis(100),
+                )
+                .is_none()
+        );
+
+        // Window title or PID change misses both fresh and stale caches.
+        assert!(
+            cache
+                .get_fresh(
+                    &app,
+                    "Other Tab",
+                    6,
+                    t0 + std::time::Duration::from_millis(50),
+                )
+                .is_none()
+        );
+        let other_pid_app = AppInfo {
+            pid: Some(9999),
+            ..app.clone()
+        };
+        assert!(
+            cache
+                .get_fresh(
+                    &other_pid_app,
+                    "Interactive Canvas",
+                    6,
+                    t0 + std::time::Duration::from_millis(50),
+                )
+                .is_none()
+        );
+
+        // Storing an empty snapshot must NOT wipe previously cached controls.
+        let empty = AxSnapshot {
+            nodes: Vec::new(),
+            ..snapshot.clone()
+        };
+        cache.store(empty, 6, t0 + std::time::Duration::from_millis(120));
+
+        // After fresh_ttl but before stale_fallback_ttl: fresh misses, stale fallback preserves controls.
+        let t_stale = t0 + std::time::Duration::from_millis(600);
+        assert!(
+            cache
+                .get_fresh(&app, "Interactive Canvas", 6, t_stale)
+                .is_none()
+        );
+        assert_eq!(
+            cache.get_stale_fallback(&app, "Interactive Canvas", t_stale),
+            Some(snapshot)
+        );
+        assert_eq!(
+            cache.get_cached_browser_url(
+                &app,
+                "Interactive Canvas",
+                DEFAULT_AX_STALE_FALLBACK_TTL,
+                t_stale,
+            ),
+            Some("https://example.com/app".to_string())
+        );
+
+        // Expired past stale_fallback_ttl misses completely.
+        let t_expired = t0 + std::time::Duration::from_millis(2000);
+        assert!(
+            cache
+                .get_stale_fallback(&app, "Interactive Canvas", t_expired)
+                .is_none()
+        );
+
+        // Input/action invalidation clears cache immediately.
+        cache.invalidate();
+        assert!(cache.get_fresh(&app, "Interactive Canvas", 6, t0).is_none());
+        assert!(
+            cache
+                .get_stale_fallback(&app, "Interactive Canvas", t0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn screen_capture_fast_visual_only_and_snapshot_with_budget_work_via_trait() {
+        let mock = crate::mock::MockPlatform::default();
+        let backend: &dyn PlatformBackend = &mock;
+
+        let frame = backend
+            .capture_screen_fast_visual_only()
+            .expect("fast visual-only capture should succeed");
+        assert!(frame.width > 0 && frame.height > 0);
+
+        let snap = backend
+            .snapshot_tree_with_budget(4, std::time::Duration::from_millis(120))
+            .expect("budgeted snapshot should succeed");
+        assert_eq!(snap.app.name, "Aere Browser");
     }
 }

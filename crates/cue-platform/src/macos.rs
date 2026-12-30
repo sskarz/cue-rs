@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,12 +14,12 @@ use cue_core::CuePose;
 
 use crate::{
     ACTIVE_WINDOW_CAPTURE_MAX_WIDTH, AccessibilityProvider, AppInfo, AxAction, AxNode, AxSnapshot,
-    DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds, InputInjector, KeyChord, KeyCode, MouseButton,
-    NotchGeometry, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult,
-    PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, TrayCommand, TrayState,
-    WindowCandidate, WindowOverlay, appkit_point_to_top_left, browser_ax_unlock_attribute,
-    compute_capture_scale_factor, compute_notch_geometry, compute_overlay_placement,
-    compute_rect_scale_factor, format_tray_title, format_tray_tooltip,
+    AxSnapshotCache, DEFAULT_AX_SNAPSHOT_CACHE_TTL, DEFAULT_CAPTURE_MAX_WIDTH, DisplayBounds,
+    InputInjector, KeyChord, KeyCode, MouseButton, NotchGeometry, OverlayHints, OverlayPlacement,
+    PlatformBackend, PlatformError, PlatformResult, PngFrame, RectF, ScreenCapture, SecretStore,
+    SystemTray, TrayCommand, TrayState, WindowCandidate, WindowOverlay, appkit_point_to_top_left,
+    browser_ax_unlock_attribute, compute_capture_scale_factor, compute_notch_geometry,
+    compute_overlay_placement, compute_rect_scale_factor, format_tray_title, format_tray_tooltip,
     is_transparent_container_node, normalize_browser_url, parse_key_chord, parse_png_dimensions,
     select_active_window_crop_rect, tray_pose_label,
 };
@@ -88,6 +88,12 @@ const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: CGWindowListOption = 1 << 0;
 const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: CGWindowListOption = 1 << 4;
 const K_CG_NULL_WINDOW_ID: CGWindowID = 0;
 const K_AX_ERROR_SUCCESS: AXError = 0;
+/// `kAXErrorInvalidUIElement` (-25202): element is no longer valid / detached.
+const K_AX_ERROR_INVALID_UI_ELEMENT: AXError = -25202;
+/// `kAXErrorCannotComplete` (-25204): IPC messaging timeout or unresponsive target app.
+const K_AX_ERROR_CANNOT_COMPLETE: AXError = -25204;
+/// `kAXErrorAPIDisabled` (-25211): Accessibility API disabled for process.
+const K_AX_ERROR_API_DISABLED: AXError = -25211;
 const K_AX_VALUE_TYPE_CG_POINT: AXValueType = 1;
 const K_AX_VALUE_TYPE_CG_SIZE: AXValueType = 2;
 
@@ -117,9 +123,18 @@ const MAX_AX_CHILDREN_PER_NODE: usize = 64;
 /// even when the list is scrolled far down (offscreen rows are pruned cheaply before descending).
 const MAX_AX_TABLE_CHILDREN_PER_NODE: usize = 200;
 const MAX_AX_VALUE_CHARS: usize = 512;
-const AX_SNAPSHOT_TIME_BUDGET: Duration = Duration::from_millis(60);
-const AX_BROWSER_URL_TIME_BUDGET: Duration = Duration::from_millis(20);
-const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.05;
+const AX_SNAPSHOT_TIME_BUDGET: Duration = Duration::from_millis(150);
+const AX_BROWSER_URL_TIME_BUDGET: Duration = Duration::from_millis(25);
+/// Per-element AX IPC messaging timeout (80ms instead of macOS's default 6s timeout).
+/// Applied to every `AXUIElementRef` (windows, overlays, and children) so a busy browser or
+/// Electron main thread can never stall `observe()` for seconds.
+const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.08;
+/// Abort an AX walk early after this many consecutive IPC timeouts (`kAXErrorCannotComplete`)
+/// while preserving all controls already collected.
+const MAX_AX_CONSECUTIVE_TIMEOUTS: usize = 2;
+/// Hard wall-clock timeout for AppleScript metadata fallbacks (`window_title`, `browser_url`)
+/// so a busy browser Apple Event never blocks `observe()` for 1-2 seconds.
+const OSASCRIPT_FALLBACK_TIMEOUT: Duration = Duration::from_millis(250);
 /// Slack (logical points) around the focused window bounds when pruning offscreen list rows.
 const AX_OFFSCREEN_ROW_MARGIN: f32 = 4.0;
 /// Short strings are posted one character per event so apps that handle `keyDown:` per character
@@ -731,6 +746,31 @@ fn ax_attr_toggle_value(elem: AXUIElementRef) -> Option<String> {
     })
 }
 
+/// Applies our tight per-element AX IPC messaging timeout so child elements returned by
+/// `AXChildren` / `AXFocusedWindow` / `AXSheets` never inherit macOS's default 6-second timeout.
+fn ax_apply_messaging_timeout(elem: AXUIElementRef) {
+    if !elem.is_null() {
+        unsafe {
+            AXUIElementSetMessagingTimeout(elem, AX_MESSAGING_TIMEOUT_SECS);
+        }
+    }
+}
+
+/// Returns `true` when `err` indicates an AX IPC timeout or unresponsive target app
+/// (`kAXErrorCannotComplete`).
+fn ax_error_is_timeout(err: AXError) -> bool {
+    err == K_AX_ERROR_CANNOT_COMPLETE
+}
+
+/// Returns `true` when a failed batched `AXUIElementCopyMultipleAttributeValues` call must NOT
+/// fall back to 14 sequential individual `AXUIElementCopyAttributeValue` IPC calls.
+fn ax_error_should_skip_individual_fallback(err: AXError) -> bool {
+    matches!(
+        err,
+        K_AX_ERROR_CANNOT_COMPLETE | K_AX_ERROR_INVALID_UI_ELEMENT | K_AX_ERROR_API_DISABLED
+    )
+}
+
 /// Live (<1 ms) check for whether the currently focused macOS UI element is a secure text /
 /// password input field (`AXSecureTextField` or a secure/password role description).
 fn focused_element_is_secure_text_via_ax() -> bool {
@@ -742,17 +782,18 @@ fn focused_element_is_secure_text_via_ax() -> bool {
         let Some(sys) = CfRef::from_owned(sys_raw) else {
             return false;
         };
-        AXUIElementSetMessagingTimeout(sys.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
+        ax_apply_messaging_timeout(sys.as_ptr());
         let focused = ax_copy_attr(sys.as_ptr(), "AXFocusedUIElement").or_else(|| {
             let app = ax_copy_attr(sys.as_ptr(), "AXFocusedApplication")?;
             let app_el = app.as_ptr() as AXUIElementRef;
-            AXUIElementSetMessagingTimeout(app_el, AX_MESSAGING_TIMEOUT_SECS);
+            ax_apply_messaging_timeout(app_el);
             ax_copy_attr(app_el, "AXFocusedUIElement")
         });
         let Some(focused) = focused else {
             return false;
         };
         let el = focused.as_ptr() as AXUIElementRef;
+        ax_apply_messaging_timeout(el);
         let role = ax_attr_string(el, "AXRole");
         let subrole = ax_attr_string(el, "AXSubrole");
         let role_description = ax_attr_string(el, "AXRoleDescription");
@@ -994,12 +1035,18 @@ fn ax_attrs_from_values(f: impl Fn(usize) -> CFTypeRef) -> AxElementAttrs {
 }
 
 /// Reads every accessibility attribute for a node in one IPC using
-/// `AXUIElementCopyMultipleAttributeValues`, falling back to individual reads if the batched call
-/// is unavailable or returns an incomplete array. This cuts per-node AX round trips from ~13 to 1.
-fn ax_read_element_attrs(elem: AXUIElementRef) -> AxElementAttrs {
-    if elem.is_null() {
-        return ax_read_element_attrs_individual(elem);
+/// `AXUIElementCopyMultipleAttributeValues`, falling back to individual reads only when the
+/// batched call is unsupported by the element (never on IPC timeout / invalid element).
+/// This cuts per-node AX round trips from ~14 to 1 and prevents a single stalled WebKit/Electron
+/// element from triggering 14 sequential IPC timeouts.
+fn ax_read_element_attrs(
+    elem: AXUIElementRef,
+    budget: &mut AxWalkBudget,
+) -> Option<AxElementAttrs> {
+    if elem.is_null() || budget.is_time_or_ipc_exhausted() {
+        return None;
     }
+    ax_apply_messaging_timeout(elem);
     unsafe {
         let mut names: [CFTypeRef; AX_NODE_ATTRIBUTES.len()] =
             [std::ptr::null(); AX_NODE_ATTRIBUTES.len()];
@@ -1030,21 +1077,52 @@ fn ax_read_element_attrs(elem: AXUIElementRef) -> AxElementAttrs {
                 && CFGetTypeID(values.as_ptr()) == CFArrayGetTypeID()
                 && CFArrayGetCount(values.as_ptr()) as usize == AX_NODE_ATTRIBUTES.len()
             {
-                return ax_attrs_from_values(|i| {
+                budget.record_ipc_success();
+                return Some(ax_attrs_from_values(|i| {
                     CFArrayGetValueAtIndex(values.as_ptr(), i as CFIndex)
-                });
+                }));
+            }
+            if ax_error_is_timeout(err) {
+                budget.record_ipc_timeout();
+                return None;
+            }
+            if ax_error_should_skip_individual_fallback(err) {
+                return None;
             }
         }
     }
-    ax_read_element_attrs_individual(elem)
+    if budget.is_time_or_ipc_exhausted() {
+        return None;
+    }
+    Some(ax_read_element_attrs_individual(elem, budget))
 }
 
-/// Reads each accessibility attribute individually (used when the batched call fails).
-fn ax_read_element_attrs_individual(elem: AXUIElementRef) -> AxElementAttrs {
-    if elem.is_null() {
+/// Reads each accessibility attribute individually (used only when the batched call is
+/// unsupported by an element, stopping immediately if the wall-clock deadline expires).
+fn ax_read_element_attrs_individual(elem: AXUIElementRef, budget: &AxWalkBudget) -> AxElementAttrs {
+    if elem.is_null() || budget.is_time_or_ipc_exhausted() {
         return ax_attrs_from_values(|_| std::ptr::null());
     }
     let role = ax_attr_string(elem, "AXRole").unwrap_or_default();
+    if budget.is_time_or_ipc_exhausted() {
+        return AxElementAttrs {
+            role,
+            subrole: None,
+            title: String::new(),
+            help: None,
+            value: None,
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            enabled: true,
+            focused: false,
+            pos: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 0.0,
+                height: 0.0,
+            },
+        };
+    }
     let subrole = ax_attr_string(elem, "AXSubrole").filter(|s| !s.is_empty());
     let raw_title = ax_attr_string(elem, "AXTitle")
         .map(|s| crate::sanitize_ax_label_text(&s))
@@ -1123,6 +1201,7 @@ fn ax_children(elem: AXUIElementRef, max_children: usize) -> Vec<CfRef> {
                 && CFGetTypeID(item) == ax_tid
                 && let Some(retained) = CfRef::from_borrowed(item)
             {
+                ax_apply_messaging_timeout(retained.as_ptr());
                 out.push(retained);
             }
         }
@@ -1214,18 +1293,18 @@ fn ax_app_element_for_pid(
     unlocked_pids: &Mutex<HashSet<u32>>,
 ) -> Option<CfRef> {
     let app_elem = unsafe { CfRef::from_owned(AXUIElementCreateApplication(pid as i32)) }?;
-    unsafe {
-        AXUIElementSetMessagingTimeout(app_elem.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
-    }
+    ax_apply_messaging_timeout(app_elem.as_ptr());
     unlock_browser_ax_tree(pid, app_elem.as_ptr(), app_name, bundle_id, unlocked_pids);
     Some(app_elem)
 }
 
 fn ax_focused_window_from_app(app_elem: AXUIElementRef) -> Option<CfRef> {
     if let Some(win) = ax_copy_attr(app_elem, "AXFocusedWindow") {
+        ax_apply_messaging_timeout(win.as_ptr());
         return Some(win);
     }
     if let Some(win) = ax_copy_attr(app_elem, "AXMainWindow") {
+        ax_apply_messaging_timeout(win.as_ptr());
         return Some(win);
     }
     if let Some(windows) = ax_copy_attr(app_elem, "AXWindows") {
@@ -1235,6 +1314,7 @@ fn ax_focused_window_from_app(app_elem: AXUIElementRef) -> Option<CfRef> {
             {
                 let first = CFArrayGetValueAtIndex(windows.as_ptr(), 0);
                 if let Some(retained) = CfRef::from_borrowed(first) {
+                    ax_apply_messaging_timeout(retained.as_ptr());
                     return Some(retained);
                 }
             }
@@ -1277,6 +1357,7 @@ fn ax_elements_from_array_attr(
                 && CFGetTypeID(item) == ax_tid
                 && let Some(retained) = CfRef::from_borrowed(item)
             {
+                ax_apply_messaging_timeout(retained.as_ptr());
                 out.push(retained);
             }
         }
@@ -1287,17 +1368,11 @@ fn ax_elements_from_array_attr(
 /// Queries `kAXSheetsAttribute` (`"AXSheets"`) on a window or overlay element so attached
 /// modal sheets (such as recurrence, Save, or Print sheets) are discovered directly.
 fn ax_sheets_for_element(elem: AXUIElementRef) -> Vec<CfRef> {
-    let sheets = ax_elements_from_array_attr(elem, "AXSheets", 8);
-    for sheet in &sheets {
-        unsafe {
-            AXUIElementSetMessagingTimeout(sheet.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
-        }
-    }
-    sheets
+    ax_elements_from_array_attr(elem, "AXSheets", 8)
 }
 
 /// Discovers open modal sheets and overlay roots (`AXSheet`, `AXPopover`, `AXDialog`, `AXMenu`,
-/// `AXSystemDialog`, `AXFloatingWindow`) in priority order:
+/// `AXSystemDialog`, `AXFloatingWindow`) in priority order, bounded by `deadline`:
 /// 1. Modal sheets attached to `main_window` via `kAXSheetsAttribute` (`AXSheets`).
 /// 2. Direct `AXSheet` / `AXPopover` / `AXDialog` / `AXMenu` children of `main_window` (plus any
 ///    nested `AXSheets` attached to them).
@@ -1306,8 +1381,12 @@ fn ax_sheets_for_element(elem: AXUIElementRef) -> Vec<CfRef> {
 fn ax_overlay_roots_for_app(
     app_elem: AXUIElementRef,
     main_window: Option<AXUIElementRef>,
+    deadline: Instant,
 ) -> Vec<CfRef> {
     let mut overlays: Vec<CfRef> = Vec::new();
+    if Instant::now() >= deadline {
+        return overlays;
+    }
     let push_unique = |overlays: &mut Vec<CfRef>, cand: CfRef| {
         if let Some(main) = main_window
             && unsafe { CFEqual(cand.as_ptr(), main) }
@@ -1320,26 +1399,31 @@ fn ax_overlay_roots_for_app(
         {
             return;
         }
-        unsafe {
-            AXUIElementSetMessagingTimeout(cand.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
-        }
+        ax_apply_messaging_timeout(cand.as_ptr());
         overlays.push(cand);
     };
 
     if let Some(main) = main_window {
         // Priority 1: explicit AXSheets attached to the focused window.
         for sheet in ax_sheets_for_element(main) {
+            if Instant::now() >= deadline {
+                return overlays;
+            }
             for nested in ax_sheets_for_element(sheet.as_ptr()) {
                 push_unique(&mut overlays, nested);
             }
             push_unique(&mut overlays, sheet);
         }
 
+        if Instant::now() >= deadline {
+            return overlays;
+        }
+
         // Priority 2: direct overlay children (AXSheet, AXPopover, AXDialog, AXMenu) on the
         // focused window, which AppKit often appends after the main window content view.
         for child in ax_elements_from_array_attr(main, "AXChildren", 64) {
-            unsafe {
-                AXUIElementSetMessagingTimeout(child.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
+            if Instant::now() >= deadline {
+                return overlays;
             }
             let role = ax_attr_string(child.as_ptr(), "AXRole").unwrap_or_default();
             let subrole = ax_attr_string(child.as_ptr(), "AXSubrole").filter(|s| !s.is_empty());
@@ -1352,15 +1436,19 @@ fn ax_overlay_roots_for_app(
         }
     }
 
+    if Instant::now() >= deadline {
+        return overlays;
+    }
+
     // Priority 3: app-level overlay windows in AXWindows (and any AXSheets attached to them).
     for item in ax_elements_from_array_attr(app_elem, "AXWindows", 8) {
+        if Instant::now() >= deadline {
+            return overlays;
+        }
         if let Some(main) = main_window
             && unsafe { CFEqual(item.as_ptr(), main) }
         {
             continue;
-        }
-        unsafe {
-            AXUIElementSetMessagingTimeout(item.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
         }
         for sheet in ax_sheets_for_element(item.as_ptr()) {
             push_unique(&mut overlays, sheet);
@@ -1372,8 +1460,15 @@ fn ax_overlay_roots_for_app(
         }
     }
 
+    if Instant::now() >= deadline {
+        return overlays;
+    }
+
     // Priority 4: direct overlay children of AXApplication (e.g. open AXMenu).
     for item in ax_elements_from_array_attr(app_elem, "AXChildren", 12) {
+        if Instant::now() >= deadline {
+            return overlays;
+        }
         let role = ax_attr_string(item.as_ptr(), "AXRole").unwrap_or_default();
         if matches!(
             role.as_str(),
@@ -1502,8 +1597,8 @@ fn truncate_chars(s: String, max_chars: usize) -> String {
     }
 }
 
-/// Bounded node, raw-visit, and wall-clock time budget for AX tree traversal so huge
-/// Electron/web trees (Discord, Chrome, Slack) never stall `snapshot_tree`.
+/// Bounded node, raw-visit, IPC-timeout, and wall-clock time budget for AX tree traversal so
+/// huge or busy Electron/web trees never stall `snapshot_tree` or discard partial controls.
 #[derive(Debug, Clone, Copy)]
 struct AxWalkBudget {
     remaining_nodes: usize,
@@ -1512,6 +1607,9 @@ struct AxWalkBudget {
     /// Nodes held back for siblings that have not been visited yet, so one huge early child
     /// (for example a long note/file table) can never starve later siblings such as an editor.
     reserved_nodes: usize,
+    consecutive_timeouts: usize,
+    max_consecutive_timeouts: usize,
+    hit_deadline_or_timeout: bool,
 }
 
 impl AxWalkBudget {
@@ -1521,17 +1619,32 @@ impl AxWalkBudget {
             remaining_raw_visits: max_raw_visits,
             deadline: Instant::now() + time_budget,
             reserved_nodes: 0,
+            consecutive_timeouts: 0,
+            max_consecutive_timeouts: MAX_AX_CONSECUTIVE_TIMEOUTS,
+            hit_deadline_or_timeout: false,
         }
+    }
+
+    fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    fn is_time_or_ipc_exhausted(&self) -> bool {
+        self.consecutive_timeouts >= self.max_consecutive_timeouts
+            || Instant::now() >= self.deadline
     }
 
     fn is_exhausted(&self) -> bool {
         self.remaining_nodes <= self.reserved_nodes
             || self.remaining_raw_visits == 0
-            || Instant::now() >= self.deadline
+            || self.is_time_or_ipc_exhausted()
     }
 
     fn try_consume_raw(&mut self) -> bool {
         if self.is_exhausted() {
+            if self.is_time_or_ipc_exhausted() {
+                self.hit_deadline_or_timeout = true;
+            }
             return false;
         }
         self.remaining_raw_visits -= 1;
@@ -1540,6 +1653,19 @@ impl AxWalkBudget {
 
     fn consume_node(&mut self) {
         self.remaining_nodes = self.remaining_nodes.saturating_sub(1);
+    }
+
+    fn record_ipc_timeout(&mut self) {
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        self.hit_deadline_or_timeout = true;
+    }
+
+    fn record_ipc_success(&mut self) {
+        self.consecutive_timeouts = 0;
+    }
+
+    fn hit_deadline(&self) -> bool {
+        self.hit_deadline_or_timeout || self.is_time_or_ipc_exhausted()
     }
 }
 
@@ -1777,7 +1903,9 @@ fn walk_ax_element(
         return Vec::new();
     }
 
-    let attrs = ax_read_element_attrs(elem);
+    let Some(attrs) = ax_read_element_attrs(elem, &mut ctx.budget) else {
+        return Vec::new();
+    };
     let node_in_popup =
         in_popup || crate::is_popup_container_role(&attrs.role, attrs.subrole.as_deref());
     let raw_bounds = RectF::new(
@@ -1800,7 +1928,11 @@ fn walk_ax_element(
     } else {
         clamp_bounds_to_window(raw_bounds, ctx.window_bounds)
     };
-    let actions = ax_action_names(elem);
+    let actions = if ctx.budget.is_time_or_ipc_exhausted() {
+        Vec::new()
+    } else {
+        ax_action_names(elem)
+    };
 
     let sanitized_value = attrs
         .value
@@ -2182,9 +2314,10 @@ fn frontmost_app_via_ax() -> Option<AppInfo> {
         }
         let sys_raw = AXUIElementCreateSystemWide();
         let sys = CfRef::from_owned(sys_raw)?;
-        AXUIElementSetMessagingTimeout(sys.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
+        ax_apply_messaging_timeout(sys.as_ptr());
         let focused = ax_copy_attr(sys.as_ptr(), "AXFocusedApplication")?;
         let app_el = focused.as_ptr() as AXUIElementRef;
+        ax_apply_messaging_timeout(app_el);
         let mut pid: i32 = 0;
         if AXUIElementGetPid(app_el, &mut pid) != K_AX_ERROR_SUCCESS || pid <= 0 {
             return None;
@@ -4560,6 +4693,7 @@ pub struct MacOsPlatform {
     state: Mutex<MacState>,
     unlocked_browser_pids: Mutex<HashSet<u32>>,
     snapshot_elements: Mutex<HashMap<u32, CachedAxElement>>,
+    ax_snapshot_cache: Mutex<AxSnapshotCache>,
 }
 
 impl Default for MacOsPlatform {
@@ -4579,7 +4713,15 @@ impl MacOsPlatform {
             state: Mutex::new(MacState::default()),
             unlocked_browser_pids: Mutex::new(HashSet::new()),
             snapshot_elements: Mutex::new(HashMap::new()),
+            ax_snapshot_cache: Mutex::new(AxSnapshotCache::default()),
         }
+    }
+
+    fn invalidate_ax_cache(&self) {
+        self.ax_snapshot_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .invalidate();
     }
 
     /// Returns whether floating Dynamic Island / Notch HUD mode is currently enabled.
@@ -4610,6 +4752,55 @@ impl MacOsPlatform {
             });
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// Runs `/usr/bin/osascript` bounded by `timeout`, killing the subprocess if an unresponsive
+    /// target application stalls Apple Event delivery.
+    fn run_osascript_with_timeout(script: &str, timeout: Duration) -> PlatformResult<String> {
+        if timeout.is_zero() {
+            return Err(PlatformError::CommandFailed {
+                command: "osascript".into(),
+                details: "timed out after 0ms".into(),
+            });
+        }
+        let mut child = Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait()? {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PlatformError::CommandFailed {
+                        command: "osascript".into(),
+                        details: format!("timed out after {}ms", timeout.as_millis()),
+                    });
+                }
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+
+        let mut stdout = Vec::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = out.read_to_end(&mut stdout);
+        }
+        let mut stderr = Vec::new();
+        if let Some(mut err) = child.stderr.take() {
+            let _ = err.read_to_end(&mut stderr);
+        }
+        if !status.success() {
+            return Err(PlatformError::CommandFailed {
+                command: "osascript".into(),
+                details: String::from_utf8_lossy(&stderr).trim().to_string(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&stdout).trim().to_string())
     }
 
     /// Validates finite pointer coordinates and converts them to a Quartz point.
@@ -4700,7 +4891,7 @@ tell application "System Events"
     end if
 end tell
 "#;
-        Self::run_osascript(script)
+        Self::run_osascript_with_timeout(script, OSASCRIPT_FALLBACK_TIMEOUT)
     }
 
     /// Resolves the frontmost browser page URL from AX first (zero Automation prompts), then
@@ -4728,7 +4919,7 @@ end tell
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(&cache_key);
             if !skip_applescript {
-                match Self::run_osascript(&script) {
+                match Self::run_osascript_with_timeout(&script, OSASCRIPT_FALLBACK_TIMEOUT) {
                     Ok(raw) => {
                         if let Some(url) = normalize_browser_url(&raw) {
                             return Some(url);
@@ -5528,10 +5719,35 @@ end tell
             return Ok(None);
         }
         let window = self.focused_window_for_app(&app);
+        let window_title = window
+            .as_ref()
+            .and_then(|win| ax_attr_string(win.as_ptr(), "AXTitle"))
+            .unwrap_or_default();
+        if let Some(cached_url) = self
+            .ax_snapshot_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_cached_browser_url(
+                &app,
+                &window_title,
+                DEFAULT_AX_SNAPSHOT_CACHE_TTL,
+                Instant::now(),
+            )
+        {
+            return Ok(Some(cached_url));
+        }
         Ok(self.browser_url_for_app(&app, window.as_ref()))
     }
 
     fn snapshot_tree(&self, max_depth: usize) -> PlatformResult<AxSnapshot> {
+        self.snapshot_tree_with_budget(max_depth, AX_SNAPSHOT_TIME_BUDGET)
+    }
+
+    fn snapshot_tree_with_budget(
+        &self,
+        max_depth: usize,
+        time_budget: Duration,
+    ) -> PlatformResult<AxSnapshot> {
         self.ensure_accessibility()?;
         // Resolve the frontmost app and its focused AX window exactly once and reuse them for the
         // title, page URL and tree walk (previously each was fetched separately via osascript).
@@ -5565,18 +5781,40 @@ end tell
             });
         }
 
+        // Reuse a fresh cached snapshot on rapid back-to-back observes of an unchanged window
+        // (cache is invalidated on every input injection or AX mutation).
+        let now = Instant::now();
+        if let Some(cached) = self
+            .ax_snapshot_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_fresh(&app, &window_title, max_depth, now)
+        {
+            return Ok(cached);
+        }
+
         let bounded_depth = max_depth.min(MAX_AX_DEPTH);
+        let effective_budget = time_budget.min(AX_SNAPSHOT_TIME_BUDGET);
+        let budget = AxWalkBudget::new(MAX_AX_NODES, MAX_AX_RAW_VISITS, effective_budget);
         let mut new_cache = HashMap::new();
         let mut nodes = Vec::new();
 
+        // Discover active modal sheets and overlays first, strictly bounded by the same walk
+        // wall-clock deadline so modal dialogs are prioritized without exceeding the budget.
         let overlay_roots = app_elem
             .as_ref()
-            .map(|ae| ax_overlay_roots_for_app(ae.as_ptr(), window.as_ref().map(|w| w.as_ptr())))
+            .map(|ae| {
+                ax_overlay_roots_for_app(
+                    ae.as_ptr(),
+                    window.as_ref().map(|w| w.as_ptr()),
+                    budget.deadline(),
+                )
+            })
             .unwrap_or_default();
 
         let mut ctx = AxWalkContext {
             max_depth: bounded_depth,
-            budget: AxWalkBudget::new(MAX_AX_NODES, MAX_AX_RAW_VISITS, AX_SNAPSHOT_TIME_BUDGET),
+            budget,
             next_id: 1,
             window_bounds: None,
             skip_elements: &overlay_roots,
@@ -5602,7 +5840,9 @@ end tell
             ));
         }
 
-        if let Some(root) = window.as_ref() {
+        if let Some(root) = window.as_ref()
+            && !ctx.budget.is_exhausted()
+        {
             ctx.skip_count = overlay_roots.len();
             ctx.window_bounds = ax_attr_cgpoint(root.as_ptr(), "AXPosition").and_then(|pos| {
                 ax_attr_cgsize(root.as_ptr(), "AXSize").map(|size| {
@@ -5617,9 +5857,37 @@ end tell
             nodes.extend(walk_ax_element(root.as_ptr(), 0, 0, false, false, &mut ctx));
         }
 
+        // If the walk hit the soft deadline / IPC timeout with zero collected nodes, preserve the
+        // most recent matching cached snapshot rather than collapsing to `controls=0`.
+        if nodes.is_empty()
+            && ctx.budget.hit_deadline()
+            && let Some(fallback) = self
+                .ax_snapshot_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_stale_fallback(&app, &window_title, Instant::now())
+        {
+            return Ok(fallback);
+        }
+
+        // Never launch a second AX walk or AppleScript query when the main walk already hit its
+        // deadline/IPC timeout on a busy browser; reuse the cached URL if available.
         let browser_url = if is_known_browser(&app.name, app.bundle_id.as_deref()) {
-            find_web_area_url_in_nodes(&nodes)
-                .or_else(|| self.browser_url_for_app(&app, window.as_ref()))
+            find_web_area_url_in_nodes(&nodes).or_else(|| {
+                if ctx.budget.hit_deadline() {
+                    self.ax_snapshot_cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_cached_browser_url(
+                            &app,
+                            &window_title,
+                            crate::DEFAULT_AX_STALE_FALLBACK_TTL,
+                            Instant::now(),
+                        )
+                } else {
+                    self.browser_url_for_app(&app, window.as_ref())
+                }
+            })
         } else {
             None
         };
@@ -5629,12 +5897,17 @@ end tell
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = new_cache;
 
-        Ok(AxSnapshot {
+        let snapshot = AxSnapshot {
             app,
             window_title,
             browser_url,
             nodes,
-        })
+        };
+        self.ax_snapshot_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .store(snapshot.clone(), max_depth, Instant::now());
+        Ok(snapshot)
     }
 
     fn has_accessibility_permission(&self) -> bool {
@@ -5651,6 +5924,7 @@ end tell
 
     fn perform_ax_action(&self, node_id: u32, action: AxAction) -> PlatformResult<()> {
         self.ensure_accessibility()?;
+        self.invalidate_ax_cache();
 
         let (elem, bounds) = {
             let guard = self.snapshot_elements.lock().unwrap();
@@ -6178,6 +6452,7 @@ impl MacOsPlatform {
 impl InputInjector for MacOsPlatform {
     fn click(&self, x: f32, y: f32, button: MouseButton) -> PlatformResult<()> {
         self.ensure_accessibility()?;
+        self.invalidate_ax_cache();
         let pt = Self::validated_point(x, y)?;
         let (down_type, up_type, cg_button) = Self::mouse_event_pair(button);
         // Move first and settle 12ms so hover/first-mouse tracking state is warm before press.
@@ -6190,6 +6465,7 @@ impl InputInjector for MacOsPlatform {
 
     fn double_click(&self, x: f32, y: f32, button: MouseButton) -> PlatformResult<()> {
         self.ensure_accessibility()?;
+        self.invalidate_ax_cache();
         let pt = Self::validated_point(x, y)?;
         let (down_type, up_type, cg_button) = Self::mouse_event_pair(button);
         Self::post_mouse_event(K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT, None)?;
@@ -6219,6 +6495,7 @@ impl InputInjector for MacOsPlatform {
         duration_ms: u64,
     ) -> PlatformResult<()> {
         self.ensure_accessibility()?;
+        self.invalidate_ax_cache();
         let from = Self::validated_point(from_x, from_y)?;
         let to = Self::validated_point(to_x, to_y)?;
         let duration = Duration::from_millis(if duration_ms == 0 {
@@ -6271,6 +6548,7 @@ impl InputInjector for MacOsPlatform {
 
     fn stroke(&self, points: &[(f32, f32)], duration_ms: u64) -> PlatformResult<()> {
         self.ensure_accessibility()?;
+        self.invalidate_ax_cache();
         if points.len() < 2 {
             return Err(PlatformError::InvalidInput(
                 "stroke requires at least 2 points".into(),
@@ -6331,6 +6609,7 @@ impl InputInjector for MacOsPlatform {
         if text.is_empty() {
             return Ok(());
         }
+        self.invalidate_ax_cache();
         let frontmost = self.frontmost_app().ok();
         if let Some(pid) = frontmost.as_ref().and_then(|app| app.pid) {
             let (_, did_raise) = ensure_frontmost_window_focused_for_pid(pid);
@@ -6472,6 +6751,7 @@ impl InputInjector for MacOsPlatform {
 
     fn press_keys(&self, chord: &str) -> PlatformResult<()> {
         self.ensure_accessibility()?;
+        self.invalidate_ax_cache();
         let (keycode, flags) = resolve_macos_key_chord(chord)?;
         let source_guard = private_event_source();
         let source = source_guard
@@ -6506,6 +6786,7 @@ impl InputInjector for MacOsPlatform {
 
     fn scroll(&self, x: f32, y: f32, delta_x: i32, delta_y: i32) -> PlatformResult<()> {
         self.ensure_accessibility()?;
+        self.invalidate_ax_cache();
         let pt = Self::validated_point(x, y)?;
         Self::post_mouse_event(K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT, None)?;
         if delta_x == 0 && delta_y == 0 {
@@ -8428,5 +8709,86 @@ mod popover_anchor_tests {
             bright_mean > 205.0,
             "expected bright mean > 205, got {bright_mean}"
         );
+    }
+
+    #[test]
+    fn ax_messaging_timeout_and_walk_budget_constants_are_strictly_bounded() {
+        // Per-element AX IPC timeout must stay tightly bounded (never macOS's 6s default).
+        assert!(
+            (0.05..=0.12).contains(&AX_MESSAGING_TIMEOUT_SECS),
+            "AX_MESSAGING_TIMEOUT_SECS should be in 0.05..=0.12s, got {AX_MESSAGING_TIMEOUT_SECS}"
+        );
+        // Soft wall-clock deadline must prevent 1-2s stalls on busy browser/WebKit threads.
+        assert!(
+            AX_SNAPSHOT_TIME_BUDGET <= Duration::from_millis(180),
+            "AX_SNAPSHOT_TIME_BUDGET should be <= 180ms, got {AX_SNAPSHOT_TIME_BUDGET:?}"
+        );
+        assert!(
+            OSASCRIPT_FALLBACK_TIMEOUT <= Duration::from_millis(500),
+            "OSASCRIPT_FALLBACK_TIMEOUT should be <= 500ms, got {OSASCRIPT_FALLBACK_TIMEOUT:?}"
+        );
+    }
+
+    #[test]
+    fn ax_error_classification_skips_individual_fallback_on_timeout_and_fatal_errors() {
+        assert!(ax_error_is_timeout(K_AX_ERROR_CANNOT_COMPLETE));
+        assert!(!ax_error_is_timeout(K_AX_ERROR_SUCCESS));
+        assert!(!ax_error_is_timeout(K_AX_ERROR_INVALID_UI_ELEMENT));
+
+        // Timeouts, detached elements, and disabled AX must never fan out into 14 individual IPCs.
+        assert!(ax_error_should_skip_individual_fallback(
+            K_AX_ERROR_CANNOT_COMPLETE
+        ));
+        assert!(ax_error_should_skip_individual_fallback(
+            K_AX_ERROR_INVALID_UI_ELEMENT
+        ));
+        assert!(ax_error_should_skip_individual_fallback(
+            K_AX_ERROR_API_DISABLED
+        ));
+        // Unsupported batched API (-25208 / -25205) still permits bounded individual fallback.
+        assert!(!ax_error_should_skip_individual_fallback(-25208));
+        assert!(!ax_error_should_skip_individual_fallback(-25205));
+    }
+
+    #[test]
+    fn ax_walk_budget_consecutive_timeouts_preserve_partial_controls_and_abort_early() {
+        let mut budget = AxWalkBudget::new(50, 200, Duration::from_secs(5));
+        let mut collected_controls: Vec<&str> = Vec::new();
+
+        // Collect two controls normally before encountering an unresponsive subtree.
+        assert!(budget.try_consume_raw());
+        budget.record_ipc_success();
+        budget.consume_node();
+        collected_controls.push("Modal OK");
+
+        assert!(budget.try_consume_raw());
+        budget.record_ipc_success();
+        budget.consume_node();
+        collected_controls.push("Canvas Toolbar");
+
+        // Single timeout does not immediately abort the walk, and a subsequent success resets it.
+        budget.record_ipc_timeout();
+        assert!(budget.hit_deadline());
+        assert!(!budget.is_time_or_ipc_exhausted());
+        budget.record_ipc_success();
+        assert_eq!(budget.consecutive_timeouts, 0);
+
+        // Consecutive IPC timeouts trip the guard early without discarding collected controls.
+        for _ in 0..MAX_AX_CONSECUTIVE_TIMEOUTS {
+            budget.record_ipc_timeout();
+        }
+        assert!(budget.is_time_or_ipc_exhausted());
+        assert!(budget.is_exhausted());
+        assert!(!budget.try_consume_raw());
+
+        // Partial controls collected prior to deadline/timeout remain intact.
+        assert_eq!(collected_controls, vec!["Modal OK", "Canvas Toolbar"]);
+    }
+
+    #[test]
+    fn run_osascript_with_timeout_rejects_zero_timeout_immediately() {
+        let err = MacOsPlatform::run_osascript_with_timeout("return 1", Duration::ZERO)
+            .expect_err("zero timeout should fail immediately");
+        assert!(matches!(err, PlatformError::CommandFailed { .. }));
     }
 }

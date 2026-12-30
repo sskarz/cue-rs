@@ -293,6 +293,14 @@ impl AccessibilityProvider for MockPlatform {
         })
     }
 
+    fn snapshot_tree_with_budget(
+        &self,
+        max_depth: usize,
+        _time_budget: std::time::Duration,
+    ) -> PlatformResult<AxSnapshot> {
+        self.snapshot_tree(max_depth)
+    }
+
     fn has_accessibility_permission(&self) -> bool {
         self.state.lock().unwrap().accessibility_granted
     }

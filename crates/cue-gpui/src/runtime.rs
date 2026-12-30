@@ -3200,9 +3200,20 @@ const MIN_FILMSTRIP_INTERVAL_MS: u64 = 50;
 const MAX_FILMSTRIP_INTERVAL_MS: u64 = 2_000;
 /// Maximum logical point radius for live-AX near-miss coordinate click snapping.
 const NEAR_MISS_SNAP_RADIUS_PT: f32 = 10.0;
-/// Interactive control count threshold below which browsers/sheets/canvas apps escalate to
+/// Interactive control count threshold below which non-browser sheets/canvas apps escalate to
 /// `1920px` sharp screenshots.
 const SHARP_ESCALATION_THIN_AX_THRESHOLD: usize = 15;
+/// Minimum interactive AX controls on a browser page to capture sharp `1920px` screenshots on
+/// the current turn; lower-AX canvas/animation/video views stay on fast `1280px`.
+const BROWSER_SHARP_MIN_INTERACTIVE_CONTROLS: usize = 4;
+/// Maximum screenshot pixel width allowed in rolling visual history and `screen_history` buffers
+/// so `1920px` sharp frames never accumulate across turns and bloat vision token budgets.
+const HISTORY_IMAGE_MAX_WIDTH: u32 = 1280;
+/// Maximum raw byte size for a single screenshot stored in rolling visual history.
+const HISTORY_IMAGE_MAX_RAW_BYTES: usize = 260_000;
+/// Maximum combined base64 byte budget for prior-turn visual history images attached alongside
+/// the current turn's screenshot.
+const MAX_PRIOR_VISUAL_HISTORY_B64_BYTES: usize = 480_000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ScreenHistorySpec {
@@ -3509,7 +3520,9 @@ impl PlatformStepExecutor {
             && frame.width > 0
             && frame.height > 0
         {
-            self.screen_history.push(frame.clone());
+            if frame.width <= HISTORY_IMAGE_MAX_WIDTH {
+                self.screen_history.push(frame.clone());
+            }
             return Some(frame);
         }
         None
@@ -3960,7 +3973,7 @@ impl PlatformStepExecutor {
         })?;
         let Some(resolved) = self.resolve_click_target(&snapshot, label) else {
             return Ok(StepOutput::failed(format!(
-                "Could not locate UI control \"{label}\" on screen. Inspect the attached screenshot and retry with concrete numeric coordinates like \"420,310\" (never literal \"x,y\") or an exact title from Controls."
+                "Could not locate UI control \"{label}\" by title; click its visible norm1000 (x,y) coordinates (like \"420,310\", never literal \"x,y\") from the screenshot instead."
             )));
         };
         match resolved {
@@ -4000,8 +4013,8 @@ impl PlatformStepExecutor {
                         // AXPress even on macOS. Fall back to a real pointer click at the control's
                         // on-screen center instead of failing the whole task.
                         let Some((cx, cy)) = center else {
-                            return Err(OrchestratorError::ExecutorError(format!(
-                                "Could not press \"{label}\": {ax_err}; control has no on-screen bounds for a pointer fallback"
+                            return Ok(StepOutput::failed(format!(
+                                "Could not press \"{label}\" ({ax_err}) and control has no on-screen bounds; click its visible norm1000 (x,y) coordinates from the screenshot instead."
                             )));
                         };
                         self.backend
@@ -4029,8 +4042,8 @@ impl PlatformStepExecutor {
     ) -> Result<StepOutput, OrchestratorError> {
         let Some((base_x, base_y)) = resolve_click_point(raw_x, raw_y, self.current_mapping())
         else {
-            return Err(OrchestratorError::ExecutorError(format!(
-                "Invalid click coordinates \"{}\"",
+            return Ok(StepOutput::failed(format!(
+                "Invalid click coordinates \"{}\"; click concrete visible norm1000 (x,y) coordinates like \"420,310\" from the screenshot instead.",
                 step.target
             )));
         };
@@ -4084,6 +4097,11 @@ impl PlatformStepExecutor {
                 ))
             })?;
             if let Some(node) = find_typing_node(&snapshot.nodes, label) {
+                if is_secure_text_node(node) {
+                    return Err(OrchestratorError::HardBlocked {
+                        reason: format!("Blocked typing into secure password field \"{label}\"."),
+                    });
+                }
                 let anchor = anchor_point(&node.bounds);
                 if let Some((tx, ty)) = anchor {
                     self.cursor.show_type_text(tx, ty, &step.target);
@@ -4160,6 +4178,11 @@ impl PlatformStepExecutor {
 
         let mut auto_focused_note: Option<String> = None;
         let anchor = if let Some(snap) = snap {
+            if find_focused_node(&snap.nodes).is_some_and(is_secure_text_node) {
+                return Err(OrchestratorError::HardBlocked {
+                    reason: "Blocked typing into a focused secure password field.".into(),
+                });
+            }
             if let Some(focused_pt) = find_focused_point(&snap.nodes) {
                 Some(focused_pt)
             } else if find_focused_node(&snap.nodes).is_none() {
@@ -4283,7 +4306,6 @@ impl StepExecutor for PlatformStepExecutor {
                     let use_sharp = should_capture
                         && (last_step_failed
                             || stalled
-                            || is_known_browser(current_app)
                             || is_visual_canvas_app(current_app, "")
                             || is_spreadsheet_or_sheet_app(current_app, "")
                             || last_sharp_app.as_deref().is_some_and(|prev| {
@@ -4356,9 +4378,10 @@ impl StepExecutor for PlatformStepExecutor {
             let focused_role = focused.map(|node| node.role.clone());
             let focused_value = focused.and_then(|node| node.value.clone());
 
-            // Post-AX sharp escalation: if the freshly read AX tree reveals a canvas/webarea
-            // or thin-AX browser/sheet/Electron window and we initially captured at 1280px,
-            // upgrade once to `capture_sharp_png()` (1920px).
+            // Post-AX sharp sizing: upgrade to `capture_sharp_png()` (1920px) when the freshly
+            // read AX tree warrants sharp capture (e.g. dense browser form with >= 4 interactive
+            // controls, sheet, canvas/Electron app, or recovery), and downgrade a pre-captured
+            // 1920px browser frame back to fast 1280px when a low-AX canvas/video page is active.
             let need_sharp = should_use_sharp_capture(
                 &app_name,
                 &window_title,
@@ -4368,7 +4391,13 @@ impl StepExecutor for PlatformStepExecutor {
                 last_step_failed,
                 stalled,
             );
+            let mut lightweight_history_frame: Option<PngFrame> = None;
             let screenshot_pair = if need_sharp && !used_sharp && screenshot_pair.is_some() {
+                if let Some((ref initial_frame, _)) = screenshot_pair
+                    && initial_frame.width <= HISTORY_IMAGE_MAX_WIDTH
+                {
+                    lightweight_history_frame = Some(initial_frame.clone());
+                }
                 let backend = Arc::clone(&this.backend);
                 let upgraded = tokio::task::spawn_blocking(move || {
                     let frame = backend.capture_sharp_png().ok().filter(|frame| {
@@ -4384,6 +4413,30 @@ impl StepExecutor for PlatformStepExecutor {
                 .ok()
                 .flatten();
                 upgraded.or(screenshot_pair)
+            } else if !need_sharp
+                && used_sharp
+                && is_known_browser(&app_name)
+                && screenshot_pair.is_some()
+            {
+                let backend = Arc::clone(&this.backend);
+                let downgraded = tokio::task::spawn_blocking(move || {
+                    let frame =
+                        backend
+                            .capture_active_window_or_primary()
+                            .ok()
+                            .filter(|frame| {
+                                !frame.png_bytes.is_empty() && frame.width > 0 && frame.height > 0
+                            })?;
+                    let mapping = backend
+                        .display_bounds()
+                        .ok()
+                        .and_then(|display| ScreenMapping::from_frame(&frame, &display));
+                    Some((frame, mapping))
+                })
+                .await
+                .ok()
+                .flatten();
+                downgraded.or(screenshot_pair)
             } else {
                 screenshot_pair
             };
@@ -4395,7 +4448,11 @@ impl StepExecutor for PlatformStepExecutor {
 
             let observed_cv_luma = if let Some((frame, mapping)) = screenshot_pair {
                 let luma = LumaFrame::from_image_bytes(&frame.png_bytes);
-                this.screen_history.push(frame.clone());
+                if frame.width <= HISTORY_IMAGE_MAX_WIDTH {
+                    this.screen_history.push(frame.clone());
+                } else if let Some(light_frame) = lightweight_history_frame {
+                    this.screen_history.push(light_frame);
+                }
                 this.store_screenshot(frame, mapping);
                 luma
             } else {
@@ -4709,6 +4766,7 @@ const PLANNER_SYSTEM_PROMPT: &str = concat!(
     "For sliders ([slider]), drag strictly along the track axis (horizontal: change X at fixed Y; vertical: change Y at fixed X) or use \"ArrowLeft\"/\"ArrowRight\"/\"ArrowUp\"/\"ArrowDown\", and inspect the updated value before clicking Submit. ",
     "For date/time pickers ([date]), click the exact segment (hour, minute, AM/PM) or the left side of a time field for hour, type digits, press Tab to move to minute/AM-PM, and verify the displayed value before submitting or finishing. ",
     "In save dialogs, if the dialog already supplies a file format or extension, enter only the base filename without repeating the extension. ",
+    "When replacing a value in a spreadsheet cell or web grid, click the cell and press Backspace (or Cmd+A then Backspace) before type_text so existing text or digits are cleared rather than concatenated. ",
     "Every step must use one of those ops. Never add a step with op \"done\"; to finish, return the done shape. ",
     "Prefer a tight 2-to-4-step atomic batch in a single response whenever the next targets are already visible on screen (for example: press input -> type_text -> press Submit/Send, or [{\"op\":\"open_app\",\"target\":\"Discord\"},{\"op\":\"key\",\"target\":\"Cmd+K\"},{\"op\":\"type_text\",\"text\":\"san-tics\"},{\"op\":\"key\",\"target\":\"Return\"}]) instead of separate round-trips. ",
     "Only stop a batch when you genuinely need to inspect the resulting screen before choosing the next action. Each step runs in order and is safety-checked. ",
@@ -4724,6 +4782,19 @@ const PLANNER_HISTORY_MAX_TURNS: usize = 4;
 /// Maximum number of screenshots retained across the rolling conversation window
 /// (including the current turn's screenshot if attached).
 const PLANNER_HISTORY_MAX_IMAGES: usize = 3;
+
+/// Converts a screenshot frame into a lightweight rolling-history attachment, returning `None`
+/// for sharp `> 1280px` or oversized frames so multi-turn visual history never bloats vision
+/// token budgets.
+fn history_image_for_frame(frame: &PngFrame) -> Option<ImageAttachment> {
+    if frame.png_bytes.is_empty()
+        || frame.width > HISTORY_IMAGE_MAX_WIDTH
+        || frame.png_bytes.len() > HISTORY_IMAGE_MAX_RAW_BYTES
+    {
+        return None;
+    }
+    Some(ImageAttachment::from_bytes_auto(&frame.png_bytes))
+}
 
 #[derive(Debug, Clone)]
 struct PlannerTurn {
@@ -4759,26 +4830,37 @@ impl PlannerConversation {
         let prior_slice: Vec<&PlannerTurn> = self.turns.iter().skip(prior_start).collect();
 
         // When a `screen_history` filmstrip was captured, attach its 2..=6 chronological frames
-        // directly (plus the current screenshot if space remains up to MAX_FILMSTRIP_FRAMES).
+        // directly (never mixing prior visual_history frames alongside a filmstrip, and only
+        // appending the current frame if space remains and it fits within the lightweight cap).
         // Otherwise collect up to PLANNER_HISTORY_MAX_IMAGES screenshots in chronological order
-        // (older retained screenshots -> current screenshot) and attach them to the current user
-        // message so prior turns stay byte-identical for prompt-caching stability.
+        // (lightweight prior visual_history frames capped by total bytes -> current screenshot)
+        // and attach them to the current user message so prior turns stay byte-identical for
+        // prompt-caching stability.
         let mut recent_images: Vec<ImageAttachment> = Vec::new();
         if !filmstrip_images.is_empty() {
             recent_images.extend(filmstrip_images.into_iter().take(MAX_FILMSTRIP_FRAMES));
             if recent_images.len() < MAX_FILMSTRIP_FRAMES
                 && let Some(current_img) = current_image
+                && current_img.base64_data.len() <= MAX_PRIOR_VISUAL_HISTORY_B64_BYTES
             {
                 recent_images.push(current_img);
             }
         } else if let Some(current_img) = current_image {
             let max_prior_images = PLANNER_HISTORY_MAX_IMAGES.saturating_sub(1);
-            let mut prior_imgs: Vec<ImageAttachment> = prior_slice
-                .iter()
-                .rev()
-                .filter_map(|t| t.image.clone())
-                .take(max_prior_images)
-                .collect();
+            let mut prior_imgs: Vec<ImageAttachment> = Vec::new();
+            let mut prior_b64_bytes = 0usize;
+            for turn in prior_slice.iter().rev() {
+                if prior_imgs.len() >= max_prior_images {
+                    break;
+                }
+                if let Some(img) = &turn.image {
+                    let img_bytes = img.base64_data.len();
+                    if prior_b64_bytes + img_bytes <= MAX_PRIOR_VISUAL_HISTORY_B64_BYTES {
+                        prior_b64_bytes += img_bytes;
+                        prior_imgs.push(img.clone());
+                    }
+                }
+            }
             prior_imgs.reverse();
             recent_images.extend(prior_imgs);
             recent_images.push(current_img);
@@ -5121,10 +5203,11 @@ impl ActionPlanner for LlmActionPlanner {
                 let usage_pair = total_usage.map(|usage| (self.model.clone(), usage));
                 match parse_plan_strict(&accumulated, usage_pair.clone()) {
                     Ok(plan) => {
+                        let history_image = screenshot.as_ref().and_then(history_image_for_frame);
                         if let Ok(mut conv) = self.conversation.lock() {
                             conv.record_turn(
                                 user_text.clone(),
-                                current_image.clone(),
+                                history_image,
                                 accumulated.clone(),
                                 history.len(),
                             );
@@ -5522,14 +5605,69 @@ fn has_canvas_or_webarea(nodes: &[AxNode]) -> bool {
     false
 }
 
+/// Counts enabled interactive AX controls inside `AXWebArea` subtrees when present,
+/// excluding browser toolbar chrome outside the web page. Returns `None` when the snapshot
+/// contains no `AXWebArea` node.
+fn count_webarea_interactive_controls(nodes: &[AxNode]) -> Option<usize> {
+    fn count_inside(nodes: &[AxNode]) -> usize {
+        let mut total = 0usize;
+        for node in nodes {
+            if node.enabled && control_press_priority(node) > 0 {
+                total += 1;
+            }
+            total += count_inside(&node.children);
+        }
+        total
+    }
+
+    fn visit(nodes: &[AxNode], found_webarea: &mut bool, total: &mut usize) {
+        for node in nodes {
+            let role = node.role.to_ascii_lowercase();
+            let subrole = node.subrole.as_deref().unwrap_or("").to_ascii_lowercase();
+            if role == "axwebarea" || role.contains("webarea") || subrole.contains("webarea") {
+                *found_webarea = true;
+                *total += count_inside(&node.children);
+            } else {
+                visit(&node.children, found_webarea, total);
+            }
+        }
+    }
+
+    let mut found = false;
+    let mut total = 0usize;
+    visit(nodes, &mut found, &mut total);
+    found.then_some(total)
+}
+
+/// Counts interactive controls on a browser page for sharp-capture sizing: prefers interactive
+/// AX nodes inside `AXWebArea` (excluding browser toolbar chrome), falling back to formatted
+/// interactive controls in `visible_controls` when raw AX nodes are unavailable.
+fn count_browser_interactive_controls(ax_nodes: &[AxNode], visible_controls: &[String]) -> usize {
+    if let Some(webarea_count) = count_webarea_interactive_controls(ax_nodes) {
+        return webarea_count;
+    }
+    let titled = count_titled_interactive_controls(visible_controls);
+    let unlabeled_inputs_or_sliders = visible_controls
+        .iter()
+        .filter(|line| {
+            line.starts_with("[input] (")
+                || line.starts_with("[input] [")
+                || line.starts_with("[slider ") && !line.contains('"')
+        })
+        .count();
+    titled + unlabeled_inputs_or_sliders
+}
+
 /// Decides whether to automatically upgrade screenshot capture from `1280px` fast JPEG to
 /// `capture_sharp_png()` (`1920px` sharp JPEG).
 ///
 /// Triggers when:
 /// - the previous step failed or the loop stalled (e.g. after a missed click), OR
-/// - the active window is a web browser (always `1920px` sharp on Turn 1 for small web widgets), OR
-/// - the active window is a canvas, sheet, or Electron/visual app with thin AX controls
-///   (`< 15` titled interactive controls) or a webarea/canvas surface.
+/// - the active window is a web browser with dense interactive AX controls
+///   (`>= BROWSER_SHARP_MIN_INTERACTIVE_CONTROLS` buttons/inputs/links/checkboxes/sliders/selects),
+///   keeping low-AX canvas/animation/video pages on fast `1280px`, OR
+/// - the active non-browser window is a canvas, sheet, or Electron/visual app with thin AX
+///   controls (`< 15` titled interactive controls) or a webarea/canvas surface.
 fn should_use_sharp_capture(
     frontmost_app: &str,
     window_title: &str,
@@ -5545,7 +5683,8 @@ fn should_use_sharp_capture(
     let _ = page_url;
     let is_browser = is_known_browser(frontmost_app);
     if is_browser {
-        return true;
+        return count_browser_interactive_controls(ax_nodes, visible_controls)
+            >= BROWSER_SHARP_MIN_INTERACTIVE_CONTROLS;
     }
     let has_web_or_canvas = has_canvas_or_webarea(ax_nodes);
     let is_dense_surface = is_visual_canvas_app(frontmost_app, window_title)
@@ -7270,7 +7409,7 @@ fn compact_role_tag(node: &AxNode) -> &'static str {
         "popupbutton" => "select",
         "link" | "hyperlink" => "link",
         "menuitem" => "menu",
-        "checkbox" => "check",
+        "checkbox" | "toggle" => "check",
         "radiobutton" => "radio",
         "tab" => "tab",
         "switch" => "switch",
@@ -7714,8 +7853,9 @@ fn control_press_priority(node: &AxNode) -> i32 {
     let role = role.strip_prefix("ax").unwrap_or(role.as_str());
     let role = role.strip_prefix("controltype.").unwrap_or(role);
     match role {
-        "button" | "link" | "menuitem" | "menubutton" | "checkbox" | "radiobutton" | "tab"
-        | "popupbutton" | "switch" | "toolbarbutton" | "disclosuretriangle" | "hyperlink" => 20,
+        "button" | "link" | "menuitem" | "menubutton" | "checkbox" | "toggle" | "radiobutton"
+        | "tab" | "popupbutton" | "switch" | "toolbarbutton" | "disclosuretriangle"
+        | "hyperlink" => 20,
         "textfield" | "textarea" | "searchfield" | "securetextfield" | "combobox" | "slider"
         | "incrementor" | "edit" | "datetimearea" => 10,
         _ => 0,
@@ -7898,6 +8038,17 @@ fn anchor_point(bounds: &cue_platform::RectF) -> Option<(f32, f32)> {
     } else {
         None
     }
+}
+
+/// Returns `true` when an accessibility node represents a secure/password text field.
+fn is_secure_text_node(node: &AxNode) -> bool {
+    node.role.to_ascii_lowercase().contains("secure")
+        || node
+            .subrole
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("secure")
 }
 
 /// First focused accessibility node with on-screen bounds (the keyboard target for typing).
@@ -13116,7 +13267,324 @@ Done explaining."#;
         assert!(PLANNER_SYSTEM_PROMPT.contains("drag strictly along the track axis"));
         assert!(PLANNER_SYSTEM_PROMPT.contains("left side of a time field for hour"));
         assert!(PLANNER_SYSTEM_PROMPT.contains("base filename without repeating the extension"));
+        assert!(
+            PLANNER_SYSTEM_PROMPT.contains("spreadsheet cell or web grid")
+                && PLANNER_SYSTEM_PROMPT.contains("Backspace")
+        );
         assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2014}'));
         assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2013}'));
+    }
+
+    #[test]
+    fn smart_browser_capture_uses_1280px_for_low_ax_and_1920px_for_dense_controls() {
+        // Browser with < 4 interactive controls in visible_controls stays on fast 1280px.
+        let low_ax_controls = vec![
+            "[btn] \"Start\" (500,500)".to_string(),
+            "[btn] \"Mute\" (900,100)".to_string(),
+            "[text] \"Score: 3\" (100,80)".to_string(),
+        ];
+        assert!(
+            !should_use_sharp_capture(
+                "Google Chrome",
+                "Interactive Canvas",
+                "https://example.com/canvas",
+                &[],
+                &low_ax_controls,
+                false,
+                false,
+            ),
+            "browser with < 4 interactive controls must stay on fast 1280px"
+        );
+
+        // Browser with >= 4 interactive controls uses sharp 1920px.
+        let dense_controls = vec![
+            "[input] \"Email\" (400,200)".to_string(),
+            "[check] \"Remember me\" (400,260)".to_string(),
+            "[select] \"Role\" (400,320)".to_string(),
+            "[btn] \"Submit\" (400,380)".to_string(),
+        ];
+        assert!(
+            should_use_sharp_capture(
+                "Google Chrome",
+                "Account Form",
+                "https://example.com/form",
+                &[],
+                &dense_controls,
+                false,
+                false,
+            ),
+            "browser with >= 4 interactive controls must use sharp 1920px"
+        );
+
+        // Browser toolbar chrome outside AXWebArea does not force 1920px on a low-AX canvas page.
+        let mut toolbar_and_low_webarea: Vec<AxNode> = (0..8)
+            .map(|i| {
+                ax_node(
+                    "AXButton",
+                    &format!("Toolbar {i}"),
+                    rect((i as f32) * 30.0, 10.0, 24.0, 24.0),
+                    false,
+                    vec![],
+                )
+            })
+            .collect();
+        toolbar_and_low_webarea.push(ax_node(
+            "AXWebArea",
+            "Canvas View",
+            rect(0.0, 80.0, 1280.0, 720.0),
+            false,
+            vec![
+                ax_node(
+                    "AXButton",
+                    "Play",
+                    rect(500.0, 400.0, 80.0, 30.0),
+                    false,
+                    vec![],
+                ),
+                ax_node(
+                    "AXStaticText",
+                    "Timer 0:12",
+                    rect(50.0, 90.0, 120.0, 20.0),
+                    false,
+                    vec![],
+                ),
+            ],
+        ));
+        assert!(
+            !should_use_sharp_capture(
+                "Google Chrome",
+                "Canvas View",
+                "https://example.com/view",
+                &toolbar_and_low_webarea,
+                &dense_controls,
+                false,
+                false,
+            ),
+            "browser AXWebArea with < 4 interactive controls must stay on 1280px even with toolbar chrome"
+        );
+
+        // Failure or stall still escalates a low-AX browser page to 1920px.
+        assert!(should_use_sharp_capture(
+            "Google Chrome",
+            "Canvas View",
+            "https://example.com/view",
+            &toolbar_and_low_webarea,
+            &low_ax_controls,
+            true,
+            false,
+        ));
+        assert!(should_use_sharp_capture(
+            "Google Chrome",
+            "Canvas View",
+            "https://example.com/view",
+            &toolbar_and_low_webarea,
+            &low_ax_controls,
+            false,
+            true,
+        ));
+
+        // Browser AXWebArea with >= 4 interactive controls escalates to 1920px.
+        let dense_webarea = vec![ax_node(
+            "AXWebArea",
+            "Form Page",
+            rect(0.0, 80.0, 1280.0, 720.0),
+            false,
+            vec![
+                ax_node(
+                    "AXTextField",
+                    "Name",
+                    rect(100.0, 120.0, 200.0, 24.0),
+                    false,
+                    vec![],
+                ),
+                ax_node(
+                    "AXCheckBox",
+                    "Agree",
+                    rect(100.0, 160.0, 20.0, 20.0),
+                    false,
+                    vec![],
+                ),
+                ax_node(
+                    "AXSlider",
+                    "Level",
+                    rect(100.0, 200.0, 120.0, 16.0),
+                    false,
+                    vec![],
+                ),
+                ax_node(
+                    "AXButton",
+                    "Save",
+                    rect(100.0, 240.0, 80.0, 28.0),
+                    false,
+                    vec![],
+                ),
+            ],
+        )];
+        assert!(should_use_sharp_capture(
+            "Safari",
+            "Form Page",
+            "https://example.com/form",
+            &dense_webarea,
+            &[],
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn visual_history_excludes_1920px_frames_and_caps_prior_attachments() {
+        let sharp_frame = PngFrame {
+            width: 1920,
+            height: 1080,
+            png_bytes: vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4],
+            origin_x: 0.0,
+            origin_y: 0.0,
+            scale_factor: 1.0,
+        };
+        assert!(
+            history_image_for_frame(&sharp_frame).is_none(),
+            "1920px frames must never be stored in rolling visual history"
+        );
+
+        let light_frame = PngFrame {
+            width: 1280,
+            height: 720,
+            png_bytes: vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4],
+            origin_x: 0.0,
+            origin_y: 0.0,
+            scale_factor: 1.0,
+        };
+        assert!(
+            history_image_for_frame(&light_frame).is_some(),
+            "lightweight 1280px frames should be eligible for rolling visual history"
+        );
+
+        // Prior visual history is never mixed alongside a screen_history filmstrip.
+        let mut conv = PlannerConversation::default();
+        conv.reset_if_goal_changed("Track motion");
+        let small_img = ImageAttachment::from_bytes("image/jpeg", &[1, 2, 3, 4]);
+        conv.record_turn("turn 0".into(), Some(small_img.clone()), "{}".into(), 0);
+        conv.record_turn("turn 1".into(), Some(small_img.clone()), "{}".into(), 1);
+        let filmstrip = vec![small_img.clone(), small_img.clone(), small_img.clone()];
+        let msgs =
+            conv.build_messages_with_filmstrip("turn 2".into(), Some(small_img.clone()), filmstrip);
+        let last_msg = msgs.last().unwrap();
+        assert_eq!(
+            last_msg.images.len(),
+            4,
+            "filmstrip turn should attach only the 3 filmstrip frames + 1 lightweight current frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_ui_control_returns_recoverable_step_output_failed() {
+        let platform = Arc::new(MockPlatform::new());
+        platform.set_ax_nodes(vec![ax_node(
+            "AXButton",
+            "OK",
+            rect(600.0, 500.0, 80.0, 28.0),
+            false,
+            vec![],
+        )]);
+        let executor = test_executor(platform, None);
+
+        let missing_click = ActionStep::new(ActionKind::Click, "M").with_label("M");
+        let output = executor.execute_step(&missing_click).await.expect(
+            "missing control title must return recoverable Ok(StepOutput::failed), not fatal Err",
+        );
+        assert!(
+            !output.succeeded,
+            "missing control click must report succeeded = false"
+        );
+        assert!(
+            output.summary.contains("Could not locate UI control \"M\"")
+                && output.summary.contains("norm1000"),
+            "recovery summary should guide planner to click visible norm1000 coordinates: {}",
+            output.summary
+        );
+        assert!(
+            executor.vision_state.lock().unwrap().last_step_failed,
+            "recoverable missing-control failure must mark last_step_failed for sharp re-observe"
+        );
+    }
+
+    #[test]
+    fn single_char_in_popup_toggles_surface_with_norm1000_and_popup_tag() {
+        let mapping = ScreenMapping {
+            pixel_width: 1920.0,
+            pixel_height: 1080.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 1000.0,
+            logical_height: 1000.0,
+        };
+
+        let bg_btn = ax_node(
+            "AXButton",
+            "Today",
+            rect(40.0, 40.0, 60.0, 24.0),
+            false,
+            vec![],
+        );
+        let mut popup_m = ax_node(
+            "AXCheckBox",
+            "M",
+            rect(400.0, 300.0, 24.0, 24.0),
+            false,
+            vec![],
+        );
+        popup_m.in_popup = true;
+        let mut popup_t = ax_node(
+            "AXRadioButton",
+            "T",
+            rect(430.0, 300.0, 24.0, 24.0),
+            false,
+            vec![],
+        );
+        popup_t.in_popup = true;
+        let mut popup_plus = ax_node(
+            "AXButton",
+            "+",
+            rect(460.0, 300.0, 24.0, 24.0),
+            false,
+            vec![],
+        );
+        popup_plus.in_popup = true;
+
+        let controls = collect_control_titles_with_mapping(
+            &[bg_btn, popup_m, popup_t, popup_plus],
+            20,
+            Some(mapping),
+        );
+        assert_eq!(controls[0], "[check] \"M\" [popup] (412,312)");
+        assert_eq!(controls[1], "[radio] \"T\" [popup] (442,312)");
+        assert_eq!(controls[2], "[btn] \"+\" [popup] (472,312)");
+        assert_eq!(controls[3], "[btn] \"Today\" (70,52)");
+    }
+
+    #[tokio::test]
+    async fn type_step_hard_blocks_focused_secure_text_field() {
+        let platform = Arc::new(MockPlatform::new());
+        platform.set_ax_nodes(vec![ax_node(
+            "AXSecureTextField",
+            "Password",
+            rect(300.0, 260.0, 220.0, 28.0),
+            true,
+            vec![],
+        )]);
+        let executor = test_executor(platform.clone(), None);
+
+        let err = executor
+            .execute_step(&ActionStep::new(ActionKind::TypeText, "hunter2"))
+            .await
+            .expect_err("typing into a focused AXSecureTextField must hard-block");
+        assert!(
+            matches!(err, OrchestratorError::HardBlocked { .. }),
+            "expected HardBlocked, got {err:?}"
+        );
+        assert!(
+            platform.recorded_inputs().is_empty(),
+            "zero keystrokes must be injected into a secure text field"
+        );
     }
 }

@@ -1625,7 +1625,19 @@ where
                         let is_last_in_batch = idx + 1 >= total_steps;
                         let next_step = steps.get(idx + 1);
                         let settle_started = Instant::now();
-                        state = if !is_last_in_batch && is_intra_batch_fast_step(step) {
+                        let upcoming_needs_sensitive_observe = next_step.is_some_and(|next| {
+                            matches!(
+                                next.kind,
+                                ActionKind::TypeText
+                                    | ActionKind::SubmitForm
+                                    | ActionKind::SendMessage
+                                    | ActionKind::KeyCombo
+                            ) && world_has_sensitive_or_password_field(&state)
+                        });
+                        state = if !is_last_in_batch
+                            && is_intra_batch_fast_step(step)
+                            && !upcoming_needs_sensitive_observe
+                        {
                             if let Some(next) = next_step
                                 && is_keyboard_only_step(step)
                                 && is_keyboard_chain_step(next)
@@ -1826,6 +1838,27 @@ where
         history: &mut Vec<StepRecord>,
         pose_transitions: &mut Vec<CuePose>,
     ) -> Result<StepOutput, OrchestratorError> {
+        if matches!(
+            step.kind,
+            ActionKind::TypeText
+                | ActionKind::SubmitForm
+                | ActionKind::SendMessage
+                | ActionKind::KeyCombo
+                | ActionKind::DialogResponse
+        ) && let Some(focused_role) = state.focused_role.as_deref()
+            && SafetyGate::is_sensitive_field_label(focused_role)
+        {
+            let reason = format!(
+                "Blocked interacting with a focused password or sensitive field ({focused_role})."
+            );
+            history.push(StepRecord {
+                step: step.clone(),
+                outcome: StepOutcome::HardBlocked {
+                    reason: reason.clone(),
+                },
+            });
+            return Err(OrchestratorError::HardBlocked { reason });
+        }
         let ctx = state.to_safety_context();
         match SafetyGate::evaluate(step, &ctx, &self.settings) {
             SafetyDecision::Allow => {}
@@ -2100,6 +2133,30 @@ const SWM_KEYSTEP_DELAY: Duration = Duration::from_millis(35);
 /// (e.g. `Click` input -> `TypeText` -> `Click` Submit). Avoids burning the full 150 ms settle
 /// and redundant full AX+screenshot observations while letting focus and input events land.
 const INTRA_BATCH_MICRO_SETTLE: Duration = Duration::from_millis(50);
+
+/// Returns `true` when the current observed [`WorldState`] contains or focuses a password or
+/// secure text field (e.g. `AXSecureTextField`, `val="[redacted]"`, or any control/dialog
+/// matching [`SafetyGate::is_sensitive_field_label`]). Used to ensure intra-batch micro-settle
+/// never skips a fresh full `observe()` before typing or pasting into a password field.
+fn world_has_sensitive_or_password_field(state: &WorldState) -> bool {
+    if state
+        .focused_role
+        .as_deref()
+        .is_some_and(SafetyGate::is_sensitive_field_label)
+    {
+        return true;
+    }
+    if state
+        .dialog_text
+        .as_deref()
+        .is_some_and(SafetyGate::is_sensitive_field_label)
+    {
+        return true;
+    }
+    state.visible_controls.iter().any(|ctrl| {
+        ctrl.contains("val=\"[redacted]\"") || SafetyGate::is_sensitive_field_label(ctrl)
+    })
+}
 
 fn is_intra_batch_fast_step(step: &ActionStep) -> bool {
     if waits_for_desktop_change(step) || is_observation_only_step(step) {
@@ -5585,6 +5642,235 @@ mod tests {
                 .load(Ordering::SeqCst),
             3,
             "initial observe + mid-batch app-change full observe + batch-end full observe"
+        );
+    }
+
+    #[tokio::test]
+    async fn recoverable_missing_control_breaks_batch_reobserves_and_replans_while_safety_stays_fatal()
+     {
+        struct MissingControlExecutor {
+            observes: AtomicUsize,
+            executed_targets: Mutex<Vec<String>>,
+        }
+
+        impl StepExecutor for MissingControlExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.observes.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Calendar".into(),
+                        window_title: "Custom Recurrence".into(),
+                        visible_controls: vec!["[btn] \"OK\" (640,514)".into()],
+                        ..WorldState::default()
+                    })
+                })
+            }
+
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                let target = step.target.clone();
+                self.executed_targets.lock().unwrap().push(target.clone());
+                Box::pin(async move {
+                    if target == "M" {
+                        Ok(StepOutput::failed(
+                            "Could not locate UI control \"M\" by title; click its visible norm1000 (x,y) coordinates from the screenshot instead.",
+                        ))
+                    } else {
+                        Ok(StepOutput::ok(format!("Clicked {target}")))
+                    }
+                })
+            }
+        }
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MissingControlExecutor {
+                observes: AtomicUsize::new(0),
+                executed_targets: Mutex::new(Vec::new()),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                // Turn 1: misses "M" by title; dependent "OK" step must be skipped.
+                PlannerOutput::Steps {
+                    steps: vec![
+                        ActionStep::new(ActionKind::Click, "M").with_label("M"),
+                        ActionStep::new(ActionKind::Click, "OK").with_label("OK"),
+                    ],
+                    usage: None,
+                },
+                // Turn 2: planner recovers using norm1000 coordinates and then clicks OK.
+                PlannerOutput::Steps {
+                    steps: vec![
+                        ActionStep::new(ActionKind::Click, "412,312"),
+                        ActionStep::new(ActionKind::Click, "OK").with_label("OK"),
+                    ],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Selected Monday via coordinates and confirmed".into(),
+                    usage: None,
+                },
+            ]),
+        );
+
+        let result = orch
+            .run_goal("Set custom recurrence to Monday")
+            .await
+            .expect("recoverable missing control should replan and succeed");
+        assert_eq!(result.steps_executed, 2);
+        assert_eq!(
+            *orch.executor.executed_targets.lock().unwrap(),
+            vec!["M", "412,312", "OK"],
+            "batch must break after missing control so OK only runs after coordinate recovery"
+        );
+        assert!(
+            orch.executor.observes.load(Ordering::SeqCst) >= 3,
+            "must trigger a fresh full observe after the recoverable failure"
+        );
+        assert!(
+            result.history.iter().any(|rec| matches!(
+                &rec.outcome,
+                StepOutcome::Executed(out)
+                    if !out.succeeded && out.summary.contains("Could not locate UI control \"M\"")
+            )),
+            "recoverable failure note must be recorded in history"
+        );
+
+        // SafetyGate hard-blocks (e.g. javascript: URL) must remain strictly non-recoverable.
+        let mut blocked_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MissingControlExecutor {
+                observes: AtomicUsize::new(0),
+                executed_targets: Mutex::new(Vec::new()),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::OpenUrl, "javascript:alert(1)")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Should never reach turn 2".into(),
+                    usage: None,
+                },
+            ]),
+        );
+        let err = blocked_orch
+            .run_goal("Navigate to untrusted script address")
+            .await
+            .expect_err("SafetyGate hard-block must remain non-recoverable");
+        assert!(
+            matches!(err, OrchestratorError::HardBlocked { .. }),
+            "expected HardBlocked, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn batched_click_then_type_text_on_password_field_is_hard_blocked_by_safety_gate() {
+        struct PasswordBatchExecutor {
+            clicked: AtomicBool,
+            typed: AtomicBool,
+            full_observes: AtomicUsize,
+        }
+
+        impl StepExecutor for PasswordBatchExecutor {
+            fn uses_light_observe(&self) -> bool {
+                true
+            }
+
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.full_observes.fetch_add(1, Ordering::SeqCst);
+                let focused_role = if self.clicked.load(Ordering::SeqCst) {
+                    Some("AXSecureTextField".into())
+                } else {
+                    None
+                };
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Safari".into(),
+                        window_title: "Sign In".into(),
+                        page_host: "example.com".into(),
+                        page_url: "https://example.com/login".into(),
+                        visible_controls: vec![
+                            "[input] \"Email\" (420,240)".into(),
+                            "[input] \"Password\" val=\"[redacted]\" (420,310)".into(),
+                        ],
+                        focused_role,
+                        ..WorldState::default()
+                    })
+                })
+            }
+
+            fn observe_light(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Safari".into(),
+                        window_title: "Sign In".into(),
+                        page_host: "example.com".into(),
+                        page_url: "https://example.com/login".into(),
+                        ..WorldState::default()
+                    })
+                })
+            }
+
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                match step.kind {
+                    ActionKind::Click => {
+                        self.clicked.store(true, Ordering::SeqCst);
+                        Box::pin(async { Ok(StepOutput::ok("Clicked password coords")) })
+                    }
+                    ActionKind::TypeText => {
+                        self.typed.store(true, Ordering::SeqCst);
+                        Box::pin(async { Ok(StepOutput::ok("Typed secret")) })
+                    }
+                    _ => Box::pin(async { Ok(StepOutput::ok("ok")) }),
+                }
+            }
+        }
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            PasswordBatchExecutor {
+                clicked: AtomicBool::new(false),
+                typed: AtomicBool::new(false),
+                full_observes: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![PlannerOutput::Steps {
+                steps: vec![
+                    ActionStep::new(ActionKind::Click, "420,310"),
+                    ActionStep::new(ActionKind::TypeText, "hunter2"),
+                ],
+                usage: None,
+            }]),
+        );
+
+        let err = orch
+            .run_goal("Sign in to the account")
+            .await
+            .expect_err("batched Click -> TypeText onto a password field must be hard-blocked");
+        assert!(
+            matches!(err, OrchestratorError::HardBlocked { .. }),
+            "expected HardBlocked on batched password TypeText, got {err:?}"
+        );
+        assert!(
+            !orch.executor.typed.load(Ordering::SeqCst),
+            "TypeText must never execute into a password field"
+        );
+        assert!(
+            orch.executor.full_observes.load(Ordering::SeqCst) >= 2,
+            "must force a fresh full observe before TypeText when a password field is present"
         );
     }
 }

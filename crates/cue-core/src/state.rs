@@ -141,6 +141,66 @@ impl Default for AppSettings {
     }
 }
 
+/// Distinct reasons why the post-action completion gate can request one
+/// verification/correction turn before accepting `PlannerOutput::Done`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionGateReason {
+    /// A new commit/confirmation button (`Confirm`, `Save`, `Send`, `Submit`, `OK`, `Delete`)
+    /// or dialog appeared after the final step and was never pressed.
+    UnpressedConfirmationDialog,
+    /// The last attempted step failed before the planner declared done.
+    LastStepFailed,
+    /// The last attempted step produced zero observable screen/AX/URL change.
+    NoObservableChange,
+}
+
+/// Configuration for the orchestrator's post-action completion verification gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionGateConfig {
+    /// Master switch for the post-action verification gate.
+    pub enabled: bool,
+    /// Trigger once when a new commit/confirmation button or dialog appeared after the final step.
+    pub check_unpressed_confirmation: bool,
+    /// Trigger once when the last attempted step failed.
+    pub check_last_step_failed: bool,
+    /// Trigger once when the last attempted step produced zero observable screen/AX/URL change.
+    pub check_no_observable_change: bool,
+}
+
+impl Default for CompletionGateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            check_unpressed_confirmation: true,
+            check_last_step_failed: true,
+            check_no_observable_change: false,
+        }
+    }
+}
+
+impl CompletionGateConfig {
+    /// Full post-action verification gate for live desktop runs (all checks enabled).
+    pub const fn full() -> Self {
+        Self {
+            enabled: true,
+            check_unpressed_confirmation: true,
+            check_last_step_failed: true,
+            check_no_observable_change: true,
+        }
+    }
+
+    /// Disables the post-action verification gate.
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            check_unpressed_confirmation: false,
+            check_last_step_failed: false,
+            check_no_observable_change: false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +220,26 @@ mod tests {
         let serialized = serde_json::to_string(&CuePose::ALL).unwrap();
         let deserialized: Vec<CuePose> = serde_json::from_str(&serialized).unwrap();
         assert_eq!(deserialized, CuePose::ALL);
+    }
+
+    #[test]
+    fn completion_gate_config_presets_and_reason_roundtrip() {
+        let full = CompletionGateConfig::full();
+        assert!(full.enabled);
+        assert!(full.check_unpressed_confirmation);
+        assert!(full.check_last_step_failed);
+        assert!(full.check_no_observable_change);
+
+        let disabled = CompletionGateConfig::disabled();
+        assert!(!disabled.enabled);
+
+        let reasons = [
+            CompletionGateReason::UnpressedConfirmationDialog,
+            CompletionGateReason::LastStepFailed,
+            CompletionGateReason::NoObservableChange,
+        ];
+        let json = serde_json::to_string(&reasons).unwrap();
+        let back: Vec<CompletionGateReason> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, reasons);
     }
 }

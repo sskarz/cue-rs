@@ -9,6 +9,7 @@
 //! optionally accelerated via the fail-closed SWM-Lite fast-path.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use crate::diagnostics;
 use crate::safety::{ActionKind, ActionStep, SafetyDecision, SafetyGate, SafetyRisk};
 use crate::spending::{SpendingError, SpendingGuard, TokenUsage};
 use crate::state::{AppSettings, CuePose};
+pub use crate::state::{CompletionGateConfig, CompletionGateReason};
 use crate::swm::{ComposerOutcome, SkillComposer, WorldModel, WorldState, action_signature};
 
 /// Object-safe boxed future alias used by orchestrator traits.
@@ -423,6 +425,13 @@ impl Drop for RollingCompactionState {
     }
 }
 
+/// Default base step/turn budget before progress-gated auto-extension.
+pub const DEFAULT_BASE_TURN_BUDGET: usize = 30;
+/// Default increment granted when the agent hits the current budget while making progress.
+pub const DEFAULT_BUDGET_EXTENSION_STEP: usize = 10;
+/// Hard upper cap for progress-gated dynamic turn budget extensions.
+pub const DEFAULT_BUDGET_HARD_CAP: usize = 120;
+
 /// Tunable limits for [`Orchestrator`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OrchestratorConfig {
@@ -433,10 +442,197 @@ pub struct OrchestratorConfig {
 impl Default for OrchestratorConfig {
     fn default() -> Self {
         Self {
-            max_steps: 25,
+            max_steps: DEFAULT_BASE_TURN_BUDGET,
             estimated_step_cost_usd: 0.01,
         }
     }
+}
+
+/// Progress-gated dynamic turn budget policy for [`Orchestrator`].
+///
+/// When enabled and the agent hits its current budget while making genuine observable
+/// progress (real screen/AX/URL delta and `< 2` consecutive failures and `< 2` stalled
+/// batches), the budget auto-extends by `extension_step` (default `+10`) up to `hard_cap`
+/// (default `120`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DynamicBudgetConfig {
+    pub enabled: bool,
+    pub extension_step: usize,
+    pub hard_cap: usize,
+}
+
+impl Default for DynamicBudgetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            extension_step: DEFAULT_BUDGET_EXTENSION_STEP,
+            hard_cap: DEFAULT_BUDGET_HARD_CAP,
+        }
+    }
+}
+
+impl DynamicBudgetConfig {
+    /// Enables progress-gated auto-extension (`+10` up to `120` hard cap).
+    pub const fn enabled() -> Self {
+        Self {
+            enabled: true,
+            extension_step: DEFAULT_BUDGET_EXTENSION_STEP,
+            hard_cap: DEFAULT_BUDGET_HARD_CAP,
+        }
+    }
+
+    /// Disables auto-extension (honors fixed `OrchestratorConfig::max_steps`).
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            extension_step: 0,
+            hard_cap: 0,
+        }
+    }
+}
+
+/// Synthetic [`ActionStep::target`] used for post-action completion verification notices.
+pub const COMPLETION_GATE_TARGET: &str = "__completion_gate__";
+
+/// Single-shot post-action verification gate evaluated before accepting [`PlannerOutput::Done`].
+///
+/// Tracks which [`CompletionGateReason`]s have already fired so each distinct reason can
+/// trigger at most once per run, guaranteeing the gate can never loop.
+#[derive(Debug, Clone)]
+pub struct CompletionGate {
+    config: CompletionGateConfig,
+    triggered: HashSet<CompletionGateReason>,
+}
+
+impl CompletionGate {
+    pub fn new(config: CompletionGateConfig) -> Self {
+        Self {
+            config,
+            triggered: HashSet::new(),
+        }
+    }
+
+    /// Evaluates whether the final action's pre/post state warrants one verification turn
+    /// before accepting `PlannerOutput::Done`.
+    pub fn evaluate(
+        &mut self,
+        pre_state: &WorldState,
+        post_state: &WorldState,
+        last_step: &ActionStep,
+        last_step_succeeded: bool,
+    ) -> Option<(CompletionGateReason, String)> {
+        if !self.config.enabled {
+            return None;
+        }
+
+        if self.config.check_unpressed_confirmation
+            && let Some(unpressed) = detect_new_confirmation_surface(pre_state, post_state)
+            && self
+                .triggered
+                .insert(CompletionGateReason::UnpressedConfirmationDialog)
+        {
+            return Some((
+                CompletionGateReason::UnpressedConfirmationDialog,
+                format!(
+                    "Verification check before completing: a new confirmation/commit control or dialog appeared after the last step ({unpressed}) and has not been pressed. Inspect the current screen and press it if needed to finish the goal, or return done again if the goal is already complete."
+                ),
+            ));
+        }
+
+        if self.config.check_last_step_failed
+            && !last_step_succeeded
+            && self.triggered.insert(CompletionGateReason::LastStepFailed)
+        {
+            return Some((
+                CompletionGateReason::LastStepFailed,
+                format!(
+                    "Verification check before completing: the last attempted step ({:?} on '{}') failed. Verify the current screen state and either retry/correct the action or return done again if the goal is genuinely complete.",
+                    last_step.kind, last_step.target
+                ),
+            ));
+        }
+
+        if self.config.check_no_observable_change
+            && !world_observation_changed(pre_state, post_state)
+            && self
+                .triggered
+                .insert(CompletionGateReason::NoObservableChange)
+        {
+            return Some((
+                CompletionGateReason::NoObservableChange,
+                format!(
+                    "Verification check before completing: the last attempted step ({:?} on '{}') produced no observable screen, AX, or URL change. Confirm whether the action actually took effect and take a corrective step if needed, or return done again if the goal is already complete.",
+                    last_step.kind, last_step.target
+                ),
+            ));
+        }
+
+        None
+    }
+}
+
+/// Commit/confirmation button keywords checked by [`CompletionGate`] when comparing pre-action
+/// and post-action `WorldState`.
+const COMMIT_CONFIRM_BUTTON_LABELS: &[&str] =
+    &["confirm", "save", "send", "submit", "ok", "delete"];
+
+fn contains_ascii_word(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(pos) = haystack_lower[offset..].find(needle_lower) {
+        let start = offset + pos;
+        let end = start + needle_lower.len();
+        let start_ok = haystack_lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let end_ok = haystack_lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if start_ok && end_ok {
+            return true;
+        }
+        offset = start + needle_lower.len();
+    }
+    false
+}
+
+/// Detects whether a new dialog or new commit/confirmation button appeared in `post` that
+/// was not present in `pre`.
+fn detect_new_confirmation_surface(pre: &WorldState, post: &WorldState) -> Option<String> {
+    let pre_dialog = pre
+        .dialog_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let post_dialog = post
+        .dialog_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(dialog) = post_dialog
+        && pre_dialog != Some(dialog)
+    {
+        return Some(format!("dialog: \"{dialog}\""));
+    }
+
+    let pre_controls: HashSet<&str> = pre.visible_controls.iter().map(String::as_str).collect();
+    for control in &post.visible_controls {
+        if pre_controls.contains(control.as_str()) {
+            continue;
+        }
+        let lower = control.to_ascii_lowercase();
+        if COMMIT_CONFIRM_BUTTON_LABELS
+            .iter()
+            .any(|kw| contains_ascii_word(&lower, kw))
+        {
+            return Some(format!("control: \"{control}\""));
+        }
+    }
+    None
 }
 
 /// Synthetic [`ActionStep::target`] used for stall hints injected into planner history.
@@ -495,10 +691,13 @@ pub struct Orchestrator<E, C, P> {
     world_model: WorldModel,
     config: OrchestratorConfig,
     recovery: RecoveryConfig,
+    dynamic_budget: DynamicBudgetConfig,
+    completion_gate_config: CompletionGateConfig,
     compaction_config: CompactionConfig,
     compactor: Arc<dyn HistoryCompactor>,
     standby_prewarmer: Option<StandbyPrewarmer>,
     last_compaction_metrics: CompactionMetrics,
+    last_budget_extensions: usize,
     executor: E,
     confirmer: C,
     planner: P,
@@ -525,10 +724,13 @@ where
             world_model,
             config: OrchestratorConfig::default(),
             recovery: RecoveryConfig::default(),
+            dynamic_budget: DynamicBudgetConfig::default(),
+            completion_gate_config: CompletionGateConfig::default(),
             compaction_config: CompactionConfig::default(),
             compactor: Arc::new(StructuredDigestCompactor),
             standby_prewarmer: None,
             last_compaction_metrics: CompactionMetrics::default(),
+            last_budget_extensions: 0,
             executor,
             confirmer,
             planner,
@@ -550,6 +752,23 @@ where
     /// Returns the active failure-recovery and loop-detection policy.
     pub fn recovery_config(&self) -> RecoveryConfig {
         self.recovery
+    }
+
+    /// Configures progress-gated dynamic turn budget auto-extension.
+    pub fn with_dynamic_budget(mut self, config: DynamicBudgetConfig) -> Self {
+        self.dynamic_budget = config;
+        self
+    }
+
+    /// Configures the post-action completion verification gate.
+    pub fn with_completion_gate(mut self, config: CompletionGateConfig) -> Self {
+        self.completion_gate_config = config;
+        self
+    }
+
+    /// Returns how many times the dynamic turn budget auto-extended during the last run.
+    pub fn last_budget_extensions(&self) -> usize {
+        self.last_budget_extensions
     }
 
     /// Configures zero-stall background pre-compaction window parameters.
@@ -849,16 +1068,53 @@ where
         let mut consecutive_failures = 0usize;
         let mut previous_batch_signatures: Option<Vec<String>> = None;
         let mut stalled_batches = 0usize;
+        let mut current_budget = self.config.max_steps;
+        let mut had_recent_world_delta = false;
+        let mut budget_extensions = 0usize;
+        let mut completion_gate = CompletionGate::new(self.completion_gate_config);
+        let mut last_step_snapshot: Option<(WorldState, WorldState, ActionStep, bool)> = None;
         let mut compaction = RollingCompactionState::new(
             self.compaction_config,
             Arc::clone(&self.compactor),
             self.standby_prewarmer.clone(),
         );
         self.last_compaction_metrics = CompactionMetrics::default();
+        self.last_budget_extensions = 0;
 
         // 2. Main LLM planning & guarded execution loop.
-        for iteration in 0..self.config.max_steps {
+        let mut iteration = 0usize;
+        loop {
+            if iteration >= current_budget {
+                if self.dynamic_budget.enabled
+                    && self.dynamic_budget.extension_step > 0
+                    && current_budget < self.dynamic_budget.hard_cap
+                    && had_recent_world_delta
+                    && consecutive_failures < 2
+                    && stalled_batches < 2
+                {
+                    let next_budget = current_budget
+                        .saturating_add(self.dynamic_budget.extension_step)
+                        .min(self.dynamic_budget.hard_cap);
+                    if next_budget > current_budget {
+                        current_budget = next_budget;
+                        budget_extensions += 1;
+                        had_recent_world_delta = false;
+                        diagnostics::log_info(
+                            "orchestrator",
+                            format!(
+                                "budget_extended run_id={run_id} extensions={budget_extensions} new_budget={current_budget} hard_cap={}",
+                                self.dynamic_budget.hard_cap
+                            ),
+                        );
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
             let turn_num = iteration + 1;
+            iteration += 1;
             self.set_pose(CuePose::Thinking, &mut pose_transitions);
 
             if let Err(err) = self
@@ -873,6 +1129,7 @@ where
                     ),
                 );
                 self.last_compaction_metrics = compaction.metrics;
+                self.last_budget_extensions = budget_extensions;
                 self.set_pose(CuePose::Error, &mut pose_transitions);
                 return Err(OrchestratorError::SpendingCapExceeded(err));
             }
@@ -899,6 +1156,7 @@ where
                         ),
                     );
                     self.last_compaction_metrics = compaction.metrics;
+                    self.last_budget_extensions = budget_extensions;
                     self.set_pose(CuePose::Error, &mut pose_transitions);
                     return Err(err);
                 }
@@ -926,6 +1184,32 @@ where
                     if let Some((model, tokens)) = usage {
                         self.spending.record_usage_now(&model, tokens);
                     }
+                    if let Some((pre_state, post_state, last_step, last_succeeded)) =
+                        last_step_snapshot.take()
+                        && let Some((reason, verification_prompt)) = completion_gate.evaluate(
+                            &pre_state,
+                            &post_state,
+                            &last_step,
+                            last_succeeded,
+                        )
+                    {
+                        diagnostics::log_info(
+                            "orchestrator",
+                            format!(
+                                "completion_gate run_id={run_id} turn={turn_num} reason={reason:?}"
+                            ),
+                        );
+                        history.push(StepRecord {
+                            step: ActionStep::new(ActionKind::MenuAction, COMPLETION_GATE_TARGET)
+                                .with_label(format!("Completion gate ({reason:?})")),
+                            outcome: StepOutcome::Executed(StepOutput::ok(verification_prompt)),
+                        });
+                        // Ensure the planner gets its 1 verification turn even on the last budget turn.
+                        if iteration >= current_budget {
+                            current_budget = current_budget.saturating_add(1);
+                        }
+                        continue;
+                    }
                     if let Some(learned_id) = self.world_model.record_learned_skill(
                         goal,
                         &initial_llm_state,
@@ -946,6 +1230,7 @@ where
                         ),
                     );
                     self.last_compaction_metrics = compaction.metrics;
+                    self.last_budget_extensions = budget_extensions;
                     self.set_pose(CuePose::Done, &mut pose_transitions);
                     return Ok(RunResult {
                         run_id,
@@ -987,7 +1272,32 @@ where
                     let batch_has_pointer = steps.iter().any(|s| s.kind == ActionKind::Click);
                     let mut batch_failed = false;
                     for (idx, step) in steps.iter().enumerate() {
-                        if steps_executed >= self.config.max_steps {
+                        if steps_executed >= current_budget {
+                            let can_extend = self.dynamic_budget.enabled
+                                && self.dynamic_budget.extension_step > 0
+                                && current_budget < self.dynamic_budget.hard_cap
+                                && had_recent_world_delta
+                                && consecutive_failures < 2
+                                && stalled_batches < 2;
+                            if can_extend {
+                                let next_budget = current_budget
+                                    .saturating_add(self.dynamic_budget.extension_step)
+                                    .min(self.dynamic_budget.hard_cap);
+                                if next_budget > current_budget {
+                                    current_budget = next_budget;
+                                    budget_extensions += 1;
+                                    had_recent_world_delta = false;
+                                    diagnostics::log_info(
+                                        "orchestrator",
+                                        format!(
+                                            "budget_extended run_id={run_id} extensions={budget_extensions} new_budget={current_budget} hard_cap={}",
+                                            self.dynamic_budget.hard_cap
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        if steps_executed >= current_budget {
                             diagnostics::log_error(
                                 "orchestrator",
                                 format!(
@@ -996,8 +1306,9 @@ where
                                 ),
                             );
                             self.last_compaction_metrics = compaction.metrics;
+                            self.last_budget_extensions = budget_extensions;
                             self.set_pose(CuePose::Error, &mut pose_transitions);
-                            return Err(OrchestratorError::MaxStepsExceeded(self.config.max_steps));
+                            return Err(OrchestratorError::MaxStepsExceeded(current_budget));
                         }
                         let state_before_step = state.clone();
                         let action_started = Instant::now();
@@ -1017,6 +1328,7 @@ where
                                     ),
                                 );
                                 self.last_compaction_metrics = compaction.metrics;
+                                self.last_budget_extensions = budget_extensions;
                                 self.set_pose(CuePose::Error, &mut pose_transitions);
                                 return Err(err);
                             }
@@ -1035,6 +1347,7 @@ where
                             );
                             if consecutive_failures > failure_budget {
                                 self.last_compaction_metrics = compaction.metrics;
+                                self.last_budget_extensions = budget_extensions;
                                 self.set_pose(CuePose::Error, &mut pose_transitions);
                                 return Err(OrchestratorError::ExecutorError(output.summary));
                             }
@@ -1053,10 +1366,13 @@ where
                                 Ok(s) => s,
                                 Err(err) => {
                                     self.last_compaction_metrics = compaction.metrics;
+                                    self.last_budget_extensions = budget_extensions;
                                     self.set_pose(CuePose::Error, &mut pose_transitions);
                                     return Err(err);
                                 }
                             };
+                            last_step_snapshot =
+                                Some((state_before_step, state.clone(), step.clone(), false));
                             diagnostics::log_info(
                                 "orchestrator",
                                 format!(
@@ -1069,7 +1385,7 @@ where
                             break;
                         }
                         consecutive_failures = 0;
-                        executed_trace.push((step.clone(), state_before_step));
+                        executed_trace.push((step.clone(), state_before_step.clone()));
                         steps_executed += 1;
                         let is_last_in_batch = idx + 1 >= total_steps;
                         let next_step = steps.get(idx + 1);
@@ -1097,6 +1413,7 @@ where
                                     Ok(light) => merge_light_observation(&state, &light),
                                     Err(err) => {
                                         self.last_compaction_metrics = compaction.metrics;
+                                        self.last_budget_extensions = budget_extensions;
                                         self.set_pose(CuePose::Error, &mut pose_transitions);
                                         return Err(err);
                                     }
@@ -1107,11 +1424,17 @@ where
                                 Ok(s) => s,
                                 Err(err) => {
                                     self.last_compaction_metrics = compaction.metrics;
+                                    self.last_budget_extensions = budget_extensions;
                                     self.set_pose(CuePose::Error, &mut pose_transitions);
                                     return Err(err);
                                 }
                             }
                         };
+                        if world_observation_changed(&state_before_step, &state) {
+                            had_recent_world_delta = true;
+                        }
+                        last_step_snapshot =
+                            Some((state_before_step, state.clone(), step.clone(), true));
                         let settle_ms = settle_started.elapsed().as_millis();
                         diagnostics::log_info(
                             "orchestrator",
@@ -1129,6 +1452,7 @@ where
                     if !batch_failed {
                         // Loop detection: identical batch repeated with an unchanged world.
                         let world_after_batch = world_fingerprint(&state);
+                        had_recent_world_delta = world_before_batch != world_after_batch;
                         let identical_batch = previous_batch_signatures.as_deref()
                             == Some(batch_signatures.as_slice());
                         if identical_batch && world_before_batch == world_after_batch {
@@ -1150,6 +1474,7 @@ where
                                     ),
                                 );
                                 self.last_compaction_metrics = compaction.metrics;
+                                self.last_budget_extensions = budget_extensions;
                                 self.set_pose(CuePose::Error, &mut pose_transitions);
                                 return Err(OrchestratorError::NoProgress {
                                     repeats: stalled_batches,
@@ -1174,6 +1499,7 @@ where
                                                 ),
                                             );
                                             self.last_compaction_metrics = compaction.metrics;
+                                            self.last_budget_extensions = budget_extensions;
                                             self.set_pose(CuePose::Error, &mut pose_transitions);
                                             return Err(err);
                                         }
@@ -1216,8 +1542,9 @@ where
         }
 
         self.last_compaction_metrics = compaction.metrics;
+        self.last_budget_extensions = budget_extensions;
         self.set_pose(CuePose::Error, &mut pose_transitions);
-        Err(OrchestratorError::MaxStepsExceeded(self.config.max_steps))
+        Err(OrchestratorError::MaxStepsExceeded(current_budget))
     }
 
     async fn execute_step_guarded(
@@ -3806,5 +4133,294 @@ mod tests {
         assert_eq!(result.steps_executed, 1);
         // Initial observe + post-failure reobserve + post-success observe = 3 full observes.
         assert_eq!(orch.executor.observes.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn completion_gate_triggers_once_for_unpressed_confirmation_and_never_loops() {
+        struct DialogOpeningExecutor {
+            clicked: AtomicBool,
+        }
+        impl StepExecutor for DialogOpeningExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let clicked = self.clicked.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if clicked {
+                        Ok(WorldState {
+                            frontmost_app: "Notes".into(),
+                            window_title: "Draft".into(),
+                            visible_controls: vec!["Cancel".into(), "Confirm".into()],
+                            dialog_text: Some("Save changes before closing?".into()),
+                            ..Default::default()
+                        })
+                    } else {
+                        Ok(WorldState {
+                            frontmost_app: "Notes".into(),
+                            window_title: "Draft".into(),
+                            visible_controls: vec!["Close".into()],
+                            ..Default::default()
+                        })
+                    }
+                })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.clicked.store(true, Ordering::SeqCst);
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Clicked {target}"))) })
+            }
+        }
+
+        // Planner executes Close, then declares Done twice in a row.
+        // Gate must trigger once (injecting COMPLETION_GATE_TARGET), then accept the 2nd Done
+        // without looping.
+        let planner = MockPlanner::new(vec![
+            PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::Click, "Close")],
+                usage: None,
+            },
+            PlannerOutput::Done {
+                summary: "Closed window".into(),
+                usage: None,
+            },
+            PlannerOutput::Done {
+                summary: "Confirmed already complete".into(),
+                usage: None,
+            },
+        ]);
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            DialogOpeningExecutor {
+                clicked: AtomicBool::new(false),
+            },
+            MockConfirmer::approving(),
+            planner,
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let result = orch.run_goal("Close note").await.unwrap();
+        assert_eq!(result.final_pose, CuePose::Done);
+        assert_eq!(result.summary, "Confirmed already complete");
+        assert_eq!(orch.planner.call_count(), 3);
+        let gate_notices = result
+            .history
+            .iter()
+            .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+            .count();
+        assert_eq!(
+            gate_notices, 1,
+            "completion gate must fire exactly once per distinct reason and never loop"
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_gate_triggers_once_for_failed_step_and_no_change_without_looping() {
+        // 1. Last step failed -> gate triggers once, then accepts second Done.
+        struct FailOnceThenDoneExecutor;
+        impl StepExecutor for FailOnceThenDoneExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                Box::pin(async { Ok(default_world()) })
+            }
+            fn execute_step(
+                &self,
+                _: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                Box::pin(async { Ok(StepOutput::failed("button not found")) })
+            }
+        }
+        let mut orch_fail = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            FailOnceThenDoneExecutor,
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Missing")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Attempted".into(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Confirmed done".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+        let res_fail = orch_fail.run_goal("Click missing").await.unwrap();
+        assert_eq!(res_fail.summary, "Confirmed done");
+        assert_eq!(orch_fail.planner.call_count(), 3);
+
+        // 2. Zero observable change -> gate triggers once with NoObservableChange, then accepts Done.
+        let mut orch_no_change = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MockExecutor::new(default_world()),
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Search")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Clicked".into(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Verified".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+        let res_no_change = orch_no_change.run_goal("Click search").await.unwrap();
+        assert_eq!(res_no_change.summary, "Verified");
+        assert_eq!(orch_no_change.planner.call_count(), 3);
+        assert_eq!(
+            res_no_change
+                .history
+                .iter()
+                .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_turn_budget_extends_on_progress_respects_hard_cap_and_stops_on_stall() {
+        struct ProgressExecutor {
+            step_counter: AtomicUsize,
+            change_world: bool,
+        }
+        impl StepExecutor for ProgressExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let n = if self.change_world {
+                    self.step_counter.load(Ordering::SeqCst)
+                } else {
+                    0
+                };
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Browser".into(),
+                        window_title: format!("Page {n}"),
+                        page_url: format!("https://example.com/step/{n}"),
+                        visible_controls: vec![format!("Next {n}")],
+                        ..Default::default()
+                    })
+                })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.step_counter.fetch_add(1, Ordering::SeqCst);
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Step {target}"))) })
+            }
+        }
+
+        // Case A: Base budget 2, +2 extension up to hard cap 6. Needs 4 steps -> extends once and completes.
+        let mut plans_a: Vec<PlannerOutput> = (0..4)
+            .map(|i| PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::Click, format!("Next {i}"))],
+                usage: None,
+            })
+            .collect();
+        plans_a.push(PlannerOutput::Done {
+            summary: "Finished after extension".into(),
+            usage: None,
+        });
+        let mut orch_a = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            ProgressExecutor {
+                step_counter: AtomicUsize::new(0),
+                change_world: true,
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(plans_a),
+        )
+        .with_config(OrchestratorConfig {
+            max_steps: 2,
+            estimated_step_cost_usd: 0.0,
+        })
+        .with_dynamic_budget(DynamicBudgetConfig {
+            enabled: true,
+            extension_step: 2,
+            hard_cap: 6,
+        });
+        let res_a = orch_a.run_goal("Multi-page flow").await.unwrap();
+        assert_eq!(res_a.steps_executed, 4);
+        assert_eq!(orch_a.last_budget_extensions(), 2);
+
+        // Case B: Hits hard cap 4 even while making progress -> stops with MaxStepsExceeded(4).
+        let plans_b: Vec<PlannerOutput> = (0..10)
+            .map(|i| PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::Click, format!("Next {i}"))],
+                usage: None,
+            })
+            .collect();
+        let mut orch_b = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            ProgressExecutor {
+                step_counter: AtomicUsize::new(0),
+                change_world: true,
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(plans_b),
+        )
+        .with_config(OrchestratorConfig {
+            max_steps: 2,
+            estimated_step_cost_usd: 0.0,
+        })
+        .with_dynamic_budget(DynamicBudgetConfig {
+            enabled: true,
+            extension_step: 2,
+            hard_cap: 4,
+        });
+        let err_b = orch_b.run_goal("Endless flow").await.unwrap_err();
+        assert!(matches!(err_b, OrchestratorError::MaxStepsExceeded(4)));
+        assert_eq!(orch_b.last_budget_extensions(), 1);
+
+        // Case C: Zero observable progress -> never extends beyond base budget 2.
+        let plans_c: Vec<PlannerOutput> = (0..5)
+            .map(|i| PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::Click, format!("Other {i}"))],
+                usage: None,
+            })
+            .collect();
+        let mut orch_c = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            ProgressExecutor {
+                step_counter: AtomicUsize::new(0),
+                change_world: false,
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(plans_c),
+        )
+        .with_config(OrchestratorConfig {
+            max_steps: 2,
+            estimated_step_cost_usd: 0.0,
+        })
+        .with_dynamic_budget(DynamicBudgetConfig {
+            enabled: true,
+            extension_step: 2,
+            hard_cap: 10,
+        });
+        let err_c = orch_c.run_goal("Stalled flow").await.unwrap_err();
+        assert!(matches!(err_c, OrchestratorError::MaxStepsExceeded(2)));
+        assert_eq!(orch_c.last_budget_extensions(), 0);
     }
 }

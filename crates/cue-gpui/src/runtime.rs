@@ -2709,6 +2709,7 @@ async fn execute_live_task(
         screen_map,
         screenshot_cache,
         vision_state,
+        conversation: Mutex::new(PlannerConversation::default()),
     };
 
     let mut world_model = WorldModel::default();
@@ -2736,6 +2737,7 @@ async fn execute_live_task(
             false
         }
     };
+    let (max_steps, dynamic_budget) = resolve_turn_budget();
     let mut orchestrator = Orchestrator::new(
         settings,
         spending,
@@ -2745,9 +2747,11 @@ async fn execute_live_task(
         planner,
     )
     .with_config(OrchestratorConfig {
-        max_steps: resolve_max_steps(),
+        max_steps,
         estimated_step_cost_usd: if llm_provider.is_acp() { 0.0 } else { 0.01 },
-    });
+    })
+    .with_dynamic_budget(dynamic_budget)
+    .with_completion_gate(cue_core::orchestrator::CompletionGateConfig::full());
 
     let _ = event_tx.send(RuntimeEvent::Log {
         message: format!("Running task with {} ({})…", llm_provider.label(), model),
@@ -2946,20 +2950,34 @@ fn parse_semantic_wait_target(target: &str) -> Option<SemanticWaitSpec> {
     })
 }
 
-/// Default maximum orchestrator steps per task (lifted from 12 to support multi-round desktop workflows).
-const DEFAULT_MAX_STEPS: usize = 24;
-/// Upper bound for `CUE_MAX_STEPS` overrides.
-const MAX_ALLOWED_STEPS: usize = 60;
+/// Default base orchestrator step/turn budget per task before progress-gated auto-extension.
+const DEFAULT_MAX_STEPS: usize = cue_core::orchestrator::DEFAULT_BASE_TURN_BUDGET;
+/// Hard upper cap for dynamic budget auto-extensions and `CUE_MAX_STEPS` overrides.
+const MAX_ALLOWED_STEPS: usize = cue_core::orchestrator::DEFAULT_BUDGET_HARD_CAP;
 
-fn resolve_max_steps_from(raw: Option<&str>) -> usize {
-    raw.and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(1, MAX_ALLOWED_STEPS))
-        .unwrap_or(DEFAULT_MAX_STEPS)
+fn resolve_turn_budget_from(
+    raw: Option<&str>,
+) -> (usize, cue_core::orchestrator::DynamicBudgetConfig) {
+    match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) => (
+            n.clamp(1, MAX_ALLOWED_STEPS),
+            cue_core::orchestrator::DynamicBudgetConfig::disabled(),
+        ),
+        None => (
+            DEFAULT_MAX_STEPS,
+            cue_core::orchestrator::DynamicBudgetConfig::enabled(),
+        ),
+    }
 }
 
-fn resolve_max_steps() -> usize {
+fn resolve_turn_budget() -> (usize, cue_core::orchestrator::DynamicBudgetConfig) {
     let raw = std::env::var("CUE_MAX_STEPS").ok();
-    resolve_max_steps_from(raw.as_deref())
+    resolve_turn_budget_from(raw.as_deref())
+}
+
+#[cfg(test)]
+fn resolve_max_steps_from(raw: Option<&str>) -> usize {
+    resolve_turn_budget_from(raw).0
 }
 
 /// Checks whether `needle` (already lowercase) occurs in `haystack` (already lowercase),
@@ -4025,6 +4043,100 @@ const PLANNER_SYSTEM_PROMPT: &str = concat!(
     "Report done only after the goal is actually complete."
 );
 
+/// Maximum total turns (including the current turn) retained in the planner's rolling
+/// multi-turn conversation window (up to 3 prior user/assistant turns + 1 current user turn).
+const PLANNER_HISTORY_MAX_TURNS: usize = 4;
+/// Maximum number of screenshots retained across the rolling conversation window
+/// (including the current turn's screenshot if attached).
+const PLANNER_HISTORY_MAX_IMAGES: usize = 3;
+
+#[derive(Debug, Clone)]
+struct PlannerTurn {
+    user_text: String,
+    image: Option<ImageAttachment>,
+    assistant_plan: String,
+}
+
+#[derive(Debug, Default)]
+struct PlannerConversation {
+    goal: Option<String>,
+    turns: std::collections::VecDeque<PlannerTurn>,
+    last_history_len: usize,
+}
+
+impl PlannerConversation {
+    fn reset_if_goal_changed(&mut self, goal: &str) {
+        if self.goal.as_deref() != Some(goal) {
+            self.goal = Some(goal.to_string());
+            self.turns.clear();
+            self.last_history_len = 0;
+        }
+    }
+
+    fn build_messages(
+        &self,
+        current_user_text: String,
+        current_image: Option<ImageAttachment>,
+    ) -> Vec<LlmMessage> {
+        let max_prior_turns = PLANNER_HISTORY_MAX_TURNS.saturating_sub(1);
+        let prior_start = self.turns.len().saturating_sub(max_prior_turns);
+        let prior_slice: Vec<&PlannerTurn> = self.turns.iter().skip(prior_start).collect();
+
+        // Collect up to PLANNER_HISTORY_MAX_IMAGES screenshots in chronological order
+        // (older retained screenshots -> current screenshot) and attach them to the
+        // current user message so all providers (including those that only forward
+        // images from the latest user turn) deliver visual history while prior turns
+        // stay byte-identical for prompt-caching stability.
+        let mut recent_images: Vec<ImageAttachment> = Vec::new();
+        if let Some(current_img) = current_image {
+            let max_prior_images = PLANNER_HISTORY_MAX_IMAGES.saturating_sub(1);
+            let mut prior_imgs: Vec<ImageAttachment> = prior_slice
+                .iter()
+                .rev()
+                .filter_map(|t| t.image.clone())
+                .take(max_prior_images)
+                .collect();
+            prior_imgs.reverse();
+            recent_images.extend(prior_imgs);
+            recent_images.push(current_img);
+        }
+
+        let mut messages = Vec::with_capacity(2 + prior_slice.len() * 2);
+        messages.push(LlmMessage::system(PLANNER_SYSTEM_PROMPT));
+        for turn in &prior_slice {
+            messages.push(LlmMessage::user(turn.user_text.clone()));
+            messages.push(LlmMessage::assistant(turn.assistant_plan.clone()));
+        }
+        let mut current_msg = LlmMessage::user(current_user_text);
+        if !recent_images.is_empty() {
+            current_msg = current_msg.with_images(recent_images);
+        }
+        messages.push(current_msg);
+        messages
+    }
+
+    fn record_turn(
+        &mut self,
+        user_text: String,
+        image: Option<ImageAttachment>,
+        assistant_plan: String,
+        history_len: usize,
+    ) {
+        let max_prior_turns = PLANNER_HISTORY_MAX_TURNS.saturating_sub(1);
+        if max_prior_turns > 0 {
+            while self.turns.len() >= max_prior_turns {
+                self.turns.pop_front();
+            }
+            self.turns.push_back(PlannerTurn {
+                user_text,
+                image,
+                assistant_plan,
+            });
+        }
+        self.last_history_len = history_len;
+    }
+}
+
 struct LlmActionPlanner {
     client: LlmClient,
     model: String,
@@ -4033,6 +4145,7 @@ struct LlmActionPlanner {
     screen_map: ScreenMapSlot,
     screenshot_cache: ScreenshotCacheSlot,
     vision_state: VisionStateSlot,
+    conversation: Mutex<PlannerConversation>,
 }
 
 impl LlmActionPlanner {
@@ -4049,8 +4162,24 @@ impl LlmActionPlanner {
 
 /// Planner attempts per LLM turn (first try plus one repair/retry).
 const MAX_PLAN_ATTEMPTS: usize = 2;
-/// Compact output token cap for JSON action-plan turns so models respond crisply and stop fast.
-const PLANNER_MAX_TOKENS: u32 = 384;
+/// Default output token cap for JSON action-plan turns so multi-step batches and
+/// summaries never truncate mid-JSON on fast or reasoning models.
+const PLANNER_MAX_TOKENS: u32 = 2048;
+/// Minimum allowed value for `CUE_PLANNER_MAX_TOKENS` overrides.
+const MIN_PLANNER_MAX_TOKENS: u32 = 512;
+/// Maximum allowed value for `CUE_PLANNER_MAX_TOKENS` overrides.
+const MAX_PLANNER_MAX_TOKENS: u32 = 4096;
+
+fn resolve_planner_max_tokens_from(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|n| n.clamp(MIN_PLANNER_MAX_TOKENS, MAX_PLANNER_MAX_TOKENS))
+        .unwrap_or(PLANNER_MAX_TOKENS)
+}
+
+fn resolve_planner_max_tokens() -> u32 {
+    let raw = std::env::var("CUE_PLANNER_MAX_TOKENS").ok();
+    resolve_planner_max_tokens_from(raw.as_deref())
+}
 /// Minimum number of titled interactive AX controls required to plan without a screenshot.
 const RICH_AX_MIN_INTERACTIVE_CONTROLS: usize = 4;
 /// Backoff before retrying a transient transport / rate-limit error.
@@ -4068,15 +4197,43 @@ impl ActionPlanner for LlmActionPlanner {
                 .event_tx
                 .send(RuntimeEvent::PoseChanged(CuePose::Thinking));
 
-            let history_summary = if history.is_empty() {
-                "None".to_string()
+            let (has_prior_turns, prev_history_len) = self
+                .conversation
+                .lock()
+                .map(|mut conv| {
+                    conv.reset_if_goal_changed(goal);
+                    (!conv.turns.is_empty(), conv.last_history_len)
+                })
+                .unwrap_or((false, 0));
+
+            let (history_header, history_summary) = if history.is_empty() {
+                ("History", "None".to_string())
+            } else if has_prior_turns
+                && history.len() >= prev_history_len
+                && history.first().is_none_or(|rec| {
+                    rec.step.target != cue_core::orchestrator::CONTEXT_DIGEST_TARGET
+                })
+            {
+                let delta = &history[prev_history_len..];
+                let summary = if delta.is_empty() {
+                    "None".to_string()
+                } else {
+                    delta
+                        .iter()
+                        .enumerate()
+                        .map(|(i, rec)| format_step_record(prev_history_len + i, rec))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                ("Recent execution results", summary)
             } else {
-                history
+                let summary = history
                     .iter()
                     .enumerate()
                     .map(|(i, rec)| format_step_record(i, rec))
                     .collect::<Vec<_>>()
-                    .join("\n")
+                    .join("\n");
+                ("History", summary)
             };
 
             let stalled = self
@@ -4165,22 +4322,32 @@ impl ActionPlanner for LlmActionPlanner {
                 user_text.push_str(&focused_note);
             }
             user_text.push_str(&format!(
-                "\nControls:\n{controls_block}\n{screenshot_note}\nHistory:\n{history_summary}"
+                "\nControls:\n{controls_block}\n{screenshot_note}\n{history_header}:\n{history_summary}"
             ));
 
-            let mut messages = vec![LlmMessage::system(PLANNER_SYSTEM_PROMPT)];
-            let mut user_message = LlmMessage::user(user_text);
-            if let Some(frame) = &screenshot {
-                user_message =
-                    user_message.with_image(ImageAttachment::from_bytes_auto(&frame.png_bytes));
-            }
-            messages.push(user_message);
+            let current_image = screenshot
+                .as_ref()
+                .map(|frame| ImageAttachment::from_bytes_auto(&frame.png_bytes));
+            let mut messages = self
+                .conversation
+                .lock()
+                .map(|conv| conv.build_messages(user_text.clone(), current_image.clone()))
+                .unwrap_or_else(|_| {
+                    let mut fallback = vec![LlmMessage::system(PLANNER_SYSTEM_PROMPT)];
+                    let mut msg = LlmMessage::user(user_text.clone());
+                    if let Some(img) = current_image.clone() {
+                        msg = msg.with_image(img);
+                    }
+                    fallback.push(msg);
+                    fallback
+                });
 
+            let planner_max_tokens = resolve_planner_max_tokens();
             let mut total_usage: Option<TokenUsage> = None;
 
             for attempt in 0..MAX_PLAN_ATTEMPTS {
                 let req = LlmRequest::new(self.model.clone(), messages.clone())
-                    .with_max_tokens(PLANNER_MAX_TOKENS);
+                    .with_max_tokens(planner_max_tokens);
                 let response = match self.client.stream_chat(&req).await {
                     Ok(mut stream) => consume_plan_stream(&mut stream).await,
                     Err(err) => Err(err),
@@ -4205,6 +4372,14 @@ impl ActionPlanner for LlmActionPlanner {
                 let usage_pair = total_usage.map(|usage| (self.model.clone(), usage));
                 match parse_plan_strict(&accumulated, usage_pair.clone()) {
                     Ok(plan) => {
+                        if let Ok(mut conv) = self.conversation.lock() {
+                            conv.record_turn(
+                                user_text.clone(),
+                                current_image.clone(),
+                                accumulated.clone(),
+                                history.len(),
+                            );
+                        }
                         if let Some((_, usage)) = &usage_pair {
                             let mode = if screenshot.is_some() {
                                 "vision"
@@ -4925,30 +5100,491 @@ fn extract_json_object(raw: &str) -> Option<&str> {
     None
 }
 
+/// Extracts the first balanced top-level JSON array from model text that may contain
+/// leading/trailing prose or markdown fences around it.
+fn extract_json_array(raw: &str) -> Option<&str> {
+    let start = raw.find('[')?;
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in raw[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else {
+            match ch {
+                '"' => in_string = true,
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return raw.get(start..start + offset + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Strips surrounding markdown code fences (e.g. ```` ```json ... ``` ````) while preserving
+/// inner JSON content.
+fn strip_markdown_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(after_open) = trimmed.strip_prefix("```") {
+        let after_lang = after_open
+            .find('\n')
+            .map(|idx| &after_open[idx + 1..])
+            .unwrap_or(after_open);
+        let body = after_lang
+            .trim_end()
+            .strip_suffix("```")
+            .unwrap_or(after_lang);
+        return body.trim();
+    }
+    trimmed
+}
+
+/// Removes trailing commas before `}` or `]` outside quoted strings.
+fn strip_trailing_commas(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += ch_len;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += ch_len;
+            continue;
+        }
+        if ch == ',' {
+            let mut look = i + ch_len;
+            let mut is_trailing = false;
+            while look < bytes.len() {
+                let next_ch = input[look..].chars().next().unwrap();
+                if next_ch.is_whitespace() {
+                    look += next_ch.len_utf8();
+                } else {
+                    is_trailing = next_ch == '}' || next_ch == ']';
+                    break;
+                }
+            }
+            if is_trailing {
+                i += ch_len;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += ch_len;
+    }
+    out
+}
+
+/// Converts camelCase, PascalCase, kebab-case, or space-separated tokens into canonical
+/// lowercase `snake_case` (e.g. `openApp` -> `open_app`, `dragBetween` -> `drag_between`).
+fn canonical_action_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    let mut prev_was_lower_or_digit = false;
+    let mut prev_was_sep = true;
+    for ch in trimmed.chars() {
+        if ch == '-' || ch == ' ' || ch == '_' {
+            if !prev_was_sep {
+                out.push('_');
+                prev_was_sep = true;
+            }
+            prev_was_lower_or_digit = false;
+        } else if ch.is_ascii_uppercase() {
+            if prev_was_lower_or_digit && !prev_was_sep {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+            prev_was_lower_or_digit = false;
+            prev_was_sep = false;
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_was_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+            prev_was_sep = false;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// Safe op allowlist eligible for 1-character typo repair.
+/// High-risk ops (`shell`, `run_shell`, `applescript`, `browser_script`, `delete_file`,
+/// `send_message`, `submit_form`, etc.) are STRICTLY excluded.
+const SAFE_FUZZY_REPAIR_OPS: &[&str] = &[
+    "press",
+    "click",
+    "type_text",
+    "key",
+    "press_keys",
+    "open_url",
+    "open_app",
+    "drag",
+    "wait_for",
+    "wait_gone",
+];
+
+/// High-risk op tokens that must NEVER be produced or matched via fuzzy repair.
+const HIGH_RISK_OP_TOKENS: &[&str] = &[
+    "shell",
+    "run_shell",
+    "bash",
+    "sh",
+    "zsh",
+    "exec",
+    "applescript",
+    "osascript",
+    "browser_script",
+    "delete_file",
+    "send_message",
+    "submit_form",
+];
+
+/// Computes optimal string alignment (Damerau-Levenshtein) distance between two ASCII strings,
+/// returning `true` iff the edit distance is exactly `1` (one substitution, insertion, deletion,
+/// or adjacent transposition).
+fn is_damerau_distance_one(a: &str, b: &str) -> bool {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (m, n) = (a.len(), b.len());
+    if m.abs_diff(n) > 1 {
+        return false;
+    }
+    if m == n {
+        let mut diffs = Vec::new();
+        for i in 0..m {
+            if a[i] != b[i] {
+                diffs.push(i);
+                if diffs.len() > 2 {
+                    return false;
+                }
+            }
+        }
+        return match diffs.as_slice() {
+            [_] => true,                                                // 1 substitution
+            [i, j] => *j == *i + 1 && a[*i] == b[*j] && a[*j] == b[*i], // 1 adjacent transposition
+            _ => false,
+        };
+    }
+    // Insertion or deletion: ensure `shorter` has length `longer.len() - 1`.
+    let (shorter, longer) = if m < n { (&a, &b) } else { (&b, &a) };
+    let mut i = 0;
+    let mut j = 0;
+    let mut skipped = false;
+    while i < shorter.len() && j < longer.len() {
+        if shorter[i] == longer[j] {
+            i += 1;
+            j += 1;
+        } else if !skipped {
+            skipped = true;
+            j += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Normalizes a planner action op name: camelCase/kebab-case -> snake_case, canonical aliases
+/// (`dragBetween` -> `drag`, `pressKeys` -> `key`), and safe 1-char typo repair against
+/// [`SAFE_FUZZY_REPAIR_OPS`] only (never repairing into high-risk ops).
+fn normalize_and_repair_op_name(raw: &str) -> String {
+    let token = canonical_action_token(raw);
+    if token.is_empty() {
+        return token;
+    }
+    // Canonicalize known aliases first.
+    let canonical = match token.as_str() {
+        "drag_between" | "drag_and_drop" | "mouse_drag" => "drag",
+        "press_keys" | "press_key" | "key_combo" | "hotkey" | "shortcut" | "keypress" => "key",
+        "open_application" | "launch_app" | "launch_application" => "open_app",
+        "wait_until" => "wait_for",
+        "wait_until_gone" | "wait_disappear" => "wait_gone",
+        other => other,
+    };
+    // Already a known exact op, kind, ignored token, or high-risk token: do not fuzzy-rewrite.
+    if action_kind_from_op_name(canonical).is_some()
+        || action_kind_from_kind_name(canonical).is_some()
+        || is_ignored_action_token(canonical)
+        || matches!(canonical, "drag" | "wait_for" | "wait_gone")
+        || HIGH_RISK_OP_TOKENS.contains(&canonical)
+    {
+        return canonical.to_string();
+    }
+    // Strictly refuse fuzzy repair if the token looks like a 1-char typo of any high-risk op.
+    if HIGH_RISK_OP_TOKENS
+        .iter()
+        .any(|risk| is_damerau_distance_one(canonical, risk))
+    {
+        return canonical.to_string();
+    }
+    // Safe 1-char typo repair only when there is a unique match in the safe allowlist.
+    if canonical.len() >= 3 {
+        let mut matches = SAFE_FUZZY_REPAIR_OPS
+            .iter()
+            .copied()
+            .filter(|candidate| is_damerau_distance_one(canonical, candidate));
+        if let Some(first) = matches.next()
+            && matches.next().is_none()
+        {
+            return match first {
+                "press_keys" => "key".to_string(),
+                other => other.to_string(),
+            };
+        }
+    }
+    canonical.to_string()
+}
+
+fn is_recognized_action_op(raw: &str) -> bool {
+    let repaired = normalize_and_repair_op_name(raw);
+    matches!(repaired.as_str(), "drag" | "wait_for" | "wait_gone")
+        || action_kind_from_op_name(&repaired).is_some()
+        || action_kind_from_kind_name(&repaired).is_some()
+}
+
+fn coerce_stringified_scalar(key: &str, value: &mut serde_json::Value) {
+    const TEXT_PRESERVING_KEYS: &[&str] = &[
+        "text", "target", "summary", "label", "pattern", "url", "app", "key", "value", "from",
+        "to", "start", "end", "op", "kind", "status",
+    ];
+    const NUMERIC_KEYS: &[&str] = &[
+        "x",
+        "y",
+        "from_x",
+        "from_y",
+        "to_x",
+        "to_y",
+        "timeout_ms",
+        "delay_ms",
+        "duration_ms",
+        "width",
+        "height",
+    ];
+    let Some(s) = value.as_str() else {
+        return;
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let is_numeric_key = NUMERIC_KEYS.contains(&key);
+    let is_text_preserving = TEXT_PRESERVING_KEYS.contains(&key);
+    if is_numeric_key || !is_text_preserving {
+        if !is_numeric_key {
+            if trimmed.eq_ignore_ascii_case("true") {
+                *value = serde_json::Value::Bool(true);
+                return;
+            }
+            if trimmed.eq_ignore_ascii_case("false") {
+                *value = serde_json::Value::Bool(false);
+                return;
+            }
+        }
+        if let Ok(int_val) = trimmed.parse::<i64>() {
+            *value = serde_json::Value::Number(int_val.into());
+            return;
+        }
+        if let Ok(float_val) = trimmed.parse::<f64>()
+            && float_val.is_finite()
+            && let Some(num) = serde_json::Number::from_f64(float_val)
+        {
+            *value = serde_json::Value::Number(num);
+        }
+    }
+}
+
+fn repair_step_object(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    // Normalize camelCase step keys into snake_case equivalents.
+    const KEY_ALIASES: &[(&str, &str)] = &[
+        ("timeoutMs", "timeout_ms"),
+        ("fromX", "from_x"),
+        ("fromY", "from_y"),
+        ("toX", "to_x"),
+        ("toY", "to_y"),
+        ("delayMs", "delay_ms"),
+        ("durationMs", "duration_ms"),
+    ];
+    for &(camel, snake) in KEY_ALIASES {
+        if !obj.contains_key(snake)
+            && let Some(val) = obj.remove(camel)
+        {
+            obj.insert(snake.to_string(), val);
+        }
+    }
+
+    // Normalize op / kind names (camelCase, kebab-case, safe 1-char typo repair).
+    for field in ["op", "kind"] {
+        if let Some(serde_json::Value::String(raw_op)) = obj.get(field) {
+            let repaired = normalize_and_repair_op_name(raw_op);
+            obj.insert(field.to_string(), serde_json::Value::String(repaired));
+        }
+    }
+
+    // Coerce stringified numbers and booleans.
+    let keys: Vec<String> = obj.keys().cloned().collect();
+    for key in keys {
+        if let Some(val) = obj.get_mut(&key) {
+            coerce_stringified_scalar(&key, val);
+        }
+    }
+}
+
+/// Pure deterministic local repair pass for planner JSON responses.
+///
+/// Strips markdown fences and surrounding prose, removes trailing commas, wraps lone action
+/// objects (e.g. `{"op":"click",...}` or `{"status":"wait_for",...}`) into a valid plan,
+/// coerces stringified numbers/booleans, and normalizes camelCase/kebab-case op names plus
+/// safe 1-char typo repair (strictly excluding high-risk ops).
+pub fn repair_planner_json(raw: &str) -> Result<serde_json::Value, OrchestratorError> {
+    let stripped = strip_markdown_fences(raw);
+    let mut value: serde_json::Value = match serde_json::from_str(stripped) {
+        Ok(v) => v,
+        Err(_) => {
+            let obj_pos = stripped.find('{');
+            let arr_pos = stripped.find('[');
+            let candidate = match (obj_pos, arr_pos) {
+                (Some(o), Some(a)) if a < o => {
+                    extract_json_array(stripped).or_else(|| extract_json_object(stripped))
+                }
+                (Some(_), _) => extract_json_object(stripped),
+                (None, Some(_)) => extract_json_array(stripped),
+                (None, None) => None,
+            }
+            .ok_or_else(|| OrchestratorError::PlannerError("Invalid model plan".into()))?;
+            serde_json::from_str(candidate)
+                .or_else(|_| {
+                    let cleaned = strip_trailing_commas(candidate);
+                    serde_json::from_str(&cleaned)
+                })
+                .map_err(|_| OrchestratorError::PlannerError("Invalid model plan".into()))?
+        }
+    };
+
+    // Bare JSON array of step objects -> wrap into a valid steps plan.
+    if let serde_json::Value::Array(items) = value {
+        value = serde_json::json!({
+            "status": "steps",
+            "steps": items,
+        });
+    }
+
+    if let Some(obj) = value.as_object_mut() {
+        let raw_status = obj
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        match raw_status.as_deref() {
+            Some(status) => {
+                let norm_status = canonical_action_token(status);
+                match norm_status.as_str() {
+                    "done" | "complete" | "completed" => {
+                        obj.insert("status".into(), serde_json::json!("done"));
+                    }
+                    "steps" | "actions" => {
+                        obj.insert("status".into(), serde_json::json!("steps"));
+                    }
+                    "step" | "action" => {
+                        if let Some(single) = obj.remove("step").or_else(|| obj.remove("action")) {
+                            value = serde_json::json!({
+                                "status": "steps",
+                                "steps": [single],
+                            });
+                        } else if obj.contains_key("op") || obj.contains_key("kind") {
+                            let mut lone = obj.clone();
+                            lone.remove("status");
+                            value = serde_json::json!({
+                                "status": "steps",
+                                "steps": [serde_json::Value::Object(lone)],
+                            });
+                        }
+                    }
+                    _ if is_recognized_action_op(status) => {
+                        // e.g. {"status":"wait_for","pattern":"Loaded"} -> wrap into steps plan.
+                        let mut lone = obj.clone();
+                        lone.remove("status");
+                        if !lone.contains_key("op") && !lone.contains_key("kind") {
+                            lone.insert(
+                                "op".into(),
+                                serde_json::Value::String(normalize_and_repair_op_name(status)),
+                            );
+                        }
+                        value = serde_json::json!({
+                            "status": "steps",
+                            "steps": [serde_json::Value::Object(lone)],
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            None => {
+                if obj.contains_key("steps") {
+                    obj.insert("status".into(), serde_json::json!("steps"));
+                } else if obj.contains_key("op") || obj.contains_key("kind") {
+                    let lone = obj.clone();
+                    value = serde_json::json!({
+                        "status": "steps",
+                        "steps": [serde_json::Value::Object(lone)],
+                    });
+                } else if obj.contains_key("summary") {
+                    obj.insert("status".into(), serde_json::json!("done"));
+                }
+            }
+        }
+    }
+
+    // Repair every step object and coerce top-level stringified scalars.
+    if let Some(obj) = value.as_object_mut() {
+        let top_keys: Vec<String> = obj.keys().cloned().collect();
+        for key in top_keys {
+            if key == "steps" {
+                continue;
+            }
+            if let Some(val) = obj.get_mut(&key) {
+                coerce_stringified_scalar(&key, val);
+            }
+        }
+        if let Some(serde_json::Value::Array(steps)) = obj.get_mut("steps") {
+            for step in steps.iter_mut() {
+                if let Some(step_obj) = step.as_object_mut() {
+                    repair_step_object(step_obj);
+                }
+            }
+        }
+    }
+
+    Ok(value)
+}
+
 fn parse_plan_strict(
     raw: &str,
     usage: Option<(String, TokenUsage)>,
 ) -> Result<PlannerOutput, OrchestratorError> {
-    let trimmed = raw.trim();
-    let mut value: serde_json::Value = match serde_json::from_str(trimmed) {
-        Ok(value) => value,
-        Err(_) => {
-            let candidate = extract_json_object(trimmed)
-                .ok_or_else(|| OrchestratorError::PlannerError("Invalid model plan".into()))?;
-            serde_json::from_str(candidate)
-                .map_err(|_| OrchestratorError::PlannerError("Invalid model plan".into()))?
-        }
-    };
-    // Tolerate a missing "status" tag when the shape is unambiguous.
-    if let Some(obj) = value.as_object_mut()
-        && !obj.contains_key("status")
-    {
-        if obj.contains_key("steps") {
-            obj.insert("status".into(), serde_json::json!("steps"));
-        } else if obj.contains_key("summary") {
-            obj.insert("status".into(), serde_json::json!("done"));
-        }
-    }
+    let value = repair_planner_json(raw)?;
     let parsed: RawPlannerJson = serde_json::from_value(value)
         .map_err(|_| OrchestratorError::PlannerError("Invalid model plan".into()))?;
     match parsed {
@@ -5013,10 +5649,6 @@ fn parse_plan_strict(
             })
         }
     }
-}
-
-fn canonical_action_token(raw: &str) -> String {
-    raw.trim().to_ascii_lowercase().replace(['-', ' '], "_")
 }
 
 fn is_drag_action_raw(kind: Option<&str>, op: Option<&str>) -> bool {
@@ -5122,7 +5754,7 @@ fn action_kind_from_op_name(token: &str) -> Option<ActionKind> {
         "type_text" | "type" | "input_text" | "ax_set_value" | "set_value" => {
             Some(ActionKind::TypeText)
         }
-        "key" | "hotkey" | "press_key" | "key_combo" | "shortcut" | "keypress" => {
+        "key" | "hotkey" | "press_key" | "press_keys" | "key_combo" | "shortcut" | "keypress" => {
             Some(ActionKind::KeyCombo)
         }
         "open_url" | "navigate" | "goto" => Some(ActionKind::OpenUrl),
@@ -7590,6 +8222,7 @@ mod tests {
                 screen_map: Arc::clone(&screen_map),
                 screenshot_cache: Arc::new(Mutex::new(None)),
                 vision_state: Arc::new(Mutex::new(VisionState::default())),
+                conversation: Mutex::new(PlannerConversation::default()),
             },
             screen_map,
         )
@@ -8706,7 +9339,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn planner_sends_zero_image_compact_request_with_384_max_tokens_on_rich_ax_turn() {
+    async fn planner_sends_zero_image_compact_request_with_2048_max_tokens_on_rich_ax_turn() {
         let server = MockLlmServer::start(vec![MockSseResponse::Sse {
             body: "{\"status\":\"steps\",\"steps\":[{\"op\":\"press\",\"target\":\"1\"}]}".into(),
             input_tokens: 90,
@@ -8728,7 +9361,7 @@ mod tests {
 
         let requests = server.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0]["max_tokens"], 384);
+        assert_eq!(requests[0]["max_tokens"], PLANNER_MAX_TOKENS);
         // Zero-image turn: user content is plain text (not multimodal array with image_url).
         let user_content = requests[0]["messages"][1]["content"]
             .as_str()
@@ -9088,12 +9721,22 @@ mod tests {
     }
 
     #[test]
-    fn resolve_max_steps_defaults_to_24_and_clamps_override() {
-        assert_eq!(resolve_max_steps_from(None), 24);
-        assert_eq!(resolve_max_steps_from(Some("invalid")), 24);
+    fn resolve_max_steps_defaults_to_30_and_clamps_override() {
+        assert_eq!(resolve_max_steps_from(None), 30);
+        assert_eq!(resolve_max_steps_from(Some("invalid")), 30);
         assert_eq!(resolve_max_steps_from(Some("0")), 1);
         assert_eq!(resolve_max_steps_from(Some("40")), 40);
-        assert_eq!(resolve_max_steps_from(Some("999")), 60);
+        assert_eq!(resolve_max_steps_from(Some("999")), 120);
+
+        let (base, dyn_default) = resolve_turn_budget_from(None);
+        assert_eq!(base, 30);
+        assert!(dyn_default.enabled);
+        assert_eq!(dyn_default.extension_step, 10);
+        assert_eq!(dyn_default.hard_cap, 120);
+
+        let (explicit, dyn_override) = resolve_turn_budget_from(Some("15"));
+        assert_eq!(explicit, 15);
+        assert!(!dyn_override.enabled);
     }
 
     #[test]
@@ -9301,5 +9944,204 @@ mod tests {
             .await
             .unwrap();
         assert!(out.succeeded, "{out:?}");
+    }
+
+    #[test]
+    fn planner_max_tokens_default_is_at_least_2048_and_clamps_env_override() {
+        const { assert!(PLANNER_MAX_TOKENS >= 2048) };
+        assert_eq!(resolve_planner_max_tokens_from(None), PLANNER_MAX_TOKENS);
+        assert_eq!(
+            resolve_planner_max_tokens_from(Some("bad")),
+            PLANNER_MAX_TOKENS
+        );
+        assert_eq!(resolve_planner_max_tokens_from(Some("128")), 512);
+        assert_eq!(resolve_planner_max_tokens_from(Some("1024")), 1024);
+        assert_eq!(resolve_planner_max_tokens_from(Some("9999")), 4096);
+    }
+
+    #[test]
+    fn repair_planner_json_handles_fences_prose_lone_objects_coercion_and_safe_ops() {
+        // 1. Markdown fences + leading prose + trailing comma + camelCase ops + stringified scalars.
+        let fenced = r#"Sure, here is the next plan:
+```json
+{
+  "status": "steps",
+  "steps": [
+    {"op": "openApp", "target": "Safari"},
+    {"op": "typeText", "text": "120", "clear": "true"},
+    {"op": "pressKeys", "key": "Cmd+L"},
+    {"op": "waitFor", "pattern": "Results", "timeoutMs": "2500"},
+    {"op": "dragBetween", "fromX": "10", "fromY": "20", "toX": "300", "toY": "400"},
+  ]
+}
+```
+Done explaining."#;
+        let repaired = repair_planner_json(fenced).expect("fenced JSON must repair");
+        let steps_arr = repaired["steps"].as_array().unwrap();
+        assert_eq!(steps_arr[0]["op"], "open_app");
+        assert_eq!(steps_arr[1]["op"], "type_text");
+        assert_eq!(steps_arr[1]["text"], "120", "text field stays a string");
+        assert_eq!(steps_arr[1]["clear"], true, "stringified bool coerced");
+        assert_eq!(steps_arr[2]["op"], "key");
+        assert_eq!(steps_arr[3]["op"], "wait_for");
+        assert_eq!(
+            steps_arr[3]["timeout_ms"], 2500,
+            "stringified timeout_ms coerced to number"
+        );
+        assert_eq!(steps_arr[4]["op"], "drag");
+        assert_eq!(steps_arr[4]["from_x"], 10);
+        assert_eq!(steps_arr[4]["to_y"], 400);
+
+        let parsed = parse_plan_strict(fenced, None).expect("repaired plan must parse");
+        match parsed {
+            PlannerOutput::Steps { steps, .. } => assert_eq!(steps.len(), 5),
+            other => panic!("expected steps, got {other:?}"),
+        }
+
+        // 2. Lone action objects wrapped automatically.
+        let lone_click = parse_plan_strict(r#"{"op":"click","x":"120","y":"240"}"#, None).unwrap();
+        assert!(matches!(
+            lone_click,
+            PlannerOutput::Steps { ref steps, .. } if steps.len() == 1 && steps[0].kind == ActionKind::Click
+        ));
+        let lone_wait =
+            parse_plan_strict(r#"{"status":"wait_for","pattern":"Loaded"}"#, None).unwrap();
+        assert!(matches!(
+            lone_wait,
+            PlannerOutput::Steps { ref steps, .. } if steps.len() == 1
+        ));
+
+        // 3. Safe 1-char typo repair succeeds on safe ops.
+        let typo_click = parse_plan_strict(
+            r#"{"status":"steps","steps":[{"op":"clcik","target":"OK"}]}"#,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            typo_click,
+            PlannerOutput::Steps { ref steps, .. } if steps[0].kind == ActionKind::Click
+        ));
+        let typo_open = parse_plan_strict(
+            r#"{"status":"steps","steps":[{"op":"opne_app","target":"Finder"}]}"#,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            typo_open,
+            PlannerOutput::Steps { ref steps, .. } if steps[0].kind == ActionKind::OpenApp
+        ));
+
+        // 4. STRICTLY ban fuzzy repair into high-risk ops like shell / applescript.
+        for dangerous_typo in ["shlel", "shel", "run_shel", "applescrip", "osacript"] {
+            let payload = format!(
+                r#"{{"status":"steps","steps":[{{"op":"{dangerous_typo}","target":"rm -rf /"}}]}}"#
+            );
+            assert!(
+                parse_plan_strict(&payload, None).is_err(),
+                "fuzzy repair must NEVER accept high-risk op typo '{dangerous_typo}'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn planner_rolling_conversation_retains_window_caps_images_and_keeps_system_prefix() {
+        let server = MockLlmServer::start(
+            (0..5)
+                .map(|i| MockSseResponse::Sse {
+                    body: format!(
+                        r#"{{"status":"steps","steps":[{{"op":"click","target":"Btn{i}"}}]}}"#
+                    ),
+                    input_tokens: 100,
+                    output_tokens: 20,
+                })
+                .collect(),
+        );
+        let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatform::new());
+        let (planner, _) = test_planner(&server, "gpt-4o-mini", backend);
+
+        let mut history = Vec::new();
+        for turn in 0..5 {
+            let state = WorldState {
+                frontmost_app: "Safari".into(),
+                window_title: format!("Page {turn}"),
+                page_url: format!("https://example.com/{turn}"),
+                visible_controls: vec![format!("Btn{turn}")],
+                ..Default::default()
+            };
+            let _ = planner
+                .next_plan("multi-turn browse", &state, &history)
+                .await
+                .unwrap();
+            history.push(StepRecord {
+                step: ActionStep::new(ActionKind::Click, format!("Btn{turn}")),
+                outcome: StepOutcome::Executed(StepOutput::ok(format!("clicked Btn{turn}"))),
+            });
+        }
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 5);
+
+        // System prompt must be identical across every turn for prompt-caching stability,
+        // and max_tokens must be >= 2048.
+        let expected_system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        for (idx, req) in requests.iter().enumerate() {
+            assert_eq!(
+                req["messages"][0]["content"].as_str().unwrap(),
+                expected_system,
+                "system prefix must stay identical on turn {idx}"
+            );
+            assert!(
+                req["max_tokens"].as_u64().unwrap() >= 2048,
+                "max_tokens must be >= 2048"
+            );
+        }
+
+        // Turn 1: [system, u0] = 2 messages.
+        assert_eq!(requests[0]["messages"].as_array().unwrap().len(), 2);
+        // Turn 2: [system, u0, a0, u1] = 4 messages, and u1 carries step 1 execution result.
+        let req1_msgs = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(req1_msgs.len(), 4);
+        assert_eq!(req1_msgs[2]["role"], "assistant");
+        assert!(req1_msgs[2]["content"].as_str().unwrap().contains("Btn0"));
+        let req1_u1_text = req1_msgs[3]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["type"] == "text")
+            .unwrap()["text"]
+            .as_str()
+            .unwrap();
+        assert!(req1_u1_text.contains("clicked Btn0"));
+
+        // Turn 5: rolling window caps at 4 turns (1 system + 3 prior user/assistant + 1 current user = 8).
+        let req4_msgs = requests[4]["messages"].as_array().unwrap();
+        assert_eq!(req4_msgs.len(), 8);
+
+        // Image cap: at most PLANNER_HISTORY_MAX_IMAGES (3) images in any request.
+        for (idx, req) in requests.iter().enumerate() {
+            let image_count: usize = req["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    m["content"]
+                        .as_array()
+                        .map(|parts| parts.iter().filter(|p| p["type"] == "image_url").count())
+                        .unwrap_or(0)
+                })
+                .sum();
+            assert!(
+                image_count <= PLANNER_HISTORY_MAX_IMAGES,
+                "turn {idx} attached {image_count} images, exceeding cap {PLANNER_HISTORY_MAX_IMAGES}"
+            );
+            if idx >= 2 {
+                assert_eq!(
+                    image_count, PLANNER_HISTORY_MAX_IMAGES,
+                    "turn {idx} should retain the last {PLANNER_HISTORY_MAX_IMAGES} screenshots"
+                );
+            }
+        }
+
+        server.join();
     }
 }

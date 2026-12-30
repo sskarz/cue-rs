@@ -4096,40 +4096,38 @@ impl PlatformStepExecutor {
                 )))
             }
             ResolvedClickTarget::AxNode { id, center } => {
+                // Prefer a real physical pointer click at the resolved on-screen anchor (which
+                // includes first-segment targeting for AXDateTimeArea and works reliably across
+                // native modal sheets, popup menus, web controls, and all 3 OSes where AXPress
+                // can return Ok while silently dropping the interaction). Fall back to AXPress
+                // only when the control has no on-screen bounds or pointer injection fails.
                 if let Some((cx, cy)) = center {
                     self.cursor.show_click(cx, cy);
+                    match self.backend.click(cx, cy, MouseButton::Left) {
+                        Ok(()) => {
+                            self.record_last_pointer(cx, cy, "click");
+                            return Ok(StepOutput::ok(format!(
+                                "Clicked \"{label}\" at ({cx:.0}, {cy:.0})"
+                            )));
+                        }
+                        Err(click_err) => {
+                            if self.backend.perform_press(id).is_ok() {
+                                self.record_last_pointer(cx, cy, "click");
+                                return Ok(StepOutput::ok(format!(
+                                    "Clicked \"{label}\" at ({cx:.0}, {cy:.0}) via AXPress fallback"
+                                )));
+                            }
+                            return Err(OrchestratorError::ExecutorError(format!(
+                                "Could not click \"{label}\" at ({cx:.0}, {cy:.0}): {click_err}"
+                            )));
+                        }
+                    }
                 }
                 match self.backend.perform_press(id) {
-                    Ok(()) => {
-                        if let Some((cx, cy)) = center {
-                            self.record_last_pointer(cx, cy, "click");
-                        }
-                        Ok(StepOutput::ok(match center {
-                            Some((cx, cy)) => format!("Clicked \"{label}\" at ({cx:.0}, {cy:.0})"),
-                            None => format!("Clicked \"{label}\""),
-                        }))
-                    }
-                    Err(ax_err) => {
-                        // Windows/Linux do not implement native AXPress, and some AX nodes reject
-                        // AXPress even on macOS. Fall back to a real pointer click at the control's
-                        // on-screen center instead of failing the whole task.
-                        let Some((cx, cy)) = center else {
-                            return Ok(StepOutput::failed(format!(
-                                "Could not press \"{label}\" ({ax_err}) and control has no on-screen bounds; click its visible norm1000 (x,y) coordinates from the screenshot instead."
-                            )));
-                        };
-                        self.backend
-                            .click(cx, cy, MouseButton::Left)
-                            .map_err(|click_err| {
-                                OrchestratorError::ExecutorError(format!(
-                                    "Could not press \"{label}\" ({ax_err}) and pointer click at ({cx:.0}, {cy:.0}) failed: {click_err}"
-                                ))
-                            })?;
-                        self.record_last_pointer(cx, cy, "click");
-                        Ok(StepOutput::ok(format!(
-                            "Clicked \"{label}\" at ({cx:.0}, {cy:.0}) via pointer fallback"
-                        )))
-                    }
+                    Ok(()) => Ok(StepOutput::ok(format!("Clicked \"{label}\""))),
+                    Err(ax_err) => Ok(StepOutput::failed(format!(
+                        "Could not press \"{label}\" ({ax_err}) and control has no on-screen bounds; click its visible norm1000 (x,y) coordinates from the screenshot instead."
+                    ))),
                 }
             }
         }
@@ -9888,7 +9886,11 @@ mod tests {
         let step = ActionStep::new(ActionKind::Click, "Ask Cue").with_label("Ask Cue");
         let out = executor.execute_step(&step).await.unwrap();
         assert!(out.succeeded, "{out:?}");
-        assert!(out.summary.contains("pointer fallback"), "{}", out.summary);
+        assert!(
+            out.summary.contains("Clicked \"Ask Cue\" at (720, 30)"),
+            "{}",
+            out.summary
+        );
         // Default mock node "Ask Cue" has bounds (640, 12, 160, 36) -> centre (720, 30).
         assert_eq!(
             platform.inner.recorded_inputs(),

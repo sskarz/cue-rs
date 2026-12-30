@@ -2899,19 +2899,56 @@ const MIN_SEMANTIC_WAIT_TIMEOUT_MS: u64 = 50;
 const MAX_SEMANTIC_WAIT_TIMEOUT_MS: u64 = 30_000;
 /// Default scroll wheel delta (in logical points) for instant local scroll commands.
 const LOCAL_SCROLL_STEP_DELTA: f32 = 320.0;
-/// Internal `ActionStep.target` prefix for pointer drag actions (`__cue_drag__:x1,y1->x2,y2`).
+/// Internal `ActionStep.target` prefix for pointer drag actions (`__cue_drag__:x1,y1->x2,y2[@duration_ms]`).
 const DRAG_TARGET_PREFIX: &str = "__cue_drag__:";
+/// Default drag duration in milliseconds when the planner omits `duration_ms`.
+const DEFAULT_DRAG_DURATION_MS: u64 = 240;
+/// Minimum clamped drag duration in milliseconds.
+const MIN_DRAG_DURATION_MS: u64 = 60;
+/// Maximum clamped drag duration in milliseconds.
+const MAX_DRAG_DURATION_MS: u64 = 2000;
+/// Internal `ActionStep.target` prefix for double-click actions (`__cue_double_click__:<target>`).
+const DOUBLE_CLICK_TARGET_PREFIX: &str = "__cue_double_click__:";
+/// Internal `ActionStep.target` prefix for right-click actions (`__cue_right_click__:<target>`).
+const RIGHT_CLICK_TARGET_PREFIX: &str = "__cue_right_click__:";
+/// Internal `ActionStep.target` prefix for hover / pointer move actions (`__cue_hover__:<target>`).
+const HOVER_TARGET_PREFIX: &str = "__cue_hover__:";
 /// Internal `ActionStep.target` prefix for coordinate scroll actions (`__cue_scroll__:x,y:dx,dy`).
 const SCROLL_TARGET_PREFIX: &str = "__cue_scroll__:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerOpKind {
+    DoubleClick,
+    RightClick,
+    Hover,
+}
+
+impl PointerOpKind {
+    const fn prefix(self) -> &'static str {
+        match self {
+            PointerOpKind::DoubleClick => DOUBLE_CLICK_TARGET_PREFIX,
+            PointerOpKind::RightClick => RIGHT_CLICK_TARGET_PREFIX,
+            PointerOpKind::Hover => HOVER_TARGET_PREFIX,
+        }
+    }
+}
+
+fn clamp_drag_duration_ms(duration_ms: Option<u64>) -> u64 {
+    duration_ms
+        .map(|ms| ms.clamp(MIN_DRAG_DURATION_MS, MAX_DRAG_DURATION_MS))
+        .unwrap_or(DEFAULT_DRAG_DURATION_MS)
+}
 
 fn encode_drag_step(
     from_x: f32,
     from_y: f32,
     to_x: f32,
     to_y: f32,
+    duration_ms: Option<u64>,
     label: Option<String>,
 ) -> ActionStep {
-    let target = format!("{DRAG_TARGET_PREFIX}{from_x},{from_y}->{to_x},{to_y}");
+    let clamped_ms = clamp_drag_duration_ms(duration_ms);
+    let target = format!("{DRAG_TARGET_PREFIX}{from_x},{from_y}->{to_x},{to_y}@{clamped_ms}");
     let label = label
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -2919,12 +2956,52 @@ fn encode_drag_step(
     ActionStep::new(ActionKind::Click, target).with_label(label)
 }
 
-fn parse_drag_target(target: &str) -> Option<(f32, f32, f32, f32)> {
+fn parse_drag_target_with_duration(target: &str) -> Option<(f32, f32, f32, f32, u64)> {
     let rest = target.trim().strip_prefix(DRAG_TARGET_PREFIX)?;
-    let (from_raw, to_raw) = rest.split_once("->")?;
+    let (from_raw, to_and_duration) = rest.split_once("->")?;
+    let (to_raw, duration_ms) = if let Some((coords, dur_raw)) = to_and_duration.split_once('@') {
+        let parsed = dur_raw.trim().parse::<u64>().ok()?;
+        (coords, clamp_drag_duration_ms(Some(parsed)))
+    } else {
+        (to_and_duration, DEFAULT_DRAG_DURATION_MS)
+    };
     let (from_x, from_y) = parse_xy(from_raw)?;
     let (to_x, to_y) = parse_xy(to_raw)?;
-    Some((from_x, from_y, to_x, to_y))
+    Some((from_x, from_y, to_x, to_y, duration_ms))
+}
+
+fn parse_drag_target(target: &str) -> Option<(f32, f32, f32, f32)> {
+    parse_drag_target_with_duration(target).map(|(fx, fy, tx, ty, _)| (fx, fy, tx, ty))
+}
+
+fn encode_pointer_op_step(
+    pointer_op: PointerOpKind,
+    target: &str,
+    label: Option<String>,
+) -> ActionStep {
+    let encoded_target = format!("{}{}", pointer_op.prefix(), target.trim());
+    let mut step = ActionStep::new(ActionKind::Click, encoded_target);
+    if let Some(label) = label
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        step = step.with_label(label);
+    }
+    step
+}
+
+fn parse_pointer_op_target(target: &str) -> Option<(PointerOpKind, &str)> {
+    let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix(DOUBLE_CLICK_TARGET_PREFIX) {
+        return Some((PointerOpKind::DoubleClick, rest.trim()));
+    }
+    if let Some(rest) = trimmed.strip_prefix(RIGHT_CLICK_TARGET_PREFIX) {
+        return Some((PointerOpKind::RightClick, rest.trim()));
+    }
+    if let Some(rest) = trimmed.strip_prefix(HOVER_TARGET_PREFIX) {
+        return Some((PointerOpKind::Hover, rest.trim()));
+    }
+    None
 }
 
 fn encode_scroll_step(x: f32, y: f32, dx: f32, dy: f32, label: Option<String>) -> ActionStep {
@@ -3600,9 +3677,12 @@ struct VisionState {
     last_sharp_app: Option<String>,
     pending_filmstrip: Vec<TimestampedFrame>,
     last_pointer_action: Option<LastPointerAction>,
+    pending_capture_pointer: Option<(f32, f32)>,
     last_pointer_click_at: Option<Instant>,
     cv_watcher: SettleWatcher,
     last_cv_metrics: Option<FrameDiffMetrics>,
+    last_luma_frame: Option<LumaFrame>,
+    last_body_changed: Option<bool>,
 }
 
 type VisionStateSlot = Arc<Mutex<VisionState>>;
@@ -3692,10 +3772,21 @@ impl PlatformStepExecutor {
                 logical_y,
                 kind,
             });
-            if kind == "click" {
+            vs.pending_capture_pointer = Some((logical_x, logical_y));
+            if matches!(kind, "click" | "double_click" | "right_click") {
                 vs.last_pointer_click_at = Some(Instant::now());
             }
         }
+    }
+
+    /// Returns the exact logical `(x, y)` of the most recent pointer action (`Click`,
+    /// `DoubleClick`, `RightClick`, `Drag` end, `MoveMouse`) from the current turn and clears
+    /// the slot so it is consumed once by `observe()`.
+    fn last_pointer_logical_for_next_capture(&self) -> Option<(f32, f32)> {
+        self.vision_state
+            .lock()
+            .ok()
+            .and_then(|mut vs| vs.pending_capture_pointer.take())
     }
 
     fn had_recent_pointer_click(&self) -> bool {
@@ -3907,7 +3998,6 @@ impl PlatformStepExecutor {
     }
 
     /// Non-blocking double-click helper wired to `CursorDriver::show_double_click`.
-    #[allow(dead_code)]
     fn double_click_at(&self, x: f32, y: f32) -> Result<StepOutput, OrchestratorError> {
         self.cursor.show_double_click(x, y);
         self.backend
@@ -3922,7 +4012,6 @@ impl PlatformStepExecutor {
     }
 
     /// Non-blocking right-click helper wired to `CursorDriver::show_right_click`.
-    #[allow(dead_code)]
     fn right_click_at(&self, x: f32, y: f32) -> Result<StepOutput, OrchestratorError> {
         self.cursor.show_right_click(x, y);
         self.backend
@@ -3937,7 +4026,6 @@ impl PlatformStepExecutor {
     }
 
     /// Non-blocking pointer move/hover helper wired to `CursorDriver::show_move`.
-    #[allow(dead_code)]
     fn move_mouse_to(&self, x: f32, y: f32) -> Result<StepOutput, OrchestratorError> {
         self.cursor.show_move(x, y);
         self.backend.move_mouse(x, y).map_err(|err| {
@@ -3945,6 +4033,7 @@ impl PlatformStepExecutor {
                 "Move mouse to ({x:.0}, {y:.0}) failed: {err}"
             ))
         })?;
+        self.record_last_pointer(x, y, "hover");
         Ok(StepOutput::ok(format!("Moved pointer to ({x:.0}, {y:.0})")))
     }
 
@@ -4109,17 +4198,17 @@ impl PlatformStepExecutor {
 
     /// Native drag helper wired to `CursorDriver::show_drag` and the platform
     /// `InputInjector::drag` (button-down at the origin, interpolated movement, button-up).
-    /// Passing `0` ms lets each platform use its own default drag duration.
     fn drag_between(
         &self,
         from_x: f32,
         from_y: f32,
         to_x: f32,
         to_y: f32,
+        duration_ms: u64,
     ) -> Result<StepOutput, OrchestratorError> {
         self.cursor.show_drag(from_x, from_y, to_x, to_y);
         self.backend
-            .drag(from_x, from_y, to_x, to_y, 0)
+            .drag(from_x, from_y, to_x, to_y, duration_ms)
             .map_err(|err| {
                 OrchestratorError::ExecutorError(format!(
                     "Drag ({from_x:.0}, {from_y:.0}) to ({to_x:.0}, {to_y:.0}) failed: {err}"
@@ -4138,6 +4227,7 @@ impl PlatformStepExecutor {
         raw_from_y: f32,
         raw_to_x: f32,
         raw_to_y: f32,
+        duration_ms: u64,
     ) -> Result<StepOutput, OrchestratorError> {
         let mapping = self.current_mapping();
         let Some((from_x, from_y)) = resolve_click_point(raw_from_x, raw_from_y, mapping) else {
@@ -4152,13 +4242,92 @@ impl PlatformStepExecutor {
                 step.target
             )));
         };
-        self.drag_between(from_x, from_y, to_x, to_y)
+        self.drag_between(from_x, from_y, to_x, to_y, duration_ms)
+    }
+
+    fn pointer_op_step(
+        &self,
+        step: &ActionStep,
+        pointer_op: PointerOpKind,
+        inner_target: &str,
+    ) -> Result<StepOutput, OrchestratorError> {
+        let dispatch = |x: f32, y: f32| match pointer_op {
+            PointerOpKind::DoubleClick => self.double_click_at(x, y),
+            PointerOpKind::RightClick => self.right_click_at(x, y),
+            PointerOpKind::Hover => self.move_mouse_to(x, y),
+        };
+        if let Some((raw_x, raw_y)) = parse_xy(inner_target) {
+            let Some((base_x, base_y)) = resolve_click_point(raw_x, raw_y, self.current_mapping())
+            else {
+                return Ok(StepOutput::failed(format!(
+                    "Invalid pointer coordinates \"{}\"; output concrete visible norm1000 (x,y) coordinates like \"420,310\" from the screenshot instead.",
+                    inner_target
+                )));
+            };
+            let (x, y) = if pointer_op == PointerOpKind::Hover {
+                (base_x, base_y)
+            } else {
+                match self.cached_snapshot() {
+                    Some(snapshot) => {
+                        let (sx, sy, _) = apply_near_miss_snap(&snapshot, base_x, base_y);
+                        (sx, sy)
+                    }
+                    None => (base_x, base_y),
+                }
+            };
+            return dispatch(x, y);
+        }
+        if is_coordinate_placeholder(inner_target) {
+            return Ok(StepOutput::failed(format!(
+                "Invalid coordinate placeholder \"{inner_target}\". Inspect the attached screenshot and output concrete numeric coordinates like \"420,310\", never literal placeholders like \"x,y\"."
+            )));
+        }
+        let label = step
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(inner_target);
+        if label.is_empty() {
+            return Ok(StepOutput::failed("Pointer step has an empty target"));
+        }
+        if is_coordinate_placeholder(label) {
+            return Ok(StepOutput::failed(format!(
+                "Invalid coordinate placeholder \"{label}\". Inspect the attached screenshot and output concrete numeric coordinates like \"420,310\", never literal placeholders like \"x,y\"."
+            )));
+        }
+        let snapshot = self.snapshot_for_action().map_err(|err| {
+            OrchestratorError::ExecutorError(format!(
+                "Could not read the accessibility tree to find \"{label}\": {err}"
+            ))
+        })?;
+        let Some(resolved) = self.resolve_click_target(&snapshot, label) else {
+            return Ok(StepOutput::failed(format!(
+                "Could not locate UI control \"{label}\" by title; use its visible norm1000 (x,y) coordinates (like \"420,310\", never literal \"x,y\") from the screenshot instead."
+            )));
+        };
+        let point = match resolved {
+            ResolvedClickTarget::OcrPoint { x, y } => Some((x, y)),
+            ResolvedClickTarget::AxNode { center, .. } => center,
+        };
+        let Some((x, y)) = point else {
+            return Ok(StepOutput::failed(format!(
+                "Control \"{label}\" has no on-screen bounds; use its visible norm1000 (x,y) coordinates from the screenshot instead."
+            )));
+        };
+        dispatch(x, y)
     }
 
     fn click_step(&self, step: &ActionStep) -> Result<StepOutput, OrchestratorError> {
-        // Native pointer drags (`{"op":"drag","from":"x1,y1","to":"x2,y2"}`).
-        if let Some((from_x, from_y, to_x, to_y)) = parse_drag_target(&step.target) {
-            return self.drag_step(step, from_x, from_y, to_x, to_y);
+        // Native pointer drags (`{"op":"drag","from":"x1,y1","to":"x2,y2","duration_ms":240}`).
+        if let Some((from_x, from_y, to_x, to_y, duration_ms)) =
+            parse_drag_target_with_duration(&step.target)
+        {
+            return self.drag_step(step, from_x, from_y, to_x, to_y, duration_ms);
+        }
+        // Extended pointer actions (`double_click`, `right_click`, `hover`).
+        if let Some((pointer_op, inner_target)) = parse_pointer_op_target(&step.target) {
+            return self.pointer_op_step(step, pointer_op, inner_target);
         }
         // Coordinate clicks (e.g. vision grounding / platforms without accessible titles).
         if let Some((raw_x, raw_y)) = parse_xy(&step.target) {
@@ -4514,6 +4683,10 @@ impl StepExecutor for PlatformStepExecutor {
                     })
                     .unwrap_or_default();
 
+            // Consume the most recent pointer action's logical coordinates once per observe()
+            // so post-action screenshot capture can composite the red calibration crosshair.
+            let next_capture_pointer = this.last_pointer_logical_for_next_capture();
+
             // Run AX tree walk, optional screenshot + display geometry capture, and focused
             // browser URL lookup concurrently inside a blocking worker so wall-clock
             // observation time is max(...) instead of the sequential sum.
@@ -4552,6 +4725,8 @@ impl StepExecutor for PlatformStepExecutor {
                             }
                             let frame = if use_sharp {
                                 backend.capture_sharp_png()
+                            } else if next_capture_pointer.is_some() {
+                                backend.capture_screen_with_marker(next_capture_pointer)
                             } else {
                                 backend.capture_active_window_or_primary()
                             }
@@ -4679,7 +4854,11 @@ impl StepExecutor for PlatformStepExecutor {
             }
 
             let observed_cv_luma = if let Some((frame, mapping)) = screenshot_pair {
-                let luma = LumaFrame::from_image_bytes(&frame.png_bytes);
+                let luma = this
+                    .backend
+                    .latest_luma_thumb_96x54()
+                    .and_then(|bytes| LumaFrame::from_raw_luma_96x54(&bytes))
+                    .or_else(|| LumaFrame::from_image_bytes(&frame.png_bytes));
                 if frame.width <= HISTORY_IMAGE_MAX_WIDTH {
                     this.screen_history.push(frame.clone());
                 } else if let Some(light_frame) = lightweight_history_frame {
@@ -4697,8 +4876,15 @@ impl StepExecutor for PlatformStepExecutor {
             if let Ok(mut vs) = this.vision_state.lock() {
                 vs.last_pointer_click_at = None;
                 if let Some(luma) = observed_cv_luma {
+                    vs.last_body_changed = vs
+                        .last_luma_frame
+                        .as_ref()
+                        .map(|prev| prev.diff_body_changed(&luma));
+                    vs.last_luma_frame = Some(luma.clone());
                     let (_, metrics) = vs.cv_watcher.push(luma);
                     vs.last_cv_metrics = metrics;
+                } else {
+                    vs.last_body_changed = None;
                 }
                 let fp = WorldFingerprint {
                     frontmost_app: app_name.clone(),
@@ -4751,10 +4937,10 @@ impl StepExecutor for PlatformStepExecutor {
     }
 
     fn last_observation_visibly_changed(&self) -> Option<bool> {
-        self.vision_state
-            .lock()
-            .ok()
-            .and_then(|vs| vs.last_cv_metrics.map(|metrics| !metrics.is_settled))
+        self.vision_state.lock().ok().and_then(|vs| {
+            vs.last_body_changed
+                .or_else(|| vs.last_cv_metrics.map(|metrics| !metrics.is_settled))
+        })
     }
 
     fn uses_light_observe(&self) -> bool {
@@ -4894,7 +5080,10 @@ impl ChannelConfirmationHandler {
         if let Some((x, y, _, _)) = parse_drag_target(&step.target) {
             return Some(RectF::new(x - 22.0, y - 22.0, 44.0, 44.0));
         }
-        if let Some((x, y)) = parse_xy(&step.target) {
+        let target = parse_pointer_op_target(&step.target)
+            .map(|(_, inner)| inner)
+            .unwrap_or_else(|| step.target.trim());
+        if let Some((x, y)) = parse_xy(target) {
             return Some(RectF::new(x - 22.0, y - 22.0, 44.0, 44.0));
         }
         let label = step
@@ -4902,7 +5091,7 @@ impl ChannelConfirmationHandler {
             .as_deref()
             .map(str::trim)
             .filter(|l| !l.is_empty())
-            .unwrap_or_else(|| step.target.trim());
+            .unwrap_or(target);
         if label.is_empty() {
             return None;
         }
@@ -4990,7 +5179,8 @@ const PLANNER_SYSTEM_PROMPT: &str = concat!(
     "1) {\"status\":\"done\",\"summary\":\"concise result for the user\"}\n",
     "2) {\"status\":\"steps\",\"steps\":[{\"op\":\"press\",\"target\":\"exact visible control title\"}]}\n",
     "Allowed ops: press (click a visible control by its exact accessibility title; prefer titles; only when no listed control matches, output concrete normalized 0..1000 integer coordinates like \"420,310\" where 0,0 is top-left and 1000,1000 is bottom-right of the attached screenshot, never literal placeholders like \"x,y\"), ",
-    "drag (drag the pointer from start to end: {\"op\":\"drag\",\"from\":\"120,240\",\"to\":\"420,360\"} using normalized 0..1000 integer coordinates relative to the attached screenshot or Controls; use drag to draw on canvases, move sliders, or reorder items), ",
+    "drag (drag the pointer from start to end: {\"op\":\"drag\",\"from\":\"120,240\",\"to\":\"420,360\"} with optional \"duration_ms\" 60-2000, default 240, using normalized 0..1000 integer coordinates relative to the attached screenshot or Controls; use drag to draw on canvases, move sliders, or reorder items), ",
+    "double_click / right_click / hover (double-click, context-click, or hover over a visible control title or normalized 0..1000 \"x,y\" coordinates: {\"op\":\"double_click\",\"target\":\"...\"}, {\"op\":\"right_click\",\"target\":\"...\"}, {\"op\":\"hover\",\"target\":\"...\"}), ",
     "scroll (scroll over a container at normalized 0..1000 coordinates: {\"op\":\"scroll\",\"target\":\"500,400\",\"direction\":\"down\"} or optional numeric \"dy\" where negative scrolls down and positive scrolls up), ",
     "type_text (put the words to type in \"text\"; include \"target\" only when the current screen state lists a field with that exact visible title; does not submit), ",
     "In a browser, focus the address bar with key \"Cmd+L\", then type_text the URL or search query with no target, then key \"Return\". ",
@@ -6266,6 +6456,8 @@ struct RawStepJson {
     frames: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_u64")]
     interval_ms: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    duration_ms: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_f32")]
     x: Option<f32>,
     #[serde(default, deserialize_with = "de_opt_f32")]
@@ -6968,6 +7160,9 @@ fn normalize_and_repair_op_name(raw: &str) -> String {
     // Canonicalize known aliases first.
     let canonical = match token.as_str() {
         "drag_between" | "drag_and_drop" | "mouse_drag" => "drag",
+        "double_click" | "dblclick" | "doubleclick" => "double_click",
+        "right_click" | "rightclick" | "context_click" => "right_click",
+        "hover" | "move_mouse" | "move" | "mouse_move" => "hover",
         "scroll_at" | "scroll_down" | "scroll_up" | "mouse_scroll" | "wheel" => "scroll",
         "press_keys" | "press_key" | "key_combo" | "hotkey" | "shortcut" | "keypress" => "key",
         "open_application" | "launch_app" | "launch_application" => "open_app",
@@ -6985,7 +7180,15 @@ fn normalize_and_repair_op_name(raw: &str) -> String {
         || is_ignored_action_token(canonical)
         || matches!(
             canonical,
-            "drag" | "scroll" | "wait" | "wait_for" | "wait_gone" | "screen_history"
+            "drag"
+                | "double_click"
+                | "right_click"
+                | "hover"
+                | "scroll"
+                | "wait"
+                | "wait_for"
+                | "wait_gone"
+                | "screen_history"
         )
         || HIGH_RISK_OP_TOKENS.contains(&canonical)
     {
@@ -7312,6 +7515,12 @@ fn parse_plan_strict(
                     parsed_steps.push(parse_drag_step(raw_step)?);
                     continue;
                 }
+                if let Some(pointer_op) =
+                    pointer_op_kind_from_raw(raw_step.kind.as_deref(), raw_step.op.as_deref())
+                {
+                    parsed_steps.push(parse_pointer_op_step(raw_step, pointer_op)?);
+                    continue;
+                }
                 if is_scroll_action_raw(raw_step.kind.as_deref(), raw_step.op.as_deref()) {
                     parsed_steps.push(parse_scroll_step(raw_step));
                     continue;
@@ -7427,7 +7636,70 @@ fn parse_drag_step(raw: RawStepJson) -> Result<ActionStep, OrchestratorError> {
         ));
     };
 
-    Ok(encode_drag_step(from_x, from_y, to_x, to_y, raw.label))
+    Ok(encode_drag_step(
+        from_x,
+        from_y,
+        to_x,
+        to_y,
+        raw.duration_ms,
+        raw.label,
+    ))
+}
+
+fn pointer_op_kind_from_raw(kind: Option<&str>, op: Option<&str>) -> Option<PointerOpKind> {
+    for raw in [kind, op].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match canonical_action_token(trimmed).as_str() {
+            "double_click" | "dblclick" | "doubleclick" => return Some(PointerOpKind::DoubleClick),
+            "right_click" | "rightclick" | "context_click" => {
+                return Some(PointerOpKind::RightClick);
+            }
+            "hover" | "move_mouse" | "move" | "mouse_move" => return Some(PointerOpKind::Hover),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_pointer_op_step(
+    raw: RawStepJson,
+    pointer_op: PointerOpKind,
+) -> Result<ActionStep, OrchestratorError> {
+    let RawStepJson {
+        target: raw_target,
+        text,
+        value,
+        label,
+        x,
+        y,
+        ..
+    } = raw;
+    let mut target = raw_target;
+    if target.trim().is_empty()
+        && let (Some(px), Some(py)) = (x, y)
+        && px.is_finite()
+        && py.is_finite()
+    {
+        target = format!("{px},{py}");
+    }
+    if target.trim().is_empty() {
+        target = text.or(value).unwrap_or_default();
+    }
+    if target.trim().is_empty()
+        && let Some(label_text) = label.as_deref()
+        && !label_text.trim().is_empty()
+    {
+        target = label_text.to_string();
+    }
+    if target.trim().is_empty() {
+        return Err(OrchestratorError::PlannerError(
+            "Empty pointer action target".into(),
+        ));
+    }
+    Ok(encode_pointer_op_step(pointer_op, &target, label))
 }
 
 fn is_scroll_action_raw(kind: Option<&str>, op: Option<&str>) -> bool {
@@ -8751,7 +9023,7 @@ mod tests {
         let backend: Arc<dyn PlatformBackend> = mock.clone();
         let executor = test_executor(backend, None);
         let output = executor
-            .drag_between(120.0, 240.0, 420.0, 560.0)
+            .drag_between(120.0, 240.0, 420.0, 560.0, DEFAULT_DRAG_DURATION_MS)
             .expect("native drag should succeed");
         assert!(output.succeeded, "{}", output.summary);
         assert!(output.summary.contains("(120, 240)"));
@@ -8763,7 +9035,7 @@ mod tests {
                 from_y: 240.0,
                 to_x: 420.0,
                 to_y: 560.0,
-                duration_ms: 0,
+                duration_ms: DEFAULT_DRAG_DURATION_MS,
             }],
             "drag_between must press at the origin and release at the destination via InputInjector::drag, not only move the pointer"
         );
@@ -12124,7 +12396,7 @@ mod tests {
                 from_y: 180.0,
                 to_x: 432.0,
                 to_y: 360.0,
-                duration_ms: 0,
+                duration_ms: DEFAULT_DRAG_DURATION_MS,
             }]
         );
 
@@ -14345,6 +14617,198 @@ Done explaining."#;
         assert!(
             elapsed >= Duration::from_millis(450),
             "wait step should sleep for clamped duration, elapsed={elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn planner_parses_guards_and_executes_double_click_right_click_hover_and_timed_drag() {
+        assert!(PLANNER_SYSTEM_PROMPT.contains("double_click"));
+        assert!(PLANNER_SYSTEM_PROMPT.contains("right_click"));
+        assert!(PLANNER_SYSTEM_PROMPT.contains("hover"));
+        assert!(PLANNER_SYSTEM_PROMPT.contains("duration_ms"));
+        assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2014}'));
+        assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2013}'));
+
+        let raw = r#"{
+            "status": "steps",
+            "steps": [
+                {"op": "double_click", "target": "Invoice.pdf"},
+                {"op": "double_click", "target": "500,500"},
+                {"op": "right_click", "target": "File.txt"},
+                {"op": "right_click", "x": 250, "y": 500},
+                {"op": "hover", "target": "Invoice.pdf"},
+                {"op": "move_mouse", "target": "750,250"},
+                {"op": "move", "target": "100,100"},
+                {"op": "drag", "from": "100,200", "to": "300,400"},
+                {"op": "drag", "from": "100,200", "to": "300,400", "duration_ms": 480},
+                {"op": "drag", "from": "100,200", "to": "300,400", "duration_ms": 10},
+                {"op": "drag", "from": "100,200", "to": "300,400", "duration_ms": 9000}
+            ]
+        }"#;
+        let PlannerOutput::Steps { steps, .. } =
+            parse_plan_strict(raw, None).expect("extended pointer ops should parse")
+        else {
+            panic!("expected Steps");
+        };
+        assert_eq!(steps.len(), 11);
+
+        // Verify SafetyGate allows benign parsed steps and guards checkout targets.
+        let benign_ctx = cue_core::SafetyOutboundContext::default();
+        let defaults = AppSettings::default();
+        for step in &steps {
+            assert_eq!(
+                cue_core::SafetyGate::evaluate_decision(step, &benign_ctx, &defaults),
+                cue_core::SafetyDecision::Allow
+            );
+        }
+        let checkout_raw =
+            r#"{"status":"steps","steps":[{"op":"double_click","target":"Place Order"}]}"#;
+        let PlannerOutput::Steps {
+            steps: checkout_steps,
+            ..
+        } = parse_plan_strict(checkout_raw, None).unwrap()
+        else {
+            panic!("expected Steps");
+        };
+        let dangerous = AppSettings {
+            live_dangerously: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            cue_core::SafetyGate::evaluate_decision(&checkout_steps[0], &benign_ctx, &dangerous),
+            cue_core::SafetyDecision::RequireConfirmation(ref risk) if risk.is_absolute_checkout_safeguard
+        ));
+
+        // Verify drag duration_ms defaults and clamping.
+        assert_eq!(
+            parse_drag_target_with_duration(&steps[7].target),
+            Some((100.0, 200.0, 300.0, 400.0, 240))
+        );
+        assert_eq!(
+            parse_drag_target_with_duration(&steps[8].target),
+            Some((100.0, 200.0, 300.0, 400.0, 480))
+        );
+        assert_eq!(
+            parse_drag_target_with_duration(&steps[9].target),
+            Some((100.0, 200.0, 300.0, 400.0, 60))
+        );
+        assert_eq!(
+            parse_drag_target_with_duration(&steps[10].target),
+            Some((100.0, 200.0, 300.0, 400.0, 2000))
+        );
+
+        // Execute through PlatformStepExecutor against MockPlatform with AX controls + ScreenMapping.
+        let mock = Arc::new(MockPlatform::new());
+        mock.set_accessibility_permission(true);
+        mock.set_ax_nodes(vec![
+            ax_node(
+                "AXButton",
+                "Invoice.pdf",
+                RectF::new(100.0, 200.0, 80.0, 40.0),
+                false,
+                vec![],
+            ),
+            ax_node(
+                "AXButton",
+                "File.txt",
+                RectF::new(300.0, 200.0, 80.0, 40.0),
+                false,
+                vec![],
+            ),
+        ]);
+        let mapping = ScreenMapping {
+            pixel_width: 1000.0,
+            pixel_height: 1000.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 1000.0,
+            logical_height: 1000.0,
+        };
+        let executor = test_executor(Arc::clone(&mock) as Arc<dyn PlatformBackend>, Some(mapping));
+
+        // 1. double_click by AX title (center of Invoice.pdf = 140, 220)
+        assert!(executor.execute_step(&steps[0]).await.unwrap().succeeded);
+        assert_eq!(
+            executor.last_pointer_logical_for_next_capture(),
+            Some((140.0, 220.0))
+        );
+        assert_eq!(executor.last_pointer_logical_for_next_capture(), None);
+
+        // 2. double_click by norm1000 coords (500, 500)
+        assert!(executor.execute_step(&steps[1]).await.unwrap().succeeded);
+        assert_eq!(
+            executor.last_pointer_logical_for_next_capture(),
+            Some((500.0, 500.0))
+        );
+
+        // 3. right_click by AX title (center of File.txt = 340, 220)
+        assert!(executor.execute_step(&steps[2]).await.unwrap().succeeded);
+        assert_eq!(
+            executor.last_pointer_logical_for_next_capture(),
+            Some((340.0, 220.0))
+        );
+
+        // 4. right_click by x/y coords (250, 500)
+        assert!(executor.execute_step(&steps[3]).await.unwrap().succeeded);
+        assert_eq!(
+            executor.last_pointer_logical_for_next_capture(),
+            Some((250.0, 500.0))
+        );
+
+        // 5. hover by AX title + move_mouse by norm1000 coords
+        assert!(executor.execute_step(&steps[4]).await.unwrap().succeeded);
+        assert_eq!(
+            executor.last_pointer_logical_for_next_capture(),
+            Some((140.0, 220.0))
+        );
+        assert!(executor.execute_step(&steps[5]).await.unwrap().succeeded);
+        assert_eq!(
+            executor.last_pointer_logical_for_next_capture(),
+            Some((750.0, 250.0))
+        );
+
+        // 6. drag with custom duration_ms=480 records drag end point and clears on observe()
+        assert!(executor.execute_step(&steps[8]).await.unwrap().succeeded);
+        let _ = executor.observe().await.unwrap();
+        assert_eq!(
+            executor.last_pointer_logical_for_next_capture(),
+            None,
+            "observe() must consume and clear pending_capture_pointer"
+        );
+
+        assert_eq!(
+            mock.recorded_inputs(),
+            vec![
+                RecordedInput::DoubleClick {
+                    x: 140.0,
+                    y: 220.0,
+                    button: MouseButton::Left,
+                },
+                RecordedInput::DoubleClick {
+                    x: 500.0,
+                    y: 500.0,
+                    button: MouseButton::Left,
+                },
+                RecordedInput::Click {
+                    x: 340.0,
+                    y: 220.0,
+                    button: MouseButton::Right,
+                },
+                RecordedInput::Click {
+                    x: 250.0,
+                    y: 500.0,
+                    button: MouseButton::Right,
+                },
+                RecordedInput::MoveMouse { x: 140.0, y: 220.0 },
+                RecordedInput::MoveMouse { x: 750.0, y: 250.0 },
+                RecordedInput::Drag {
+                    from_x: 100.0,
+                    from_y: 200.0,
+                    to_x: 300.0,
+                    to_y: 400.0,
+                    duration_ms: 480,
+                },
+            ]
         );
     }
 }

@@ -1622,6 +1622,22 @@ impl SafetyGate {
         confirm_risky_actions || risk.ignores_global_toggle
     }
 
+    /// Strips internal encoded pointer action prefixes (`__cue_double_click__:`,
+    /// `__cue_right_click__:`, `__cue_hover__:`) to expose the underlying target label or coordinates.
+    fn strip_pointer_action_prefix(target: &str) -> &str {
+        let trimmed = target.trim();
+        for prefix in [
+            "__cue_double_click__:",
+            "__cue_right_click__:",
+            "__cue_hover__:",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                return rest.trim();
+            }
+        }
+        trimmed
+    }
+
     fn candidate_labels(step: &ActionStep) -> Vec<&str> {
         let mut out = Vec::new();
         if let Some(label) = step.label.as_deref() {
@@ -1642,8 +1658,11 @@ impl SafetyGate {
                 | ActionKind::OpenApp
         );
         if include_target {
-            let target = step.target.trim();
-            if !target.is_empty() && !parse_coordinate_pair(target) {
+            let target = Self::strip_pointer_action_prefix(&step.target);
+            if !target.is_empty()
+                && !target.starts_with("__cue_drag__:")
+                && !parse_coordinate_pair(target)
+            {
                 out.push(target);
             }
         }
@@ -1819,9 +1838,10 @@ impl SafetyGate {
                         ));
                     }
                 }
+                let raw_target = Self::strip_pointer_action_prefix(&step.target);
                 if checkout_context
-                    && (parse_coordinate_pair(&step.target)
-                        || step.target.trim().starts_with("__cue_drag__:"))
+                    && (parse_coordinate_pair(raw_target)
+                        || raw_target.starts_with("__cue_drag__:"))
                 {
                     let target = step.target.trim();
                     return Some(SafetyRisk::absolute_checkout(
@@ -2910,5 +2930,91 @@ mod tests {
                 "scoped delete should stay allowed in dangerous mode: {target}"
             );
         }
+    }
+
+    #[test]
+    fn encoded_double_click_right_click_hover_and_timed_drag_enforce_same_guards_as_click() {
+        let benign_ctx = SafetyOutboundContext::default();
+        let checkout_ctx = SafetyOutboundContext {
+            frontmost_app: "Safari".into(),
+            window_title: "Order Checkout".into(),
+            page_host: "checkout.stripe.com".into(),
+            page_url: "https://checkout.stripe.com/pay/cs_test_123".into(),
+            dialog_text: None,
+        };
+        let defaults = default_settings();
+        let dangerous = live_dangerously_settings();
+
+        // Benign pointer ops pass SafetyGate outside checkout contexts.
+        for target in [
+            "__cue_double_click__:Invoice.pdf",
+            "__cue_double_click__:320,440",
+            "__cue_right_click__:File.txt",
+            "__cue_right_click__:500,200",
+            "__cue_hover__:Menu",
+            "__cue_hover__:600,150",
+            "__cue_drag__:100,200->300,400@350",
+        ] {
+            let step = ActionStep::new(ActionKind::Click, target);
+            assert_eq!(
+                SafetyGate::evaluate_decision(&step, &benign_ctx, &defaults),
+                SafetyDecision::Allow,
+                "benign pointer step should be allowed: {target}"
+            );
+        }
+
+        // Checkout button labels stay guarded even in live_dangerously mode.
+        for target in [
+            "__cue_double_click__:Place Order",
+            "__cue_right_click__:Pay Now",
+            "__cue_hover__:Buy Now",
+        ] {
+            let step = ActionStep::new(ActionKind::Click, target);
+            match SafetyGate::evaluate_decision(&step, &benign_ctx, &dangerous) {
+                SafetyDecision::RequireConfirmation(risk) => {
+                    assert!(
+                        risk.is_absolute_checkout_safeguard,
+                        "expected absolute checkout safeguard for {target}"
+                    );
+                }
+                other => panic!("expected checkout confirmation for {target}, got {other:?}"),
+            }
+        }
+
+        // Coordinate pointer ops and timed drags on checkout pages stay guarded.
+        for target in [
+            "__cue_double_click__:420,310",
+            "__cue_right_click__:420,310",
+            "__cue_hover__:420,310",
+            "__cue_drag__:100,200->300,400@350",
+        ] {
+            let step = ActionStep::new(ActionKind::Click, target);
+            match SafetyGate::evaluate_decision(&step, &checkout_ctx, &dangerous) {
+                SafetyDecision::RequireConfirmation(risk) => {
+                    assert!(
+                        risk.is_absolute_checkout_safeguard,
+                        "expected absolute checkout safeguard in checkout ctx for {target}"
+                    );
+                }
+                other => {
+                    panic!(
+                        "expected checkout confirmation in checkout ctx for {target}, got {other:?}"
+                    )
+                }
+            }
+        }
+
+        // Routine risky actions and sensitive fields remain guarded.
+        let risky_right_click = ActionStep::new(ActionKind::Click, "__cue_right_click__:Delete");
+        assert!(matches!(
+            SafetyGate::evaluate_decision(&risky_right_click, &benign_ctx, &defaults),
+            SafetyDecision::RequireConfirmation(_)
+        ));
+        let secret_double_click =
+            ActionStep::new(ActionKind::Click, "__cue_double_click__:Password");
+        assert!(matches!(
+            SafetyGate::evaluate_decision(&secret_double_click, &benign_ctx, &dangerous),
+            SafetyDecision::HardBlock(_)
+        ));
     }
 }

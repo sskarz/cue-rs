@@ -766,12 +766,15 @@ impl CompletionGate {
     /// Returns `true` when the orchestrator should settle briefly and re-observe to verify
     /// that live animation, motion, or a countdown timer is not still running before accepting
     /// `PlannerOutput::Done`.
+    ///
+    /// Only runs when the run actually performed a drag, canvas, or timed `wait` interaction
+    /// (or has a visible disabled commit button) and has not already clicked a terminal commit
+    /// button, so simple button/checkbox/dialog click sequences exit immediately.
     fn should_run_motion_check(
         &self,
         goal: &str,
         state: &WorldState,
         executed_trace: &[(ActionStep, WorldState)],
-        last_visual_changed: Option<bool>,
     ) -> bool {
         if !self.config.enabled
             || !self.config.check_no_observable_change
@@ -794,14 +797,10 @@ impl CompletionGate {
                     .iter()
                     .any(|kw| contains_ascii_word(&lower, kw))
         });
-        let last_was_wait_or_history = executed_trace
-            .last()
-            .is_some_and(|(step, _)| is_observation_only_step(step));
-        has_drag
-            || has_canvas
-            || has_disabled_commit
-            || last_was_wait_or_history
-            || last_visual_changed == Some(true)
+        let has_timed_wait = executed_trace
+            .iter()
+            .any(|(step, _)| is_wait_seconds_step(step));
+        has_drag || has_canvas || has_disabled_commit || has_timed_wait
     }
 
     /// Records an active-motion rejection and returns the planner guidance prompt.
@@ -1931,12 +1930,7 @@ where
                         }
                         continue;
                     }
-                    if completion_gate.should_run_motion_check(
-                        goal,
-                        &state,
-                        &executed_trace,
-                        self.executor.last_observation_visibly_changed(),
-                    ) {
+                    if completion_gate.should_run_motion_check(goal, &state, &executed_trace) {
                         let before_motion_check = state.clone();
                         tokio::time::sleep(MOTION_CHECK_SETTLE).await;
                         let reobserve_started = Instant::now();
@@ -7463,6 +7457,139 @@ mod tests {
                 .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
                 .count(),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn active_motion_skips_simple_button_clicks_and_fires_after_unverified_drag() {
+        // Executor whose visual state ticks on every observe (simulating a small HUD timer)
+        // so ActiveMotion will fire if and only if should_run_motion_check returns true.
+        struct TickingTimerExecutor {
+            observes: AtomicUsize,
+            controls: Vec<String>,
+        }
+
+        impl StepExecutor for TickingTimerExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let n = self.observes.fetch_add(1, Ordering::SeqCst);
+                let controls = self.controls.clone();
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Safari".into(),
+                        window_title: format!("Timer {n}s"),
+                        page_url: "https://example.org/app".into(),
+                        visible_controls: controls,
+                        ..Default::default()
+                    })
+                })
+            }
+
+            fn last_observation_visibly_changed(&self) -> Option<bool> {
+                Some(true)
+            }
+
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Executed {target}"))) })
+            }
+        }
+
+        // 1. Simple button / dialog click sequence: ActiveMotion must NOT fire.
+        let mut click_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            TickingTimerExecutor {
+                observes: AtomicUsize::new(0),
+                controls: vec![
+                    "[btn] \"One\" (200,200)".into(),
+                    "[btn] \"Two\" (300,200)".into(),
+                ],
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![
+                        ActionStep::new(ActionKind::Click, "One"),
+                        ActionStep::new(ActionKind::Click, "Two"),
+                    ],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Clicked One then Two.".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let click_res = click_orch
+            .run_goal("Click button One and then button Two")
+            .await
+            .unwrap();
+        assert_eq!(click_res.final_pose, CuePose::Done);
+        assert_eq!(click_orch.planner.call_count(), 2);
+        assert_eq!(
+            click_res
+                .history
+                .iter()
+                .filter(|r| r.step.label.as_deref() == Some("Completion gate (ActiveMotion)"))
+                .count(),
+            0,
+            "ActiveMotion must not fire after a simple button click sequence"
+        );
+
+        // 2. Unverified drag with live motion: ActiveMotion MUST fire once, then accept Done
+        // after a terminal commit button is clicked.
+        let mut drag_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            TickingTimerExecutor {
+                observes: AtomicUsize::new(0),
+                controls: vec!["[slider] \"Volume\" (300,300)".into()],
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(
+                        ActionKind::Click,
+                        "__cue_drag__:200,300->400,300@240",
+                    )],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Dragged slider.".into(),
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Submit")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Dragged slider and submitted.".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let drag_res = drag_orch
+            .run_goal("Drag the volume slider to the right")
+            .await
+            .unwrap();
+        assert_eq!(drag_res.final_pose, CuePose::Done);
+        assert_eq!(
+            drag_res
+                .history
+                .iter()
+                .filter(|r| r.step.label.as_deref() == Some("Completion gate (ActiveMotion)"))
+                .count(),
+            1,
+            "ActiveMotion must fire once after an unverified drag with motion, then stop after Submit"
         );
     }
 }

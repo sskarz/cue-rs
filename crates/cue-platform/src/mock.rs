@@ -215,6 +215,30 @@ fn find_mock_node_mut(nodes: &mut [AxNode], node_id: u32) -> Option<&mut AxNode>
     None
 }
 
+fn any_focused_secure_node(nodes: &[AxNode]) -> bool {
+    for node in nodes {
+        if node.focused {
+            let role_lower = node.role.to_ascii_lowercase();
+            let subrole_lower = node
+                .subrole
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if role_lower.contains("secure")
+                || role_lower.contains("password")
+                || subrole_lower.contains("secure")
+                || subrole_lower.contains("password")
+            {
+                return true;
+            }
+        }
+        if any_focused_secure_node(&node.children) {
+            return true;
+        }
+    }
+    false
+}
+
 impl ScreenCapture for MockPlatform {
     fn capture_primary_png(&self) -> PlatformResult<PngFrame> {
         Ok(self.state.lock().unwrap().png_frame.clone())
@@ -267,6 +291,14 @@ impl AccessibilityProvider for MockPlatform {
 
     fn has_accessibility_permission(&self) -> bool {
         self.state.lock().unwrap().accessibility_granted
+    }
+
+    fn focused_element_is_secure_text(&self) -> bool {
+        let guard = self.state.lock().unwrap();
+        if !guard.accessibility_granted {
+            return false;
+        }
+        any_focused_secure_node(&guard.ax_nodes)
     }
 
     fn ensure_frontmost_window_focused(&self) -> PlatformResult<bool> {

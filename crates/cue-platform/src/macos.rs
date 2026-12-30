@@ -709,6 +709,61 @@ fn ax_attr_value_text(elem: AXUIElementRef, attr: &'static str) -> Option<String
     cf_string_or_url_to_rust(val.as_ptr()).or_else(|| cf_number_to_string(val.as_ptr()))
 }
 
+/// Reads a toggle control's `AXValue` as a normalized string (`"0"`/`"1"`, etc.), handling
+/// `CFString`, `CFNumber`, and `CFBoolean` payloads.
+fn ax_attr_toggle_value(elem: AXUIElementRef) -> Option<String> {
+    ax_attr_value_text(elem, "AXValue").or_else(|| {
+        ax_attr_bool(elem, "AXValue").map(|b| if b { "1".to_string() } else { "0".to_string() })
+    })
+}
+
+/// Live (<1 ms) check for whether the currently focused macOS UI element is a secure text /
+/// password input field (`AXSecureTextField` or a secure/password role description).
+fn focused_element_is_secure_text_via_ax() -> bool {
+    unsafe {
+        if !AXIsProcessTrusted() {
+            return false;
+        }
+        let sys_raw = AXUIElementCreateSystemWide();
+        let Some(sys) = CfRef::from_owned(sys_raw) else {
+            return false;
+        };
+        AXUIElementSetMessagingTimeout(sys.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
+        let focused = ax_copy_attr(sys.as_ptr(), "AXFocusedUIElement").or_else(|| {
+            let app = ax_copy_attr(sys.as_ptr(), "AXFocusedApplication")?;
+            let app_el = app.as_ptr() as AXUIElementRef;
+            AXUIElementSetMessagingTimeout(app_el, AX_MESSAGING_TIMEOUT_SECS);
+            ax_copy_attr(app_el, "AXFocusedUIElement")
+        });
+        let Some(focused) = focused else {
+            return false;
+        };
+        let el = focused.as_ptr() as AXUIElementRef;
+        let role = ax_attr_string(el, "AXRole");
+        let subrole = ax_attr_string(el, "AXSubrole");
+        let role_description = ax_attr_string(el, "AXRoleDescription");
+        crate::is_secure_text_ax_element(
+            role.as_deref(),
+            subrole.as_deref(),
+            role_description.as_deref(),
+        )
+    }
+}
+
+/// Reads live logical bounds `(AXPosition, AXSize)` from an `AXUIElementRef`, returning `None`
+/// if either attribute is missing or non-positive.
+fn ax_live_bounds(elem: AXUIElementRef) -> Option<RectF> {
+    let pos = ax_attr_cgpoint(elem, "AXPosition")?;
+    let size = ax_attr_cgsize(elem, "AXSize")?;
+    let rect = RectF::new(
+        pos.x as f32,
+        pos.y as f32,
+        size.width as f32,
+        size.height as f32,
+    );
+    (!rect.is_empty()).then_some(rect)
+}
+
 fn ax_attr_bool(elem: AXUIElementRef, attr: &'static str) -> Option<bool> {
     let val = ax_copy_attr(elem, attr)?;
     unsafe {
@@ -5494,6 +5549,10 @@ end tell
         unsafe { AXIsProcessTrusted() }
     }
 
+    fn focused_element_is_secure_text(&self) -> bool {
+        focused_element_is_secure_text_via_ax()
+    }
+
     fn ensure_frontmost_window_focused(&self) -> PlatformResult<bool> {
         ensure_frontmost_window_focused()
     }
@@ -5518,14 +5577,40 @@ end tell
 
         match action {
             AxAction::Press => {
+                let role = ax_attr_string(elem.as_ptr(), "AXRole");
+                let before_value = ax_attr_toggle_value(elem.as_ptr());
+                let click_bounds = if !bounds.is_empty() {
+                    Some(bounds)
+                } else {
+                    ax_live_bounds(elem.as_ptr())
+                };
                 if let Some(act_cf) = cf_string_from_str("AXPress") {
                     let err = unsafe { AXUIElementPerformAction(elem.as_ptr(), act_cf.as_ptr()) };
                     if err == K_AX_ERROR_SUCCESS {
+                        let mut after_value = ax_attr_toggle_value(elem.as_ptr());
+                        if crate::should_fallback_click_after_ax_press(
+                            role.as_deref(),
+                            before_value.as_deref(),
+                            after_value.as_deref(),
+                        ) {
+                            // Brief settle re-check so async UI updates are never double-toggled.
+                            std::thread::sleep(Duration::from_millis(30));
+                            after_value = ax_attr_toggle_value(elem.as_ptr());
+                        }
+                        if crate::should_fallback_click_after_ax_press(
+                            role.as_deref(),
+                            before_value.as_deref(),
+                            after_value.as_deref(),
+                        ) && let Some(rect) = click_bounds
+                        {
+                            let (cx, cy) = rect.center();
+                            return self.click(cx, cy, MouseButton::Left);
+                        }
                         return Ok(());
                     }
                 }
-                if !bounds.is_empty() {
-                    let (cx, cy) = bounds.center();
+                if let Some(rect) = click_bounds {
+                    let (cx, cy) = rect.center();
                     return self.click(cx, cy, MouseButton::Left);
                 }
                 Err(PlatformError::Backend(format!(

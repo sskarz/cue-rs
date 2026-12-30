@@ -1175,6 +1175,59 @@ pub fn unlabeled_interactive_fallback_label(role: &str) -> Option<&'static str> 
     }
 }
 
+/// Classifies whether an accessibility element's role, subrole, or role description represents a
+/// masked password / secure text input.
+pub fn is_secure_text_ax_element(
+    role: Option<&str>,
+    subrole: Option<&str>,
+    role_description: Option<&str>,
+) -> bool {
+    if role.is_some_and(|r| r.eq_ignore_ascii_case("AXSecureTextField"))
+        || subrole.is_some_and(|s| s.eq_ignore_ascii_case("AXSecureTextField"))
+    {
+        return true;
+    }
+    role_description.is_some_and(|desc| {
+        let lower = desc.to_ascii_lowercase();
+        lower.contains("secure") || lower.contains("password")
+    })
+}
+
+/// Returns `true` when an `AXPress` action that reported success left a stateful toggle control's
+/// `AXValue` unchanged, indicating that a physical mouse click fallback at the control's center
+/// should be attempted once.
+///
+/// Regular push buttons (which expose no boolean/numeric toggle `AXValue`) return `false` so
+/// responsive buttons are never double-clicked.
+pub fn should_fallback_click_after_ax_press(
+    role: Option<&str>,
+    before_value: Option<&str>,
+    after_value: Option<&str>,
+) -> bool {
+    let Some(role) = role else {
+        return false;
+    };
+    let Some(before) = before_value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let unchanged = after_value
+        .map(str::trim)
+        .is_some_and(|after| after == before);
+    if !unchanged {
+        return false;
+    }
+    let role_lower = role.to_ascii_lowercase();
+    let stripped = role_lower.strip_prefix("ax").unwrap_or(role_lower.as_str());
+    match stripped {
+        "checkbox" | "radiobutton" | "switch" => true,
+        "button" | "togglebutton" => matches!(
+            before.to_ascii_lowercase().as_str(),
+            "0" | "1" | "true" | "false"
+        ),
+        _ => false,
+    }
+}
+
 /// Verifies whether an `AxAction::SetValue` write actually took effect by checking the immediate
 /// `AXValue` readback. Returns `false` when a non-empty write produced a missing or mismatched
 /// readback so callers fall back to focus + select-all + keyboard typing.
@@ -1695,9 +1748,10 @@ fn ax_node_interactivity_score(node: &AxNode) -> i32 {
     let role = role.strip_prefix("controltype.").unwrap_or(role);
     match role {
         "button" | "link" | "menuitem" | "menubutton" | "checkbox" | "radiobutton" | "tab"
-        | "popupbutton" | "switch" | "toolbarbutton" | "disclosuretriangle" | "hyperlink" => 20,
-        "textfield" | "textarea" | "searchfield" | "combobox" | "slider" | "incrementor"
-        | "edit" | "datetimearea" => 10,
+        | "popupbutton" | "switch" | "toolbarbutton" | "disclosuretriangle" | "hyperlink"
+        | "togglebutton" => 20,
+        "textfield" | "securetextfield" | "textarea" | "searchfield" | "combobox" | "slider"
+        | "incrementor" | "edit" | "datetimearea" | "datefield" | "timefield" => 10,
         _ => 0,
     }
 }
@@ -1777,7 +1831,7 @@ pub fn find_ax_node_by_label<'a>(nodes: &'a [AxNode], label: &str) -> Option<&'a
         clean_label: &str,
         needle_norm: &str,
         is_single_char: bool,
-        best: &mut Option<(i32, &'a AxNode)>,
+        best: &mut Option<((bool, i32), &'a AxNode)>,
     ) {
         for node in nodes {
             if node.enabled {
@@ -1835,6 +1889,10 @@ pub fn find_ax_node_by_label<'a>(nodes: &'a [AxNode], label: &str) -> Option<&'a
                     .max(placeholder_score)
                     .max(composite_fallback_score)
                 {
+                    let interactivity = ax_node_interactivity_score(node);
+                    // Whenever a modal AXSheet/AXPopover/AXMenu is open, matching interactive
+                    // controls inside the popup always outrank background window controls.
+                    let popup_interactive = node.in_popup && interactivity > 0;
                     let popup_bonus = if node.in_popup {
                         if is_single_char { 60 } else { 50 }
                     } else {
@@ -1845,15 +1903,13 @@ pub fn find_ax_node_by_label<'a>(nodes: &'a [AxNode], label: &str) -> Option<&'a
                     } else {
                         0
                     };
-                    let total = label_score
-                        + ax_node_interactivity_score(node)
-                        + popup_bonus
-                        + bounds_bonus;
+                    let total = label_score + interactivity + popup_bonus + bounds_bonus;
+                    let candidate_key = (popup_interactive, total);
                     if best
                         .as_ref()
-                        .is_none_or(|(best_score, _)| total > *best_score)
+                        .is_none_or(|(best_key, _)| candidate_key > *best_key)
                     {
-                        *best = Some((total, node));
+                        *best = Some((candidate_key, node));
                     }
                 }
             }
@@ -2198,6 +2254,12 @@ pub trait AccessibilityProvider: Send + Sync {
     /// Sets `AXValue` (with HID click + type fallback) on `node_id`.
     fn set_node_value(&self, node_id: u32, value: &str) -> PlatformResult<()> {
         self.perform_ax_action(node_id, AxAction::SetValue(value.to_string()))
+    }
+
+    /// Returns `true` when the currently focused UI element is a masked password or secure text
+    /// input (for example macOS `AXSecureTextField`).
+    fn focused_element_is_secure_text(&self) -> bool {
+        false
     }
 
     /// Ensures the frontmost application has an active, raised, keyboard-focused window.
@@ -4641,5 +4703,230 @@ mod tests {
                 found, None
             ));
         }
+    }
+
+    #[test]
+    fn mock_platform_focused_element_is_secure_text_detects_secure_and_normal_fields() {
+        let mock = MockPlatform::new();
+
+        // Focused AXSecureTextField -> true.
+        mock.set_ax_nodes(vec![AxNode {
+            id: 1,
+            role: "AXSecureTextField".to_string(),
+            subrole: None,
+            title: "Password".to_string(),
+            value: None,
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(100.0, 120.0, 240.0, 28.0),
+            enabled: true,
+            focused: true,
+            in_popup: false,
+            actions: vec!["AXConfirm".to_string()],
+            children: Vec::new(),
+        }]);
+        assert!(mock.focused_element_is_secure_text());
+
+        // Focused normal AXTextField (even alongside an unfocused AXSecureTextField) -> false.
+        mock.set_ax_nodes(vec![
+            AxNode {
+                id: 1,
+                role: "AXTextField".to_string(),
+                subrole: None,
+                title: "Username".to_string(),
+                value: Some("alex".to_string()),
+                placeholder: None,
+                url: None,
+                dom_id: None,
+                bounds: RectF::new(100.0, 80.0, 240.0, 28.0),
+                enabled: true,
+                focused: true,
+                in_popup: false,
+                actions: Vec::new(),
+                children: Vec::new(),
+            },
+            AxNode {
+                id: 2,
+                role: "AXSecureTextField".to_string(),
+                subrole: None,
+                title: "Password".to_string(),
+                value: None,
+                placeholder: None,
+                url: None,
+                dom_id: None,
+                bounds: RectF::new(100.0, 120.0, 240.0, 28.0),
+                enabled: true,
+                focused: false,
+                in_popup: false,
+                actions: Vec::new(),
+                children: Vec::new(),
+            },
+        ]);
+        assert!(!mock.focused_element_is_secure_text());
+
+        // Focused nested password role or AXSecureTextField subrole -> true.
+        mock.set_ax_nodes(vec![AxNode {
+            id: 10,
+            role: "AXGroup".to_string(),
+            subrole: None,
+            title: String::new(),
+            value: None,
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(0.0, 0.0, 400.0, 300.0),
+            enabled: true,
+            focused: false,
+            in_popup: false,
+            actions: Vec::new(),
+            children: vec![AxNode {
+                id: 11,
+                role: "AXTextField".to_string(),
+                subrole: Some("AXSecureTextField".to_string()),
+                title: "Passphrase".to_string(),
+                value: None,
+                placeholder: None,
+                url: None,
+                dom_id: None,
+                bounds: RectF::new(100.0, 120.0, 240.0, 28.0),
+                enabled: true,
+                focused: true,
+                in_popup: false,
+                actions: Vec::new(),
+                children: Vec::new(),
+            }],
+        }]);
+        assert!(mock.focused_element_is_secure_text());
+
+        // Pure macOS AX metadata classifier checks.
+        assert!(is_secure_text_ax_element(
+            Some("AXSecureTextField"),
+            None,
+            None
+        ));
+        assert!(is_secure_text_ax_element(
+            Some("AXTextField"),
+            Some("AXSecureTextField"),
+            None
+        ));
+        assert!(is_secure_text_ax_element(
+            Some("AXTextField"),
+            None,
+            Some("secure text field")
+        ));
+        assert!(is_secure_text_ax_element(
+            Some("AXTextField"),
+            None,
+            Some("Password input")
+        ));
+        assert!(!is_secure_text_ax_element(
+            Some("AXTextField"),
+            Some("AXSearchField"),
+            Some("search text field")
+        ));
+    }
+
+    #[test]
+    fn find_ax_node_by_label_prioritizes_modal_sheet_popup_buttons_over_background() {
+        let make_btn =
+            |id: u32, role: &str, title: &str, in_popup: bool, actions: Vec<&str>, x: f32| AxNode {
+                id,
+                role: role.to_string(),
+                subrole: None,
+                title: title.to_string(),
+                value: Some("0".to_string()),
+                placeholder: None,
+                url: None,
+                dom_id: None,
+                bounds: RectF::new(x, 200.0, 48.0, 28.0),
+                enabled: true,
+                focused: false,
+                in_popup,
+                actions: actions.into_iter().map(String::from).collect(),
+                children: Vec::new(),
+            };
+
+        let tree = vec![
+            // Background window exact interactive buttons.
+            make_btn(1, "AXButton", "OK", false, vec!["AXPress"], 40.0),
+            make_btn(2, "AXButton", "Cancel", false, vec!["AXPress"], 100.0),
+            make_btn(3, "AXButton", "M", false, vec!["AXPress"], 160.0),
+            make_btn(4, "AXButton", "W", false, vec!["AXPress"], 200.0),
+            // Open modal AXSheet controls (in_popup = true), including one without explicit
+            // actions list and one with a glyph suffix that still must outrank background "OK".
+            AxNode {
+                id: 10,
+                role: "AXSheet".to_string(),
+                subrole: None,
+                title: String::new(),
+                value: None,
+                placeholder: None,
+                url: None,
+                dom_id: None,
+                bounds: RectF::new(260.0, 140.0, 420.0, 260.0),
+                enabled: true,
+                focused: false,
+                in_popup: true,
+                actions: Vec::new(),
+                children: vec![
+                    make_btn(20, "AXCheckBox", "M", true, Vec::new(), 300.0),
+                    make_btn(21, "AXRadioButton", "W", true, vec!["AXPress"], 340.0),
+                    make_btn(22, "AXButton", "OK ⏎", true, vec!["AXPress"], 560.0),
+                    make_btn(23, "AXButton", "Cancel", true, vec!["AXPress"], 490.0),
+                ],
+            },
+        ];
+
+        for (label, expected_id) in [("M", 20), ("W", 21), ("OK", 22), ("Cancel", 23)] {
+            let found = find_ax_node_by_label(&tree, label).unwrap();
+            assert_eq!(
+                found.id, expected_id,
+                "label {label} should pick sheet node"
+            );
+            assert!(found.in_popup);
+        }
+    }
+
+    #[test]
+    fn should_fallback_click_after_ax_press_only_for_unchanged_toggles() {
+        // Unchanged checkbox / radio button triggers physical click fallback.
+        assert!(should_fallback_click_after_ax_press(
+            Some("AXCheckBox"),
+            Some("0"),
+            Some("0")
+        ));
+        assert!(should_fallback_click_after_ax_press(
+            Some("AXRadioButton"),
+            Some("1"),
+            Some("1")
+        ));
+        // Changed checkbox / radio button does NOT double-click.
+        assert!(!should_fallback_click_after_ax_press(
+            Some("AXCheckBox"),
+            Some("0"),
+            Some("1")
+        ));
+        assert!(!should_fallback_click_after_ax_press(
+            Some("AXRadioButton"),
+            Some("1"),
+            Some("0")
+        ));
+        // Stateful toggle AXButton with unchanged 0/1 triggers fallback; push AXButton does not.
+        assert!(should_fallback_click_after_ax_press(
+            Some("AXButton"),
+            Some("0"),
+            Some("0")
+        ));
+        assert!(!should_fallback_click_after_ax_press(
+            Some("AXButton"),
+            Some("0"),
+            Some("1")
+        ));
+        assert!(!should_fallback_click_after_ax_press(
+            Some("AXButton"),
+            None,
+            None
+        ));
     }
 }

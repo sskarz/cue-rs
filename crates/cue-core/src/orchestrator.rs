@@ -494,6 +494,18 @@ impl DynamicBudgetConfig {
 /// Synthetic [`ActionStep::target`] used for post-action completion verification notices.
 pub const COMPLETION_GATE_TARGET: &str = "__completion_gate__";
 
+/// Returns `true` when `step` is a pure observation/wait/filmstrip step
+/// (`screen_history`, `wait_for`, or `wait_gone`) rather than a user-facing UI action.
+pub fn is_observation_only_step(step: &ActionStep) -> bool {
+    if step.kind != ActionKind::KeyCombo {
+        return false;
+    }
+    let target = step.target.trim();
+    target.starts_with("__cue_screen_history__:")
+        || target.starts_with("__cue_wait_for__:")
+        || target.starts_with("__cue_wait_gone__:")
+}
+
 /// Single-shot post-action verification gate evaluated before accepting [`PlannerOutput::Done`].
 ///
 /// Tracks which [`CompletionGateReason`]s have already fired so each distinct reason can
@@ -502,6 +514,7 @@ pub const COMPLETION_GATE_TARGET: &str = "__completion_gate__";
 pub struct CompletionGate {
     config: CompletionGateConfig,
     triggered: HashSet<CompletionGateReason>,
+    observation_only_triggered: bool,
 }
 
 impl CompletionGate {
@@ -509,6 +522,7 @@ impl CompletionGate {
         Self {
             config,
             triggered: HashSet::new(),
+            observation_only_triggered: false,
         }
     }
 
@@ -520,6 +534,27 @@ impl CompletionGate {
         post_state: &WorldState,
         last_step: &ActionStep,
         last_step_succeeded: bool,
+    ) -> Option<(CompletionGateReason, String)> {
+        self.evaluate_with_turn_context(
+            pre_state,
+            post_state,
+            last_step,
+            last_step_succeeded,
+            is_observation_only_step(last_step),
+        )
+    }
+
+    /// Evaluates whether the preceding turn warrants one verification turn before accepting
+    /// `PlannerOutput::Done`, including catching premature completion right after a pure
+    /// observation/wait/filmstrip turn (`screen_history`, `wait_for`, `wait_gone`) where zero
+    /// user-requested actions were taken since the last state change.
+    pub fn evaluate_with_turn_context(
+        &mut self,
+        pre_state: &WorldState,
+        post_state: &WorldState,
+        last_step: &ActionStep,
+        last_step_succeeded: bool,
+        preceding_turn_was_observation_only: bool,
     ) -> Option<(CompletionGateReason, String)> {
         if !self.config.enabled {
             return None;
@@ -548,6 +583,17 @@ impl CompletionGate {
                 format!(
                     "Verification check before completing: the last attempted step ({:?} on '{}') failed. Verify the current screen state and either retry/correct the action or return done again if the goal is genuinely complete.",
                     last_step.kind, last_step.target
+                ),
+            ));
+        }
+
+        if preceding_turn_was_observation_only && !self.observation_only_triggered {
+            self.observation_only_triggered = true;
+            return Some((
+                CompletionGateReason::NoObservableChange,
+                format!(
+                    "Verification check before completing: the immediately preceding turn only observed or waited ('{}') and took zero user-requested actions since the last state change. Inspect the current screen carefully: if any rounds, fields, timers, or remaining parts of the goal still require action, take the next action now; otherwise return done again.",
+                    last_step.label.as_deref().unwrap_or(&last_step.target)
                 ),
             ));
         }
@@ -1072,7 +1118,7 @@ where
         let mut had_recent_world_delta = false;
         let mut budget_extensions = 0usize;
         let mut completion_gate = CompletionGate::new(self.completion_gate_config);
-        let mut last_step_snapshot: Option<(WorldState, WorldState, ActionStep, bool)> = None;
+        let mut last_step_snapshot: Option<(WorldState, WorldState, ActionStep, bool, bool)> = None;
         let mut compaction = RollingCompactionState::new(
             self.compaction_config,
             Arc::clone(&self.compactor),
@@ -1168,14 +1214,16 @@ where
                     if let Some((model, tokens)) = usage {
                         self.spending.record_usage_now(&model, tokens);
                     }
-                    if let Some((pre_state, post_state, last_step, last_succeeded)) =
+                    if let Some((pre_state, post_state, last_step, last_succeeded, turn_obs_only)) =
                         last_step_snapshot.take()
-                        && let Some((reason, verification_prompt)) = completion_gate.evaluate(
-                            &pre_state,
-                            &post_state,
-                            &last_step,
-                            last_succeeded,
-                        )
+                        && let Some((reason, verification_prompt)) = completion_gate
+                            .evaluate_with_turn_context(
+                                &pre_state,
+                                &post_state,
+                                &last_step,
+                                last_succeeded,
+                                turn_obs_only,
+                            )
                     {
                         diagnostics::log_info(
                             "orchestrator",
@@ -1255,6 +1303,7 @@ where
                     let world_before_batch = world_fingerprint(&state);
                     let batch_has_pointer = steps.iter().any(|s| s.kind == ActionKind::Click);
                     let mut batch_failed = false;
+                    let mut turn_had_user_action = false;
                     for (idx, step) in steps.iter().enumerate() {
                         if steps_executed >= current_budget {
                             try_extend_dynamic_budget(
@@ -1341,8 +1390,18 @@ where
                                     return Err(err);
                                 }
                             };
-                            last_step_snapshot =
-                                Some((state_before_step, state.clone(), step.clone(), false));
+                            if !is_observation_only_step(step) {
+                                turn_had_user_action = true;
+                            }
+                            let turn_obs_only =
+                                !turn_had_user_action && is_observation_only_step(step);
+                            last_step_snapshot = Some((
+                                state_before_step,
+                                state.clone(),
+                                step.clone(),
+                                false,
+                                turn_obs_only,
+                            ));
                             diagnostics::log_info(
                                 "orchestrator",
                                 format!(
@@ -1403,8 +1462,17 @@ where
                         if world_observation_changed(&state_before_step, &state) {
                             had_recent_world_delta = true;
                         }
-                        last_step_snapshot =
-                            Some((state_before_step, state.clone(), step.clone(), true));
+                        if !is_observation_only_step(step) {
+                            turn_had_user_action = true;
+                        }
+                        let turn_obs_only = !turn_had_user_action && is_observation_only_step(step);
+                        last_step_snapshot = Some((
+                            state_before_step,
+                            state.clone(),
+                            step.clone(),
+                            true,
+                            turn_obs_only,
+                        ));
                         let settle_ms = settle_started.elapsed().as_millis();
                         diagnostics::log_info(
                             "orchestrator",
@@ -4585,5 +4653,142 @@ mod tests {
         }
         assert_eq!(sequence, vec![30, 42, 54, 66, 78, 90, 102, 114, 120]);
         assert_eq!(extensions, 8);
+    }
+
+    #[tokio::test]
+    async fn completion_gate_catches_premature_done_after_observation_only_turn() {
+        // Executor whose observed state changes on every observe() (simulating an active
+        // animation or timer during `screen_history` / `wait_for`), so `NoObservableChange`
+        // would NOT catch a premature `Done` on its own.
+        struct ChangingScreenExecutor {
+            ticks: AtomicUsize,
+        }
+        impl StepExecutor for ChangingScreenExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let tick = self.ticks.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Safari".into(),
+                        window_title: format!("Active Round {tick}"),
+                        page_url: "https://example.com/task".into(),
+                        visible_controls: vec![format!("Item {tick}")],
+                        ..Default::default()
+                    })
+                })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Executed {target}"))) })
+            }
+        }
+
+        // 1. Pure `screen_history` turn followed immediately by `Done` -> gate rejects once,
+        // allowing the planner to inspect and either act or confirm `Done` without looping.
+        let screen_history_step =
+            ActionStep::new(ActionKind::KeyCombo, "__cue_screen_history__:burst:4:450")
+                .with_label("screen_history 4 frames @ 450ms");
+        assert!(is_observation_only_step(&screen_history_step));
+        assert!(is_observation_only_step(&ActionStep::new(
+            ActionKind::KeyCombo,
+            "__cue_wait_for__:2000:Ready"
+        )));
+        assert!(!is_observation_only_step(&ActionStep::new(
+            ActionKind::Click,
+            "Submit"
+        )));
+
+        let mut orch_filmstrip = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            ChangingScreenExecutor {
+                ticks: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![screen_history_step],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Premature done after observing".into(),
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Confirm choice")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Actually finished".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let res = orch_filmstrip
+            .run_goal("Complete all rounds")
+            .await
+            .unwrap();
+        assert_eq!(res.final_pose, CuePose::Done);
+        assert_eq!(res.summary, "Actually finished");
+        assert_eq!(orch_filmstrip.planner.call_count(), 4);
+        let gate_records: Vec<&StepRecord> = res
+            .history
+            .iter()
+            .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+            .collect();
+        assert_eq!(gate_records.len(), 1);
+        assert!(
+            matches!(
+                &gate_records[0].outcome,
+                StepOutcome::Executed(out) if out.summary.contains("only observed or waited")
+            ),
+            "{:?}",
+            gate_records[0].outcome
+        );
+
+        // 2. Real action + `wait_for` in the same turn followed by `Done` -> NOT flagged as
+        // observation-only, so `Done` is accepted immediately.
+        let mut orch_action_then_wait = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            ChangingScreenExecutor {
+                ticks: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![
+                        ActionStep::new(ActionKind::Click, "Submit"),
+                        ActionStep::new(ActionKind::KeyCombo, "__cue_wait_for__:2000:Saved")
+                            .with_label("wait_for Saved"),
+                    ],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Submitted and verified".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let res_ok = orch_action_then_wait.run_goal("Submit form").await.unwrap();
+        assert_eq!(res_ok.final_pose, CuePose::Done);
+        assert_eq!(res_ok.summary, "Submitted and verified");
+        assert_eq!(orch_action_then_wait.planner.call_count(), 2);
+        assert_eq!(
+            res_ok
+                .history
+                .iter()
+                .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+                .count(),
+            0
+        );
     }
 }

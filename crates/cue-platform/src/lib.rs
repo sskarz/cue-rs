@@ -2241,10 +2241,10 @@ pub struct AxSnapshot {
 pub const DEFAULT_AX_SNAPSHOT_CACHE_TTL: std::time::Duration =
     std::time::Duration::from_millis(250);
 
-/// Default TTL during which a timed-out/empty AX walk on an unchanged window may preserve the
-/// most recent matching controls instead of collapsing to zero controls.
-pub const DEFAULT_AX_STALE_FALLBACK_TTL: std::time::Duration =
-    std::time::Duration::from_millis(1500);
+/// Default max age during which a timed-out/empty AX walk on the exact same app and window may
+/// recover the most recent matching controls as an explicit stale fallback instead of collapsing
+/// to zero controls (even after input invalidation clears the fresh cache slot).
+pub const DEFAULT_AX_STALE_FALLBACK_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 struct CachedAxSnapshotEntry {
@@ -2255,15 +2255,17 @@ struct CachedAxSnapshotEntry {
 
 /// Short-lived accessibility snapshot cache shared across platform backends.
 ///
-/// Prevents rapid back-to-back observes on an unchanged window from repeatedly blocking a busy
-/// application's main thread with synchronous accessibility IPC, and preserves the most recent
-/// matching controls if a subsequent live walk hits its wall-clock deadline with zero nodes.
-///
-/// Backends must call [`Self::invalidate`] whenever input is injected or an AX action mutates UI
-/// state so post-action observes always read fresh state.
+/// Separates the fresh cache slot from a dedicated `last_known_stale` timeout-recovery slot:
+/// - Fresh lookups (`get_fresh`, `get_cached_browser_url`) read only the fresh slot.
+/// - `invalidate()` clears the fresh slot whenever input is injected or an AX action mutates UI
+///   state so post-action observes never treat stale data as fresh.
+/// - `last_known_stale` is retained solely for bounded timeout recovery (`get_stale_fallback` /
+///   `get_stale_fallback_with_age`) when a subsequent live walk on the exact same app and window
+///   hits its wall-clock deadline with zero collected nodes.
 #[derive(Debug, Clone)]
 pub struct AxSnapshotCache {
-    entry: Option<CachedAxSnapshotEntry>,
+    fresh_entry: Option<CachedAxSnapshotEntry>,
+    last_known_stale: Option<CachedAxSnapshotEntry>,
     fresh_ttl: std::time::Duration,
     stale_fallback_ttl: std::time::Duration,
 }
@@ -2277,21 +2279,30 @@ impl Default for AxSnapshotCache {
 impl AxSnapshotCache {
     pub fn new(fresh_ttl: std::time::Duration, stale_fallback_ttl: std::time::Duration) -> Self {
         Self {
-            entry: None,
+            fresh_entry: None,
+            last_known_stale: None,
             fresh_ttl,
             stale_fallback_ttl,
         }
     }
 
-    /// Clears the cached snapshot (for example after injecting mouse/keyboard input or
-    /// performing an accessibility action).
+    /// Clears the fresh cached snapshot (for example after injecting mouse/keyboard input or
+    /// performing an accessibility action) so post-action observes always attempt a live walk.
+    ///
+    /// The separate `last_known_stale` slot is intentionally retained solely for bounded timeout
+    /// recovery on the exact same app and window.
     pub fn invalidate(&mut self) {
-        self.entry = None;
+        self.fresh_entry = None;
     }
 
     fn same_window_context(cached: &AxSnapshot, app: &AppInfo, window_title: &str) -> bool {
         if let (Some(a), Some(b)) = (cached.app.pid, app.pid)
             && a != b
+        {
+            return false;
+        }
+        if let (Some(a), Some(b)) = (cached.app.bundle_id.as_deref(), app.bundle_id.as_deref())
+            && !a.eq_ignore_ascii_case(b)
         {
             return false;
         }
@@ -2307,7 +2318,7 @@ impl AxSnapshotCache {
         max_depth: usize,
         now: std::time::Instant,
     ) -> Option<AxSnapshot> {
-        let entry = self.entry.as_ref()?;
+        let entry = self.fresh_entry.as_ref()?;
         if entry.snapshot.nodes.is_empty() || max_depth > entry.max_depth {
             return None;
         }
@@ -2320,29 +2331,43 @@ impl AxSnapshotCache {
         Some(entry.snapshot.clone())
     }
 
-    /// Returns the most recent matching snapshot within `stale_fallback_ttl` so a walk that hits
-    /// its soft wall-clock deadline with zero collected nodes does not discard known controls.
+    /// Returns the last-known matching snapshot and its age within `stale_fallback_ttl` solely for
+    /// timeout recovery when a live walk hits its soft wall-clock deadline with zero collected
+    /// nodes.
+    pub fn get_stale_fallback_with_age(
+        &self,
+        app: &AppInfo,
+        window_title: &str,
+        now: std::time::Instant,
+    ) -> Option<(AxSnapshot, std::time::Duration)> {
+        let entry = self.last_known_stale.as_ref()?;
+        if entry.snapshot.nodes.is_empty() {
+            return None;
+        }
+        let age = now.saturating_duration_since(entry.captured_at);
+        if age > self.stale_fallback_ttl {
+            return None;
+        }
+        if !Self::same_window_context(&entry.snapshot, app, window_title) {
+            return None;
+        }
+        Some((entry.snapshot.clone(), age))
+    }
+
+    /// Returns the last-known matching snapshot within `stale_fallback_ttl` solely for timeout
+    /// recovery when a live walk hits its soft wall-clock deadline with zero collected nodes.
     pub fn get_stale_fallback(
         &self,
         app: &AppInfo,
         window_title: &str,
         now: std::time::Instant,
     ) -> Option<AxSnapshot> {
-        let entry = self.entry.as_ref()?;
-        if entry.snapshot.nodes.is_empty() {
-            return None;
-        }
-        if now.saturating_duration_since(entry.captured_at) > self.stale_fallback_ttl {
-            return None;
-        }
-        if !Self::same_window_context(&entry.snapshot, app, window_title) {
-            return None;
-        }
-        Some(entry.snapshot.clone())
+        self.get_stale_fallback_with_age(app, window_title, now)
+            .map(|(snapshot, _age)| snapshot)
     }
 
-    /// Returns a cached browser URL for `(app, window_title)` within `max_age` so concurrent or
-    /// follow-up URL queries do not re-walk a busy browser's accessibility tree.
+    /// Returns a fresh cached browser URL for `(app, window_title)` within `max_age` so concurrent
+    /// or follow-up URL queries do not re-walk a busy browser's accessibility tree.
     pub fn get_cached_browser_url(
         &self,
         app: &AppInfo,
@@ -2350,7 +2375,7 @@ impl AxSnapshotCache {
         max_age: std::time::Duration,
         now: std::time::Instant,
     ) -> Option<String> {
-        let entry = self.entry.as_ref()?;
+        let entry = self.fresh_entry.as_ref()?;
         if now.saturating_duration_since(entry.captured_at) > max_age {
             return None;
         }
@@ -2364,16 +2389,41 @@ impl AxSnapshotCache {
             .filter(|url| !url.trim().is_empty())
     }
 
-    /// Records a newly collected non-empty snapshot.
+    /// Returns the last-known cached browser URL for `(app, window_title)` within `max_age`
+    /// during timeout recovery when a live walk hit its deadline.
+    pub fn get_stale_browser_url_fallback(
+        &self,
+        app: &AppInfo,
+        window_title: &str,
+        max_age: std::time::Duration,
+        now: std::time::Instant,
+    ) -> Option<String> {
+        let entry = self.last_known_stale.as_ref()?;
+        if now.saturating_duration_since(entry.captured_at) > max_age {
+            return None;
+        }
+        if !Self::same_window_context(&entry.snapshot, app, window_title) {
+            return None;
+        }
+        entry
+            .snapshot
+            .browser_url
+            .clone()
+            .filter(|url| !url.trim().is_empty())
+    }
+
+    /// Records a newly collected non-empty snapshot in both the fresh and stale-fallback slots.
     pub fn store(&mut self, snapshot: AxSnapshot, max_depth: usize, now: std::time::Instant) {
         if snapshot.nodes.is_empty() {
             return;
         }
-        self.entry = Some(CachedAxSnapshotEntry {
+        let entry = CachedAxSnapshotEntry {
             captured_at: now,
             max_depth,
             snapshot,
-        });
+        };
+        self.last_known_stale = Some(entry.clone());
+        self.fresh_entry = Some(entry);
     }
 }
 
@@ -2402,6 +2452,19 @@ pub trait ScreenCapture: Send + Sync {
     /// small targets, and on-device OCR.
     fn capture_sharp_png(&self) -> PlatformResult<PngFrame> {
         self.capture_primary_with_max_dim(SHARP_CAPTURE_MAX_DIM, SHARP_CAPTURE_JPEG_QUALITY)
+    }
+
+    /// Captures a sharp `1920px` JPEG frame (quality `0.78`) of the primary display and optionally
+    /// composites a visual calibration crosshair at `marker_logical` (global logical screen
+    /// coordinates) before JPEG encoding.
+    ///
+    /// Backends that do not override this fall back to [`Self::capture_sharp_png`].
+    fn capture_sharp_with_marker(
+        &self,
+        marker_logical: Option<(f32, f32)>,
+    ) -> PlatformResult<PngFrame> {
+        let _ = marker_logical;
+        self.capture_sharp_png()
     }
 
     /// Captures `count` chronological fast frames (`1280px` / q65) spaced by `interval_ms`
@@ -5399,18 +5462,67 @@ mod tests {
                 .is_none()
         );
 
-        // Input/action invalidation clears cache immediately.
+        // Input/action invalidation clears ONLY the fresh cache slot so fresh lookups never return
+        // stale data, while retaining `last_known_stale` solely for bounded timeout recovery on
+        // the exact same app and window.
         cache.invalidate();
         assert!(cache.get_fresh(&app, "Interactive Canvas", 6, t0).is_none());
         assert!(
             cache
-                .get_stale_fallback(&app, "Interactive Canvas", t0)
+                .get_cached_browser_url(
+                    &app,
+                    "Interactive Canvas",
+                    DEFAULT_AX_STALE_FALLBACK_TTL,
+                    t0,
+                )
                 .is_none()
         );
+        let (stale_after_invalidate, stale_age) = cache
+            .get_stale_fallback_with_age(&app, "Interactive Canvas", t_stale)
+            .expect("stale fallback must survive input invalidation for timeout recovery");
+        assert_eq!(stale_after_invalidate.window_title, "Interactive Canvas");
+        assert_eq!(stale_after_invalidate.nodes.len(), 1);
+        assert_eq!(stale_age, std::time::Duration::from_millis(600));
+        assert_eq!(
+            cache.get_stale_browser_url_fallback(
+                &app,
+                "Interactive Canvas",
+                DEFAULT_AX_STALE_FALLBACK_TTL,
+                t_stale,
+            ),
+            Some("https://example.com/app".to_string())
+        );
+
+        // Stale fallback must still reject mismatched window title, PID, bundle_id, or expired age.
+        assert!(
+            cache
+                .get_stale_fallback(&app, "Different Tab", t_stale)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_stale_fallback(&other_pid_app, "Interactive Canvas", t_stale)
+                .is_none()
+        );
+        let other_bundle_app = AppInfo {
+            bundle_id: Some("com.example.other".to_string()),
+            ..app.clone()
+        };
+        assert!(
+            cache
+                .get_stale_fallback(&other_bundle_app, "Interactive Canvas", t_stale)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_stale_fallback(&app, "Interactive Canvas", t_expired)
+                .is_none()
+        );
+        assert!(DEFAULT_AX_STALE_FALLBACK_TTL <= std::time::Duration::from_secs(10));
     }
 
     #[test]
-    fn screen_capture_fast_visual_only_and_snapshot_with_budget_work_via_trait() {
+    fn screen_capture_fast_visual_only_sharp_marker_and_budget_work_via_trait() {
         let mock = crate::mock::MockPlatform::default();
         let backend: &dyn PlatformBackend = &mock;
 
@@ -5418,6 +5530,15 @@ mod tests {
             .capture_screen_fast_visual_only()
             .expect("fast visual-only capture should succeed");
         assert!(frame.width > 0 && frame.height > 0);
+
+        let sharp_no_marker = backend
+            .capture_sharp_with_marker(None)
+            .expect("sharp capture without marker should succeed");
+        let sharp_with_marker = backend
+            .capture_sharp_with_marker(Some((640.0, 360.0)))
+            .expect("sharp capture with marker should succeed");
+        assert_eq!(sharp_no_marker.width, sharp_with_marker.width);
+        assert_eq!(sharp_no_marker.height, sharp_with_marker.height);
 
         let snap = backend
             .snapshot_tree_with_budget(4, std::time::Duration::from_millis(120))

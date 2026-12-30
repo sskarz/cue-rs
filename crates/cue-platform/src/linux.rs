@@ -880,12 +880,19 @@ impl AccessibilityProvider for LinuxPlatform {
 
         if nodes.is_empty()
             && budget.is_exhausted()
-            && let Some(fallback) = self
+            && let Some((fallback, age)) = self
                 .ax_snapshot_cache
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get_stale_fallback(&app, &window_title, Instant::now())
+                .get_stale_fallback_with_age(&app, &window_title, Instant::now())
         {
+            eprintln!(
+                "[cue-platform] Linux AX snapshot timed out on '{}' ({}); returning stale fallback ({} nodes, age={}ms)",
+                app.name,
+                window_title,
+                fallback.nodes.len(),
+                age.as_millis()
+            );
             return Ok(fallback);
         }
 

@@ -5,8 +5,8 @@
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cue_core::CuePose;
@@ -37,6 +37,19 @@ const MAX_WIN32_UNICODE_CHUNK_UNITS: usize = 32;
 const DOUBLE_CLICK_GAP: Duration = Duration::from_millis(12);
 
 static CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn last_windows_luma_thumb() -> &'static Mutex<Option<Vec<u8>>> {
+    static LAST_THUMB: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
+    LAST_THUMB.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn update_windows_luma_thumb_from_bgra(bgra: &[u8], width: usize, height: usize) {
+    let thumb = crate::compute_luma_thumb_96x54(bgra, width, height);
+    if let Ok(mut guard) = last_windows_luma_thumb().lock() {
+        *guard = thumb;
+    }
+}
 
 #[derive(Debug)]
 struct WindowsState {
@@ -422,6 +435,13 @@ impl ScreenCapture for WindowsPlatform {
         )
     }
 
+    fn latest_luma_thumb_96x54(&self) -> Option<Vec<u8>> {
+        last_windows_luma_thumb()
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
     fn display_bounds(&self) -> PlatformResult<DisplayBounds> {
         #[cfg(target_os = "windows")]
         {
@@ -557,12 +577,19 @@ if ($root -ne $null) {
 
         if nodes.is_empty()
             && timed_out
-            && let Some(fallback) = self
+            && let Some((fallback, age)) = self
                 .ax_snapshot_cache
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get_stale_fallback(&app, &window_title, Instant::now())
+                .get_stale_fallback_with_age(&app, &window_title, Instant::now())
         {
+            eprintln!(
+                "[cue-platform] Windows AX snapshot timed out on '{}' ({}); returning stale fallback ({} nodes, age={}ms)",
+                app.name,
+                window_title,
+                fallback.nodes.len(),
+                age.as_millis()
+            );
             return Ok(fallback);
         }
 
@@ -2055,6 +2082,7 @@ mod win32 {
             pixels
         };
 
+        super::update_windows_luma_thumb_from_bgra(&bgra, dst_w as usize, dst_h as usize);
         let png_bytes = encode_bgra_to_png(dst_w, dst_h, &bgra)?;
         let scale_factor =
             compute_rect_scale_factor(logical_rect, dst_w, dst_h, display.scale_factor);
@@ -2572,5 +2600,19 @@ ControlType.Hyperlink\t\t40\t20\t16\t16\t1\t0\n";
             WindowsPlatform::ps_single_quote(input),
             "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f'"
         );
+    }
+
+    #[test]
+    fn windows_luma_thumb_updates_from_raw_bgra_pixels() {
+        let w = 192usize;
+        let h = 108usize;
+        let bgra = vec![240u8; w * h * 4];
+        update_windows_luma_thumb_from_bgra(&bgra, w, h);
+        let platform = WindowsPlatform::default();
+        let thumb = platform
+            .latest_luma_thumb_96x54()
+            .expect("WindowsPlatform should expose cached 96x54 luma thumbnail");
+        assert_eq!(thumb.len(), cue_core::cv_watch::GRID_PIXELS);
+        assert!(thumb.iter().all(|&v| v >= 238));
     }
 }

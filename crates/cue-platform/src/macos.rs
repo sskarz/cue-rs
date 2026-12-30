@@ -1098,43 +1098,45 @@ fn ax_read_element_attrs(
 }
 
 /// Reads each accessibility attribute individually (used only when the batched call is
-/// unsupported by an element, stopping immediately if the wall-clock deadline expires).
+/// unsupported by an element, stopping immediately if the wall-clock deadline expires between
+/// individual IPC reads).
 fn ax_read_element_attrs_individual(elem: AXUIElementRef, budget: &AxWalkBudget) -> AxElementAttrs {
+    let mut attrs = ax_attrs_from_values(|_| std::ptr::null());
     if elem.is_null() || budget.is_time_or_ipc_exhausted() {
-        return ax_attrs_from_values(|_| std::ptr::null());
+        return attrs;
     }
-    let role = ax_attr_string(elem, "AXRole").unwrap_or_default();
+    ax_apply_messaging_timeout(elem);
+    attrs.role = ax_attr_string(elem, "AXRole").unwrap_or_default();
     if budget.is_time_or_ipc_exhausted() {
-        return AxElementAttrs {
-            role,
-            subrole: None,
-            title: String::new(),
-            help: None,
-            value: None,
-            placeholder: None,
-            url: None,
-            dom_id: None,
-            enabled: true,
-            focused: false,
-            pos: CGPoint { x: 0.0, y: 0.0 },
-            size: CGSize {
-                width: 0.0,
-                height: 0.0,
-            },
-        };
+        return attrs;
     }
-    let subrole = ax_attr_string(elem, "AXSubrole").filter(|s| !s.is_empty());
+    attrs.subrole = ax_attr_string(elem, "AXSubrole").filter(|s| !s.is_empty());
+    if budget.is_time_or_ipc_exhausted() {
+        return attrs;
+    }
     let raw_title = ax_attr_string(elem, "AXTitle")
         .map(|s| crate::sanitize_ax_label_text(&s))
         .unwrap_or_default();
+    if budget.is_time_or_ipc_exhausted() {
+        attrs.title = raw_title;
+        return attrs;
+    }
     let raw_desc = ax_attr_string(elem, "AXDescription")
         .map(|s| crate::sanitize_ax_label_text(&s))
         .unwrap_or_default();
+    if budget.is_time_or_ipc_exhausted() {
+        attrs.title = if raw_title.is_empty() {
+            raw_desc
+        } else {
+            raw_title
+        };
+        return attrs;
+    }
     let value = ax_attr_value_text(elem, "AXValue")
         .filter(|v| !v.is_empty())
         .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
-    let title = if raw_title.is_empty()
-        || (role == "AXPopUpButton"
+    attrs.title = if raw_title.is_empty()
+        || (attrs.role == "AXPopUpButton"
             && !raw_desc.is_empty()
             && value.as_deref() == Some(raw_title.as_str()))
     {
@@ -1142,45 +1144,52 @@ fn ax_read_element_attrs_individual(elem: AXUIElementRef, budget: &AxWalkBudget)
     } else {
         raw_title
     };
-    let placeholder = ax_attr_string(elem, "AXPlaceholderValue")
+    attrs.value = value;
+    if budget.is_time_or_ipc_exhausted() {
+        return attrs;
+    }
+    attrs.placeholder = ax_attr_string(elem, "AXPlaceholderValue")
         .map(|s| crate::sanitize_ax_label_text(&s))
         .filter(|v| !v.is_empty())
         .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
-    let url = ax_attr_string(elem, "AXURL")
-        .and_then(|u| normalize_browser_url(&u))
-        .or_else(|| {
-            if role == "AXWebArea" {
-                ax_attr_string(elem, "AXDocument").and_then(|u| normalize_browser_url(&u))
-            } else {
-                None
-            }
-        });
-    let dom_id = ax_attr_string(elem, "AXDOMIdentifier").filter(|v| !v.is_empty());
-    let enabled = ax_attr_bool(elem, "AXEnabled").unwrap_or(true);
-    let focused = ax_attr_bool(elem, "AXFocused").unwrap_or(false);
-    let pos = ax_attr_cgpoint(elem, "AXPosition").unwrap_or(CGPoint { x: 0.0, y: 0.0 });
-    let size = ax_attr_cgsize(elem, "AXSize").unwrap_or(CGSize {
+    if budget.is_time_or_ipc_exhausted() {
+        return attrs;
+    }
+    attrs.url = ax_attr_string(elem, "AXURL").and_then(|u| normalize_browser_url(&u));
+    if attrs.url.is_none() && attrs.role == "AXWebArea" && !budget.is_time_or_ipc_exhausted() {
+        attrs.url = ax_attr_string(elem, "AXDocument").and_then(|u| normalize_browser_url(&u));
+    }
+    if budget.is_time_or_ipc_exhausted() {
+        return attrs;
+    }
+    attrs.dom_id = ax_attr_string(elem, "AXDOMIdentifier").filter(|v| !v.is_empty());
+    if budget.is_time_or_ipc_exhausted() {
+        return attrs;
+    }
+    attrs.enabled = ax_attr_bool(elem, "AXEnabled").unwrap_or(true);
+    if budget.is_time_or_ipc_exhausted() {
+        return attrs;
+    }
+    attrs.focused = ax_attr_bool(elem, "AXFocused").unwrap_or(false);
+    if budget.is_time_or_ipc_exhausted() {
+        return attrs;
+    }
+    attrs.pos = ax_attr_cgpoint(elem, "AXPosition").unwrap_or(CGPoint { x: 0.0, y: 0.0 });
+    if budget.is_time_or_ipc_exhausted() {
+        return attrs;
+    }
+    attrs.size = ax_attr_cgsize(elem, "AXSize").unwrap_or(CGSize {
         width: 0.0,
         height: 0.0,
     });
-    let help = ax_attr_string(elem, "AXHelp")
+    if budget.is_time_or_ipc_exhausted() {
+        return attrs;
+    }
+    attrs.help = ax_attr_string(elem, "AXHelp")
         .map(|s| crate::sanitize_ax_label_text(&s))
         .filter(|v| !v.is_empty())
         .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
-    AxElementAttrs {
-        role,
-        subrole,
-        title,
-        help,
-        value,
-        placeholder,
-        url,
-        dom_id,
-        enabled,
-        focused,
-        pos,
-        size,
-    }
+    attrs
 }
 
 fn ax_children(elem: AXUIElementRef, max_children: usize) -> Vec<CfRef> {
@@ -1387,6 +1396,10 @@ fn ax_overlay_roots_for_app(
     if Instant::now() >= deadline {
         return overlays;
     }
+    ax_apply_messaging_timeout(app_elem);
+    if let Some(main) = main_window {
+        ax_apply_messaging_timeout(main);
+    }
     let push_unique = |overlays: &mut Vec<CfRef>, cand: CfRef| {
         if let Some(main) = main_window
             && unsafe { CFEqual(cand.as_ptr(), main) }
@@ -1409,7 +1422,12 @@ fn ax_overlay_roots_for_app(
             if Instant::now() >= deadline {
                 return overlays;
             }
+            ax_apply_messaging_timeout(sheet.as_ptr());
             for nested in ax_sheets_for_element(sheet.as_ptr()) {
+                if Instant::now() >= deadline {
+                    return overlays;
+                }
+                ax_apply_messaging_timeout(nested.as_ptr());
                 push_unique(&mut overlays, nested);
             }
             push_unique(&mut overlays, sheet);
@@ -1425,10 +1443,19 @@ fn ax_overlay_roots_for_app(
             if Instant::now() >= deadline {
                 return overlays;
             }
+            ax_apply_messaging_timeout(child.as_ptr());
             let role = ax_attr_string(child.as_ptr(), "AXRole").unwrap_or_default();
+            if Instant::now() >= deadline {
+                return overlays;
+            }
             let subrole = ax_attr_string(child.as_ptr(), "AXSubrole").filter(|s| !s.is_empty());
             if crate::is_popup_container_role(&role, subrole.as_deref()) {
+                if Instant::now() >= deadline {
+                    push_unique(&mut overlays, child);
+                    return overlays;
+                }
                 for nested in ax_sheets_for_element(child.as_ptr()) {
+                    ax_apply_messaging_timeout(nested.as_ptr());
                     push_unique(&mut overlays, nested);
                 }
                 push_unique(&mut overlays, child);
@@ -1450,10 +1477,18 @@ fn ax_overlay_roots_for_app(
         {
             continue;
         }
+        ax_apply_messaging_timeout(item.as_ptr());
         for sheet in ax_sheets_for_element(item.as_ptr()) {
+            ax_apply_messaging_timeout(sheet.as_ptr());
             push_unique(&mut overlays, sheet);
         }
+        if Instant::now() >= deadline {
+            return overlays;
+        }
         let role = ax_attr_string(item.as_ptr(), "AXRole").unwrap_or_default();
+        if Instant::now() >= deadline {
+            return overlays;
+        }
         let subrole = ax_attr_string(item.as_ptr(), "AXSubrole").filter(|s| !s.is_empty());
         if crate::is_popup_container_role(&role, subrole.as_deref()) {
             push_unique(&mut overlays, item);
@@ -1469,6 +1504,7 @@ fn ax_overlay_roots_for_app(
         if Instant::now() >= deadline {
             return overlays;
         }
+        ax_apply_messaging_timeout(item.as_ptr());
         let role = ax_attr_string(item.as_ptr(), "AXRole").unwrap_or_default();
         if matches!(
             role.as_str(),
@@ -1613,11 +1649,16 @@ struct AxWalkBudget {
 }
 
 impl AxWalkBudget {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(max_nodes: usize, max_raw_visits: usize, time_budget: Duration) -> Self {
+        Self::new_with_deadline(max_nodes, max_raw_visits, Instant::now() + time_budget)
+    }
+
+    fn new_with_deadline(max_nodes: usize, max_raw_visits: usize, deadline: Instant) -> Self {
         Self {
             remaining_nodes: max_nodes,
             remaining_raw_visits: max_raw_visits,
-            deadline: Instant::now() + time_budget,
+            deadline,
             reserved_nodes: 0,
             consecutive_timeouts: 0,
             max_consecutive_timeouts: MAX_AX_CONSECUTIVE_TIMEOUTS,
@@ -5502,6 +5543,30 @@ impl ScreenCapture for MacOsPlatform {
         self.capture_primary_png()
     }
 
+    fn capture_sharp_with_marker(
+        &self,
+        marker_logical: Option<(f32, f32)>,
+    ) -> PlatformResult<PngFrame> {
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            return Err(PlatformError::PermissionDenied(
+                "macOS Screen Recording permission is required (System Settings > Privacy & Security > Screen & System Audio Recording)".into(),
+            ));
+        }
+
+        let display = self.display_bounds()?;
+        if let Some(frame) = capture_rect_cg_jpeg_with_options_and_marker(
+            &display,
+            None,
+            crate::SHARP_CAPTURE_MAX_DIM,
+            f64::from(crate::SHARP_CAPTURE_JPEG_QUALITY),
+            marker_logical,
+        ) {
+            return Ok(frame);
+        }
+
+        self.capture_sharp_png()
+    }
+
     fn latest_luma_thumb_96x54(&self) -> Option<Vec<u8>> {
         last_macos_luma_thumb()
             .lock()
@@ -5749,6 +5814,11 @@ end tell
         time_budget: Duration,
     ) -> PlatformResult<AxSnapshot> {
         self.ensure_accessibility()?;
+        // Start the shared walk deadline BEFORE focused-window/overlay discovery so setup,
+        // overlay discovery, and the main tree walk all share the same bounded 150ms budget.
+        let effective_budget = time_budget.min(AX_SNAPSHOT_TIME_BUDGET);
+        let shared_deadline = Instant::now() + effective_budget;
+
         // Resolve the frontmost app and its focused AX window exactly once and reuse them for the
         // title, page URL and tree walk (previously each was fetched separately via osascript).
         let app = self.frontmost_app()?;
@@ -5760,15 +5830,26 @@ end tell
                 &self.unlocked_browser_pids,
             )
         });
-        let window = app_elem
-            .as_ref()
-            .and_then(|ae| ax_focused_window_from_app(ae.as_ptr()));
-        let window_title = self
-            .window_title_for_app(window.as_ref())
-            .unwrap_or_default();
+        let window = if Instant::now() < shared_deadline {
+            app_elem
+                .as_ref()
+                .and_then(|ae| ax_focused_window_from_app(ae.as_ptr()))
+        } else {
+            None
+        };
+        let window_title = if Instant::now() < shared_deadline {
+            self.window_title_for_app(window.as_ref())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         if max_depth == 0 {
-            let browser_url = self.browser_url_for_app(&app, window.as_ref());
+            let browser_url = if Instant::now() < shared_deadline {
+                self.browser_url_for_app(&app, window.as_ref())
+            } else {
+                None
+            };
             self.snapshot_elements
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -5782,7 +5863,7 @@ end tell
         }
 
         // Reuse a fresh cached snapshot on rapid back-to-back observes of an unchanged window
-        // (cache is invalidated on every input injection or AX mutation).
+        // (fresh cache is invalidated on every input injection or AX mutation).
         let now = Instant::now();
         if let Some(cached) = self
             .ax_snapshot_cache
@@ -5794,8 +5875,8 @@ end tell
         }
 
         let bounded_depth = max_depth.min(MAX_AX_DEPTH);
-        let effective_budget = time_budget.min(AX_SNAPSHOT_TIME_BUDGET);
-        let budget = AxWalkBudget::new(MAX_AX_NODES, MAX_AX_RAW_VISITS, effective_budget);
+        let budget =
+            AxWalkBudget::new_with_deadline(MAX_AX_NODES, MAX_AX_RAW_VISITS, shared_deadline);
         let mut new_cache = HashMap::new();
         let mut nodes = Vec::new();
 
@@ -5845,6 +5926,9 @@ end tell
         {
             ctx.skip_count = overlay_roots.len();
             ctx.window_bounds = ax_attr_cgpoint(root.as_ptr(), "AXPosition").and_then(|pos| {
+                if ctx.budget.is_time_or_ipc_exhausted() {
+                    return None;
+                }
                 ax_attr_cgsize(root.as_ptr(), "AXSize").map(|size| {
                     RectF::new(
                         pos.x as f32,
@@ -5854,31 +5938,41 @@ end tell
                     )
                 })
             });
-            nodes.extend(walk_ax_element(root.as_ptr(), 0, 0, false, false, &mut ctx));
+            if !ctx.budget.is_exhausted() {
+                nodes.extend(walk_ax_element(root.as_ptr(), 0, 0, false, false, &mut ctx));
+            }
         }
 
-        // If the walk hit the soft deadline / IPC timeout with zero collected nodes, preserve the
-        // most recent matching cached snapshot rather than collapsing to `controls=0`.
+        // If the walk hit the soft deadline / IPC timeout with zero collected nodes, recover the
+        // last-known window-matched stale fallback (explicitly logged as stale) rather than
+        // collapsing to `controls=0`.
         if nodes.is_empty()
             && ctx.budget.hit_deadline()
-            && let Some(fallback) = self
+            && let Some((fallback, age)) = self
                 .ax_snapshot_cache
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get_stale_fallback(&app, &window_title, Instant::now())
+                .get_stale_fallback_with_age(&app, &window_title, Instant::now())
         {
+            eprintln!(
+                "[cue-platform] macOS AX walk timed out on '{}' ({}); returning stale fallback ({} nodes, age={}ms)",
+                app.name,
+                window_title,
+                fallback.nodes.len(),
+                age.as_millis()
+            );
             return Ok(fallback);
         }
 
         // Never launch a second AX walk or AppleScript query when the main walk already hit its
-        // deadline/IPC timeout on a busy browser; reuse the cached URL if available.
+        // deadline/IPC timeout on a busy browser; reuse the stale cached URL if available.
         let browser_url = if is_known_browser(&app.name, app.bundle_id.as_deref()) {
             find_web_area_url_in_nodes(&nodes).or_else(|| {
                 if ctx.budget.hit_deadline() {
                     self.ax_snapshot_cache
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .get_cached_browser_url(
+                        .get_stale_browser_url_fallback(
                             &app,
                             &window_title,
                             crate::DEFAULT_AX_STALE_FALLBACK_TTL,
@@ -6348,9 +6442,48 @@ unsafe fn msg_send_bool_id_id(receiver: ObjcId, sel: ObjcSel, arg1: ObjcId, arg2
     unsafe { f(receiver, sel, arg1, arg2) }
 }
 
+/// Returns `true` when a macOS pasteboard UTI represents plain text that can be faithfully
+/// round-tripped via `NSPasteboard` `public.utf8-plain-text` without losing formatting or binary
+/// payloads.
+fn is_plain_text_pasteboard_type(uti: &str) -> bool {
+    matches!(
+        uti,
+        "public.utf8-plain-text"
+            | "public.plain-text"
+            | "public.text"
+            | "public.utf16-plain-text"
+            | "public.utf16-external-plain-text"
+            | "com.apple.traditional-mac-plain-text"
+            | "NSStringPboardType"
+            | "NeXT plain ascii pasteboard type"
+            | "CorePasteboardFlavorType 0x75743136"
+            | "CorePasteboardFlavorType 0x75746638"
+            | "CorePasteboardFlavorType 0x54455854"
+    )
+}
+
+/// Fail-closed guard for the clipboard paste fast path: returns `true` only when the general
+/// pasteboard is empty (`item_count == 0`) or holds a single item whose representations are all
+/// standard plain-text UTIs.
+///
+/// Multi-item clipboards, images, file URLs, RTF, HTML, custom app payloads, and concealed/
+/// transient password-manager entries return `false` so `type_text` bypasses the clipboard fast
+/// path and uses normal Unicode keystroke injection without ever destroying user clipboard data.
+fn pasteboard_is_safe_plain_text_only(item_count: usize, types: &[String]) -> bool {
+    match item_count {
+        0 => types.is_empty(),
+        1 => !types.is_empty() && types.iter().all(|t| is_plain_text_pasteboard_type(t)),
+        _ => false,
+    }
+}
+
 impl MacOsPlatform {
     /// Pastes `text` via `NSPasteboard` + `Cmd+V` and restores the previous string clipboard
     /// entry only if `changeCount` still matches our write (never clobbering user copies).
+    ///
+    /// Bypasses the clipboard fast path (`Ok(false)`) whenever the general pasteboard contains
+    /// non-plain-text items (multiple items, images, file URLs, RTF, HTML, or concealed data)
+    /// that cannot be faithfully restored as plain text.
     fn paste_text_via_clipboard(&self, text: &str) -> PlatformResult<bool> {
         let Some(uti) = cf_string_from_str("public.utf8-plain-text") else {
             return Ok(false);
@@ -6372,6 +6505,54 @@ impl MacOsPlatform {
                 return Ok(false);
             }
 
+            // Inspect all pasteboard items and their declared UTIs before touching the clipboard.
+            let items = msg_send_id0(pb, objc_sel(c"pasteboardItems"));
+            if items.is_null() {
+                objc_autoreleasePoolPop(pool);
+                return Ok(false);
+            }
+            let item_count = msg_send_usize0(items, objc_sel(c"count"));
+            if item_count > 1 {
+                objc_autoreleasePoolPop(pool);
+                return Ok(false);
+            }
+            let mut item_types: Vec<String> = Vec::new();
+            if item_count == 1 {
+                let item0 = msg_send_id_usize(items, objc_sel(c"objectAtIndex:"), 0);
+                if item0.is_null() {
+                    objc_autoreleasePoolPop(pool);
+                    return Ok(false);
+                }
+                let ns_types = msg_send_id0(item0, objc_sel(c"types"));
+                if ns_types.is_null() {
+                    objc_autoreleasePoolPop(pool);
+                    return Ok(false);
+                }
+                let type_count = msg_send_usize0(ns_types, objc_sel(c"count"));
+                item_types.reserve(type_count);
+                for i in 0..type_count {
+                    let ns_t = msg_send_id_usize(ns_types, objc_sel(c"objectAtIndex:"), i);
+                    if ns_t.is_null() {
+                        objc_autoreleasePoolPop(pool);
+                        return Ok(false);
+                    }
+                    let utf8 = msg_send_id0(ns_t, objc_sel(c"UTF8String"));
+                    if utf8.is_null() {
+                        objc_autoreleasePoolPop(pool);
+                        return Ok(false);
+                    }
+                    item_types.push(
+                        CStr::from_ptr(utf8.cast::<c_char>())
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+            if !pasteboard_is_safe_plain_text_only(item_count, &item_types) {
+                objc_autoreleasePoolPop(pool);
+                return Ok(false);
+            }
+
             let prev_obj = msg_send_id_id(pb, objc_sel(c"stringForType:"), uti.as_ptr() as ObjcId);
             let prev_text = if !prev_obj.is_null() {
                 let utf8 = msg_send_id0(prev_obj, objc_sel(c"UTF8String"));
@@ -6387,6 +6568,12 @@ impl MacOsPlatform {
             } else {
                 None
             };
+            // If an item existed on the pasteboard but we could not read its plain-text string,
+            // fail closed and bypass the clipboard fast path rather than discarding it.
+            if item_count == 1 && prev_text.is_none() {
+                objc_autoreleasePoolPop(pool);
+                return Ok(false);
+            }
 
             let _ = msg_send_isize0(pb, objc_sel(c"clearContents"));
             let ok = msg_send_bool_id_id(
@@ -8790,5 +8977,86 @@ mod popover_anchor_tests {
         let err = MacOsPlatform::run_osascript_with_timeout("return 1", Duration::ZERO)
             .expect_err("zero timeout should fail immediately");
         assert!(matches!(err, PlatformError::CommandFailed { .. }));
+    }
+
+    #[test]
+    fn pasteboard_plain_text_guard_preserves_images_files_rich_text_and_multi_item_clipboards() {
+        let s = |v: &str| v.to_string();
+
+        // Empty pasteboard and standard plain-text-only single items are safe.
+        assert!(pasteboard_is_safe_plain_text_only(0, &[]));
+        assert!(pasteboard_is_safe_plain_text_only(
+            1,
+            &[s("public.utf8-plain-text")]
+        ));
+        assert!(pasteboard_is_safe_plain_text_only(
+            1,
+            &[
+                s("public.utf8-plain-text"),
+                s("NSStringPboardType"),
+                s("public.utf16-external-plain-text"),
+            ]
+        ));
+
+        // Fail-closed: empty type list on non-empty item or multiple items must bypass paste.
+        assert!(!pasteboard_is_safe_plain_text_only(1, &[]));
+        assert!(!pasteboard_is_safe_plain_text_only(
+            2,
+            &[s("public.utf8-plain-text")]
+        ));
+
+        // Images, file URLs, RTF, HTML, and password-manager concealed types must bypass paste.
+        assert!(!pasteboard_is_safe_plain_text_only(
+            1,
+            &[s("public.png"), s("public.tiff")]
+        ));
+        assert!(!pasteboard_is_safe_plain_text_only(
+            1,
+            &[s("public.file-url"), s("public.utf8-plain-text")]
+        ));
+        assert!(!pasteboard_is_safe_plain_text_only(
+            1,
+            &[s("public.utf8-plain-text"), s("public.rtf")]
+        ));
+        assert!(!pasteboard_is_safe_plain_text_only(
+            1,
+            &[s("public.utf8-plain-text"), s("public.html")]
+        ));
+        assert!(!pasteboard_is_safe_plain_text_only(
+            1,
+            &[
+                s("public.utf8-plain-text"),
+                s("org.nspasteboard.ConcealedType")
+            ]
+        ));
+    }
+
+    #[test]
+    fn ax_walk_budget_with_expired_shared_deadline_stops_immediately() {
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+        let mut budget = AxWalkBudget::new_with_deadline(50, 200, expired);
+        assert!(budget.is_time_or_ipc_exhausted());
+        assert!(budget.is_exhausted());
+        assert!(budget.hit_deadline());
+        assert!(!budget.try_consume_raw());
+    }
+
+    #[test]
+    fn macos_capture_sharp_with_marker_respects_permission_or_bounds() {
+        let platform = MacOsPlatform::default();
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            let err = platform
+                .capture_sharp_with_marker(Some((100.0, 100.0)))
+                .expect_err("expected PermissionDenied without Screen Recording permission");
+            assert!(matches!(err, PlatformError::PermissionDenied(_)));
+            return;
+        }
+        let frame = platform
+            .capture_sharp_with_marker(Some((100.0, 100.0)))
+            .expect("capture_sharp_with_marker should succeed when permission is granted");
+        assert!(frame.width > 0 && frame.height > 0);
+        assert!(frame.width.max(frame.height) <= crate::SHARP_CAPTURE_MAX_DIM);
     }
 }

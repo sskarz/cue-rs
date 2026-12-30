@@ -612,6 +612,219 @@ pub fn normalize_browser_url(raw: &str) -> Option<String> {
     None
 }
 
+/// Returns `true` if `ch` is an invisible zero-width formatting character that should be stripped
+/// from accessibility labels.
+const fn is_invisible_ax_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+    )
+}
+
+/// Returns `true` if `ch` is a Unicode space variant that should normalize to an ASCII space.
+const fn is_unicode_space(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+/// Returns `true` if `ch` is a decorative Unicode arrow, chevron, disclosure triangle, or bullet
+/// glyph commonly attached to button/menu labels (e.g. `"Submit ↗"`, `"Next →"`, `"More ▾"`).
+///
+/// Functional math and punctuation symbols (`+`, `-`, `×`, `÷`, `=`, `?`, `!`, `/`) are preserved.
+pub const fn is_decorative_ax_glyph(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2190}'..='\u{21FF}'
+            | '\u{25B2}'..='\u{25C5}'
+            | '\u{2794}'..='\u{27BF}'
+            | '\u{2900}'..='\u{297F}'
+            | '\u{2B00}'..='\u{2BFF}'
+            | '‹'
+            | '›'
+            | '«'
+            | '»'
+            | '⟨'
+            | '⟩'
+            | '⌄'
+            | '⌃'
+            | '❯'
+            | '❮'
+            | '‣'
+            | '•'
+            | '◦'
+            | '\u{FE0E}'
+            | '\u{FE0F}'
+    )
+}
+
+/// Cleans an accessibility label by removing invisible zero-width formatting characters and
+/// normalizing Unicode spaces (such as NBSP) to ASCII spaces while preserving visible text.
+pub fn sanitize_ax_label_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if is_invisible_ax_char(ch) {
+            continue;
+        }
+        if is_unicode_space(ch) {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn normalize_ax_label_preserving_glyphs(raw: &str) -> String {
+    let cleaned = sanitize_ax_label_text(raw)
+        .to_lowercase()
+        .replace('…', "...");
+    let mut trimmed = cleaned.trim().to_string();
+    while trimmed.ends_with("...") {
+        trimmed.truncate(trimmed.len() - 3);
+        trimmed = trimmed.trim_end().to_string();
+    }
+    let trimmed = trimmed.trim_start_matches('&').trim();
+    trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Normalizes an accessibility control label for fuzzy lookup: strips zero-width characters,
+/// decorative Unicode arrows/chevrons/disclosure glyphs (`↗`, `→`, `←`, `▾`, `▸`, `›`, etc.),
+/// trailing ellipses (`…` / `...`), and leading `&` accelerators, lowercases, and collapses
+/// whitespace.
+pub fn normalize_ax_control_label(raw: &str) -> String {
+    let mut stripped = String::with_capacity(raw.len());
+    for ch in sanitize_ax_label_text(raw).chars() {
+        if is_decorative_ax_glyph(ch) {
+            stripped.push(' ');
+        } else {
+            stripped.push(ch);
+        }
+    }
+    normalize_ax_label_preserving_glyphs(&stripped)
+}
+
+/// Match quality returned by [`match_ax_control_label`], ordered from weakest to strongest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AxLabelMatch {
+    /// Matched after stripping decorative Unicode arrow/chevron glyphs (or known address-bar alias).
+    StrippedGlyph,
+    /// Matched after collapsing whitespace, trailing ellipsis, and `&` accelerator.
+    Normalized,
+    /// Matched verbatim (case-insensitive, trimmed, invisible chars stripped).
+    Exact,
+}
+
+/// Matches a visible accessibility label against a requested control label.
+///
+/// Prefers exact case-insensitive matches first, then normalized whitespace/ellipsis/accelerator
+/// matches, and finally stripped decorative Unicode glyph matches (so `"Submit ↗"` matches
+/// `"Submit"` and vice versa) without matching unrelated controls or collapsing pure-glyph
+/// labels like `"→"` and `"←"` into a false positive.
+pub fn match_ax_control_label(visible: &str, needle: &str) -> Option<AxLabelMatch> {
+    let v_clean = sanitize_ax_label_text(visible);
+    let n_clean = sanitize_ax_label_text(needle);
+    if v_clean.is_empty() || n_clean.is_empty() {
+        return None;
+    }
+    if v_clean.eq_ignore_ascii_case(&n_clean) || v_clean.to_lowercase() == n_clean.to_lowercase() {
+        return Some(AxLabelMatch::Exact);
+    }
+
+    let v_norm = normalize_ax_label_preserving_glyphs(&v_clean);
+    let n_norm = normalize_ax_label_preserving_glyphs(&n_clean);
+    if !v_norm.is_empty() && v_norm == n_norm {
+        return Some(AxLabelMatch::Normalized);
+    }
+
+    let v_stripped = normalize_ax_control_label(&v_clean);
+    let n_stripped = normalize_ax_control_label(&n_clean);
+    if !v_stripped.is_empty() && v_stripped == n_stripped {
+        return Some(AxLabelMatch::StrippedGlyph);
+    }
+
+    if v_stripped == "smart search field"
+        && (n_stripped.contains("address")
+            || n_stripped.contains("url")
+            || n_stripped == "search field")
+    {
+        return Some(AxLabelMatch::StrippedGlyph);
+    }
+
+    None
+}
+
+/// Returns `true` when `visible` matches `needle` under [`match_ax_control_label`].
+pub fn ax_control_label_matches(visible: &str, needle: &str) -> bool {
+    match_ax_control_label(visible, needle).is_some()
+}
+
+fn ax_node_interactivity_score(node: &AxNode) -> i32 {
+    if node.actions.iter().any(|action| {
+        matches!(
+            action.as_str(),
+            "AXPress" | "AXConfirm" | "AXShowMenu" | "AXOpen"
+        )
+    }) {
+        return 30;
+    }
+    let role = node.role.to_ascii_lowercase();
+    let role = role.strip_prefix("ax").unwrap_or(role.as_str());
+    let role = role.strip_prefix("controltype.").unwrap_or(role);
+    match role {
+        "button" | "link" | "menuitem" | "menubutton" | "checkbox" | "radiobutton" | "tab"
+        | "popupbutton" | "switch" | "toolbarbutton" | "disclosuretriangle" | "hyperlink" => 20,
+        "textfield" | "textarea" | "searchfield" | "combobox" | "slider" | "incrementor"
+        | "edit" => 10,
+        _ => 0,
+    }
+}
+
+/// Finds the best enabled [`AxNode`] matching `label` across `title` and `placeholder`, using
+/// [`match_ax_control_label`] and preferring exact matches and interactive controls over static
+/// text or stripped-glyph fallbacks.
+pub fn find_ax_node_by_label<'a>(nodes: &'a [AxNode], label: &str) -> Option<&'a AxNode> {
+    fn match_points(kind: AxLabelMatch) -> i32 {
+        match kind {
+            AxLabelMatch::Exact => 100,
+            AxLabelMatch::Normalized => 60,
+            AxLabelMatch::StrippedGlyph => 30,
+        }
+    }
+
+    fn visit<'a>(nodes: &'a [AxNode], label: &str, best: &mut Option<(i32, &'a AxNode)>) {
+        for node in nodes {
+            if node.enabled {
+                let title_score =
+                    match_ax_control_label(&node.title, label).map(|m| match_points(m) + 2);
+                let placeholder_score = node
+                    .placeholder
+                    .as_deref()
+                    .and_then(|p| match_ax_control_label(p, label))
+                    .map(|m| match_points(m) + 1);
+                if let Some(label_score) = title_score.max(placeholder_score) {
+                    let total = label_score + ax_node_interactivity_score(node);
+                    if best
+                        .as_ref()
+                        .is_none_or(|(best_score, _)| total > *best_score)
+                    {
+                        *best = Some((total, node));
+                    }
+                }
+            }
+            visit(&node.children, label, best);
+        }
+    }
+
+    if sanitize_ax_label_text(label).is_empty() {
+        return None;
+    }
+    let mut best = None;
+    visit(nodes, label, &mut best);
+    best.map(|(_, node)| node)
+}
+
 /// Returns `true` if `role` is a generic layout/grouping container that carries no semantic
 /// meaning on its own unless annotated with text, URL, DOM ID, focus, or interactive actions.
 pub fn is_transparent_container_role(role: &str) -> bool {
@@ -1963,5 +2176,116 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn sanitize_and_normalize_ax_control_labels_strip_decorative_glyphs_and_zwsp() {
+        assert_eq!(
+            sanitize_ax_label_text("  Submit\u{200B}\u{00A0}↗ \u{FEFF}"),
+            "Submit ↗"
+        );
+        assert_eq!(normalize_ax_control_label("Submit ↗"), "submit");
+        assert_eq!(normalize_ax_control_label("Next →"), "next");
+        assert_eq!(normalize_ax_control_label("← Back"), "back");
+        assert_eq!(normalize_ax_control_label("Repeat ▾"), "repeat");
+        assert_eq!(normalize_ax_control_label("Details ▸"), "details");
+        assert_eq!(normalize_ax_control_label("More ›"), "more");
+        assert_eq!(normalize_ax_control_label("Save  As…"), "save as");
+        assert_eq!(normalize_ax_control_label("&Save..."), "save");
+        assert_eq!(normalize_ax_control_label("Submit\u{200B}↗"), "submit");
+        // Functional math/action symbols stay intact.
+        assert_eq!(normalize_ax_control_label("+"), "+");
+        assert_eq!(normalize_ax_control_label("×"), "×");
+    }
+
+    #[test]
+    fn ax_control_label_matching_prefers_exact_and_avoids_false_positives() {
+        assert_eq!(
+            match_ax_control_label("Submit ↗", "Submit ↗"),
+            Some(AxLabelMatch::Exact)
+        );
+        assert_eq!(
+            match_ax_control_label("Submit ↗", "submit ↗"),
+            Some(AxLabelMatch::Exact)
+        );
+        assert_eq!(
+            match_ax_control_label("Save  As…", "save as"),
+            Some(AxLabelMatch::Normalized)
+        );
+        assert_eq!(
+            match_ax_control_label("Submit ↗", "Submit"),
+            Some(AxLabelMatch::StrippedGlyph)
+        );
+        assert_eq!(
+            match_ax_control_label("Submit", "Submit ↗"),
+            Some(AxLabelMatch::StrippedGlyph)
+        );
+        assert_eq!(
+            match_ax_control_label("Never ▾", "Never"),
+            Some(AxLabelMatch::StrippedGlyph)
+        );
+        assert_eq!(
+            match_ax_control_label("Submit\u{200B} ↗", "submit"),
+            Some(AxLabelMatch::StrippedGlyph)
+        );
+        assert!(ax_control_label_matches(
+            "Smart Search Field",
+            "address bar"
+        ));
+        assert!(ax_control_label_matches("→", "→"));
+
+        // Must never match unrelated controls or collapse distinct pure-glyph buttons.
+        assert!(!ax_control_label_matches("Submit ↗", "Cancel"));
+        assert!(!ax_control_label_matches("Submit Form", "Submit"));
+        assert!(!ax_control_label_matches("Search history", "Search"));
+        assert!(!ax_control_label_matches("→", "←"));
+        assert!(!ax_control_label_matches("→", "Submit"));
+        assert!(!ax_control_label_matches("   ", "Submit"));
+        assert!(!ax_control_label_matches("Submit", "   "));
+    }
+
+    #[test]
+    fn find_ax_node_by_label_prefers_exact_and_interactive_controls() {
+        let make_node = |id: u32, role: &str, title: &str, actions: &[&str]| AxNode {
+            id,
+            role: role.to_string(),
+            subrole: None,
+            title: title.to_string(),
+            value: None,
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(10.0, 10.0, 80.0, 30.0),
+            enabled: true,
+            focused: false,
+            actions: actions.iter().map(|a| (*a).to_string()).collect(),
+            children: Vec::new(),
+        };
+
+        let tree = vec![
+            make_node(1, "AXStaticText", "Submit", &[]),
+            make_node(2, "AXButton", "Submit ↗", &["AXPress"]),
+            make_node(3, "AXButton", "Cancel", &["AXPress"]),
+            make_node(4, "AXPopUpButton", "Never ▾", &["AXPress"]),
+        ];
+
+        // Looking up "Submit ↗" hits the exact button (id 2).
+        assert_eq!(
+            find_ax_node_by_label(&tree, "Submit ↗").map(|n| n.id),
+            Some(2)
+        );
+        // Looking up "Never" falls back to stripped-glyph match on "Never ▾" (id 4).
+        assert_eq!(find_ax_node_by_label(&tree, "Never").map(|n| n.id), Some(4));
+
+        // When only a stripped-glyph button exists for "Submit", it still resolves cleanly.
+        let button_only = vec![
+            make_node(2, "AXButton", "Submit ↗", &["AXPress"]),
+            make_node(3, "AXButton", "Cancel", &["AXPress"]),
+        ];
+        assert_eq!(
+            find_ax_node_by_label(&button_only, "Submit").map(|n| n.id),
+            Some(2)
+        );
+        assert_eq!(find_ax_node_by_label(&button_only, "Delete"), None);
     }
 }

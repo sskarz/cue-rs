@@ -93,8 +93,14 @@ const K_AX_VALUE_TYPE_CG_SIZE: AXValueType = 2;
 
 /// `CGEventFlags` shift mask (`kCGEventFlagMaskShift`).
 const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+/// `CGEventSourceStateID::kCGEventSourceStatePrivate` (-1): isolates synthetic keyboard events
+/// from stale physical HID modifier flags.
+const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
 /// `CGEventKeyboardSetUnicodeString` accepts at most 20 UTF-16 code units per event.
 const MAX_UNICODE_CHUNK_UNITS: usize = 20;
+/// Smaller UTF-16 chunk cap for terminal emulators so `NSTextInputClient` / PTY buffers never
+/// drop or reorder bursts.
+const TERMINAL_UNICODE_CHUNK_UNITS: usize = 8;
 /// Bounded pause between the two clicks of a synthesized double-click.
 const DOUBLE_CLICK_GAP: std::time::Duration = std::time::Duration::from_millis(12);
 /// Upper bound on remembered unlocked browser PIDs before the cache is reset.
@@ -117,10 +123,26 @@ const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.05;
 /// Slack (logical points) around the focused window bounds when pruning offscreen list rows.
 const AX_OFFSCREEN_ROW_MARGIN: f32 = 4.0;
 /// Short strings are posted one character per event so apps that handle `keyDown:` per character
-/// (e.g. Calculator) receive every keystroke; longer strings use 20-unit UTF-16 chunks.
+/// (e.g. Calculator) receive every keystroke; longer strings use paced UTF-16 chunks.
 const SHORT_TEXT_PER_CHAR_LIMIT: usize = 64;
-/// Pacing between per-character events for short strings.
-const PER_CHAR_TYPE_GAP: Duration = Duration::from_millis(3);
+/// Short hold between synthetic `keyDown` and `keyUp` so WindowServer and `NSTextInputClient`
+/// always observe distinct timestamps and never coalesce or drop events.
+const KEY_DOWN_UP_GAP: Duration = Duration::from_millis(1);
+/// Pacing between per-character events for short strings in standard apps.
+const PER_CHAR_TYPE_GAP: Duration = Duration::from_millis(4);
+/// Slightly wider per-character pacing for terminal emulators.
+const TERMINAL_PER_CHAR_TYPE_GAP: Duration = Duration::from_millis(6);
+/// Pacing between multi-character UTF-16 chunks for long strings in standard apps.
+const CHUNK_TYPE_GAP: Duration = Duration::from_millis(8);
+/// Pacing between UTF-16 chunks in terminal emulators.
+const TERMINAL_CHUNK_TYPE_GAP: Duration = Duration::from_millis(10);
+/// Pacing after synthesized Return key presses so shells and multiline editors flush the line.
+const RETURN_KEY_GAP: Duration = Duration::from_millis(15);
+/// Final settle after `type_text` so an immediate follow-up `press_keys("Return")` never races
+/// ahead of the last posted characters in the HID event queue.
+const POST_TYPE_SETTLE_GAP: Duration = Duration::from_millis(12);
+/// Settle pause between focus click, `Cmd+A`, and typing in `AxAction::SetValue` fallback.
+const SET_VALUE_FOCUS_SETTLE: Duration = Duration::from_millis(25);
 /// Default drag duration when the caller passes `0`.
 const DEFAULT_DRAG_DURATION_MS: u64 = 180;
 
@@ -303,6 +325,7 @@ unsafe extern "C" {
     /// Returns whether this process already holds Screen Recording permission.
     fn CGPreflightScreenCaptureAccess() -> bool;
 
+    fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
     fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
 
@@ -808,15 +831,20 @@ fn ax_attr_size_value(value: CFTypeRef) -> Option<CGSize> {
 fn ax_attrs_from_values(f: impl Fn(usize) -> CFTypeRef) -> AxElementAttrs {
     let role = cf_string_or_url_to_rust(f(0)).unwrap_or_default();
     let subrole = cf_string_or_url_to_rust(f(1)).filter(|s| !s.is_empty());
-    let mut title = cf_string_or_url_to_rust(f(2)).unwrap_or_default();
+    let mut title = cf_string_or_url_to_rust(f(2))
+        .map(|s| crate::sanitize_ax_label_text(&s))
+        .unwrap_or_default();
     if title.is_empty() {
-        title = cf_string_or_url_to_rust(f(3)).unwrap_or_default();
+        title = cf_string_or_url_to_rust(f(3))
+            .map(|s| crate::sanitize_ax_label_text(&s))
+            .unwrap_or_default();
     }
     let value = cf_number_to_string(f(4))
         .or_else(|| cf_string_or_url_to_rust(f(4)))
         .filter(|v| !v.is_empty())
         .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
     let placeholder = cf_string_or_url_to_rust(f(5))
+        .map(|s| crate::sanitize_ax_label_text(&s))
         .filter(|v| !v.is_empty())
         .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
     let url = cf_string_or_url_to_rust(f(6))
@@ -910,14 +938,19 @@ fn ax_read_element_attrs_individual(elem: AXUIElementRef) -> AxElementAttrs {
     }
     let role = ax_attr_string(elem, "AXRole").unwrap_or_default();
     let subrole = ax_attr_string(elem, "AXSubrole").filter(|s| !s.is_empty());
-    let mut title = ax_attr_string(elem, "AXTitle").unwrap_or_default();
+    let mut title = ax_attr_string(elem, "AXTitle")
+        .map(|s| crate::sanitize_ax_label_text(&s))
+        .unwrap_or_default();
     if title.is_empty() {
-        title = ax_attr_string(elem, "AXDescription").unwrap_or_default();
+        title = ax_attr_string(elem, "AXDescription")
+            .map(|s| crate::sanitize_ax_label_text(&s))
+            .unwrap_or_default();
     }
     let value = ax_attr_value_text(elem, "AXValue")
         .filter(|v| !v.is_empty())
         .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
     let placeholder = ax_attr_string(elem, "AXPlaceholderValue")
+        .map(|s| crate::sanitize_ax_label_text(&s))
         .filter(|v| !v.is_empty())
         .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
     let url = ax_attr_string(elem, "AXURL")
@@ -4778,7 +4811,9 @@ end tell
                 }
                 let (cx, cy) = bounds.center();
                 self.click(cx, cy, MouseButton::Left)?;
+                std::thread::sleep(SET_VALUE_FOCUS_SETTLE);
                 self.press_keys("Cmd+A")?;
+                std::thread::sleep(SET_VALUE_FOCUS_SETTLE);
                 self.type_text(&value)
             }
             AxAction::ShowMenu => {
@@ -4817,6 +4852,40 @@ enum TextEvent {
     Key(u16),
 }
 
+/// Returns `true` when the frontmost application is a macOS terminal emulator that benefits from
+/// smaller UTF-16 chunks and slightly wider inter-event pacing.
+fn is_terminal_app(app_name: &str, bundle_id: Option<&str>) -> bool {
+    let lower_name = app_name.trim().to_ascii_lowercase();
+    let lower_bid = bundle_id.map(|b| b.trim().to_ascii_lowercase());
+    matches!(
+        lower_name.as_str(),
+        "terminal"
+            | "iterm"
+            | "iterm2"
+            | "ghostty"
+            | "warp"
+            | "kitty"
+            | "alacritty"
+            | "wezterm"
+            | "hyper"
+    ) || lower_bid.as_deref().is_some_and(|b| {
+        b == "com.apple.terminal"
+            || b.starts_with("com.googlecode.iterm2")
+            || b.starts_with("com.mitchellh.ghostty")
+            || b.starts_with("dev.warp.warp")
+            || b.starts_with("net.kovidgoyal.kitty")
+            || b.starts_with("org.alacritty")
+            || b.starts_with("com.github.wez.wezterm")
+            || b.starts_with("co.zeit.hyper")
+    })
+}
+
+/// Creates a private `CGEventSource` so synthetic keystrokes never inherit stale physical HID
+/// modifier flags.
+fn private_event_source() -> Option<CfRef> {
+    unsafe { CfRef::from_owned(CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE)) }
+}
+
 /// Plans the event sequence for long text typed via [`InputInjector::type_text`].
 ///
 /// * Line breaks (`\n`, `\r`, `\r\n`) become real Return key presses so Terminal, editors, and
@@ -4825,9 +4894,10 @@ enum TextEvent {
 ///   AppKit treats an event whose unicode string *starts* with a control character (for example
 ///   `"\nLine two is here now"`) as that single key and silently drops the rest of the string, so
 ///   chunking must never place a control character at the start of a multi-character payload.
-/// * Plain text is packed into maximum-size 20 UTF-16-unit chunks (never splitting surrogate
-///   pairs) for throughput.
-fn plan_type_text_events(text: &str) -> Vec<TextEvent> {
+/// * Plain text is packed into chunks of at most `max_chunk_units` UTF-16 code units (clamped to
+///   `2..=MAX_UNICODE_CHUNK_UNITS`, never splitting surrogate pairs).
+fn plan_type_text_events_with_chunk_limit(text: &str, max_chunk_units: usize) -> Vec<TextEvent> {
+    let chunk_limit = max_chunk_units.clamp(2, MAX_UNICODE_CHUNK_UNITS);
     let mut events = Vec::new();
     let mut current: Vec<u16> = Vec::new();
     fn flush(current: &mut Vec<u16>, events: &mut Vec<TextEvent>) {
@@ -4858,11 +4928,11 @@ fn plan_type_text_events(text: &str) -> Vec<TextEvent> {
             _ => {
                 let mut buf = [0u16; 2];
                 let encoded = ch.encode_utf16(&mut buf);
-                if !current.is_empty() && current.len() + encoded.len() > MAX_UNICODE_CHUNK_UNITS {
+                if !current.is_empty() && current.len() + encoded.len() > chunk_limit {
                     flush(&mut current, &mut events);
                 }
                 current.extend_from_slice(encoded);
-                if current.len() >= MAX_UNICODE_CHUNK_UNITS {
+                if current.len() >= chunk_limit {
                     flush(&mut current, &mut events);
                 }
             }
@@ -4870,6 +4940,11 @@ fn plan_type_text_events(text: &str) -> Vec<TextEvent> {
     }
     flush(&mut current, &mut events);
     events
+}
+
+#[cfg(test)]
+fn plan_type_text_events(text: &str) -> Vec<TextEvent> {
+    plan_type_text_events_with_chunk_limit(text, MAX_UNICODE_CHUNK_UNITS)
 }
 
 /// Splits `text` into UTF-16 chunks of at most `max_units` code units without ever splitting a
@@ -5044,10 +5119,19 @@ impl InputInjector for MacOsPlatform {
         if text.is_empty() {
             return Ok(());
         }
+        let is_terminal = self
+            .frontmost_app()
+            .ok()
+            .is_some_and(|app| is_terminal_app(&app.name, app.bundle_id.as_deref()));
+        let source_guard = private_event_source();
+        let source = source_guard
+            .as_ref()
+            .map_or(std::ptr::null(), CfRef::as_ptr);
+
         let post_key = |keycode: u16| -> PlatformResult<()> {
             unsafe {
-                let down = CGEventCreateKeyboardEvent(std::ptr::null(), keycode, true);
-                let up = CGEventCreateKeyboardEvent(std::ptr::null(), keycode, false);
+                let down = CGEventCreateKeyboardEvent(source, keycode, true);
+                let up = CGEventCreateKeyboardEvent(source, keycode, false);
                 if down.is_null() || up.is_null() {
                     if !down.is_null() {
                         CFRelease(down as *const c_void);
@@ -5062,6 +5146,7 @@ impl InputInjector for MacOsPlatform {
                 CGEventSetFlags(down, 0);
                 CGEventSetFlags(up, 0);
                 CGEventPost(K_CG_HID_EVENT_TAP, down);
+                std::thread::sleep(KEY_DOWN_UP_GAP);
                 CGEventPost(K_CG_HID_EVENT_TAP, up);
                 CFRelease(down as *const c_void);
                 CFRelease(up as *const c_void);
@@ -5070,8 +5155,8 @@ impl InputInjector for MacOsPlatform {
         };
         let post_utf16 = |units: &[u16]| -> PlatformResult<()> {
             unsafe {
-                let down = CGEventCreateKeyboardEvent(std::ptr::null(), 0, true);
-                let up = CGEventCreateKeyboardEvent(std::ptr::null(), 0, false);
+                let down = CGEventCreateKeyboardEvent(source, 0, true);
+                let up = CGEventCreateKeyboardEvent(source, 0, false);
                 if down.is_null() || up.is_null() {
                     if !down.is_null() {
                         CFRelease(down as *const c_void);
@@ -5089,6 +5174,7 @@ impl InputInjector for MacOsPlatform {
                 CGEventKeyboardSetUnicodeString(down, units.len(), units.as_ptr());
                 CGEventKeyboardSetUnicodeString(up, units.len(), units.as_ptr());
                 CGEventPost(K_CG_HID_EVENT_TAP, down);
+                std::thread::sleep(KEY_DOWN_UP_GAP);
                 CGEventPost(K_CG_HID_EVENT_TAP, up);
                 CFRelease(down as *const c_void);
                 CFRelease(up as *const c_void);
@@ -5096,10 +5182,15 @@ impl InputInjector for MacOsPlatform {
             Ok(())
         };
 
-        // Short inputs (<= 64 chars, e.g. Calculator expressions, search queries, form fields)
-        // are posted one character per CGEvent so AppKit apps that handle `keyDown:` per-character
-        // (such as Calculator) receive every keystroke reliably.
+        // Short inputs (<= 64 chars, e.g. shell commands, Calculator expressions, search queries)
+        // are posted one character per CGEvent with explicit down/up and inter-event pacing so
+        // Terminal and AppKit apps receive every keystroke losslessly.
         if text.chars().count() <= SHORT_TEXT_PER_CHAR_LIMIT {
+            let char_gap = if is_terminal {
+                TERMINAL_PER_CHAR_TYPE_GAP
+            } else {
+                PER_CHAR_TYPE_GAP
+            };
             let mut buf = [0u16; 2];
             let mut chars = text.chars().peekable();
             while let Some(ch) = chars.next() {
@@ -5109,33 +5200,60 @@ impl InputInjector for MacOsPlatform {
                             chars.next();
                         }
                         post_key(MACOS_VIRTUAL_KEY_RETURN)?;
+                        std::thread::sleep(RETURN_KEY_GAP);
                     }
-                    '\n' => post_key(MACOS_VIRTUAL_KEY_RETURN)?,
-                    _ => post_utf16(ch.encode_utf16(&mut buf))?,
+                    '\n' => {
+                        post_key(MACOS_VIRTUAL_KEY_RETURN)?;
+                        std::thread::sleep(RETURN_KEY_GAP);
+                    }
+                    _ => {
+                        post_utf16(ch.encode_utf16(&mut buf))?;
+                        std::thread::sleep(char_gap);
+                    }
                 }
-                std::thread::sleep(PER_CHAR_TYPE_GAP);
             }
         } else {
-            // Longer bulk text is packed into 20-unit UTF-16 chunks for throughput, with line
-            // breaks sent as real Return presses and control characters isolated into their own
-            // events (see `plan_type_text_events`).
-            for event in plan_type_text_events(text) {
+            // Longer bulk text is packed into paced UTF-16 chunks (smaller in terminal emulators),
+            // with line breaks sent as real Return presses and control characters isolated into
+            // their own events.
+            let chunk_limit = if is_terminal {
+                TERMINAL_UNICODE_CHUNK_UNITS
+            } else {
+                MAX_UNICODE_CHUNK_UNITS
+            };
+            let chunk_gap = if is_terminal {
+                TERMINAL_CHUNK_TYPE_GAP
+            } else {
+                CHUNK_TYPE_GAP
+            };
+            for event in plan_type_text_events_with_chunk_limit(text, chunk_limit) {
                 match event {
-                    TextEvent::Unicode(units) => post_utf16(&units)?,
-                    TextEvent::Key(keycode) => post_key(keycode)?,
+                    TextEvent::Unicode(units) => {
+                        post_utf16(&units)?;
+                        std::thread::sleep(chunk_gap);
+                    }
+                    TextEvent::Key(keycode) => {
+                        post_key(keycode)?;
+                        std::thread::sleep(RETURN_KEY_GAP);
+                    }
                 }
             }
         }
+        std::thread::sleep(POST_TYPE_SETTLE_GAP);
         Ok(())
     }
 
     fn press_keys(&self, chord: &str) -> PlatformResult<()> {
         self.ensure_accessibility()?;
         let (keycode, flags) = resolve_macos_key_chord(chord)?;
+        let source_guard = private_event_source();
+        let source = source_guard
+            .as_ref()
+            .map_or(std::ptr::null(), CfRef::as_ptr);
 
         unsafe {
-            let down = CGEventCreateKeyboardEvent(std::ptr::null(), keycode, true);
-            let up = CGEventCreateKeyboardEvent(std::ptr::null(), keycode, false);
+            let down = CGEventCreateKeyboardEvent(source, keycode, true);
+            let up = CGEventCreateKeyboardEvent(source, keycode, false);
             if down.is_null() || up.is_null() {
                 if !down.is_null() {
                     CFRelease(down as *const c_void);
@@ -5151,6 +5269,7 @@ impl InputInjector for MacOsPlatform {
             CGEventSetFlags(down, flags);
             CGEventSetFlags(up, flags);
             CGEventPost(K_CG_HID_EVENT_TAP, down);
+            std::thread::sleep(KEY_DOWN_UP_GAP);
             CGEventPost(K_CG_HID_EVENT_TAP, up);
             CFRelease(down as *const c_void);
             CFRelease(up as *const c_void);
@@ -6602,5 +6721,182 @@ mod popover_anchor_tests {
         assert!(build_security_set_secret_stdin("com.aere.cue", "   ", "val").is_err());
         assert!(build_security_set_secret_stdin("com.aere.cue", "bad\nkey", "val").is_err());
         assert!(build_security_set_secret_stdin("bad\rservice", "key", "val").is_err());
+    }
+
+    #[test]
+    fn is_terminal_app_detects_macos_terminals_and_excludes_other_apps() {
+        assert!(is_terminal_app("Terminal", Some("com.apple.Terminal")));
+        assert!(is_terminal_app("iTerm2", Some("com.googlecode.iterm2")));
+        assert!(is_terminal_app("Ghostty", Some("com.mitchellh.ghostty")));
+        assert!(is_terminal_app("Warp", Some("dev.warp.Warp-Stable")));
+        assert!(is_terminal_app("kitty", Some("net.kovidgoyal.kitty")));
+        assert!(is_terminal_app("Alacritty", Some("org.alacritty")));
+        assert!(is_terminal_app("WezTerm", Some("com.github.wez.wezterm")));
+        assert!(!is_terminal_app("Safari", Some("com.apple.Safari")));
+        assert!(!is_terminal_app("TextEdit", Some("com.apple.TextEdit")));
+        assert!(!is_terminal_app("Calculator", Some("com.apple.calculator")));
+    }
+
+    #[test]
+    fn plan_type_text_events_with_terminal_chunk_limit_preserves_shell_syntax_and_newlines() {
+        let cmd = "printf '%s\\n' \"alpha\" \"beta\" | tr 'a-z' 'A-Z' > /Users/Shared/out.txt\necho done\r\n";
+        let events = plan_type_text_events_with_chunk_limit(cmd, TERMINAL_UNICODE_CHUNK_UNITS);
+        let mut rebuilt = String::new();
+        let mut returns = 0usize;
+        for event in &events {
+            match event {
+                TextEvent::Unicode(units) => {
+                    assert!(!units.is_empty());
+                    assert!(units.len() <= TERMINAL_UNICODE_CHUNK_UNITS, "{units:?}");
+                    rebuilt.push_str(&String::from_utf16(units).expect("valid utf-16"));
+                }
+                TextEvent::Key(code) => {
+                    assert_eq!(*code, MACOS_VIRTUAL_KEY_RETURN);
+                    returns += 1;
+                    rebuilt.push('\n');
+                }
+            }
+        }
+        assert_eq!(returns, 2);
+        assert_eq!(
+            rebuilt,
+            "printf '%s\\n' \"alpha\" \"beta\" | tr 'a-z' 'A-Z' > /Users/Shared/out.txt\necho done\n"
+        );
+    }
+
+    #[test]
+    #[ignore = "live macOS Terminal typing verification requiring Accessibility permission"]
+    fn live_terminal_type_text_five_commands() {
+        use std::path::Path;
+        use std::process::Command;
+
+        let quit_terminal_if_running = || {
+            let running = Command::new("pgrep")
+                .args(["-x", "Terminal"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if running {
+                let _ = Command::new("osascript")
+                    .args([
+                        "-e",
+                        "tell application \"Terminal\" to close every window saving no",
+                    ])
+                    .status();
+                let _ = Command::new("osascript")
+                    .args(["-e", "tell application \"Terminal\" to quit"])
+                    .status();
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        };
+
+        let cleanup = || {
+            for i in 1..=5 {
+                let _ = std::fs::remove_file(format!("/Users/Shared/cue_test_{i}.txt"));
+            }
+            let _ = std::fs::remove_file("/Users/Shared/cue_test_2 with spaces.txt");
+            quit_terminal_if_running();
+        };
+        cleanup();
+
+        let backend = MacOsPlatform::new();
+        assert!(
+            backend.has_accessibility_permission(),
+            "Accessibility permission is required for live Terminal test"
+        );
+
+        // Open a fresh Terminal window and bring it to front.
+        let status = Command::new("osascript")
+            .args([
+                "-e",
+                "tell application \"Terminal\"\nactivate\ndo script \"\"\nend tell",
+            ])
+            .status()
+            .expect("launch Terminal");
+        assert!(status.success(), "failed to open Terminal");
+        std::thread::sleep(Duration::from_millis(1200));
+
+        // Covers short path, quotes/spaces, pipes (>64 chars), embedded newlines (heredoc),
+        // and type_text + immediate press_keys("Return") (matching runtime submit_step).
+        let commands: &[(&str, bool, &str, Option<&str>)] = &[
+            (
+                "touch /Users/Shared/cue_test_1.txt",
+                true,
+                "/Users/Shared/cue_test_1.txt",
+                Some(""),
+            ),
+            (
+                "echo \"hello world\" > \"/Users/Shared/cue_test_2 with spaces.txt\"\n",
+                false,
+                "/Users/Shared/cue_test_2 with spaces.txt",
+                Some("hello world\n"),
+            ),
+            (
+                "printf '%s\\n' \"alpha\" \"beta\" | tr 'a-z' 'A-Z' > /Users/Shared/cue_test_3.txt",
+                true,
+                "/Users/Shared/cue_test_3.txt",
+                Some("ALPHA\nBETA\n"),
+            ),
+            (
+                "cat <<'EOF' > /Users/Shared/cue_test_4.txt\nline one: /Users/Shared\nline two: \"quoted\" | pipe\nEOF\n",
+                false,
+                "/Users/Shared/cue_test_4.txt",
+                Some("line one: /Users/Shared\nline two: \"quoted\" | pipe\n"),
+            ),
+            (
+                "python3 -c 'import pathlib; pathlib.Path(\"/Users/Shared/cue_test_5.txt\").write_text(\"ok: 100% / done\\n\")'\n",
+                false,
+                "/Users/Shared/cue_test_5.txt",
+                Some("ok: 100% / done\n"),
+            ),
+        ];
+
+        let mut passed = 0usize;
+        for (idx, (cmd, send_return, path, expected)) in commands.iter().enumerate() {
+            backend.type_text(cmd).expect("type_text");
+            if *send_return {
+                backend.press_keys("Return").expect("press_keys Return");
+            }
+            std::thread::sleep(Duration::from_millis(600));
+            let exists = Path::new(path).exists();
+            let actual = std::fs::read_to_string(path).ok();
+            let ok = exists
+                && expected
+                    .map(|exp| actual.as_deref() == Some(exp))
+                    .unwrap_or(true);
+            eprintln!(
+                "CMD #{}: ok={} exists={} path={} actual={:?}",
+                idx + 1,
+                ok,
+                exists,
+                path,
+                actual
+            );
+            if ok {
+                passed += 1;
+            }
+        }
+
+        // Capture Terminal's visible text for diagnostics if anything failed.
+        if passed < commands.len()
+            && let Ok(out) = Command::new("osascript")
+                .args([
+                    "-e",
+                    "tell application \"Terminal\" to get contents of selected tab of front window",
+                ])
+                .output()
+        {
+            eprintln!(
+                "--- TERMINAL CONTENTS ---\n{}\n-------------------------",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        cleanup();
+        assert_eq!(
+            passed,
+            commands.len(),
+            "only {passed}/{} commands succeeded",
+            commands.len()
+        );
     }
 }

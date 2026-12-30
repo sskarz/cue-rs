@@ -1084,34 +1084,18 @@ where
         // 2. Main LLM planning & guarded execution loop.
         let mut iteration = 0usize;
         loop {
-            if iteration >= current_budget {
-                if self.dynamic_budget.enabled
-                    && self.dynamic_budget.extension_step > 0
-                    && current_budget < self.dynamic_budget.hard_cap
-                    && had_recent_world_delta
-                    && consecutive_failures < 2
-                    && stalled_batches < 2
-                {
-                    let next_budget = current_budget
-                        .saturating_add(self.dynamic_budget.extension_step)
-                        .min(self.dynamic_budget.hard_cap);
-                    if next_budget > current_budget {
-                        current_budget = next_budget;
-                        budget_extensions += 1;
-                        had_recent_world_delta = false;
-                        diagnostics::log_info(
-                            "orchestrator",
-                            format!(
-                                "budget_extended run_id={run_id} extensions={budget_extensions} new_budget={current_budget} hard_cap={}",
-                                self.dynamic_budget.hard_cap
-                            ),
-                        );
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
+            if iteration >= current_budget
+                && !try_extend_dynamic_budget(
+                    self.dynamic_budget,
+                    &mut current_budget,
+                    &mut budget_extensions,
+                    &mut had_recent_world_delta,
+                    consecutive_failures,
+                    stalled_batches,
+                    run_id,
+                )
+            {
+                break;
             }
             let turn_num = iteration + 1;
             iteration += 1;
@@ -1273,29 +1257,15 @@ where
                     let mut batch_failed = false;
                     for (idx, step) in steps.iter().enumerate() {
                         if steps_executed >= current_budget {
-                            let can_extend = self.dynamic_budget.enabled
-                                && self.dynamic_budget.extension_step > 0
-                                && current_budget < self.dynamic_budget.hard_cap
-                                && had_recent_world_delta
-                                && consecutive_failures < 2
-                                && stalled_batches < 2;
-                            if can_extend {
-                                let next_budget = current_budget
-                                    .saturating_add(self.dynamic_budget.extension_step)
-                                    .min(self.dynamic_budget.hard_cap);
-                                if next_budget > current_budget {
-                                    current_budget = next_budget;
-                                    budget_extensions += 1;
-                                    had_recent_world_delta = false;
-                                    diagnostics::log_info(
-                                        "orchestrator",
-                                        format!(
-                                            "budget_extended run_id={run_id} extensions={budget_extensions} new_budget={current_budget} hard_cap={}",
-                                            self.dynamic_budget.hard_cap
-                                        ),
-                                    );
-                                }
-                            }
+                            try_extend_dynamic_budget(
+                                self.dynamic_budget,
+                                &mut current_budget,
+                                &mut budget_extensions,
+                                &mut had_recent_world_delta,
+                                consecutive_failures,
+                                stalled_batches,
+                                run_id,
+                            );
                         }
                         if steps_executed >= current_budget {
                             diagnostics::log_error(
@@ -1452,7 +1422,9 @@ where
                     if !batch_failed {
                         // Loop detection: identical batch repeated with an unchanged world.
                         let world_after_batch = world_fingerprint(&state);
-                        had_recent_world_delta = world_before_batch != world_after_batch;
+                        if world_before_batch != world_after_batch {
+                            had_recent_world_delta = true;
+                        }
                         let identical_batch = previous_batch_signatures.as_deref()
                             == Some(batch_signatures.as_slice());
                         if identical_batch && world_before_batch == world_after_batch {
@@ -1731,6 +1703,7 @@ type WorldFingerprint = (
     Vec<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 fn world_fingerprint(state: &WorldState) -> WorldFingerprint {
@@ -1741,7 +1714,51 @@ fn world_fingerprint(state: &WorldState) -> WorldFingerprint {
         state.visible_controls.clone(),
         state.focused_role.clone(),
         state.focused_value.clone(),
+        state.dialog_text.clone(),
     )
+}
+
+/// Attempts a progress-gated dynamic turn budget extension when the current budget is reached.
+///
+/// Extends `current_budget` by `config.extension_step` up to `config.hard_cap` only when the
+/// current budget window saw genuine observable progress (`had_recent_world_delta`) with
+/// `< 2` consecutive step failures and `< 2` stalled batches. Resets `had_recent_world_delta`
+/// on extension so each extended window must demonstrate fresh progress to earn another slice.
+fn try_extend_dynamic_budget(
+    config: DynamicBudgetConfig,
+    current_budget: &mut usize,
+    budget_extensions: &mut usize,
+    had_recent_world_delta: &mut bool,
+    consecutive_failures: usize,
+    stalled_batches: usize,
+    run_id: Uuid,
+) -> bool {
+    if !config.enabled
+        || config.extension_step == 0
+        || *current_budget >= config.hard_cap
+        || !*had_recent_world_delta
+        || consecutive_failures >= 2
+        || stalled_batches >= 2
+    {
+        return false;
+    }
+    let next_budget = current_budget
+        .saturating_add(config.extension_step)
+        .min(config.hard_cap);
+    if next_budget <= *current_budget {
+        return false;
+    }
+    *current_budget = next_budget;
+    *budget_extensions += 1;
+    *had_recent_world_delta = false;
+    diagnostics::log_info(
+        "orchestrator",
+        format!(
+            "budget_extended run_id={run_id} extensions={} new_budget={} hard_cap={}",
+            *budget_extensions, *current_budget, config.hard_cap
+        ),
+    );
+    true
 }
 
 /// SWM-Lite submit verification: a Return/Enter step counts as verified only when the
@@ -4422,5 +4439,151 @@ mod tests {
         let err_c = orch_c.run_goal("Stalled flow").await.unwrap_err();
         assert!(matches!(err_c, OrchestratorError::MaxStepsExceeded(2)));
         assert_eq!(orch_c.last_budget_extensions(), 0);
+    }
+
+    #[tokio::test]
+    async fn dynamic_turn_budget_extends_smoothly_from_40_with_plus_12_and_aborts_on_no_progress() {
+        // Executor that produces observable progress on every step except step 40 (a no-op
+        // focus/click turn right at the boundary), verifying sticky per-window progress
+        // does not get wiped by a single unchanged batch.
+        struct BoundaryProgressExecutor {
+            step_counter: AtomicUsize,
+        }
+        impl StepExecutor for BoundaryProgressExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let n = self.step_counter.load(Ordering::SeqCst);
+                let visible_n = if n == 40 { 39 } else { n };
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "App".into(),
+                        window_title: format!("Sheet {visible_n}"),
+                        page_url: format!("https://example.com/cell/{visible_n}"),
+                        visible_controls: vec![format!("Cell {visible_n}")],
+                        ..Default::default()
+                    })
+                })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.step_counter.fetch_add(1, Ordering::SeqCst);
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Step {target}"))) })
+            }
+        }
+
+        // 1. Starts at max_steps=40, extends +12 to 52, completes 45 steps smoothly.
+        let mut plans: Vec<PlannerOutput> = (0..45)
+            .map(|i| PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::Click, format!("Cell {i}"))],
+                usage: None,
+            })
+            .collect();
+        plans.push(PlannerOutput::Done {
+            summary: "Completed 45-step workflow".into(),
+            usage: None,
+        });
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            BoundaryProgressExecutor {
+                step_counter: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(plans),
+        )
+        .with_config(OrchestratorConfig {
+            max_steps: 40,
+            estimated_step_cost_usd: 0.0,
+        })
+        .with_dynamic_budget(DynamicBudgetConfig {
+            enabled: true,
+            extension_step: 12,
+            hard_cap: 120,
+        });
+        let res = orch.run_goal("Fill multi-step form").await.unwrap();
+        assert_eq!(res.steps_executed, 45);
+        assert_eq!(orch.last_budget_extensions(), 1);
+
+        // 2. Genuine repeated-pointer NoProgress stall still aborts quickly even with dynamic budget enabled.
+        let repeated_plans: Vec<PlannerOutput> = (0..20)
+            .map(|_| PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::Click, "UnresponsiveButton")],
+                usage: None,
+            })
+            .collect();
+        let mut stalled_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MockExecutor::new(default_world()),
+            MockConfirmer::approving(),
+            MockPlanner::new(repeated_plans),
+        )
+        .with_config(OrchestratorConfig {
+            max_steps: 30,
+            estimated_step_cost_usd: 0.0,
+        })
+        .with_recovery_config(RecoveryConfig {
+            stall_reobserve_delay: Duration::from_millis(1),
+            ..RecoveryConfig::default()
+        })
+        .with_dynamic_budget(DynamicBudgetConfig {
+            enabled: true,
+            extension_step: 12,
+            hard_cap: 120,
+        });
+        let stall_err = stalled_orch
+            .run_goal("Click stuck button")
+            .await
+            .unwrap_err();
+        assert!(matches!(stall_err, OrchestratorError::NoProgress { .. }));
+        assert_eq!(stalled_orch.last_budget_extensions(), 0);
+
+        // 3. try_extend_dynamic_budget enforces +12 increments up to 120 and blocks on >=2 failures/stalls.
+        let run_id = Uuid::new_v4();
+        let cfg = DynamicBudgetConfig {
+            enabled: true,
+            extension_step: 12,
+            hard_cap: 120,
+        };
+        let mut budget = 30usize;
+        let mut extensions = 0usize;
+        let mut delta = true;
+        // Blocked when consecutive_failures >= 2.
+        assert!(!try_extend_dynamic_budget(
+            cfg,
+            &mut budget,
+            &mut extensions,
+            &mut delta,
+            2,
+            0,
+            run_id
+        ));
+        assert_eq!(budget, 30);
+        // Blocked when stalled_batches >= 2.
+        assert!(!try_extend_dynamic_budget(
+            cfg,
+            &mut budget,
+            &mut extensions,
+            &mut delta,
+            0,
+            2,
+            run_id
+        ));
+        assert_eq!(budget, 30);
+        // Extends smoothly in +12 increments (30 -> 42 -> 54 -> ... -> 114 -> 120).
+        let mut sequence = vec![budget];
+        while try_extend_dynamic_budget(cfg, &mut budget, &mut extensions, &mut delta, 1, 1, run_id)
+        {
+            sequence.push(budget);
+            assert!(!delta, "delta must reset after each extension");
+            delta = true;
+        }
+        assert_eq!(sequence, vec![30, 42, 54, 66, 78, 90, 102, 114, 120]);
+        assert_eq!(extensions, 8);
     }
 }

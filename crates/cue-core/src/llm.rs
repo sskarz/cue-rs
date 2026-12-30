@@ -373,6 +373,10 @@ pub struct LlmRequest {
     pub max_tokens: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    /// When `true`, requests structured JSON object output
+    /// (`response_format: {"type": "json_object"}`) on providers/models that support it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub json_mode: bool,
 }
 
 impl LlmRequest {
@@ -382,11 +386,12 @@ impl LlmRequest {
             messages,
             max_tokens: 4096,
             temperature: None,
+            json_mode: false,
         }
     }
 
-    /// Sets the maximum number of output tokens for this request (e.g. `384` for
-    /// compact JSON action-plan turns).
+    /// Sets the maximum number of output tokens for this request (e.g. `2048` for
+    /// desktop planner JSON turns).
     pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = max_tokens;
         self
@@ -395,6 +400,13 @@ impl LlmRequest {
     /// Sets the sampling temperature for this request.
     pub fn with_temperature(mut self, temperature: f32) -> Self {
         self.temperature = Some(temperature);
+        self
+    }
+
+    /// Enables or disables structured JSON object output
+    /// (`response_format: {"type": "json_object"}`) on supported providers/models.
+    pub fn with_json_mode(mut self, json_mode: bool) -> Self {
+        self.json_mode = json_mode;
         self
     }
 }
@@ -2229,6 +2241,7 @@ impl LlmClient {
         );
 
         let mut attempt: u32 = 0;
+        let mut empty_content_retried = false;
         loop {
             let send = self
                 .send_attempt_with_hedge(&headers, &body, req.model.trim())
@@ -2320,6 +2333,19 @@ impl LlmClient {
                     continue;
                 }
 
+                // Some providers/routes reject `response_format`; retry once without it.
+                if status.as_u16() == 400
+                    && body_text.to_ascii_lowercase().contains("response_format")
+                    && let Some(obj) = body.as_object_mut()
+                    && obj.remove("response_format").is_some()
+                {
+                    debug!(
+                        provider = self.provider.label(),
+                        "Endpoint rejected response_format; retrying without it"
+                    );
+                    continue;
+                }
+
                 let code = status.as_u16();
                 if is_retryable_status(code) && attempt < self.options.max_retries {
                     let delay = retry_after
@@ -2363,39 +2389,85 @@ impl LlmClient {
                 hedge_won: send.hedge_won,
                 image_count,
             });
-            return self.open_success_response(response).await;
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            if content_type.contains("application/json")
+                && !content_type.contains("text/event-stream")
+            {
+                let text = read_body_with_timeout(response, Duration::from_secs(60)).await;
+                let parsed = match self.provider {
+                    LlmProvider::Anthropic => {
+                        parse_anthropic_json_response_for(display_name, &text)
+                    }
+                    _ => parse_openai_json_response_for(display_name, &text),
+                };
+                let is_empty_openrouter = matches!(self.provider, LlmProvider::OpenRouter)
+                    && !empty_content_retried
+                    && match &parsed {
+                        Ok(events) => !events_have_content(events),
+                        Err(LlmError::EmptyResponse { .. }) => true,
+                        Err(_) => false,
+                    };
+                if is_empty_openrouter {
+                    empty_content_retried = true;
+                    body["reasoning"] = json!({ "effort": "none" });
+                    warn!(
+                        provider = self.provider.label(),
+                        model = %req.model.trim(),
+                        "OpenRouter returned HTTP 200 JSON with empty content; retrying once with reasoning.effort=none"
+                    );
+                    diagnostics::log_warn(
+                        "llm",
+                        format!(
+                            "empty_content_retry provider={} model={} mode=json action=reasoning_effort_none",
+                            self.provider.label(),
+                            req.model.trim()
+                        ),
+                    );
+                    continue;
+                }
+                let events = parsed?;
+                return Ok(Box::pin(stream::iter(events.into_iter().map(Ok))));
+            }
+
+            let empty_content_retry =
+                if matches!(self.provider, LlmProvider::OpenRouter) && !empty_content_retried {
+                    Some(EmptyContentRetryContext {
+                        http: self.http.clone(),
+                        endpoint_url: self.endpoint_url.clone(),
+                        headers: headers.clone(),
+                        body: body.clone(),
+                        model: req.model.trim().to_string(),
+                        request_timeout: self.options.request_timeout,
+                    })
+                } else {
+                    None
+                };
+            return self
+                .open_success_response(response, empty_content_retry)
+                .await;
         }
     }
 
     async fn open_success_response(
         &self,
         response: reqwest::Response,
+        empty_content_retry: Option<EmptyContentRetryContext>,
     ) -> Result<LlmEventStream, LlmError> {
         let display_name = self.provider.display_name();
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        if content_type.contains("application/json") && !content_type.contains("text/event-stream")
-        {
-            let text = read_body_with_timeout(response, Duration::from_secs(60)).await;
-            let events = match self.provider {
-                LlmProvider::Anthropic => parse_anthropic_json_response_for(display_name, &text)?,
-                _ => parse_openai_json_response_for(display_name, &text)?,
-            };
-            return Ok(Box::pin(stream::iter(events.into_iter().map(Ok))));
-        }
-
         let provider = self.provider.clone();
         let display = display_name;
         let idle_timeout = self.options.idle_timeout;
-        let byte_stream = response.bytes_stream();
+        let byte_stream: Pin<Box<dyn Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send>> =
+            Box::pin(response.bytes_stream().map(|res| res.map(|b| b.to_vec())));
 
-        struct StreamState<S> {
-            byte_stream: S,
+        struct StreamState {
+            byte_stream: Pin<Box<dyn Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send>>,
             parser: SseParser,
             pending: VecDeque<Result<StreamEvent, LlmError>>,
             provider: LlmProvider,
@@ -2404,6 +2476,10 @@ impl LlmClient {
             finished: bool,
             saw_any: bool,
             saw_done: bool,
+            saw_content: bool,
+            saw_error: bool,
+            deferred_done: Option<Option<String>>,
+            empty_content_retry: Option<EmptyContentRetryContext>,
             raw_sample: Vec<u8>,
         }
 
@@ -2417,6 +2493,10 @@ impl LlmClient {
             finished: false,
             saw_any: false,
             saw_done: false,
+            saw_content: false,
+            saw_error: false,
+            deferred_done: None,
+            empty_content_retry,
             raw_sample: Vec::new(),
         };
 
@@ -2454,6 +2534,10 @@ impl LlmClient {
                             &mut st.pending,
                             &mut st.saw_any,
                             &mut st.saw_done,
+                            &mut st.saw_content,
+                            &mut st.saw_error,
+                            &mut st.deferred_done,
+                            st.empty_content_retry.is_some(),
                         );
                     }
                     Ok(Some(Err(err))) => {
@@ -2473,7 +2557,6 @@ impl LlmClient {
                         return Some((Err(error), st));
                     }
                     Ok(None) => {
-                        st.finished = true;
                         let tail_events = st.parser.finish();
                         enqueue_parsed(
                             &st.provider,
@@ -2482,16 +2565,15 @@ impl LlmClient {
                             &mut st.pending,
                             &mut st.saw_any,
                             &mut st.saw_done,
+                            &mut st.saw_content,
+                            &mut st.saw_error,
+                            &mut st.deferred_done,
+                            st.empty_content_retry.is_some(),
                         );
-                        if !st.saw_any && st.pending.is_empty() {
+                        if !st.saw_any && st.pending.is_empty() && !st.raw_sample.is_empty() {
                             let sample = String::from_utf8_lossy(&st.raw_sample);
                             let trimmed = sample.trim();
-                            if trimmed.is_empty() {
-                                st.pending.push_back(Err(LlmError::EmptyResponse {
-                                    provider: st.display,
-                                    detail: "response body was empty".into(),
-                                }));
-                            } else {
+                            if !trimmed.is_empty() {
                                 let parsed = match st.provider {
                                     LlmProvider::Anthropic => {
                                         parse_anthropic_json_response_for(st.display, trimmed)
@@ -2502,13 +2584,33 @@ impl LlmClient {
                                     Ok(events) => {
                                         for ev in events {
                                             st.saw_any = true;
-                                            if matches!(ev, StreamEvent::Done { .. }) {
-                                                st.saw_done = true;
+                                            match &ev {
+                                                StreamEvent::TextDelta(s)
+                                                    if !s.trim().is_empty() =>
+                                                {
+                                                    st.saw_content = true;
+                                                }
+                                                StreamEvent::ToolCallDelta { .. } => {
+                                                    st.saw_content = true;
+                                                }
+                                                StreamEvent::Done { stop_reason } => {
+                                                    st.saw_done = true;
+                                                    if !st.saw_content
+                                                        && !st.saw_error
+                                                        && st.empty_content_retry.is_some()
+                                                    {
+                                                        st.deferred_done =
+                                                            Some(stop_reason.clone());
+                                                        continue;
+                                                    }
+                                                }
+                                                _ => {}
                                             }
                                             st.pending.push_back(Ok(ev));
                                         }
                                     }
                                     Err(LlmError::MalformedStream { .. }) => {
+                                        st.saw_error = true;
                                         st.pending.push_back(Err(LlmError::EmptyResponse {
                                             provider: st.display,
                                             detail: format!(
@@ -2517,9 +2619,126 @@ impl LlmClient {
                                             ),
                                         }));
                                     }
-                                    Err(err) => st.pending.push_back(Err(err)),
+                                    Err(LlmError::EmptyResponse { .. })
+                                        if st.empty_content_retry.is_some() => {}
+                                    Err(err) => {
+                                        st.saw_error = true;
+                                        st.pending.push_back(Err(err));
+                                    }
                                 }
                             }
+                        }
+
+                        if !st.saw_content
+                            && !st.saw_error
+                            && let Some(mut retry_ctx) = st.empty_content_retry.take()
+                        {
+                            retry_ctx.body["reasoning"] = json!({ "effort": "none" });
+                            st.deferred_done = None;
+                            warn!(
+                                provider = st.provider.label(),
+                                model = %retry_ctx.model,
+                                "OpenRouter returned HTTP 200 stream with empty content; retrying once with reasoning.effort=none"
+                            );
+                            diagnostics::log_warn(
+                                "llm",
+                                format!(
+                                    "empty_content_retry provider={} model={} mode=sse action=reasoning_effort_none",
+                                    st.provider.label(),
+                                    retry_ctx.model
+                                ),
+                            );
+                            let retry_res = tokio::time::timeout(
+                                retry_ctx.request_timeout,
+                                retry_ctx
+                                    .http
+                                    .post(&retry_ctx.endpoint_url)
+                                    .headers(retry_ctx.headers)
+                                    .json(&retry_ctx.body)
+                                    .send(),
+                            )
+                            .await;
+                            match retry_res {
+                                Err(_) => {
+                                    st.finished = true;
+                                    st.pending.push_back(Err(LlmError::Timeout {
+                                        provider: st.display,
+                                        timeout_ms: retry_ctx.request_timeout.as_millis(),
+                                        stage: "retrying empty-content response",
+                                    }));
+                                }
+                                Ok(Err(err)) => {
+                                    st.finished = true;
+                                    st.pending.push_back(Err(LlmError::Network {
+                                        provider: st.display,
+                                        message: network_error_message(
+                                            &err,
+                                            &retry_ctx.endpoint_url,
+                                        ),
+                                    }));
+                                }
+                                Ok(Ok(resp)) => {
+                                    let status = resp.status();
+                                    if !status.is_success() {
+                                        let body_text =
+                                            read_body_with_timeout(resp, Duration::from_secs(10))
+                                                .await;
+                                        st.finished = true;
+                                        st.pending.push_back(Err(api_error_from_http(
+                                            st.display,
+                                            status.as_u16(),
+                                            &body_text,
+                                        )));
+                                    } else {
+                                        let retry_ct = resp
+                                            .headers()
+                                            .get(CONTENT_TYPE)
+                                            .and_then(|v| v.to_str().ok())
+                                            .unwrap_or("")
+                                            .to_ascii_lowercase();
+                                        if retry_ct.contains("application/json")
+                                            && !retry_ct.contains("text/event-stream")
+                                        {
+                                            let text = read_body_with_timeout(
+                                                resp,
+                                                Duration::from_secs(60),
+                                            )
+                                            .await;
+                                            st.finished = true;
+                                            match parse_openai_json_response_for(st.display, &text)
+                                            {
+                                                Ok(events) => {
+                                                    for ev in events {
+                                                        st.pending.push_back(Ok(ev));
+                                                    }
+                                                }
+                                                Err(err) => st.pending.push_back(Err(err)),
+                                            }
+                                        } else {
+                                            st.byte_stream = Box::pin(
+                                                resp.bytes_stream()
+                                                    .map(|res| res.map(|b| b.to_vec())),
+                                            );
+                                            st.parser = SseParser::new();
+                                            st.finished = false;
+                                            st.saw_any = false;
+                                            st.saw_done = false;
+                                            st.raw_sample.clear();
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
+                        st.finished = true;
+                        if let Some(stop_reason) = st.deferred_done.take() {
+                            st.pending.push_back(Ok(StreamEvent::Done { stop_reason }));
+                        } else if !st.saw_any && st.pending.is_empty() {
+                            st.pending.push_back(Err(LlmError::EmptyResponse {
+                                provider: st.display,
+                                detail: "response body was empty".into(),
+                            }));
                         } else if st.saw_any && !st.saw_done {
                             // Provider closed cleanly without an explicit finish/DONE frame.
                             st.saw_done = true;
@@ -2588,6 +2807,23 @@ impl LlmClient {
             .saturating_mul(factor)
             .min(self.options.max_backoff)
     }
+}
+
+struct EmptyContentRetryContext {
+    http: reqwest::Client,
+    endpoint_url: String,
+    headers: HeaderMap,
+    body: Value,
+    model: String,
+    request_timeout: Duration,
+}
+
+fn events_have_content(events: &[StreamEvent]) -> bool {
+    events.iter().any(|ev| match ev {
+        StreamEvent::TextDelta(s) => !s.trim().is_empty(),
+        StreamEvent::ToolCallDelta { .. } => true,
+        StreamEvent::Usage(_) | StreamEvent::Done { .. } => false,
+    })
 }
 
 enum AttemptOutcome {
@@ -2721,6 +2957,7 @@ fn validate_request(provider: &LlmProvider, req: &LlmRequest) -> Result<(), LlmE
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enqueue_parsed(
     provider: &LlmProvider,
     display: &'static str,
@@ -2728,6 +2965,10 @@ fn enqueue_parsed(
     pending: &mut VecDeque<Result<StreamEvent, LlmError>>,
     saw_any: &mut bool,
     saw_done: &mut bool,
+    saw_content: &mut bool,
+    saw_error: &mut bool,
+    deferred_done: &mut Option<Option<String>>,
+    can_retry_empty: bool,
 ) {
     for raw in raw_events {
         let parsed = match provider {
@@ -2743,8 +2984,21 @@ fn enqueue_parsed(
             Ok(evs) => {
                 for ev in evs {
                     *saw_any = true;
-                    if matches!(ev, StreamEvent::Done { .. }) {
-                        *saw_done = true;
+                    match &ev {
+                        StreamEvent::TextDelta(s) if !s.trim().is_empty() => {
+                            *saw_content = true;
+                        }
+                        StreamEvent::ToolCallDelta { .. } => {
+                            *saw_content = true;
+                        }
+                        StreamEvent::Done { stop_reason } => {
+                            *saw_done = true;
+                            if !*saw_content && !*saw_error && can_retry_empty {
+                                *deferred_done = Some(stop_reason.clone());
+                                continue;
+                            }
+                        }
+                        _ => {}
                     }
                     pending.push_back(Ok(ev));
                 }
@@ -2752,6 +3006,7 @@ fn enqueue_parsed(
             Err(err) => {
                 *saw_any = true;
                 *saw_done = true;
+                *saw_error = true;
                 pending.push_back(Err(err));
             }
         }
@@ -2793,12 +3048,59 @@ fn supports_openrouter_prompt_caching(model: &str) -> bool {
         || lower.contains("gemini")
 }
 
+/// Maximum `max_tokens` threshold for automatically disabling hidden reasoning on
+/// OpenRouter hybrid-reasoning models during interactive desktop planner turns.
+pub const OPENROUTER_INTERACTIVE_REASONING_MAX_TOKENS: u32 = 4096;
+
 /// Whether an OpenRouter model route is a hybrid reasoning model that can exhaust
-/// small `max_tokens` budgets (e.g. 384-token JSON action-plan turns) on hidden
-/// reasoning tokens unless reasoning is disabled for short turns.
+/// interactive `max_tokens` budgets (e.g. 2048-token JSON action-plan turns) on hidden
+/// reasoning tokens and return empty `content` unless reasoning is disabled.
 fn is_openrouter_hybrid_reasoning_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     lower.contains("deepseek") || lower.contains("qwen3") || lower.contains("gemini")
+}
+
+/// Resolves the OpenRouter `reasoning.effort` value for `model` and `max_tokens`,
+/// honoring an explicit `CUE_OPENROUTER_REASONING_EFFORT` override when provided.
+fn resolve_openrouter_reasoning_effort_from(
+    model: &str,
+    max_tokens: u32,
+    env_override: Option<&str>,
+) -> Option<&'static str> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            return match trimmed.as_str() {
+                "none" | "off" | "disabled" => Some("none"),
+                "minimal" => Some("minimal"),
+                "low" => Some("low"),
+                "medium" => Some("medium"),
+                "high" => Some("high"),
+                "xhigh" => Some("xhigh"),
+                "default" | "auto" | "unset" => None,
+                _ => (max_tokens <= OPENROUTER_INTERACTIVE_REASONING_MAX_TOKENS
+                    && is_openrouter_hybrid_reasoning_model(model))
+                .then_some("none"),
+            };
+        }
+    }
+    (max_tokens <= OPENROUTER_INTERACTIVE_REASONING_MAX_TOKENS
+        && is_openrouter_hybrid_reasoning_model(model))
+    .then_some("none")
+}
+
+fn resolve_openrouter_reasoning_effort(model: &str, max_tokens: u32) -> Option<&'static str> {
+    let raw = std::env::var("CUE_OPENROUTER_REASONING_EFFORT").ok();
+    resolve_openrouter_reasoning_effort_from(model, max_tokens, raw.as_deref())
+}
+
+/// Whether the target OpenAI/OpenRouter route supports `response_format: {"type": "json_object"}`.
+fn supports_openai_json_object_format(model: &str, is_openrouter: bool) -> bool {
+    if !is_openrouter {
+        return true;
+    }
+    let lower = model.trim().to_ascii_lowercase();
+    !(lower.contains("anthropic/") || lower.contains("claude"))
 }
 
 fn build_openai_body(
@@ -2894,8 +3196,13 @@ fn build_openai_body(
     if stream && include_stream_options {
         body["stream_options"] = json!({ "include_usage": true });
     }
-    if is_openrouter && req.max_tokens <= 512 && is_openrouter_hybrid_reasoning_model(model) {
-        body["reasoning"] = json!({ "effort": "none" });
+    if is_openrouter
+        && let Some(effort) = resolve_openrouter_reasoning_effort(model, req.max_tokens)
+    {
+        body["reasoning"] = json!({ "effort": effort });
+    }
+    if req.json_mode && supports_openai_json_object_format(model, is_openrouter) {
+        body["response_format"] = json!({ "type": "json_object" });
     }
     if let Some(temp) = req.temperature
         && is_valid_temperature(temp)
@@ -4779,19 +5086,215 @@ mod tests {
         ];
         let or = LlmClient::new(LlmProvider::OpenRouter, "sk-or").unwrap();
 
-        let short_deepseek =
-            LlmRequest::new("deepseek/deepseek-v4.1-flash-1214", msgs.clone()).with_max_tokens(384);
-        let body = or.build_request_body(&short_deepseek, true);
-        assert_eq!(body["reasoning"], json!({ "effort": "none" }));
+        // Interactive planner budgets (384, 2048, 4096) all disable hidden reasoning
+        // for OpenRouter hybrid-reasoning models so output tokens aren't consumed silently.
+        for tokens in [384u32, 2048, 4096] {
+            let req = LlmRequest::new("deepseek/deepseek-v4.1-flash-1214", msgs.clone())
+                .with_max_tokens(tokens);
+            let body = or.build_request_body(&req, true);
+            assert_eq!(
+                body["reasoning"],
+                json!({ "effort": "none" }),
+                "expected reasoning.effort=none at max_tokens={tokens}"
+            );
+        }
 
+        // Above the interactive threshold (>4096), reasoning is left to the provider default.
         let long_deepseek = LlmRequest::new("deepseek/deepseek-v4.1-flash-1214", msgs.clone())
-            .with_max_tokens(4096);
+            .with_max_tokens(8192);
         let long_body = or.build_request_body(&long_deepseek, true);
         assert!(long_body.get("reasoning").is_none());
 
-        let short_claude = LlmRequest::new("anthropic/claude-sonnet-4", msgs).with_max_tokens(384);
-        let claude_body = or.build_request_body(&short_claude, true);
+        // Non-hybrid models (e.g. Claude) do not receive a forced reasoning override.
+        let claude_req = LlmRequest::new("anthropic/claude-sonnet-4", msgs).with_max_tokens(2048);
+        let claude_body = or.build_request_body(&claude_req, true);
         assert!(claude_body.get("reasoning").is_none());
+
+        // Explicit CUE_OPENROUTER_REASONING_EFFORT override takes precedence.
+        assert_eq!(
+            resolve_openrouter_reasoning_effort_from(
+                "deepseek/deepseek-v4.1-flash-1214",
+                2048,
+                Some("low")
+            ),
+            Some("low")
+        );
+        assert_eq!(
+            resolve_openrouter_reasoning_effort_from(
+                "deepseek/deepseek-v4.1-flash-1214",
+                2048,
+                Some("default")
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_openrouter_reasoning_effort_from(
+                "deepseek/deepseek-v4.1-flash-1214",
+                2048,
+                None
+            ),
+            Some("none")
+        );
+    }
+
+    #[test]
+    fn json_mode_serializes_response_format_when_supported_and_preserves_backwards_compat() {
+        let msgs = vec![
+            LlmMessage::system("Return a JSON object."),
+            LlmMessage::user("Goal: Open Calculator"),
+        ];
+
+        // Default json_mode is false and omits response_format.
+        let default_req = LlmRequest::new("deepseek/deepseek-v4.1-flash-1214", msgs.clone());
+        assert!(!default_req.json_mode);
+        let or = LlmClient::new(LlmProvider::OpenRouter, "sk-or").unwrap();
+        assert!(
+            or.build_request_body(&default_req, true)
+                .get("response_format")
+                .is_none()
+        );
+
+        // Legacy serialized LlmRequest JSON without `json_mode` deserializes cleanly.
+        let legacy_json =
+            r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"max_tokens":512}"#;
+        let parsed: LlmRequest = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed.json_mode);
+
+        // Enabling json_mode sends response_format: {"type": "json_object"} on OpenRouter
+        // for supported models, OpenAI, and Custom endpoints.
+        let json_req = default_req.with_json_mode(true);
+        let or_body = or.build_request_body(&json_req, true);
+        assert_eq!(or_body["response_format"], json!({ "type": "json_object" }));
+
+        let openai = LlmClient::new(LlmProvider::OpenAi, "sk-oa").unwrap();
+        let oa_req = LlmRequest::new("gpt-4o", msgs.clone()).with_json_mode(true);
+        assert_eq!(
+            openai.build_request_body(&oa_req, true)["response_format"],
+            json!({ "type": "json_object" })
+        );
+
+        // Anthropic/Claude via OpenRouter omits response_format to avoid 400 rejections.
+        let or_claude =
+            LlmRequest::new("anthropic/claude-sonnet-4", msgs.clone()).with_json_mode(true);
+        assert!(
+            or.build_request_body(&or_claude, true)
+                .get("response_format")
+                .is_none()
+        );
+
+        // Direct Anthropic Messages API does not include OpenAI response_format.
+        let anth = LlmClient::new(LlmProvider::Anthropic, "sk-ant").unwrap();
+        let anth_req = LlmRequest::new("claude-sonnet-4", msgs).with_json_mode(true);
+        assert!(
+            anth.build_request_body(&anth_req, true)
+                .get("response_format")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_empty_content_sse_retries_once_with_reasoning_none() {
+        // First response: HTTP 200 SSE where reasoning consumed the budget and content is empty.
+        // Second response: HTTP 200 SSE with actual JSON content after reasoning.effort=none retry.
+        let server = MockServer::start(vec![
+            MockResponse::sse(
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\"hidden thinking\"}}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":2048}}\n\n\
+                 data: [DONE]\n\n",
+            ),
+            MockResponse::sse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":true,\\\"summary\\\":\\\"ok\\\"}\"}}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: [DONE]\n\n",
+            ),
+        ]);
+
+        let mut client =
+            LlmClient::with_options(LlmProvider::OpenRouter, "sk-or-test", fast_options()).unwrap();
+        client.endpoint_url = format!("{}/v1/chat/completions", server.base_url());
+
+        // Use max_tokens > 4096 so the first request has no reasoning field, proving the retry injects it.
+        let req = LlmRequest::new(
+            "deepseek/deepseek-v4.1-flash-1214",
+            vec![LlmMessage::user("Return JSON")],
+        )
+        .with_max_tokens(8192);
+
+        let events = collect_stream(client.stream_chat(&req).await.unwrap())
+            .await
+            .unwrap();
+        let mut acc = StreamAccumulator::new();
+        for ev in events {
+            acc.push(ev);
+        }
+        assert_eq!(acc.text, "{\"done\":true,\"summary\":\"ok\"}");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "expected exactly 1 automatic retry");
+        let first_body: Value = serde_json::from_str(&requests[0].body).unwrap();
+        let second_body: Value = serde_json::from_str(&requests[1].body).unwrap();
+        assert!(first_body.get("reasoning").is_none());
+        assert_eq!(second_body["reasoning"], json!({ "effort": "none" }));
+        server.join();
+    }
+
+    #[tokio::test]
+    async fn openrouter_empty_content_json_retries_once_and_does_not_loop() {
+        // Case 1: Empty JSON response -> retries once with reasoning.effort=none -> succeeds.
+        let server = MockServer::start(vec![
+            MockResponse::json(
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":"","reasoning":"spent all tokens"},"finish_reason":"length"}]}"#,
+            ),
+            MockResponse::json(
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":"{\"done\":true}"},"finish_reason":"stop"}]}"#,
+            ),
+        ]);
+
+        let mut client =
+            LlmClient::with_options(LlmProvider::OpenRouter, "sk-or-test", fast_options()).unwrap();
+        client.endpoint_url = format!("{}/v1/chat/completions", server.base_url());
+
+        let req = LlmRequest::new(
+            "deepseek/deepseek-v4.1-flash-1214",
+            vec![LlmMessage::user("Return JSON")],
+        )
+        .with_max_tokens(8192);
+
+        let events = collect_stream(client.stream_chat(&req).await.unwrap())
+            .await
+            .unwrap();
+        assert!(events.contains(&StreamEvent::TextDelta("{\"done\":true}".into())));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        let second_body: Value = serde_json::from_str(&requests[1].body).unwrap();
+        assert_eq!(second_body["reasoning"], json!({ "effort": "none" }));
+        server.join();
+
+        // Case 2: Both responses return empty content -> retries at most once (2 requests total).
+        let server_empty = MockServer::start(vec![
+            MockResponse::sse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+            ),
+            MockResponse::sse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+            ),
+        ]);
+        let mut client2 =
+            LlmClient::with_options(LlmProvider::OpenRouter, "sk-or-test", fast_options()).unwrap();
+        client2.endpoint_url = format!("{}/v1/chat/completions", server_empty.base_url());
+
+        let events2 = collect_stream(client2.stream_chat(&req).await.unwrap())
+            .await
+            .unwrap();
+        assert!(
+            events2
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Done { .. }))
+        );
+        assert_eq!(server_empty.requests().len(), 2);
+        server_empty.join();
     }
 
     #[test]

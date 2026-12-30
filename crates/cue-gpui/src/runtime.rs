@@ -2881,6 +2881,8 @@ const SEMANTIC_WAIT_FOR_PREFIX: &str = "__cue_wait_for__:";
 const SEMANTIC_WAIT_GONE_PREFIX: &str = "__cue_wait_gone__:";
 /// Polling cadence for local AX semantic waits (`wait_for` / `wait_gone`).
 const SEMANTIC_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Minimum interval between Vision OCR checks during semantic waits on browser/canvas/thin-AX surfaces.
+const SEMANTIC_WAIT_OCR_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Default timeout for `wait_for` / `wait_gone` when the planner omits `timeout_ms`.
 const DEFAULT_SEMANTIC_WAIT_TIMEOUT_MS: u64 = 5_000;
 /// Minimum allowed timeout for `wait_for` / `wait_gone`.
@@ -3076,14 +3078,72 @@ fn snapshot_matches_pattern(snapshot: &AxSnapshot, pattern: &str) -> Option<Stri
     {
         return Some(hit);
     }
-    for node in &snapshot.nodes {
-        if let Some(hit) = matches_any(&node.title) {
-            return Some(hit);
+    fn match_nodes(
+        nodes: &[AxNode],
+        matches_any: &impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        for node in nodes {
+            if let Some(hit) = matches_any(&node.title) {
+                return Some(hit);
+            }
+            if let Some(val) = node.value.as_deref()
+                && let Some(hit) = matches_any(val)
+            {
+                return Some(hit);
+            }
+            if let Some(ph) = node.placeholder.as_deref()
+                && let Some(hit) = matches_any(ph)
+            {
+                return Some(hit);
+            }
+            if let Some(hit) = match_nodes(&node.children, matches_any) {
+                return Some(hit);
+            }
         }
-        if let Some(val) = node.value.as_deref()
-            && let Some(hit) = matches_any(val)
-        {
-            return Some(hit);
+        None
+    }
+
+    match_nodes(&snapshot.nodes, &matches_any)
+}
+
+/// Returns `true` when the active surface is a browser, canvas, or thin-AX window where
+/// semantic waits (`wait_for` / `wait_gone`) should supplement AX text polling with Vision OCR.
+fn should_use_ocr_for_semantic_wait(snapshot: &AxSnapshot) -> bool {
+    if is_known_browser(&snapshot.app.name)
+        || is_visual_canvas_app(&snapshot.app.name, &snapshot.window_title)
+        || has_canvas_or_webarea(&snapshot.nodes)
+    {
+        return true;
+    }
+    let controls = collect_control_titles_with_mapping(
+        &snapshot.nodes,
+        SHARP_ESCALATION_THIN_AX_THRESHOLD,
+        None,
+    );
+    count_titled_interactive_controls(&controls) < SHARP_ESCALATION_THIN_AX_THRESHOLD
+}
+
+/// Checks whether any pipe-separated needle in `pattern` matches the AX snapshot, falling back
+/// to Vision OCR on `frame` when AX misses on a browser/canvas/thin-AX surface.
+fn snapshot_or_ocr_matches_pattern<F>(
+    snapshot: &AxSnapshot,
+    pattern: &str,
+    frame: Option<&PngFrame>,
+    mut ocr_lookup: F,
+) -> Option<String>
+where
+    F: FnMut(&PngFrame, &str) -> Option<RectF>,
+{
+    if let Some(hit) = snapshot_matches_pattern(snapshot, pattern) {
+        return Some(hit);
+    }
+    let frame = frame.filter(|f| !f.png_bytes.is_empty())?;
+    if !should_use_ocr_for_semantic_wait(snapshot) {
+        return None;
+    }
+    for needle in pattern.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+        if ocr_lookup(frame, needle).is_some() {
+            return Some(needle.to_string());
         }
     }
     None
@@ -3633,14 +3693,15 @@ impl PlatformStepExecutor {
     }
 
     /// Executes a local semantic `wait_for` / `wait_gone` step by polling the AX tree every
-    /// `50 ms` up to `spec.timeout`, returning immediately when the condition is satisfied
-    /// instead of burning a 2–4 s LLM polling turn.
+    /// `50 ms` up to `spec.timeout`, supplementing AX misses with throttled Vision OCR on
+    /// browser/canvas/thin-AX surfaces so text rendered on canvases or web UIs still matches.
     async fn semantic_wait_step(
         &self,
         spec: &SemanticWaitSpec,
     ) -> Result<StepOutput, OrchestratorError> {
         let started = Instant::now();
         let deadline = started + spec.timeout;
+        let mut last_ocr_check: Option<Instant> = None;
         loop {
             let backend = Arc::clone(&self.backend);
             let snapshot =
@@ -3649,24 +3710,61 @@ impl PlatformStepExecutor {
                     .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?
                     .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?;
 
-            let matched = snapshot_matches_pattern(&snapshot, &spec.pattern);
-            match (spec.kind, matched) {
-                (SemanticWaitKind::Appear, Some(hit)) => {
-                    self.store_snapshot(snapshot);
-                    let elapsed_ms = started.elapsed().as_millis();
-                    return Ok(StepOutput::ok(format!(
-                        "wait_for matched \"{hit}\" in {elapsed_ms} ms"
-                    )));
+            let ax_hit = snapshot_matches_pattern(&snapshot, &spec.pattern);
+            let use_ocr = self.capture_screenshots && should_use_ocr_for_semantic_wait(&snapshot);
+            let mut ocr_checked = false;
+            let mut ocr_hit: Option<String> = None;
+
+            if ax_hit.is_none()
+                && use_ocr
+                && last_ocr_check.is_none_or(|t| t.elapsed() >= SEMANTIC_WAIT_OCR_POLL_INTERVAL)
+            {
+                let ocr_backend = Arc::clone(&self.backend);
+                let pattern = spec.pattern.clone();
+                let snap_for_ocr = snapshot.clone();
+                ocr_hit = tokio::task::spawn_blocking(move || {
+                    let frame = ocr_backend.capture_active_window_or_primary().ok()?;
+                    snapshot_or_ocr_matches_pattern(
+                        &snap_for_ocr,
+                        &pattern,
+                        Some(&frame),
+                        ocr_find_label,
+                    )
+                })
+                .await
+                .ok()
+                .flatten();
+                last_ocr_check = Some(Instant::now());
+                ocr_checked = true;
+            }
+
+            match spec.kind {
+                SemanticWaitKind::Appear => {
+                    if let Some(hit) = ax_hit {
+                        self.store_snapshot(snapshot);
+                        let elapsed_ms = started.elapsed().as_millis();
+                        return Ok(StepOutput::ok(format!(
+                            "wait_for matched \"{hit}\" in {elapsed_ms} ms"
+                        )));
+                    }
+                    if let Some(hit) = ocr_hit {
+                        self.store_snapshot(snapshot);
+                        let elapsed_ms = started.elapsed().as_millis();
+                        return Ok(StepOutput::ok(format!(
+                            "wait_for matched \"{hit}\" via OCR in {elapsed_ms} ms"
+                        )));
+                    }
                 }
-                (SemanticWaitKind::Disappear, None) => {
-                    self.store_snapshot(snapshot);
-                    let elapsed_ms = started.elapsed().as_millis();
-                    return Ok(StepOutput::ok(format!(
-                        "wait_gone \"{}\" cleared in {elapsed_ms} ms",
-                        spec.pattern
-                    )));
+                SemanticWaitKind::Disappear => {
+                    if ax_hit.is_none() && (!use_ocr || (ocr_checked && ocr_hit.is_none())) {
+                        self.store_snapshot(snapshot);
+                        let elapsed_ms = started.elapsed().as_millis();
+                        return Ok(StepOutput::ok(format!(
+                            "wait_gone \"{}\" cleared in {elapsed_ms} ms",
+                            spec.pattern
+                        )));
+                    }
                 }
-                _ => {}
             }
 
             let now = Instant::now();
@@ -4472,7 +4570,8 @@ const PLANNER_SYSTEM_PROMPT: &str = concat!(
     "wait_gone (target is pipe-separated text like \"Uploading|Loading\" to wait until it disappears locally; optional timeout_ms), ",
     "screen_history (inspect recent motion, animations, or changing UI over time: {\"op\":\"screen_history\",\"seconds\":2} to review buffered frames or {\"op\":\"screen_history\",\"frames\":4,\"interval_ms\":450} to capture a 2-6 frame burst for the next turn). ",
     "If the goal names or requires an application that is not the current frontmost App (for example Safari when Google Chrome or Finder is active), ALWAYS call open_app for the requested application first; never refuse, give up, or return done on turn 1 just because a different app is currently active. ",
-    "Use wait_for or wait_gone inside a batch whenever waiting for a dialog, download, or page load instead of burning another turn. ",
+    "Use wait_for only for short visible text you expect to appear (such as a dialog, button, or status label) and wait_gone for transient loading text; prefer a direct action or screen_history when observing dynamic visuals or animations. ",
+    "Segmented date/time fields ([date]) accept direct digit typing with type_text and Tab to advance between segments (month, day, year, hour, minute, AM/PM). ",
     "To scroll, use key \"PageDown\"/\"PageUp\"/\"Down\"/\"Up\". ",
     "Every step must use one of those ops. Never add a step with op \"done\"; to finish, return the done shape. ",
     "Prefer a tight, deterministic multi-step batch in a single response whenever the next steps do not depend on unknown screen state (for example: [{\"op\":\"open_app\",\"target\":\"Discord\"},{\"op\":\"key\",\"target\":\"Cmd+K\"},{\"op\":\"type_text\",\"text\":\"san-tics\"},{\"op\":\"key\",\"target\":\"Return\"}] instead of 4 separate turns). ",
@@ -4859,7 +4958,8 @@ impl ActionPlanner for LlmActionPlanner {
 
             for attempt in 0..MAX_PLAN_ATTEMPTS {
                 let req = LlmRequest::new(self.model.clone(), messages.clone())
-                    .with_max_tokens(planner_max_tokens);
+                    .with_max_tokens(planner_max_tokens)
+                    .with_json_mode(true);
                 let response = match self.client.stream_chat(&req).await {
                     Ok(mut stream) => consume_plan_stream(&mut stream).await,
                     Err(err) => Err(err),
@@ -5323,6 +5423,7 @@ fn should_use_sharp_capture(
 fn count_titled_interactive_controls(visible_controls: &[String]) -> usize {
     const INTERACTIVE_TAGS: &[&str] = &[
         "[btn] ",
+        "[select] ",
         "[link] ",
         "[menu] ",
         "[check] ",
@@ -5743,6 +5844,418 @@ fn strip_markdown_fences(raw: &str) -> &str {
     trimmed
 }
 
+/// Checks whether `s` starts with a DSML XML tag marker (`<｜DSML｜...`, `</｜DSML｜...`,
+/// `<|DSML|...`, or `</|DSML|...`) and returns the byte offset immediately after the marker.
+fn dsml_tag_prefix_len(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix('<')?;
+    let mut offset = 1usize;
+    let rest = if let Some(after_slash) = rest.strip_prefix('/') {
+        offset += 1;
+        after_slash
+    } else {
+        rest
+    };
+    let bar_len = if rest.starts_with('｜') {
+        '｜'.len_utf8()
+    } else if rest.starts_with('|') {
+        1
+    } else {
+        return None;
+    };
+    let after_bar = &rest[bar_len..];
+    offset += bar_len;
+    if after_bar.len() < 4 || !after_bar[..4].eq_ignore_ascii_case("dsml") {
+        return None;
+    }
+    let after_dsml = &after_bar[4..];
+    offset += 4;
+    let bar2_len = if after_dsml.starts_with('｜') {
+        '｜'.len_utf8()
+    } else if after_dsml.starts_with('|') {
+        1
+    } else {
+        return None;
+    };
+    Some(offset + bar2_len)
+}
+
+/// Strips DeepSeek DSML XML wrapper tags (`<｜DSML｜...>` / `</｜DSML｜...>` / `<|DSML|...>`)
+/// while preserving any embedded JSON payload.
+fn strip_dsml_tags(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.contains("DSML") && !input.contains("dsml") {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        let slice = &input[i..];
+        if let Some(prefix_len) = dsml_tag_prefix_len(slice) {
+            let mut j = i + prefix_len;
+            let mut quote: Option<char> = None;
+            while j < input.len() {
+                let ch = input[j..].chars().next().unwrap();
+                j += ch.len_utf8();
+                if let Some(q) = quote {
+                    if ch == q {
+                        quote = None;
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if ch == '>' {
+                    break;
+                }
+            }
+            i = j;
+            continue;
+        }
+        let ch = slice.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Extracts an XML attribute value (e.g. `name="press"`) from a tag header slice.
+fn extract_xml_attr<'a>(tag_body: &'a str, attr: &str) -> Option<&'a str> {
+    let mut search = tag_body;
+    while let Some(pos) = search.find(attr) {
+        let before_ok = pos == 0
+            || search[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace());
+        let after_attr = &search[pos + attr.len()..];
+        let after_eq = after_attr.trim_start().strip_prefix('=');
+        if before_ok && let Some(after_eq) = after_eq {
+            let val_start = after_eq.trim_start();
+            let quote = val_start.chars().next()?;
+            if quote == '"' || quote == '\'' {
+                let rest = &val_start[quote.len_utf8()..];
+                let end = rest.find(quote)?;
+                return Some(&rest[..end]);
+            }
+        }
+        search = &search[pos + attr.len()..];
+    }
+    None
+}
+
+/// Fallback recovery for DeepSeek DSML `<invoke name="...">` + `<parameter name="...">...</parameter>`
+/// XML envelopes when no raw JSON plan object was embedded.
+fn extract_dsml_invoke_plan(raw: &str) -> Option<serde_json::Value> {
+    if !raw.contains("DSML") && !raw.contains("dsml") {
+        return None;
+    }
+    let mut steps = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let slice = &raw[i..];
+        if let Some(prefix_len) = dsml_tag_prefix_len(slice) {
+            let is_closing = slice.starts_with("</");
+            let tag_end_rel = slice[prefix_len..].find('>')?;
+            let tag_body = slice[prefix_len..prefix_len + tag_end_rel].trim();
+            let next_i = i + prefix_len + tag_end_rel + 1;
+            if !is_closing && tag_body.starts_with("invoke") {
+                let op_name = extract_xml_attr(tag_body, "name").map(str::trim);
+                // Find matching closing `</...DSML...invoke>` tag.
+                let mut body_end = raw.len();
+                let mut scan = next_i;
+                while scan < raw.len() {
+                    let s = &raw[scan..];
+                    if let Some(plen) = dsml_tag_prefix_len(s)
+                        && s.starts_with("</")
+                        && let Some(end_rel) = s[plen..].find('>')
+                    {
+                        let close_body = s[plen..plen + end_rel].trim();
+                        if close_body.starts_with("invoke") {
+                            body_end = scan;
+                            break;
+                        }
+                    }
+                    scan += s.chars().next().map_or(1, char::len_utf8);
+                }
+                let invoke_body = &raw[next_i..body_end];
+                if let Some(op) = op_name.filter(|s| !s.is_empty()) {
+                    let mut map = serde_json::Map::new();
+                    map.insert("op".into(), serde_json::Value::String(op.to_string()));
+                    let mut p = 0usize;
+                    while p < invoke_body.len() {
+                        let ps = &invoke_body[p..];
+                        if let Some(plen) = dsml_tag_prefix_len(ps)
+                            && !ps.starts_with("</")
+                            && let Some(pend_rel) = ps[plen..].find('>')
+                        {
+                            let pbody = ps[plen..plen + pend_rel].trim();
+                            let val_start = p + plen + pend_rel + 1;
+                            if pbody.starts_with("parameter")
+                                && let Some(param_name) =
+                                    extract_xml_attr(pbody, "name").map(str::trim)
+                                && !param_name.is_empty()
+                            {
+                                let mut val_end = invoke_body.len();
+                                let mut pscan = val_start;
+                                while pscan < invoke_body.len() {
+                                    let cs = &invoke_body[pscan..];
+                                    if let Some(cplen) = dsml_tag_prefix_len(cs)
+                                        && cs.starts_with("</")
+                                        && let Some(cend_rel) = cs[cplen..].find('>')
+                                    {
+                                        let cbody = cs[cplen..cplen + cend_rel].trim();
+                                        if cbody.starts_with("parameter") {
+                                            val_end = pscan;
+                                            p = pscan + cplen + cend_rel + 1;
+                                            break;
+                                        }
+                                    }
+                                    pscan += cs.chars().next().map_or(1, char::len_utf8);
+                                }
+                                let raw_val = invoke_body[val_start..val_end].trim();
+                                let is_non_string =
+                                    extract_xml_attr(pbody, "string") == Some("false");
+                                let json_val = if is_non_string {
+                                    serde_json::from_str(raw_val).unwrap_or_else(|_| {
+                                        serde_json::Value::String(raw_val.to_string())
+                                    })
+                                } else {
+                                    serde_json::Value::String(raw_val.to_string())
+                                };
+                                map.insert(param_name.to_string(), json_val);
+                                if val_end < invoke_body.len() {
+                                    continue;
+                                }
+                            }
+                            p = val_start;
+                            continue;
+                        }
+                        p += ps.chars().next().map_or(1, char::len_utf8);
+                    }
+                    steps.push(serde_json::Value::Object(map));
+                }
+                i = body_end;
+                continue;
+            }
+            i = next_i;
+            continue;
+        }
+        i += slice.chars().next().map_or(1, char::len_utf8);
+    }
+    if steps.is_empty() {
+        None
+    } else {
+        Some(serde_json::json!({
+            "status": "steps",
+            "steps": steps,
+        }))
+    }
+}
+
+/// Repairs missing leading, trailing, or both quotes around JSON object keys
+/// (e.g. `, timeout_ms":2500`, `{"op:"click"}`, or `{op:"click"}`) without touching
+/// quoted string values.
+fn repair_json_object_keys(input: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Container {
+        Object,
+        Array,
+    }
+
+    let is_key_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut stack: Vec<Container> = Vec::new();
+    let mut expect_key = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+
+        if expect_key {
+            if ch.is_whitespace() {
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if ch == '}' {
+                out.push('}');
+                stack.pop();
+                expect_key = false;
+                i += 1;
+                continue;
+            }
+            if ch == '"' {
+                // Check for a missing trailing quote like `"timeout_ms:2500` where an
+                // identifier key runs straight into `:` before any closing quote.
+                let mut scan = i + 1;
+                let mut all_ident = true;
+                while scan < bytes.len() {
+                    let sc = input[scan..].chars().next().unwrap();
+                    if sc == '"' || sc == ':' || sc == '\n' || sc == '\r' {
+                        break;
+                    }
+                    if !is_key_char(sc) {
+                        all_ident = false;
+                        break;
+                    }
+                    scan += sc.len_utf8();
+                }
+                if all_ident && scan > i + 1 && input[scan..].starts_with(':') {
+                    out.push('"');
+                    out.push_str(&input[i + 1..scan]);
+                    out.push('"');
+                    i = scan;
+                    expect_key = false;
+                    continue;
+                }
+                // Normal quoted key: copy verbatim through closing quote.
+                out.push('"');
+                i += 1;
+                let mut escaped = false;
+                while i < bytes.len() {
+                    let sc = input[i..].chars().next().unwrap();
+                    out.push(sc);
+                    i += sc.len_utf8();
+                    if escaped {
+                        escaped = false;
+                    } else if sc == '\\' {
+                        escaped = true;
+                    } else if sc == '"' {
+                        break;
+                    }
+                }
+                expect_key = false;
+                continue;
+            }
+            if ch.is_ascii_alphabetic() || ch == '_' {
+                let mut ident_end = i;
+                while ident_end < bytes.len() {
+                    let sc = input[ident_end..].chars().next().unwrap();
+                    if is_key_char(sc) {
+                        ident_end += sc.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let after = &input[ident_end..];
+                if let Some(after_quote) = after.strip_prefix('"')
+                    && after_quote.trim_start().starts_with(':')
+                {
+                    // Missing leading quote: `timeout_ms":2500` -> `"timeout_ms":2500`.
+                    out.push('"');
+                    out.push_str(&input[i..ident_end]);
+                    out.push('"');
+                    i = ident_end + 1;
+                    expect_key = false;
+                    continue;
+                }
+                if after.trim_start().starts_with(':') {
+                    // Unquoted key: `op:"click"` -> `"op":"click"`.
+                    out.push('"');
+                    out.push_str(&input[i..ident_end]);
+                    out.push('"');
+                    i = ident_end;
+                    expect_key = false;
+                    continue;
+                }
+                expect_key = false;
+            } else {
+                expect_key = false;
+            }
+        }
+
+        // Not expecting a key: copy string literals verbatim so values are never mutated.
+        if ch == '"' {
+            out.push('"');
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let sc = input[i..].chars().next().unwrap();
+                out.push(sc);
+                i += sc.len_utf8();
+                if escaped {
+                    escaped = false;
+                } else if sc == '\\' {
+                    escaped = true;
+                } else if sc == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '{' => {
+                out.push('{');
+                stack.push(Container::Object);
+                expect_key = true;
+            }
+            '[' => {
+                out.push('[');
+                stack.push(Container::Array);
+                expect_key = false;
+            }
+            '}' | ']' => {
+                out.push(ch);
+                stack.pop();
+                expect_key = false;
+            }
+            ',' => {
+                out.push(',');
+                expect_key = matches!(stack.last(), Some(Container::Object));
+            }
+            _ => {
+                out.push(ch);
+            }
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn extract_top_level_json(text: &str) -> Option<&str> {
+    let obj_pos = text.find('{');
+    let arr_pos = text.find('[');
+    match (obj_pos, arr_pos) {
+        (Some(o), Some(a)) if a < o => {
+            extract_json_array(text).or_else(|| extract_json_object(text))
+        }
+        (Some(_), _) => extract_json_object(text),
+        (None, Some(_)) => extract_json_array(text),
+        (None, None) => None,
+    }
+}
+
+fn parse_repaired_json_candidate(text: &str) -> Option<serde_json::Value> {
+    if let Ok(v) = serde_json::from_str(text) {
+        return Some(v);
+    }
+    if let Some(candidate) = extract_top_level_json(text) {
+        if let Ok(v) = serde_json::from_str(candidate) {
+            return Some(v);
+        }
+        let cleaned = strip_trailing_commas(candidate);
+        if let Ok(v) = serde_json::from_str(&cleaned) {
+            return Some(v);
+        }
+    }
+    // Second pass: repair unquoted or half-quoted object keys before balanced extraction
+    // so stray single quotes in keys like `timeout_ms":2500` do not break brace matching.
+    let start = match (text.find('{'), text.find('[')) {
+        (Some(o), Some(a)) => o.min(a),
+        (Some(o), None) => o,
+        (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    let keyed = repair_json_object_keys(&text[start..]);
+    if let Ok(v) = serde_json::from_str(&keyed) {
+        return Some(v);
+    }
+    let candidate = extract_top_level_json(&keyed)?;
+    serde_json::from_str(candidate).ok().or_else(|| {
+        let cleaned = strip_trailing_commas(candidate);
+        serde_json::from_str(&cleaned).ok()
+    })
+}
+
 /// Removes trailing commas before `}` or `]` outside quoted strings.
 fn strip_trailing_commas(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -6061,34 +6574,18 @@ fn repair_step_object(obj: &mut serde_json::Map<String, serde_json::Value>) {
 
 /// Pure deterministic local repair pass for planner JSON responses.
 ///
-/// Strips markdown fences and surrounding prose, removes trailing commas, wraps lone action
-/// objects (e.g. `{"op":"click",...}` or `{"status":"wait_for",...}`) into a valid plan,
-/// coerces stringified numbers/booleans, and normalizes camelCase/kebab-case op names plus
-/// safe 1-char typo repair (strictly excluding high-risk ops).
+/// Strips DSML XML envelopes, markdown fences, and surrounding prose, repairs unquoted or
+/// half-quoted JSON object keys, removes trailing commas, wraps lone action objects
+/// (e.g. `{"op":"click",...}` or `{"status":"wait_for",...}`) into a valid plan, coerces
+/// stringified numbers/booleans, and normalizes camelCase/kebab-case op names plus safe
+/// 1-char typo repair (strictly excluding high-risk ops).
 pub fn repair_planner_json(raw: &str) -> Result<serde_json::Value, OrchestratorError> {
-    let stripped = strip_markdown_fences(raw);
-    let mut value: serde_json::Value = match serde_json::from_str(stripped) {
-        Ok(v) => v,
-        Err(_) => {
-            let obj_pos = stripped.find('{');
-            let arr_pos = stripped.find('[');
-            let candidate = match (obj_pos, arr_pos) {
-                (Some(o), Some(a)) if a < o => {
-                    extract_json_array(stripped).or_else(|| extract_json_object(stripped))
-                }
-                (Some(_), _) => extract_json_object(stripped),
-                (None, Some(_)) => extract_json_array(stripped),
-                (None, None) => None,
-            }
-            .ok_or_else(|| OrchestratorError::PlannerError("Invalid model plan".into()))?;
-            serde_json::from_str(candidate)
-                .or_else(|_| {
-                    let cleaned = strip_trailing_commas(candidate);
-                    serde_json::from_str(&cleaned)
-                })
-                .map_err(|_| OrchestratorError::PlannerError("Invalid model plan".into()))?
-        }
-    };
+    let fence_stripped = strip_markdown_fences(raw);
+    let dsml_stripped = strip_dsml_tags(fence_stripped);
+    let stripped = strip_markdown_fences(&dsml_stripped);
+    let mut value: serde_json::Value = parse_repaired_json_candidate(stripped)
+        .or_else(|| extract_dsml_invoke_plan(raw))
+        .ok_or_else(|| OrchestratorError::PlannerError("Invalid model plan".into()))?;
 
     // Bare JSON array of step objects -> wrap into a valid steps plan.
     if let serde_json::Value::Array(items) = value {
@@ -6517,7 +7014,8 @@ fn compact_role_tag(node: &AxNode) -> &'static str {
     let role = role.strip_prefix("ax").unwrap_or(role.as_str());
     let role = role.strip_prefix("controltype.").unwrap_or(role);
     match role {
-        "button" | "toolbarbutton" | "menubutton" | "popupbutton" | "disclosuretriangle" => "btn",
+        "button" | "toolbarbutton" | "menubutton" | "disclosuretriangle" => "btn",
+        "popupbutton" => "select",
         "link" | "hyperlink" => "link",
         "menuitem" => "menu",
         "checkbox" => "check",
@@ -6592,21 +7090,19 @@ fn format_compact_control_with_mapping(node: &AxNode, mapping: Option<ScreenMapp
             .unwrap_or("")
             .to_ascii_lowercase()
             .contains("secure");
+    let is_datetime = node.role == "AXDateTimeArea";
+    let is_popup_button = node.role == "AXPopUpButton";
     if is_secure {
         out.push_str(" val=\"[redacted]\"");
-    } else if let Some(val) = node
-        .value
-        .as_deref()
-        .map(std::borrow::Cow::Borrowed)
-        .or_else(|| {
-            (node.role == "AXDateTimeArea")
-                .then(|| format_datetime_area_summary(&node.children))
-                .flatten()
-                .map(std::borrow::Cow::Owned)
-        })
+    } else if let Some(val) = (is_datetime
+        .then(|| format_datetime_area_summary(&node.children))
+        .flatten()
+        .map(std::borrow::Cow::Owned))
+    .or_else(|| node.value.as_deref().map(std::borrow::Cow::Borrowed))
     {
-        let clean_val = sanitize_compact_text(&val, 80);
-        if !clean_val.is_empty() && clean_val != title {
+        let max_len = if is_datetime { 100 } else { 80 };
+        let clean_val = sanitize_compact_text(&val, max_len);
+        if !clean_val.is_empty() && (is_popup_button || is_datetime || clean_val != title) {
             out.push_str(" val=\"");
             out.push_str(&clean_val);
             out.push('"');
@@ -6624,6 +7120,9 @@ fn format_compact_control_with_mapping(node: &AxNode, mapping: Option<ScreenMapp
 
     if node.focused {
         out.push_str(" [focused]");
+    }
+    if node.in_popup {
+        out.push_str(" [popup]");
     }
 
     if let Some((cx, cy)) = anchor_point(&node.bounds) {
@@ -6651,6 +7150,7 @@ fn collect_control_titles_with_mapping(
         nodes: &[AxNode],
         out: &mut Vec<String>,
         limit: usize,
+        want_popup: bool,
         interactive_pass: bool,
         mapping: Option<ScreenMapping>,
     ) {
@@ -6659,30 +7159,48 @@ fn collect_control_titles_with_mapping(
                 return;
             }
             let is_interactive = control_press_priority(node) > 0;
+            let has_datetime_summary = node.role == "AXDateTimeArea"
+                && format_datetime_area_summary(&node.children).is_some();
             let informative = !node.title.is_empty()
                 || node.focused
                 || node.value.is_some()
-                || node.placeholder.is_some();
+                || node.placeholder.is_some()
+                || has_datetime_summary;
             if node.enabled
                 && informative
-                && (if interactive_pass {
-                    is_interactive
-                } else {
-                    !is_interactive
-                })
+                && node.in_popup == want_popup
+                && is_interactive == interactive_pass
             {
                 out.push(format_compact_control_with_mapping(node, mapping));
             }
-            visit(&node.children, out, limit, interactive_pass, mapping);
+            visit(
+                &node.children,
+                out,
+                limit,
+                want_popup,
+                interactive_pass,
+                mapping,
+            );
         }
     }
 
-    // Interactive controls come first so text-heavy pages never crowd them out of the
-    // model's 100-entry visible-controls budget; static/context nodes fill any remainder.
+    // Active popover/sheet/dialog interactive controls come first, then background interactive
+    // controls, then static/context nodes so text-heavy pages never crowd out active controls.
     let mut out = Vec::new();
-    visit(nodes, &mut out, limit, true, mapping);
-    if out.len() < limit {
-        visit(nodes, &mut out, limit, false, mapping);
+    for (want_popup, interactive_pass) in
+        [(true, true), (false, true), (true, false), (false, false)]
+    {
+        if out.len() >= limit {
+            break;
+        }
+        visit(
+            nodes,
+            &mut out,
+            limit,
+            want_popup,
+            interactive_pass,
+            mapping,
+        );
     }
     out
 }
@@ -11290,5 +11808,248 @@ Done explaining."#;
         assert_eq!(formatted, "[btn] \"Submit\" (250,250)");
         let (rx, ry) = resolve_click_point(250.0, 250.0, Some(cropped)).unwrap();
         assert!((rx - 300.0).abs() < 0.01 && (ry - 200.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn repair_planner_json_fixes_half_quoted_and_unquoted_keys_without_mutating_strings() {
+        // Missing leading quote on a key (`timeout_ms":2500`).
+        let half_quoted = r#"{"status":"steps","steps":[{"op":"wait_for","target":"Downloads",timeout_ms":2500}]}"#;
+        let repaired = repair_planner_json(half_quoted).expect("half-quoted key must repair");
+        assert_eq!(repaired["steps"][0]["op"], "wait_for");
+        assert_eq!(repaired["steps"][0]["target"], "Downloads");
+        assert_eq!(repaired["steps"][0]["timeout_ms"], 2500);
+
+        // Missing trailing quote (`"timeout_ms:1500`) + completely unquoted keys (`op:"press"`),
+        // while preserving colons, commas, and escaped quotes inside string values.
+        let mixed = r#"Here is the plan: {status:"steps", steps:[{op:"type_text", "text":"url: https://example.com:8080/a,b \"ok\"", target:"Search"}, {op:"wait_for", target:"Done", "timeout_ms:1500}]}"#;
+        let repaired_mixed = repair_planner_json(mixed).expect("mixed malformed keys must repair");
+        assert_eq!(repaired_mixed["status"], "steps");
+        assert_eq!(repaired_mixed["steps"][0]["op"], "type_text");
+        assert_eq!(
+            repaired_mixed["steps"][0]["text"],
+            r#"url: https://example.com:8080/a,b "ok""#
+        );
+        assert_eq!(repaired_mixed["steps"][1]["timeout_ms"], 1500);
+    }
+
+    #[test]
+    fn repair_planner_json_strips_dsml_envelopes_and_recovers_payloads() {
+        // 1. Fullwidth `<｜DSML｜...>` tags wrapping a JSON plan (with a half-quoted key inside).
+        let dsml_wrapped = "<｜DSML｜ calls>\n{\"status\":\"steps\",\"steps\":[{\"op\":\"wait_for\",\"target\":\"Ready\",timeout_ms\":2000}]}\n</｜DSML｜ calls>";
+        let repaired = repair_planner_json(dsml_wrapped).expect("DSML wrapped JSON must repair");
+        assert_eq!(repaired["status"], "steps");
+        assert_eq!(repaired["steps"][0]["op"], "wait_for");
+        assert_eq!(repaired["steps"][0]["timeout_ms"], 2000);
+
+        // 2. ASCII `<|DSML|...>` tags wrapping a done payload.
+        let ascii_dsml = "<|DSML|function_calls><|DSML|invoke name=\"plan\">{\"status\":\"done\",\"summary\":\"All set\"}</|DSML|invoke></|DSML|function_calls>";
+        let repaired_done =
+            repair_planner_json(ascii_dsml).expect("ASCII DSML wrapped JSON must repair");
+        assert_eq!(repaired_done["status"], "done");
+        assert_eq!(repaired_done["summary"], "All set");
+
+        // 3. Pure DSML `<invoke>` + `<parameter>` XML tool call with no raw JSON object.
+        let pure_dsml = "<｜DSML｜function_calls><｜DSML｜invoke name=\"press\"><｜DSML｜parameter name=\"target\" string=\"true\">Save</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
+        let parsed = parse_plan_strict(pure_dsml, None).expect("DSML invoke plan must recover");
+        match parsed {
+            PlannerOutput::Steps { steps, .. } => {
+                assert_eq!(steps.len(), 1);
+                assert_eq!(steps[0].kind, ActionKind::Click);
+                assert_eq!(steps[0].target, "Save");
+            }
+            other => panic!("expected steps, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn datetime_area_and_popup_button_format_clearly_with_popup_tag_and_priority() {
+        assert!(PLANNER_SYSTEM_PROMPT.contains("Tab"));
+        assert!(PLANNER_SYSTEM_PROMPT.contains("screen_history"));
+        assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2014}'));
+
+        let seg = |title: &str, val: &str, x: f32| {
+            let mut n = ax_node(
+                "AXTextField",
+                title,
+                rect(x, 10.0, 20.0, 20.0),
+                false,
+                vec![],
+            );
+            n.value = Some(val.into());
+            n.in_popup = true;
+            n
+        };
+        let mut dt = ax_node(
+            "AXDateTimeArea",
+            "",
+            rect(10.0, 10.0, 160.0, 24.0),
+            false,
+            vec![],
+        );
+        dt.in_popup = true;
+        dt.value = Some("2026-12-29 17:30:00 +0000".into());
+        dt.children = vec![
+            seg("month", "12", 10.0),
+            seg("day", "29", 32.0),
+            seg("year", "2026", 54.0),
+            seg("hour", "5", 90.0),
+            seg("minute", "30", 112.0),
+            seg("AM/PM", "PM", 134.0),
+        ];
+
+        let mut popup_btn = ax_node(
+            "AXPopUpButton",
+            "Repeat",
+            rect(10.0, 44.0, 120.0, 24.0),
+            false,
+            vec![],
+        );
+        popup_btn.value = Some("Never".into());
+        popup_btn.in_popup = true;
+
+        let bg_btn = ax_node(
+            "AXButton",
+            "Background Action",
+            rect(400.0, 400.0, 100.0, 24.0),
+            false,
+            vec![],
+        );
+
+        let lines = collect_control_titles_with_mapping(&[bg_btn, dt, popup_btn], 10, None);
+        // Popup controls must be prioritized ahead of background controls.
+        assert!(lines[0].starts_with("[date]"), "got: {:?}", lines);
+        assert!(
+            lines[0].contains("month=12, day=29, year=2026, hour=5, minute=30, AM/PM=PM"),
+            "date segments missing: {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("[popup]"),
+            "missing [popup] tag on date control: {}",
+            lines[0]
+        );
+
+        let select_line = lines
+            .iter()
+            .find(|l| l.starts_with("[select]"))
+            .expect("AXPopUpButton must format as [select]");
+        assert!(
+            select_line.contains("\"Repeat\"")
+                && select_line.contains("val=\"Never\"")
+                && select_line.contains("[popup]"),
+            "unexpected AXPopUpButton format: {select_line}"
+        );
+        assert!(
+            lines.last().unwrap().contains("Background Action"),
+            "background button should appear after popup controls: {:?}",
+            lines
+        );
+    }
+
+    #[test]
+    fn semantic_wait_uses_ocr_fallback_on_browser_canvas_and_thin_ax_surfaces() {
+        let dummy_frame = PngFrame {
+            width: 1280,
+            height: 720,
+            scale_factor: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            png_bytes: vec![1, 2, 3, 4],
+        };
+
+        // 1. Browser / thin-AX surface where AX misses "Checkout Complete" -> OCR fallback hits.
+        let browser_snap = AxSnapshot {
+            app: cue_platform::AppInfo {
+                name: "Google Chrome".into(),
+                bundle_id: Some("com.google.Chrome".into()),
+                pid: Some(42),
+            },
+            window_title: "Storefront".into(),
+            browser_url: Some("https://shop.example.com".into()),
+            nodes: vec![ax_node(
+                "AXWebArea",
+                "Storefront",
+                rect(0.0, 0.0, 1280.0, 720.0),
+                false,
+                vec![],
+            )],
+        };
+        assert!(should_use_ocr_for_semantic_wait(&browser_snap));
+        let mut ocr_calls = 0usize;
+        let hit = snapshot_or_ocr_matches_pattern(
+            &browser_snap,
+            "Pending|Checkout Complete",
+            Some(&dummy_frame),
+            |_frame, needle| {
+                ocr_calls += 1;
+                (needle == "Checkout Complete").then(|| rect(400.0, 300.0, 180.0, 28.0))
+            },
+        );
+        assert_eq!(hit.as_deref(), Some("Checkout Complete"));
+        assert_eq!(ocr_calls, 2);
+
+        // 2. Rich native app (>= 15 titled interactive controls) stays AX-only without invoking OCR.
+        let rich_nodes: Vec<AxNode> = (0..18)
+            .map(|i| {
+                ax_node(
+                    "AXButton",
+                    &format!("Item {i}"),
+                    rect(10.0, (i as f32) * 30.0, 80.0, 24.0),
+                    false,
+                    vec![],
+                )
+            })
+            .collect();
+        let rich_native = AxSnapshot {
+            app: cue_platform::AppInfo {
+                name: "Finder".into(),
+                bundle_id: Some("com.apple.finder".into()),
+                pid: Some(7),
+            },
+            window_title: "Documents".into(),
+            browser_url: None,
+            nodes: rich_nodes,
+        };
+        assert!(!should_use_ocr_for_semantic_wait(&rich_native));
+        let mut native_ocr_calls = 0usize;
+        let native_miss = snapshot_or_ocr_matches_pattern(
+            &rich_native,
+            "Missing Label",
+            Some(&dummy_frame),
+            |_frame, _needle| {
+                native_ocr_calls += 1;
+                Some(rect(10.0, 10.0, 50.0, 20.0))
+            },
+        );
+        assert!(native_miss.is_none());
+        assert_eq!(native_ocr_calls, 0);
+
+        // 3. Nested AX child text matches directly without calling OCR.
+        let mut parent = ax_node("AXGroup", "", rect(0.0, 0.0, 400.0, 200.0), false, vec![]);
+        parent.children.push(ax_node(
+            "AXStaticText",
+            "Saved Successfully",
+            rect(20.0, 20.0, 200.0, 24.0),
+            false,
+            vec![],
+        ));
+        let nested_snap = AxSnapshot {
+            app: browser_snap.app.clone(),
+            window_title: "Editor".into(),
+            browser_url: None,
+            nodes: vec![parent],
+        };
+        let mut nested_ocr_calls = 0usize;
+        let nested_hit = snapshot_or_ocr_matches_pattern(
+            &nested_snap,
+            "Saved Successfully",
+            Some(&dummy_frame),
+            |_frame, _needle| {
+                nested_ocr_calls += 1;
+                None
+            },
+        );
+        assert_eq!(nested_hit.as_deref(), Some("saved successfully"));
+        assert_eq!(nested_ocr_calls, 0);
     }
 }

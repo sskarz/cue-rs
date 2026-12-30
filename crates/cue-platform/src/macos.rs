@@ -835,18 +835,27 @@ fn ax_attr_size_value(value: CFTypeRef) -> Option<CGSize> {
 fn ax_attrs_from_values(f: impl Fn(usize) -> CFTypeRef) -> AxElementAttrs {
     let role = cf_string_or_url_to_rust(f(0)).unwrap_or_default();
     let subrole = cf_string_or_url_to_rust(f(1)).filter(|s| !s.is_empty());
-    let mut title = cf_string_or_url_to_rust(f(2))
+    let raw_title = cf_string_or_url_to_rust(f(2))
         .map(|s| crate::sanitize_ax_label_text(&s))
         .unwrap_or_default();
-    if title.is_empty() {
-        title = cf_string_or_url_to_rust(f(3))
-            .map(|s| crate::sanitize_ax_label_text(&s))
-            .unwrap_or_default();
-    }
+    let raw_desc = cf_string_or_url_to_rust(f(3))
+        .map(|s| crate::sanitize_ax_label_text(&s))
+        .unwrap_or_default();
     let value = cf_number_to_string(f(4))
         .or_else(|| cf_string_or_url_to_rust(f(4)))
         .filter(|v| !v.is_empty())
         .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
+    // For AXPopUpButton, AppKit often mirrors the selected menu item in AXTitle while placing
+    // the semantic control label (e.g. "Repeat" or "Priority") in AXDescription.
+    let title = if raw_title.is_empty()
+        || (role == "AXPopUpButton"
+            && !raw_desc.is_empty()
+            && value.as_deref() == Some(raw_title.as_str()))
+    {
+        raw_desc
+    } else {
+        raw_title
+    };
     let placeholder = cf_string_or_url_to_rust(f(5))
         .map(|s| crate::sanitize_ax_label_text(&s))
         .filter(|v| !v.is_empty())
@@ -942,17 +951,24 @@ fn ax_read_element_attrs_individual(elem: AXUIElementRef) -> AxElementAttrs {
     }
     let role = ax_attr_string(elem, "AXRole").unwrap_or_default();
     let subrole = ax_attr_string(elem, "AXSubrole").filter(|s| !s.is_empty());
-    let mut title = ax_attr_string(elem, "AXTitle")
+    let raw_title = ax_attr_string(elem, "AXTitle")
         .map(|s| crate::sanitize_ax_label_text(&s))
         .unwrap_or_default();
-    if title.is_empty() {
-        title = ax_attr_string(elem, "AXDescription")
-            .map(|s| crate::sanitize_ax_label_text(&s))
-            .unwrap_or_default();
-    }
+    let raw_desc = ax_attr_string(elem, "AXDescription")
+        .map(|s| crate::sanitize_ax_label_text(&s))
+        .unwrap_or_default();
     let value = ax_attr_value_text(elem, "AXValue")
         .filter(|v| !v.is_empty())
         .map(|v| truncate_chars(v, MAX_AX_VALUE_CHARS));
+    let title = if raw_title.is_empty()
+        || (role == "AXPopUpButton"
+            && !raw_desc.is_empty()
+            && value.as_deref() == Some(raw_title.as_str()))
+    {
+        raw_desc
+    } else {
+        raw_title
+    };
     let placeholder = ax_attr_string(elem, "AXPlaceholderValue")
         .map(|s| crate::sanitize_ax_label_text(&s))
         .filter(|v| !v.is_empty())
@@ -1408,8 +1424,8 @@ fn walk_ax_element(
                 child_node.title = desc;
             }
         }
-        if node.value.is_none() {
-            node.value = crate::format_datetime_area_summary(&children);
+        if let Some(summary) = crate::format_datetime_area_summary(&children) {
+            node.value = Some(summary);
         }
     }
     node.children = children;

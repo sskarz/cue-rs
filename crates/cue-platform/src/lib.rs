@@ -918,29 +918,46 @@ pub fn is_popup_container_role(role: &str, subrole: Option<&str>) -> bool {
 /// Formats a compact, structured summary of an `AXDateTimeArea`'s child segments (such as month,
 /// day, year, hour, minute, AM/PM) so planners can inspect and target structured date/time inputs.
 pub fn format_datetime_area_summary(children: &[AxNode]) -> Option<String> {
-    let mut parts = Vec::new();
-    for child in children {
-        let val = child
-            .value
-            .as_deref()
-            .map(sanitize_ax_label_text)
-            .filter(|v| !v.is_empty());
-        let label = sanitize_ax_label_text(&child.title);
-        let subrole = child
-            .subrole
-            .as_deref()
-            .map(sanitize_ax_label_text)
-            .filter(|s| !s.is_empty());
-        match (label.is_empty(), subrole, val) {
-            (false, _, Some(v)) => parts.push(format!("{label}={v}")),
-            (true, Some(sr), Some(v)) => parts.push(format!("{sr}={v}")),
-            (true, None, Some(v)) => parts.push(v),
-            (false, _, None) if !matches!(child.role.as_str(), "AXIncrementor" | "AXButton") => {
-                parts.push(label);
+    fn collect_segments(nodes: &[AxNode], parts: &mut Vec<String>) {
+        for child in nodes {
+            let val = child
+                .value
+                .as_deref()
+                .map(sanitize_ax_label_text)
+                .filter(|v| !v.is_empty());
+            let label = sanitize_ax_label_text(&child.title);
+            let subrole = child
+                .subrole
+                .as_deref()
+                .map(sanitize_ax_label_text)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("AXTextField"));
+            match (label.is_empty(), subrole, val) {
+                (false, _, Some(v)) if label.eq_ignore_ascii_case(&v) => parts.push(v),
+                (false, _, Some(v)) => parts.push(format!("{label}={v}")),
+                (true, Some(sr), Some(v)) => {
+                    let short_sr = sr.strip_prefix("AX").unwrap_or(&sr);
+                    parts.push(format!("{short_sr}={v}"));
+                }
+                (true, None, Some(v)) => parts.push(v),
+                (false, _, None)
+                    if !matches!(
+                        child.role.as_str(),
+                        "AXIncrementor" | "AXButton" | "AXGroup"
+                    ) =>
+                {
+                    parts.push(label);
+                }
+                _ => {
+                    if !child.children.is_empty() {
+                        collect_segments(&child.children, parts);
+                    }
+                }
             }
-            _ => {}
         }
     }
+
+    let mut parts = Vec::new();
+    collect_segments(children, &mut parts);
     if parts.is_empty() {
         None
     } else {

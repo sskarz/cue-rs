@@ -503,11 +503,199 @@ const GO_BACK_CHORD: &str = "cmd+[";
 #[cfg(not(target_os = "macos"))]
 const GO_BACK_CHORD: &str = "alt+left";
 
+/// Platform-native chord for navigating forward (`cmd+]` on macOS, `alt+right` elsewhere).
+#[cfg(target_os = "macos")]
+const GO_FORWARD_CHORD: &str = "cmd+]";
+#[cfg(not(target_os = "macos"))]
+const GO_FORWARD_CHORD: &str = "alt+right";
+
+/// Platform-native chord for reloading the current page/tab (`cmd+r` on macOS, `ctrl+r` elsewhere).
+#[cfg(target_os = "macos")]
+const RELOAD_CHORD: &str = "cmd+r";
+#[cfg(not(target_os = "macos"))]
+const RELOAD_CHORD: &str = "ctrl+r";
+
+/// Platform-native chord for reopening the last closed tab (`cmd+shift+t` on macOS, `ctrl+shift+t` elsewhere).
+#[cfg(target_os = "macos")]
+const REOPEN_TAB_CHORD: &str = "cmd+shift+t";
+#[cfg(not(target_os = "macos"))]
+const REOPEN_TAB_CHORD: &str = "ctrl+shift+t";
+
+/// Platform-native chord for opening a new window (`cmd+n` on macOS, `ctrl+n` elsewhere).
+#[cfg(target_os = "macos")]
+const NEW_WINDOW_CHORD: &str = "cmd+n";
+#[cfg(not(target_os = "macos"))]
+const NEW_WINDOW_CHORD: &str = "ctrl+n";
+
+/// Platform-native chord for minimizing the active window.
+#[cfg(target_os = "macos")]
+const MINIMIZE_WINDOW_CHORD: &str = "cmd+m";
+#[cfg(target_os = "windows")]
+const MINIMIZE_WINDOW_CHORD: &str = "super+down";
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+const MINIMIZE_WINDOW_CHORD: &str = "super+h";
+
+/// Platform-native chord for cycling windows (`cmd+\`` on macOS, `alt+tab` elsewhere).
+#[cfg(target_os = "macos")]
+const CYCLE_WINDOW_CHORD: &str = "cmd+`";
+#[cfg(not(target_os = "macos"))]
+const CYCLE_WINDOW_CHORD: &str = "alt+tab";
+
+/// Platform-native chord for toggling fullscreen (`ctrl+cmd+f` on macOS, `F11` elsewhere).
+#[cfg(target_os = "macos")]
+const FULLSCREEN_CHORD: &str = "ctrl+cmd+f";
+#[cfg(not(target_os = "macos"))]
+const FULLSCREEN_CHORD: &str = "F11";
+
+/// Platform-native modifier prefix for ordinal tab jumps (`cmd+1..9` on macOS, `ctrl+1..9` elsewhere).
+#[cfg(target_os = "macos")]
+const TAB_PLACE_MODIFIER: &str = "cmd";
+#[cfg(not(target_os = "macos"))]
+const TAB_PLACE_MODIFIER: &str = "ctrl";
+
 /// Platform-native chord for in-page find (`cmd+f` on macOS, `ctrl+f` elsewhere).
 #[cfg(target_os = "macos")]
 const FIND_IN_PAGE_CHORD: &str = "cmd+f";
 #[cfg(not(target_os = "macos"))]
 const FIND_IN_PAGE_CHORD: &str = "ctrl+f";
+
+/// Built-in zero-LLM fast path for strictly single-intent ordinal and relative tab switching:
+/// - `"go to first tab"`, `"go to the second tab"`, `"switch to tab 3"`, `"go to last tab"`
+/// - `"next tab"`, `"previous tab"`, `"reopen closed tab"`
+///
+/// Strictly fail-closed: rejects multi-step clauses, app-qualified targets (`"tab 2 in Safari"`),
+/// out-of-range ordinals (`0`, `10+`), and named tabs (`"work tab"`).
+fn builtin_tab_place(goal: &str) -> Option<Skill> {
+    let normalized = normalize_goal_trigger(goal);
+    if normalized.is_empty() {
+        return None;
+    }
+
+    let relative = match normalized.as_str() {
+        "next tab"
+        | "go to next tab"
+        | "go to the next tab"
+        | "switch to next tab"
+        | "switch to the next tab" => Some((
+            "builtin.next_tab",
+            "Next tab".to_string(),
+            "ctrl+tab".to_string(),
+        )),
+        "previous tab"
+        | "prev tab"
+        | "go to previous tab"
+        | "go to the previous tab"
+        | "go to prev tab"
+        | "switch to previous tab"
+        | "switch to the previous tab"
+        | "switch to prev tab" => Some((
+            "builtin.prev_tab",
+            "Previous tab".to_string(),
+            "ctrl+shift+tab".to_string(),
+        )),
+        "reopen tab"
+        | "reopen closed tab"
+        | "reopen the closed tab"
+        | "reopen last tab"
+        | "reopen last closed tab"
+        | "undo close tab" => Some((
+            "builtin.reopen_tab",
+            "Reopen closed tab".to_string(),
+            REOPEN_TAB_CHORD.to_string(),
+        )),
+        _ => None,
+    };
+    if let Some((id, name, chord)) = relative {
+        return Some(Skill {
+            id: id.into(),
+            name: name.clone(),
+            intent_patterns: vec![normalized],
+            precondition: StatePredicate::default(),
+            steps: vec![ActionStep::new(ActionKind::KeyCombo, chord).with_label(name)],
+            confidence: 0.96,
+            verified_runs: 0,
+            failed_runs: 0,
+        });
+    }
+
+    let target = normalized
+        .strip_prefix("go to ")
+        .or_else(|| normalized.strip_prefix("switch to "))
+        .or_else(|| normalized.strip_prefix("jump to "))
+        .or_else(|| normalized.strip_prefix("select "))
+        .or_else(|| normalized.strip_prefix("show "))
+        .or_else(|| normalized.strip_prefix("open "))?;
+    let target = target.strip_prefix("the ").unwrap_or(target).trim();
+
+    let (digit, label) = match target {
+        "first tab" | "1st tab" | "tab 1" | "tab #1" | "tab one" => ('1', "Switch to tab 1"),
+        "second tab" | "2nd tab" | "tab 2" | "tab #2" | "tab two" => ('2', "Switch to tab 2"),
+        "third tab" | "3rd tab" | "tab 3" | "tab #3" | "tab three" => ('3', "Switch to tab 3"),
+        "fourth tab" | "4th tab" | "tab 4" | "tab #4" | "tab four" => ('4', "Switch to tab 4"),
+        "fifth tab" | "5th tab" | "tab 5" | "tab #5" | "tab five" => ('5', "Switch to tab 5"),
+        "sixth tab" | "6th tab" | "tab 6" | "tab #6" | "tab six" => ('6', "Switch to tab 6"),
+        "seventh tab" | "7th tab" | "tab 7" | "tab #7" | "tab seven" => ('7', "Switch to tab 7"),
+        "eighth tab" | "8th tab" | "tab 8" | "tab #8" | "tab eight" => ('8', "Switch to tab 8"),
+        "last tab" | "final tab" | "rightmost tab" | "ninth tab" | "9th tab" | "tab 9"
+        | "tab #9" | "tab nine" => ('9', "Switch to last tab"),
+        _ => return None,
+    };
+
+    let chord = format!("{TAB_PLACE_MODIFIER}+{digit}");
+    Some(Skill {
+        id: "builtin.tab_place".into(),
+        name: label.into(),
+        intent_patterns: vec![normalized],
+        precondition: StatePredicate::default(),
+        steps: vec![ActionStep::new(ActionKind::KeyCombo, chord).with_label(label)],
+        confidence: 0.96,
+        verified_runs: 0,
+        failed_runs: 0,
+    })
+}
+
+/// Built-in zero-LLM fast path for strictly single-intent OS window controls
+/// (minimize, new window, cycle windows, fullscreen, go forward, reload).
+///
+/// Uses exact normalized equality so multi-step prompts always fail closed to the LLM planner.
+fn builtin_window_control(goal: &str) -> Option<Skill> {
+    let normalized = normalize_goal_trigger(goal);
+    let (id, name, chord) = match normalized.as_str() {
+        "minimize window" | "minimize this window" | "minimize the window" => (
+            "builtin.minimize_window",
+            "Minimize window",
+            MINIMIZE_WINDOW_CHORD,
+        ),
+        "new window" | "open new window" | "open a new window" => {
+            ("builtin.new_window", "New window", NEW_WINDOW_CHORD)
+        }
+        "next window" | "switch window" | "cycle window" | "cycle windows" => {
+            ("builtin.cycle_window", "Next window", CYCLE_WINDOW_CHORD)
+        }
+        "full screen" | "fullscreen" | "toggle full screen" | "toggle fullscreen"
+        | "enter full screen" | "exit full screen" => (
+            "builtin.toggle_fullscreen",
+            "Toggle fullscreen",
+            FULLSCREEN_CHORD,
+        ),
+        "go forward" | "navigate forward" => ("builtin.go_forward", "Go forward", GO_FORWARD_CHORD),
+        "reload" | "refresh" | "reload page" | "refresh page" | "reload tab" | "refresh tab" => {
+            ("builtin.reload", "Reload page", RELOAD_CHORD)
+        }
+        _ => return None,
+    };
+
+    Some(Skill {
+        id: id.into(),
+        name: name.into(),
+        intent_patterns: vec![normalized],
+        precondition: StatePredicate::default(),
+        steps: vec![ActionStep::new(ActionKind::KeyCombo, chord).with_label(name)],
+        confidence: 0.96,
+        verified_runs: 0,
+        failed_runs: 0,
+    })
+}
 
 /// Built-in zero-LLM fast path for strictly single-intent local commands:
 /// - `"scroll down"` / `"scroll up"` (and `"page down"` / `"page up"`)
@@ -576,6 +764,8 @@ fn builtin_local_command(goal: &str) -> Option<Skill> {
 
 fn builtin_skill(goal: &str) -> Option<Skill> {
     builtin_local_command(goal)
+        .or_else(|| builtin_tab_place(goal))
+        .or_else(|| builtin_window_control(goal))
         .or_else(|| builtin_search(goal))
         .or_else(|| builtin_open_url(goal))
         .or_else(|| builtin_open_app(goal))
@@ -1882,5 +2072,138 @@ mod tests {
         assert_eq!(FIND_IN_PAGE_CHORD, "cmd+f");
         #[cfg(not(target_os = "macos"))]
         assert_eq!(FIND_IN_PAGE_CHORD, "ctrl+f");
+    }
+
+    #[test]
+    fn builtin_ordinal_tab_switching_fast_paths_and_fail_closed_guards() {
+        let model = WorldModel::new();
+        let state = safari_state();
+        let settings = AppSettings::default();
+
+        let expected_chord = |digit: char| format!("{TAB_PLACE_MODIFIER}+{digit}");
+
+        for (goal, digit) in [
+            ("go to first tab", '1'),
+            ("please go to the first tab", '1'),
+            ("go to second tab", '2'),
+            ("switch to 2nd tab", '2'),
+            ("switch to tab 3", '3'),
+            ("jump to tab #4", '4'),
+            ("select the fifth tab", '5'),
+            ("open tab 6", '6'),
+            ("go to seventh tab", '7'),
+            ("show tab eight", '8'),
+            ("go to last tab", '9'),
+            ("switch to the final tab", '9'),
+            ("go to rightmost tab", '9'),
+        ] {
+            let outcome = SkillComposer::compose(&model, goal, &state, &settings);
+            match outcome {
+                ComposerOutcome::Ready { skill_id, steps } => {
+                    assert_eq!(skill_id, "builtin.tab_place", "goal={goal}");
+                    assert_eq!(steps.len(), 1);
+                    assert_eq!(steps[0].kind, ActionKind::KeyCombo);
+                    assert_eq!(steps[0].target, expected_chord(digit), "goal={goal}");
+                }
+                other => panic!("expected Ready for {goal:?}, got {other:?}"),
+            }
+        }
+
+        // Relative tab controls.
+        for (goal, expected_id, expected_target) in [
+            ("next tab", "builtin.next_tab", "ctrl+tab"),
+            ("switch to the next tab", "builtin.next_tab", "ctrl+tab"),
+            ("previous tab", "builtin.prev_tab", "ctrl+shift+tab"),
+            ("go to prev tab", "builtin.prev_tab", "ctrl+shift+tab"),
+            ("reopen closed tab", "builtin.reopen_tab", REOPEN_TAB_CHORD),
+        ] {
+            let outcome = SkillComposer::compose(&model, goal, &state, &settings);
+            match outcome {
+                ComposerOutcome::Ready { skill_id, steps } => {
+                    assert_eq!(skill_id, expected_id, "goal={goal}");
+                    assert_eq!(steps[0].target, expected_target, "goal={goal}");
+                }
+                other => panic!("expected Ready for {goal:?}, got {other:?}"),
+            }
+        }
+
+        // Strictly fail-closed: multi-step, app-targeted, out-of-range, and named tabs
+        // must all fall back to the LLM planner.
+        for rejected in [
+            "go to first tab and close it",
+            "switch to tab 3 in Safari",
+            "go to tab 0",
+            "go to tab 10",
+            "go to my work tab",
+            "open tab",
+            "switch to tab",
+            "next tab then scroll down",
+        ] {
+            assert!(
+                matches!(
+                    SkillComposer::compose(&model, rejected, &state, &settings),
+                    ComposerOutcome::FallbackToLlm { .. }
+                ),
+                "expected fail-closed fallback for {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_window_controls_fast_path_and_reject_multi_intent() {
+        let model = WorldModel::new();
+        let state = safari_state();
+        let settings = AppSettings::default();
+
+        for (goal, expected_id, expected_chord) in [
+            (
+                "minimize window",
+                "builtin.minimize_window",
+                MINIMIZE_WINDOW_CHORD,
+            ),
+            (
+                "please minimize this window",
+                "builtin.minimize_window",
+                MINIMIZE_WINDOW_CHORD,
+            ),
+            ("new window", "builtin.new_window", NEW_WINDOW_CHORD),
+            ("open a new window", "builtin.new_window", NEW_WINDOW_CHORD),
+            ("next window", "builtin.cycle_window", CYCLE_WINDOW_CHORD),
+            ("cycle windows", "builtin.cycle_window", CYCLE_WINDOW_CHORD),
+            (
+                "toggle fullscreen",
+                "builtin.toggle_fullscreen",
+                FULLSCREEN_CHORD,
+            ),
+            ("go forward", "builtin.go_forward", GO_FORWARD_CHORD),
+            ("reload page", "builtin.reload", RELOAD_CHORD),
+        ] {
+            let outcome = SkillComposer::compose(&model, goal, &state, &settings);
+            match outcome {
+                ComposerOutcome::Ready { skill_id, steps } => {
+                    assert_eq!(skill_id, expected_id, "goal={goal}");
+                    assert_eq!(steps.len(), 1);
+                    assert_eq!(steps[0].kind, ActionKind::KeyCombo);
+                    assert_eq!(steps[0].target, expected_chord, "goal={goal}");
+                }
+                other => panic!("expected Ready for {goal:?}, got {other:?}"),
+            }
+        }
+
+        for rejected in [
+            "minimize window and open Safari",
+            "reload page then click checkout",
+            "new window for Terminal",
+            "close window",
+            "quit app",
+        ] {
+            assert!(
+                matches!(
+                    SkillComposer::compose(&model, rejected, &state, &settings),
+                    ComposerOutcome::FallbackToLlm { .. }
+                ),
+                "expected fail-closed fallback for {rejected:?}"
+            );
+        }
     }
 }

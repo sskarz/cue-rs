@@ -7,10 +7,10 @@
 //! for 429/5xx/network failures, friendly user-facing errors, non-stream JSON
 //! fallbacks, and strict-yet-forgiving JSON action extraction.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures::stream::{self, Stream, StreamExt};
@@ -38,6 +38,19 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 const MAX_ERROR_DETAIL_CHARS: usize = 600;
 const MAX_RAW_SAMPLE_BYTES: usize = 512 * 1024;
+
+/// Rolling per-model TTFT sample window size.
+pub const TTFT_WINDOW_SIZE: usize = 15;
+/// Minimum samples required before switching from [`DEFAULT_HEDGE_DELAY`] to `3 * median`.
+pub const TTFT_MIN_SAMPLES: usize = 3;
+/// Default hedge trigger delay before [`TTFT_MIN_SAMPLES`] observations exist for a model.
+pub const DEFAULT_HEDGE_DELAY: Duration = Duration::from_secs(8);
+/// Lower bound for adaptive hedged TTFT retry delay.
+pub const MIN_HEDGE_DELAY: Duration = Duration::from_secs(5);
+/// Upper bound for adaptive hedged TTFT retry delay.
+pub const MAX_HEDGE_DELAY: Duration = Duration::from_secs(20);
+/// Multiplier applied to the rolling median TTFT when computing the hedge trigger delay.
+pub const HEDGE_MULTIPLIER: u32 = 3;
 
 /// Boxed async stream of [`StreamEvent`]s returned by [`LlmClient::stream_chat`].
 pub type LlmEventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, LlmError>> + Send>>;
@@ -1568,6 +1581,13 @@ pub struct LlmClientOptions {
     pub idle_timeout: Duration,
     /// TCP/TLS connection timeout.
     pub connect_timeout: Duration,
+    /// Whether adaptive hedged TTFT retries are enabled for non-local cloud endpoints.
+    pub hedge_enabled: bool,
+    /// Optional fixed hedge trigger delay override (primarily for deterministic tests).
+    pub hedge_delay_override: Option<Duration>,
+    /// Allow hedging against loopback endpoints (`127.0.0.1` / `localhost` / `::1`)
+    /// in unit tests. Always `false` by default.
+    pub hedge_allow_local: bool,
 }
 
 impl Default for LlmClientOptions {
@@ -1579,7 +1599,124 @@ impl Default for LlmClientOptions {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            hedge_enabled: true,
+            hedge_delay_override: None,
+            hedge_allow_local: false,
         }
+    }
+}
+
+/// Thread-safe per-model rolling Time-To-First-Token (TTFT) tracker.
+///
+/// Stores the last [`TTFT_WINDOW_SIZE`] (15) observations per model and computes
+/// an adaptive hedge trigger delay of `clamp(median_ttft * 3, 5s, 20s)`,
+/// defaulting to `8s` before [`TTFT_MIN_SAMPLES`] (3) samples are collected.
+#[derive(Debug, Default)]
+pub struct TtftTracker {
+    samples: Mutex<HashMap<String, VecDeque<Duration>>>,
+}
+
+impl TtftTracker {
+    /// Creates an empty per-model TTFT tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn normalize_model_key(model: &str) -> String {
+        model.trim().to_ascii_lowercase()
+    }
+
+    /// Records a newly observed TTFT duration for `model`.
+    pub fn record(&self, model: &str, ttft: Duration) {
+        let key = Self::normalize_model_key(model);
+        if key.is_empty() {
+            return;
+        }
+        let mut map = match self.samples.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let window = map.entry(key).or_default();
+        if window.len() >= TTFT_WINDOW_SIZE {
+            window.pop_front();
+        }
+        window.push_back(ttft);
+    }
+
+    /// Returns the number of TTFT samples currently stored for `model`.
+    pub fn sample_count(&self, model: &str) -> usize {
+        let key = Self::normalize_model_key(model);
+        if key.is_empty() {
+            return 0;
+        }
+        let map = match self.samples.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.get(&key).map_or(0, VecDeque::len)
+    }
+
+    /// Returns the rolling median TTFT for `model`, or `None` if no samples exist.
+    pub fn median_ttft(&self, model: &str) -> Option<Duration> {
+        let key = Self::normalize_model_key(model);
+        if key.is_empty() {
+            return None;
+        }
+        let map = match self.samples.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let window = map.get(&key)?;
+        if window.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<Duration> = window.iter().copied().collect();
+        sorted.sort_unstable();
+        let mid = sorted.len() / 2;
+        if sorted.len() % 2 == 1 {
+            Some(sorted[mid])
+        } else {
+            Some((sorted[mid - 1] + sorted[mid]) / 2)
+        }
+    }
+
+    /// Computes the adaptive hedge trigger delay for `model`:
+    /// `clamp(median_ttft * 3, 5s, 20s)` once at least 3 samples exist,
+    /// or `8s` otherwise.
+    pub fn hedge_delay(&self, model: &str) -> Duration {
+        if self.sample_count(model) < TTFT_MIN_SAMPLES {
+            return DEFAULT_HEDGE_DELAY;
+        }
+        let Some(median) = self.median_ttft(model) else {
+            return DEFAULT_HEDGE_DELAY;
+        };
+        median
+            .saturating_mul(HEDGE_MULTIPLIER)
+            .clamp(MIN_HEDGE_DELAY, MAX_HEDGE_DELAY)
+    }
+}
+
+static GLOBAL_TTFT_TRACKER: OnceLock<TtftTracker> = OnceLock::new();
+
+/// Returns the process-wide shared [`TtftTracker`] used by [`LlmClient`] by default.
+pub fn global_ttft_tracker() -> &'static TtftTracker {
+    GLOBAL_TTFT_TRACKER.get_or_init(TtftTracker::new)
+}
+
+/// Returns `true` when `endpoint_url` targets a local loopback host (`127.0.0.1`,
+/// `localhost`, `::1`, or any loopback IP) and must be excluded from cloud hedging.
+pub fn is_local_endpoint_url(endpoint_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(endpoint_url.trim()) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(host)) => {
+            let lower = host.trim_end_matches('.').to_ascii_lowercase();
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
     }
 }
 
@@ -1643,10 +1780,27 @@ fn normalize_image(img: &ImageAttachment) -> Option<(String, String)> {
     // frame struct (e.g. 1280px JPEG capture) always get `image/jpeg` and PNGs get `image/png`.
     if data.starts_with("/9j/") {
         media = "image/jpeg".to_string();
+    } else if data.starts_with("UklGR") {
+        media = "image/webp".to_string();
+    } else if data.starts_with("R0lGOD") {
+        media = "image/gif".to_string();
     } else if data.starts_with("iVBORw") || media.is_empty() || !media.starts_with("image/") {
         media = "image/png".to_string();
     }
     Some((media, data))
+}
+
+/// Counts the number of valid normalized images that will be serialized on the wire
+/// for `messages` (from the latest user turn carrying images).
+fn count_serialized_images(messages: &[LlmMessage]) -> usize {
+    let Some(idx) = last_user_image_message_index(messages) else {
+        return 0;
+    };
+    messages[idx]
+        .images
+        .iter()
+        .filter(|img| normalize_image(img).is_some())
+        .count()
 }
 
 /// Returns the index of the latest user message in `messages` that carries at
@@ -1718,6 +1872,7 @@ pub struct LlmClient {
     endpoint_url: String,
     options: LlmClientOptions,
     acp: Option<AcpClient>,
+    ttft_tracker: Option<Arc<TtftTracker>>,
 }
 
 impl std::fmt::Debug for LlmClient {
@@ -1751,6 +1906,7 @@ impl LlmClient {
             endpoint_url,
             options,
             acp: Some(acp),
+            ttft_tracker: None,
         })
     }
 
@@ -1791,7 +1947,206 @@ impl LlmClient {
             endpoint_url,
             options,
             acp,
+            ttft_tracker: None,
         })
+    }
+
+    /// Attaches a custom [`TtftTracker`] instance (useful for isolated tests).
+    pub fn with_ttft_tracker(mut self, tracker: Arc<TtftTracker>) -> Self {
+        self.ttft_tracker = Some(tracker);
+        self
+    }
+
+    fn effective_hedge_delay(&self, model: &str) -> Option<Duration> {
+        if !self.options.hedge_enabled || self.provider.is_acp() {
+            return None;
+        }
+        if !self.options.hedge_allow_local && is_local_endpoint_url(&self.endpoint_url) {
+            return None;
+        }
+        let delay = self.options.hedge_delay_override.unwrap_or_else(|| {
+            if let Some(tracker) = &self.ttft_tracker {
+                tracker.hedge_delay(model)
+            } else {
+                global_ttft_tracker().hedge_delay(model)
+            }
+        });
+        if delay.is_zero() || delay >= self.options.request_timeout {
+            return None;
+        }
+        Some(delay)
+    }
+
+    fn record_ttft(&self, model: &str, ttft: Duration) {
+        if let Some(tracker) = &self.ttft_tracker {
+            tracker.record(model, ttft);
+        } else {
+            global_ttft_tracker().record(model, ttft);
+        }
+    }
+
+    async fn send_attempt_with_hedge(
+        &self,
+        headers: &HeaderMap,
+        body: &Value,
+        model: &str,
+    ) -> HedgedSendOutcome {
+        let started = Instant::now();
+        let Some(hedge_delay) = self.effective_hedge_delay(model) else {
+            let outcome = match tokio::time::timeout(
+                self.options.request_timeout,
+                self.http
+                    .post(&self.endpoint_url)
+                    .headers(headers.clone())
+                    .json(body)
+                    .send(),
+            )
+            .await
+            {
+                Err(_) => AttemptOutcome::Timeout,
+                Ok(Err(err)) => AttemptOutcome::TransportError(err),
+                Ok(Ok(resp)) => AttemptOutcome::Response(resp),
+            };
+            return HedgedSendOutcome {
+                outcome,
+                ttft: started.elapsed(),
+                hedge_fired: false,
+                hedge_won: false,
+            };
+        };
+
+        let mut primary = Box::pin(
+            self.http
+                .post(&self.endpoint_url)
+                .headers(headers.clone())
+                .json(body)
+                .send(),
+        );
+
+        tokio::select! {
+            res = &mut primary => {
+                return HedgedSendOutcome {
+                    outcome: AttemptOutcome::from_reqwest(res),
+                    ttft: started.elapsed(),
+                    hedge_fired: false,
+                    hedge_won: false,
+                };
+            }
+            _ = tokio::time::sleep(hedge_delay) => {}
+        }
+
+        warn!(
+            provider = self.provider.label(),
+            model = %model.trim(),
+            hedge_delay_ms = hedge_delay.as_millis(),
+            "LLM request exceeded adaptive TTFT hedge threshold; firing parallel hedged retry"
+        );
+
+        let hedge_started = Instant::now();
+        let mut hedge = Box::pin(
+            self.http
+                .post(&self.endpoint_url)
+                .headers(headers.clone())
+                .json(body)
+                .send(),
+        );
+        let remaining = self
+            .options
+            .request_timeout
+            .saturating_sub(started.elapsed());
+        let timeout_sleep = tokio::time::sleep(remaining);
+        tokio::pin!(timeout_sleep);
+
+        enum FirstFinished {
+            Primary(Result<reqwest::Response, reqwest::Error>),
+            Hedge(Result<reqwest::Response, reqwest::Error>),
+            TimedOut,
+        }
+
+        let first = tokio::select! {
+            res = &mut primary => FirstFinished::Primary(res),
+            res = &mut hedge => FirstFinished::Hedge(res),
+            _ = &mut timeout_sleep => FirstFinished::TimedOut,
+        };
+
+        match first {
+            FirstFinished::TimedOut => HedgedSendOutcome {
+                outcome: AttemptOutcome::Timeout,
+                ttft: started.elapsed(),
+                hedge_fired: true,
+                hedge_won: false,
+            },
+            FirstFinished::Primary(res) => {
+                if is_adoptable_response(&res) {
+                    return HedgedSendOutcome {
+                        outcome: AttemptOutcome::from_reqwest(res),
+                        ttft: started.elapsed(),
+                        hedge_fired: true,
+                        hedge_won: false,
+                    };
+                }
+                tokio::select! {
+                    h_res = &mut hedge => {
+                        if matches!(&h_res, Ok(r) if r.status().is_success()) {
+                            HedgedSendOutcome {
+                                outcome: AttemptOutcome::from_reqwest(h_res),
+                                ttft: hedge_started.elapsed(),
+                                hedge_fired: true,
+                                hedge_won: true,
+                            }
+                        } else {
+                            HedgedSendOutcome {
+                                outcome: AttemptOutcome::from_reqwest(res),
+                                ttft: started.elapsed(),
+                                hedge_fired: true,
+                                hedge_won: false,
+                            }
+                        }
+                    }
+                    _ = &mut timeout_sleep => HedgedSendOutcome {
+                        outcome: AttemptOutcome::from_reqwest(res),
+                        ttft: started.elapsed(),
+                        hedge_fired: true,
+                        hedge_won: false,
+                    },
+                }
+            }
+            FirstFinished::Hedge(res) => {
+                if is_adoptable_response(&res) {
+                    return HedgedSendOutcome {
+                        outcome: AttemptOutcome::from_reqwest(res),
+                        ttft: hedge_started.elapsed(),
+                        hedge_fired: true,
+                        hedge_won: true,
+                    };
+                }
+                tokio::select! {
+                    p_res = &mut primary => {
+                        if matches!(&p_res, Ok(r) if r.status().is_success()) {
+                            HedgedSendOutcome {
+                                outcome: AttemptOutcome::from_reqwest(p_res),
+                                ttft: started.elapsed(),
+                                hedge_fired: true,
+                                hedge_won: false,
+                            }
+                        } else {
+                            HedgedSendOutcome {
+                                outcome: AttemptOutcome::from_reqwest(res),
+                                ttft: hedge_started.elapsed(),
+                                hedge_fired: true,
+                                hedge_won: true,
+                            }
+                        }
+                    }
+                    _ = &mut timeout_sleep => HedgedSendOutcome {
+                        outcome: AttemptOutcome::from_reqwest(res),
+                        ttft: hedge_started.elapsed(),
+                        hedge_fired: true,
+                        hedge_won: true,
+                    },
+                }
+            }
+        }
     }
 
     pub fn provider(&self) -> &LlmProvider {
@@ -1853,7 +2208,7 @@ impl LlmClient {
         let headers = self.build_headers()?;
         let display_name = self.provider.display_name();
         let req_started = std::time::Instant::now();
-        let image_count: usize = req.messages.iter().map(|m| m.images.len()).sum();
+        let image_count = count_serialized_images(&req.messages);
 
         debug!(
             provider = self.provider.label(),
@@ -1875,24 +2230,19 @@ impl LlmClient {
 
         let mut attempt: u32 = 0;
         loop {
-            let send_result = tokio::time::timeout(
-                self.options.request_timeout,
-                self.http
-                    .post(&self.endpoint_url)
-                    .headers(headers.clone())
-                    .json(&body)
-                    .send(),
-            )
-            .await;
+            let send = self
+                .send_attempt_with_hedge(&headers, &body, req.model.trim())
+                .await;
 
-            let response = match send_result {
-                Err(_) => {
+            let response = match send.outcome {
+                AttemptOutcome::Timeout => {
                     if attempt < self.options.max_retries {
                         let delay = self.backoff_delay(attempt);
                         warn!(
                             provider = self.provider.label(),
                             attempt = attempt + 1,
                             delay_ms = delay.as_millis(),
+                            hedge_fired = send.hedge_fired,
                             "LLM request timed out awaiting headers; retrying"
                         );
                         sleep_duration(delay).await;
@@ -1902,10 +2252,12 @@ impl LlmClient {
                     diagnostics::log_error(
                         "llm",
                         format!(
-                            "request_timeout provider={} model={} elapsed_ms={}",
+                            "request_timeout provider={} model={} elapsed_ms={} hedge_fired={} images={}",
                             self.provider.label(),
                             req.model.trim(),
-                            req_started.elapsed().as_millis()
+                            req_started.elapsed().as_millis(),
+                            send.hedge_fired,
+                            image_count,
                         ),
                     );
                     return Err(LlmError::Timeout {
@@ -1914,7 +2266,7 @@ impl LlmClient {
                         stage: "awaiting response headers",
                     });
                 }
-                Ok(Err(err)) => {
+                AttemptOutcome::TransportError(err) => {
                     let retryable = err.is_timeout() || err.is_connect() || err.is_request();
                     if retryable && attempt < self.options.max_retries {
                         let delay = self.backoff_delay(attempt);
@@ -1922,6 +2274,7 @@ impl LlmClient {
                             provider = self.provider.label(),
                             attempt = attempt + 1,
                             delay_ms = delay.as_millis(),
+                            hedge_fired = send.hedge_fired,
                             "LLM request transport error; retrying: {err}"
                         );
                         sleep_duration(delay).await;
@@ -1932,10 +2285,12 @@ impl LlmClient {
                     diagnostics::log_error(
                         "llm",
                         format!(
-                            "request_network_err provider={} model={} elapsed_ms={} error={msg}",
+                            "request_network_err provider={} model={} elapsed_ms={} hedge_fired={} images={} error={msg}",
                             self.provider.label(),
                             req.model.trim(),
-                            req_started.elapsed().as_millis()
+                            req_started.elapsed().as_millis(),
+                            send.hedge_fired,
+                            image_count,
                         ),
                     );
                     return Err(LlmError::Network {
@@ -1943,7 +2298,7 @@ impl LlmClient {
                         message: msg,
                     });
                 }
-                Ok(Ok(response)) => response,
+                AttemptOutcome::Response(response) => response,
             };
 
             let status = response.status();
@@ -1975,6 +2330,7 @@ impl LlmClient {
                         status = code,
                         attempt = attempt + 1,
                         delay_ms = delay.as_millis(),
+                        hedge_fired = send.hedge_fired,
                         "LLM provider returned retryable status; retrying"
                     );
                     sleep_duration(delay).await;
@@ -1986,25 +2342,27 @@ impl LlmClient {
                 diagnostics::log_error(
                     "llm",
                     format!(
-                        "request_http_err provider={} model={} status={code} elapsed_ms={} error={err}",
+                        "request_http_err provider={} model={} status={code} elapsed_ms={} hedge_fired={} images={} error={err}",
                         self.provider.label(),
                         req.model.trim(),
-                        req_started.elapsed().as_millis()
+                        req_started.elapsed().as_millis(),
+                        send.hedge_fired,
+                        image_count,
                     ),
                 );
                 return Err(err);
             }
 
-            diagnostics::log_info(
-                "llm",
-                format!(
-                    "request_headers_ok provider={} model={} status={} ttfb_ms={}",
-                    self.provider.label(),
-                    req.model.trim(),
-                    status.as_u16(),
-                    req_started.elapsed().as_millis()
-                ),
-            );
+            self.record_ttft(req.model.trim(), send.ttft);
+            diagnostics::log_llm_telemetry(&diagnostics::LlmTelemetry {
+                provider: self.provider.label(),
+                model: req.model.trim(),
+                status: status.as_u16(),
+                ttft_ms: send.ttft.as_millis(),
+                hedge_fired: send.hedge_fired,
+                hedge_won: send.hedge_won,
+                image_count,
+            });
             return self.open_success_response(response).await;
         }
     }
@@ -2230,6 +2588,32 @@ impl LlmClient {
             .saturating_mul(factor)
             .min(self.options.max_backoff)
     }
+}
+
+enum AttemptOutcome {
+    Response(reqwest::Response),
+    TransportError(reqwest::Error),
+    Timeout,
+}
+
+impl AttemptOutcome {
+    fn from_reqwest(res: Result<reqwest::Response, reqwest::Error>) -> Self {
+        match res {
+            Ok(resp) => Self::Response(resp),
+            Err(err) => Self::TransportError(err),
+        }
+    }
+}
+
+struct HedgedSendOutcome {
+    outcome: AttemptOutcome,
+    ttft: Duration,
+    hedge_fired: bool,
+    hedge_won: bool,
+}
+
+fn is_adoptable_response(res: &Result<reqwest::Response, reqwest::Error>) -> bool {
+    matches!(res, Ok(resp) if !is_retryable_status(resp.status().as_u16()))
 }
 
 async fn sleep_duration(duration: Duration) {
@@ -3561,6 +3945,33 @@ mod tests {
             }
         }
 
+        fn start_concurrent(responses: Vec<MockResponse>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+            let requests_clone = Arc::clone(&requests);
+            let handle = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                for response in responses {
+                    let Ok((stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let reqs = Arc::clone(&requests_clone);
+                    workers.push(std::thread::spawn(move || {
+                        handle_connection(stream, response, &reqs);
+                    }));
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+            Self {
+                addr,
+                requests,
+                handle: Some(handle),
+            }
+        }
+
         fn base_url(&self) -> String {
             format!("http://{}", self.addr)
         }
@@ -3685,6 +4096,9 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(2),
+            hedge_enabled: true,
+            hedge_delay_override: None,
+            hedge_allow_local: false,
         }
     }
 
@@ -4378,5 +4792,296 @@ mod tests {
         let short_claude = LlmRequest::new("anthropic/claude-sonnet-4", msgs).with_max_tokens(384);
         let claude_body = or.build_request_body(&short_claude, true);
         assert!(claude_body.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn ttft_tracker_computes_rolling_median_and_clamps_hedge_delay() {
+        let tracker = TtftTracker::new();
+        let model = "anthropic/claude-sonnet-4";
+
+        // Fewer than 3 samples -> default 8s hedge delay.
+        assert_eq!(tracker.sample_count(model), 0);
+        assert_eq!(tracker.median_ttft(model), None);
+        assert_eq!(tracker.hedge_delay(model), Duration::from_secs(8));
+
+        tracker.record(model, Duration::from_secs(1));
+        assert_eq!(tracker.hedge_delay(model), Duration::from_secs(8));
+
+        tracker.record(model, Duration::from_secs(2));
+        assert_eq!(tracker.hedge_delay(model), Duration::from_secs(8));
+
+        // 3 samples [1s, 2s, 3s] -> median 2s -> 2s * 3 = 6s (inside [5s, 20s]).
+        tracker.record("  Anthropic/Claude-Sonnet-4  ", Duration::from_secs(3));
+        assert_eq!(tracker.sample_count(model), 3);
+        assert_eq!(tracker.median_ttft(model), Some(Duration::from_secs(2)));
+        assert_eq!(tracker.hedge_delay(model), Duration::from_secs(6));
+
+        // Even sample count [1s, 2s, 3s, 6s] -> median (2s + 3s) / 2 = 2500ms -> *3 = 7500ms.
+        tracker.record(model, Duration::from_secs(6));
+        assert_eq!(
+            tracker.median_ttft(model),
+            Some(Duration::from_millis(2500))
+        );
+        assert_eq!(tracker.hedge_delay(model), Duration::from_millis(7500));
+
+        // Lower clamp at 5s for fast models (median 500ms * 3 = 1.5s -> clamped to 5s).
+        let fast_model = "deepseek/deepseek-v4.1-flash";
+        for ms in [400, 500, 600] {
+            tracker.record(fast_model, Duration::from_millis(ms));
+        }
+        assert_eq!(
+            tracker.median_ttft(fast_model),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(tracker.hedge_delay(fast_model), Duration::from_secs(5));
+
+        // Upper clamp at 20s for slow models (median 10s * 3 = 30s -> clamped to 20s).
+        let slow_model = "openai/o3";
+        for secs in [9, 10, 11] {
+            tracker.record(slow_model, Duration::from_secs(secs));
+        }
+        assert_eq!(
+            tracker.median_ttft(slow_model),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(tracker.hedge_delay(slow_model), Duration::from_secs(20));
+
+        // Rolling 15-sample window evicts oldest entries.
+        let rolling = "google/gemini-2.5-flash";
+        for _ in 0..15 {
+            tracker.record(rolling, Duration::from_secs(10));
+        }
+        assert_eq!(tracker.sample_count(rolling), 15);
+        assert_eq!(tracker.hedge_delay(rolling), Duration::from_secs(20));
+
+        // Push 15 fast 2s samples -> all old 10s samples evicted.
+        for _ in 0..15 {
+            tracker.record(rolling, Duration::from_secs(2));
+        }
+        assert_eq!(tracker.sample_count(rolling), 15);
+        assert_eq!(tracker.median_ttft(rolling), Some(Duration::from_secs(2)));
+        assert_eq!(tracker.hedge_delay(rolling), Duration::from_secs(6));
+    }
+
+    #[test]
+    fn identifies_local_loopback_endpoints_for_hedge_exclusion() {
+        for local in [
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "http://127.0.0.42:8080/v1/chat/completions",
+            "http://localhost:11434/v1/chat/completions",
+            "http://LOCALHOST:8000/v1/chat/completions",
+            "http://foo.localhost:8000/v1/chat/completions",
+            "http://[::1]:11434/v1/chat/completions",
+        ] {
+            assert!(is_local_endpoint_url(local), "expected local: {local}");
+        }
+
+        for cloud in [
+            OPENROUTER_URL,
+            OPENAI_URL,
+            ANTHROPIC_URL,
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "https://api.example.com/v1/chat/completions",
+        ] {
+            assert!(!is_local_endpoint_url(cloud), "expected cloud: {cloud}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hedged_retry_beats_stalled_mock_server_and_records_ttft() {
+        // Request 1 stalls 800ms before sending headers; hedged request 2 responds immediately.
+        let server = MockServer::start_concurrent(vec![
+            MockResponse::sse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"slow-primary\"}}]}\n\ndata: [DONE]\n\n",
+            )
+            .delay_headers(Duration::from_millis(800)),
+            MockResponse::sse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"fast-hedge\"}}]}\n\ndata: [DONE]\n\n",
+            ),
+        ]);
+
+        let tracker = Arc::new(TtftTracker::new());
+        let opts = LlmClientOptions {
+            max_retries: 0,
+            request_timeout: Duration::from_secs(3),
+            hedge_enabled: true,
+            hedge_delay_override: Some(Duration::from_millis(60)),
+            hedge_allow_local: true,
+            ..fast_options()
+        };
+        let client = LlmClient::with_options(
+            LlmProvider::Custom {
+                base_url: server.base_url(),
+            },
+            "",
+            opts,
+        )
+        .unwrap()
+        .with_ttft_tracker(Arc::clone(&tracker));
+
+        let req = LlmRequest::new("hedged-model", vec![LlmMessage::user("hi")]);
+        let started = Instant::now();
+        let stream = client.stream_chat(&req).await.unwrap();
+        let events = collect_stream(stream).await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            events.contains(&StreamEvent::TextDelta("fast-hedge".into())),
+            "expected hedged retry to win, got {events:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "hedged retry should finish well before stalled 800ms primary (took {elapsed:?})"
+        );
+        assert_eq!(tracker.sample_count("hedged-model"), 1);
+        assert_eq!(server.requests().len(), 2);
+        server.join();
+    }
+
+    #[tokio::test]
+    async fn localhost_endpoint_is_excluded_from_hedging_by_default() {
+        // Primary stalls 150ms (> 30ms hedge_delay_override), but because the mock
+        // binds to 127.0.0.1 and hedge_allow_local is false, zero hedge requests fire.
+        let server = MockServer::start(vec![
+            MockResponse::sse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"local-only\"}}]}\n\ndata: [DONE]\n\n",
+            )
+            .delay_headers(Duration::from_millis(150)),
+        ]);
+
+        let opts = LlmClientOptions {
+            max_retries: 0,
+            request_timeout: Duration::from_secs(3),
+            hedge_enabled: true,
+            hedge_delay_override: Some(Duration::from_millis(30)),
+            hedge_allow_local: false,
+            ..fast_options()
+        };
+        let client = LlmClient::with_options(
+            LlmProvider::Custom {
+                base_url: server.base_url(),
+            },
+            "",
+            opts,
+        )
+        .unwrap();
+
+        let req = LlmRequest::new("local-llama", vec![LlmMessage::user("hi")]);
+        let events = collect_stream(client.stream_chat(&req).await.unwrap())
+            .await
+            .unwrap();
+        assert!(events.contains(&StreamEvent::TextDelta("local-only".into())));
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "localhost requests must never trigger hedged retries"
+        );
+        server.join();
+    }
+
+    #[test]
+    fn multi_image_serialization_supports_2_to_6_images_across_providers() {
+        let make_images = |count: usize| -> Vec<ImageAttachment> {
+            (0..count)
+                .map(|i| {
+                    let bytes: Vec<u8> = match i % 3 {
+                        0 => vec![0xFF, 0xD8, 0xFF, 0xE0, i as u8],
+                        1 => vec![0x89, 0x50, 0x4E, 0x47, i as u8],
+                        _ => vec![
+                            b'R', b'I', b'F', b'F', 0, 0, 0, 0, b'W', b'E', b'B', b'P', i as u8,
+                        ],
+                    };
+                    ImageAttachment::from_bytes_auto(&bytes)
+                })
+                .collect()
+        };
+
+        let providers: Vec<(&str, LlmClient, &str, bool)> = vec![
+            (
+                "openrouter",
+                LlmClient::new(LlmProvider::OpenRouter, "sk-or").unwrap(),
+                "google/gemini-2.5-flash",
+                false,
+            ),
+            (
+                "openai",
+                LlmClient::new(LlmProvider::OpenAi, "sk-oa").unwrap(),
+                "gpt-4o",
+                false,
+            ),
+            (
+                "anthropic",
+                LlmClient::new(LlmProvider::Anthropic, "sk-ant").unwrap(),
+                "claude-sonnet-4",
+                true,
+            ),
+            (
+                "google_openai_compat",
+                LlmClient::new(
+                    LlmProvider::Custom {
+                        base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+                    },
+                    "AIza-test",
+                )
+                .unwrap(),
+                "gemini-2.5-flash",
+                false,
+            ),
+        ];
+
+        for count in [2usize, 4, 6] {
+            let images = make_images(count);
+            let messages = vec![
+                LlmMessage::system("Visual history filmstrip planner"),
+                LlmMessage::user(format!("Inspect {count} frames")).with_images(images.clone()),
+            ];
+            assert_eq!(count_serialized_images(&messages), count);
+
+            for (label, client, model, is_anthropic) in &providers {
+                let req = LlmRequest::new(*model, messages.clone());
+                let body = client.build_request_body(&req, true);
+                if *is_anthropic {
+                    let blocks = body["messages"][0]["content"].as_array().unwrap();
+                    let img_blocks: Vec<&Value> =
+                        blocks.iter().filter(|b| b["type"] == "image").collect();
+                    assert_eq!(
+                        img_blocks.len(),
+                        count,
+                        "{label} should serialize all {count} images"
+                    );
+                    for (idx, (block, expected)) in img_blocks.iter().zip(images.iter()).enumerate()
+                    {
+                        assert_eq!(
+                            block["source"]["media_type"], expected.media_type,
+                            "{label} image {idx} media_type mismatch"
+                        );
+                        assert_eq!(
+                            block["source"]["data"], expected.base64_data,
+                            "{label} image {idx} base64 mismatch"
+                        );
+                    }
+                } else {
+                    let parts = body["messages"][1]["content"].as_array().unwrap();
+                    assert_eq!(parts[0]["type"], "text");
+                    let img_parts: Vec<&Value> =
+                        parts.iter().filter(|p| p["type"] == "image_url").collect();
+                    assert_eq!(
+                        img_parts.len(),
+                        count,
+                        "{label} should serialize all {count} images"
+                    );
+                    for (idx, (part, expected)) in img_parts.iter().zip(images.iter()).enumerate() {
+                        let expected_url = format!(
+                            "data:{};base64,{}",
+                            expected.media_type, expected.base64_data
+                        );
+                        assert_eq!(
+                            part["image_url"]["url"], expected_url,
+                            "{label} image {idx} data URL mismatch"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

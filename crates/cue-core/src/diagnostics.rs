@@ -321,6 +321,46 @@ pub fn log_error(component: &str, message: impl AsRef<str>) {
     global_logger().write_entry("ERROR", component, message.as_ref());
 }
 
+/// Structured telemetry payload for an LLM request's TTFT, hedge race, and vision attachments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LlmTelemetry<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub status: u16,
+    pub ttft_ms: u128,
+    pub hedge_fired: bool,
+    pub hedge_won: bool,
+    pub image_count: usize,
+}
+
+/// Formats structured LLM hedge and vision telemetry as a single key=value log payload.
+pub fn format_llm_telemetry(telemetry: &LlmTelemetry<'_>) -> String {
+    format!(
+        "llm_telemetry provider={} model={} status={} ttft_ms={} hedge_fired={} hedge_won={} images={}",
+        telemetry.provider,
+        telemetry.model,
+        telemetry.status,
+        telemetry.ttft_ms,
+        telemetry.hedge_fired,
+        telemetry.hedge_won,
+        telemetry.image_count,
+    )
+}
+
+impl RotatingLogger {
+    /// Writes a structured LLM telemetry entry (`ttft_ms`, `hedge_fired`, `hedge_won`, `images`)
+    /// through the standard secret-redacting single-line writer.
+    pub fn write_llm_telemetry(&self, telemetry: &LlmTelemetry<'_>) {
+        self.write_entry("INFO", "llm", &format_llm_telemetry(telemetry));
+    }
+}
+
+/// Writes a structured LLM telemetry entry (`ttft_ms`, `hedge_fired`, `hedge_won`, `images`)
+/// to the persistent rotating log file with automatic secret redaction.
+pub fn log_llm_telemetry(telemetry: &LlmTelemetry<'_>) {
+    global_logger().write_llm_telemetry(telemetry);
+}
+
 /// Writes a diagnostic entry with an explicit level to the persistent rotating log file.
 pub fn log_event(level: &str, component: &str, message: impl AsRef<str>) {
     global_logger().write_entry(level, component, message.as_ref());
@@ -441,6 +481,52 @@ mod tests {
             active.contains("entry-0399"),
             "newest entry must be in active log"
         );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn logs_llm_hedge_and_multi_image_telemetry_without_secrets() {
+        let path = temp_log_path("llm-telemetry");
+        let logger = RotatingLogger::new(path.clone(), MAX_LOG_FILE_BYTES);
+
+        logger.write_llm_telemetry(&LlmTelemetry {
+            provider: "openrouter",
+            model: "anthropic/claude-sonnet-4",
+            status: 200,
+            ttft_ms: 412,
+            hedge_fired: true,
+            hedge_won: true,
+            image_count: 4,
+        });
+        logger.write_llm_telemetry(&LlmTelemetry {
+            provider: "openai",
+            model: "gpt-4o sk-proj-supersecret1234567890",
+            status: 200,
+            ttft_ms: 195,
+            hedge_fired: false,
+            hedge_won: false,
+            image_count: 6,
+        });
+
+        let content = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("[INFO] [llm] llm_telemetry"));
+        assert!(lines[0].contains("provider=openrouter"));
+        assert!(lines[0].contains("model=anthropic/claude-sonnet-4"));
+        assert!(lines[0].contains("status=200"));
+        assert!(lines[0].contains("ttft_ms=412"));
+        assert!(lines[0].contains("hedge_fired=true"));
+        assert!(lines[0].contains("hedge_won=true"));
+        assert!(lines[0].contains("images=4"));
+
+        assert!(lines[1].contains("ttft_ms=195"));
+        assert!(lines[1].contains("hedge_fired=false"));
+        assert!(lines[1].contains("hedge_won=false"));
+        assert!(lines[1].contains("images=6"));
+        assert!(!lines[1].contains("sk-proj-supersecret1234567890"));
+        assert!(lines[1].contains("[REDACTED]"));
+
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

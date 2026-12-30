@@ -48,22 +48,47 @@ pub fn normalize_goal_trigger(goal: &str) -> String {
 
 /// Strips outer whitespace and an optional case-insensitive `"please "` prefix
 /// while preserving the original casing of the remaining text.
+///
+/// Compares raw bytes before slicing so multi-byte UTF-8 goals (e.g. Chinese or
+/// emoji prompts) can never panic on a non-character-boundary slice index.
 fn strip_polite_prefix(goal: &str) -> &str {
     let trimmed = goal.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("please ") {
-        trimmed[7..].trim_start()
+    const PREFIX: &[u8] = b"please ";
+    if trimmed.len() >= PREFIX.len()
+        && trimmed.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    {
+        // Matching ASCII bytes guarantees index `PREFIX.len()` is a char boundary.
+        trimmed[PREFIX.len()..].trim_start()
     } else {
         trimmed
     }
 }
 
 /// Strips a case-insensitive ASCII prefix from `s`, returning the remaining slice
-/// with its original casing preserved.
+/// with its original casing preserved. Returns `None` for non-ASCII prefixes.
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    let prefix = prefix.as_bytes();
+    if !prefix.is_ascii() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        // Matching ASCII bytes guarantees `prefix.len()` is a char boundary in `s`.
         Some(&s[prefix.len()..])
     } else {
         None
+    }
+}
+
+/// Strips a trailing ASCII `.app` suffix (case-insensitively) without ever slicing
+/// through a multi-byte UTF-8 character.
+fn strip_dot_app_suffix(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".app") {
+        // The trailing four bytes are ASCII, so `len - 4` is a char boundary.
+        &name[..name.len() - 4]
+    } else {
+        name
     }
 }
 
@@ -360,11 +385,7 @@ fn builtin_open_app(goal: &str) -> Option<Skill> {
     }
 
     // Strip optional `.app` suffix (case-insensitive) for validation.
-    let app_base = if app.len() > 4 && app[app.len() - 4..].eq_ignore_ascii_case(".app") {
-        &app[..app.len() - 4]
-    } else {
-        app
-    };
+    let app_base = strip_dot_app_suffix(app);
 
     if app_base.is_empty()
         || !app_base.chars().next().is_some_and(char::is_alphanumeric)
@@ -481,6 +502,12 @@ const NEW_TAB_CHORD: &str = "ctrl+t";
 const GO_BACK_CHORD: &str = "cmd+[";
 #[cfg(not(target_os = "macos"))]
 const GO_BACK_CHORD: &str = "alt+left";
+
+/// Platform-native chord for in-page find (`cmd+f` on macOS, `ctrl+f` elsewhere).
+#[cfg(target_os = "macos")]
+const FIND_IN_PAGE_CHORD: &str = "cmd+f";
+#[cfg(not(target_os = "macos"))]
+const FIND_IN_PAGE_CHORD: &str = "ctrl+f";
 
 /// Built-in zero-LLM fast path for strictly single-intent local commands:
 /// - `"scroll down"` / `"scroll up"` (and `"page down"` / `"page up"`)
@@ -675,7 +702,7 @@ fn builtin_search(goal: &str) -> Option<Skill> {
     };
     let app = app.trim();
     let query = query.trim();
-    let app_base = app.strip_suffix(".app").unwrap_or(app);
+    let app_base = strip_dot_app_suffix(app);
     let forbidden = [
         "and", "then", "next", "finally", "please", "also", "after", "before", "in", "on", "of",
         "for", "with", "from", "at", "by", "open", "launch", "go", "navigate", "click", "press",
@@ -738,7 +765,7 @@ fn builtin_search(goal: &str) -> Option<Skill> {
         precondition: StatePredicate::default(),
         steps: vec![
             ActionStep::new(ActionKind::OpenApp, app),
-            ActionStep::new(ActionKind::KeyCombo, "cmd+f"),
+            ActionStep::new(ActionKind::KeyCombo, FIND_IN_PAGE_CHORD),
             ActionStep::new(ActionKind::TypeText, query),
             ActionStep::new(ActionKind::KeyCombo, "return"),
         ],
@@ -841,6 +868,24 @@ impl WorldModel {
         self.skills.iter().any(|skill| {
             !skill.precondition.required_controls.is_empty() && skill.matches_goal(goal)
         })
+    }
+
+    /// Returns `true` if SWM-Lite is enabled and `goal` could match any registered skill or
+    /// built-in zero-LLM fast path, independent of the current world state.
+    ///
+    /// The orchestrator uses this to skip the initial light-observation probe entirely for
+    /// multi-step / free-form goals that cannot fast-path anyway, going straight to the full
+    /// observation needed by the LLM planner (saving one light observe per such task).
+    pub fn may_match_goal(&self, goal: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if builtin_skill(goal).is_some() {
+            return true;
+        }
+        self.skills
+            .iter()
+            .any(|skill| !skill.steps.is_empty() && skill.matches_goal(goal))
     }
 
     pub fn register_skill(&mut self, skill: Skill) {
@@ -1749,5 +1794,93 @@ mod tests {
                 "expected FallbackToLlm for '{rejected}', got {outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn multibyte_goals_and_app_names_never_panic_in_composer() {
+        let model = WorldModel::new();
+        let state = WorldState {
+            frontmost_app: "Safari".into(),
+            ..Default::default()
+        };
+        let settings = AppSettings::default();
+
+        // These goals previously sliced `&str` at fixed byte offsets (7, 5, len-4),
+        // panicking when the cut landed inside a multi-byte UTF-8 character.
+        let goals = [
+            "请打开郑州的天气",
+            "打开 Safari",
+            "请打开Safari",
+            "please 打开 Safari",
+            "PLEASE open Safari",
+            "open 微信",
+            "OPEN 微信.APP",
+            "open 微信.app",
+            "launch 记事本",
+            "switch to 终端世界",
+            "search for 咖啡 in 微信",
+            "search for cats in 微信",
+            "open 微信 and search for 咖啡",
+            "🚀🚀🚀🚀",
+            "please 🚀 open",
+            "open 🚀",
+            "go to https://example.com/路径",
+        ];
+        for goal in goals {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                SkillComposer::compose(&model, goal, &state, &settings)
+            }));
+            assert!(outcome.is_ok(), "composer panicked for goal {goal:?}");
+        }
+
+        // Pure-ASCII single-intent goals must still fast-path after the UTF-8 fixes.
+        assert!(matches!(
+            SkillComposer::compose(&model, "open Calculator.app", &state, &settings),
+            ComposerOutcome::Ready { skill_id, .. } if skill_id == "builtin.open_app"
+        ));
+        assert!(matches!(
+            SkillComposer::compose(&model, "Please open Safari", &state, &settings),
+            ComposerOutcome::Ready { skill_id, .. } if skill_id == "builtin.open_app"
+        ));
+        // Non-ASCII app targets fail closed to the planner rather than guessing.
+        assert!(matches!(
+            SkillComposer::compose(&model, "open 微信", &state, &settings),
+            ComposerOutcome::FallbackToLlm { .. }
+        ));
+    }
+
+    #[test]
+    fn may_match_goal_predicts_builtin_and_registered_candidates() {
+        let mut model = WorldModel::new();
+        assert!(model.may_match_goal("Open Calculator"));
+        assert!(model.may_match_goal("please scroll down"));
+        assert!(model.may_match_goal("open https://example.com"));
+        assert!(model.may_match_goal("search for cats in Safari"));
+        assert!(!model.may_match_goal("open discord and go to #san-tics"));
+        assert!(!model.may_match_goal("play the SkyDive-Arena game"));
+        assert!(!model.may_match_goal(""));
+
+        model.register_skill(sample_safe_skill("docs", "open docs"));
+        assert!(model.may_match_goal("Please open docs"));
+        assert!(!model.may_match_goal("open docs and summarize"));
+
+        model.set_enabled(false);
+        assert!(!model.may_match_goal("Open Calculator"));
+        assert!(!model.may_match_goal("open docs"));
+    }
+
+    #[test]
+    fn builtin_search_uses_platform_native_find_chord() {
+        let skill = builtin_search("search for cats in Safari").expect("builtin search");
+        assert_eq!(skill.steps.len(), 4);
+        assert_eq!(skill.steps[0].kind, ActionKind::OpenApp);
+        assert_eq!(skill.steps[1].kind, ActionKind::KeyCombo);
+        assert_eq!(skill.steps[1].target, FIND_IN_PAGE_CHORD);
+        assert_eq!(skill.steps[2].target, "cats");
+        assert_eq!(skill.steps[3].target, "return");
+        #[cfg(target_os = "macos")]
+        assert_eq!(FIND_IN_PAGE_CHORD, "cmd+f");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(FIND_IN_PAGE_CHORD, "ctrl+f");
     }
 }

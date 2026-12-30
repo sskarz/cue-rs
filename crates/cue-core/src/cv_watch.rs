@@ -204,6 +204,18 @@ fn rgb_to_luma(r: u8, g: u8, b: u8) -> u8 {
     ((77u32 * u32::from(r) + 150u32 * u32::from(g) + 29u32 * u32::from(b)) >> 8) as u8
 }
 
+/// Nearest-centre sample offsets for one output row: `sx * stride` for each of the
+/// `GRID_WIDTH` horizontal grid cells. `width` must be non-zero.
+#[inline]
+fn sample_offsets(width: usize, stride: usize) -> [usize; GRID_WIDTH] {
+    let mut offsets = [0usize; GRID_WIDTH];
+    for (gx, slot) in offsets.iter_mut().enumerate() {
+        let sx = ((gx * width + width / 2) / GRID_WIDTH).min(width - 1);
+        *slot = sx * stride;
+    }
+    offsets
+}
+
 impl LumaFrame {
     /// Builds a [`LumaFrame`] from an exact `96×54` (`5,184`-byte) grayscale buffer.
     pub fn from_luma_96x54(pixels: &[u8]) -> Option<Self> {
@@ -224,14 +236,15 @@ impl LumaFrame {
             return Self::from_luma_96x54(&pixels[..GRID_PIXELS]);
         }
         let mut grid = [0u8; GRID_PIXELS];
+        // Horizontal source columns are identical for every output row; compute them once
+        // instead of performing 54 * 96 divisions per frame.
+        let sx_offsets = sample_offsets(width, 1);
         for gy in 0..GRID_HEIGHT {
-            let sy = (gy * height + height / 2) / GRID_HEIGHT;
-            let sy = sy.min(height - 1);
+            let sy = ((gy * height + height / 2) / GRID_HEIGHT).min(height - 1);
             let row_off = sy * width;
             let dst_off = gy * GRID_WIDTH;
             for gx in 0..GRID_WIDTH {
-                let sx = ((gx * width + width / 2) / GRID_WIDTH).min(width - 1);
-                grid[dst_off + gx] = pixels[row_off + sx];
+                grid[dst_off + gx] = pixels[row_off + sx_offsets[gx]];
             }
         }
         Some(Self::from_grid(grid))
@@ -265,13 +278,15 @@ impl LumaFrame {
         }
         let mut grid = [0u8; GRID_PIXELS];
         let row_bytes = width * stride;
+        // Precompute horizontal source byte offsets once per frame (96 divisions instead
+        // of up to 5,184), then reuse them for every output row.
+        let sx_offsets = sample_offsets(width, stride);
         for gy in 0..GRID_HEIGHT {
             let sy = ((gy * height + height / 2) / GRID_HEIGHT).min(height - 1);
             let row_off = sy * row_bytes;
             let dst_off = gy * GRID_WIDTH;
             for gx in 0..GRID_WIDTH {
-                let sx = ((gx * width + width / 2) / GRID_WIDTH).min(width - 1);
-                let px = row_off + sx * stride;
+                let px = row_off + sx_offsets[gx];
                 let (r, g, b) = if bgr_order {
                     (bytes[px + 2], bytes[px + 1], bytes[px])
                 } else {

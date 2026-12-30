@@ -23,7 +23,7 @@ use crate::diagnostics;
 use crate::safety::{ActionKind, ActionStep, SafetyDecision, SafetyGate, SafetyRisk};
 use crate::spending::{SpendingError, SpendingGuard, TokenUsage};
 use crate::state::{AppSettings, CuePose};
-use crate::swm::{ComposerOutcome, SkillComposer, WorldModel, WorldState};
+use crate::swm::{ComposerOutcome, SkillComposer, WorldModel, WorldState, action_signature};
 
 /// Object-safe boxed future alias used by orchestrator traits.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -43,6 +43,8 @@ pub enum OrchestratorError {
     ExecutorError(String),
     #[error("planner failed: {0}")]
     PlannerError(String),
+    #[error("no visible progress after {repeats} repeated identical action batches")]
+    NoProgress { repeats: usize },
 }
 
 /// Output from executing a single desktop or browser [`ActionStep`].
@@ -437,6 +439,42 @@ impl Default for OrchestratorConfig {
     }
 }
 
+/// Synthetic [`ActionStep::target`] used for stall hints injected into planner history.
+pub const STALL_WARNING_TARGET: &str = "__stall_warning__";
+
+/// Failure-recovery and loop-detection policy for the main LLM planning loop.
+///
+/// Kept separate from [`OrchestratorConfig`] so existing callers that build
+/// `OrchestratorConfig { max_steps, estimated_step_cost_usd }` literals keep compiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryConfig {
+    /// Consecutive failed step executions tolerated before the run aborts with
+    /// [`OrchestratorError::ExecutorError`]. Each tolerated failure is recorded in history,
+    /// the rest of that batch is skipped, the desktop is re-observed with a fresh full
+    /// observation, and the planner gets another turn to try a different approach.
+    pub max_consecutive_step_failures: usize,
+    /// Number of repeated identical, world-unchanged batches after which a stall hint is
+    /// injected into planner history and an extra settle + full re-observation is taken.
+    pub stall_warning_after: usize,
+    /// Number of repeated identical, world-unchanged batches containing a pointer action
+    /// after which the run aborts with [`OrchestratorError::NoProgress`].
+    pub stall_abort_after: usize,
+    /// Extra pause before the adaptive full re-observation after a detected stall, giving
+    /// animations and lazy UI transitions time to finish.
+    pub stall_reobserve_delay: Duration,
+}
+
+impl Default for RecoveryConfig {
+    fn default() -> Self {
+        Self {
+            max_consecutive_step_failures: 2,
+            stall_warning_after: 2,
+            stall_abort_after: 4,
+            stall_reobserve_delay: Duration::from_millis(250),
+        }
+    }
+}
+
 /// Summary returned upon successful completion of [`Orchestrator::run_goal`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunResult {
@@ -456,6 +494,7 @@ pub struct Orchestrator<E, C, P> {
     spending: SpendingGuard,
     world_model: WorldModel,
     config: OrchestratorConfig,
+    recovery: RecoveryConfig,
     compaction_config: CompactionConfig,
     compactor: Arc<dyn HistoryCompactor>,
     standby_prewarmer: Option<StandbyPrewarmer>,
@@ -485,6 +524,7 @@ where
             spending,
             world_model,
             config: OrchestratorConfig::default(),
+            recovery: RecoveryConfig::default(),
             compaction_config: CompactionConfig::default(),
             compactor: Arc::new(StructuredDigestCompactor),
             standby_prewarmer: None,
@@ -499,6 +539,17 @@ where
     pub fn with_config(mut self, config: OrchestratorConfig) -> Self {
         self.config = config;
         self
+    }
+
+    /// Configures failed-step recovery and repeated-batch stall detection.
+    pub fn with_recovery_config(mut self, recovery: RecoveryConfig) -> Self {
+        self.recovery = recovery;
+        self
+    }
+
+    /// Returns the active failure-recovery and loop-detection policy.
+    pub fn recovery_config(&self) -> RecoveryConfig {
+        self.recovery
     }
 
     /// Configures zero-stall background pre-compaction window parameters.
@@ -571,7 +622,11 @@ where
         self.world_model.reset_session();
         self.set_pose(CuePose::Thinking, &mut pose_transitions);
 
+        // Only pay for the cheap light-observation probe when SWM-Lite could actually fire for
+        // this goal. Free-form / multi-step goals that no skill or built-in can match go
+        // straight to the full observation the LLM planner needs.
         let used_initial_light_observe = self.world_model.is_enabled()
+            && self.world_model.may_match_goal(goal)
             && self.executor.uses_light_observe()
             && !self.world_model.has_matching_skill_requiring_controls(goal);
         let init_obs_started = Instant::now();
@@ -631,7 +686,8 @@ where
                 );
                 let mut all_ok = true;
                 let mut failure_reason: Option<String> = None;
-                for step in steps {
+                let skill_step_count = steps.len();
+                for (step_idx, step) in steps.iter().enumerate() {
                     if steps_executed >= self.config.max_steps {
                         self.world_model.record_skill_outcome(&skill_id, false);
                         self.set_pose(CuePose::Error, &mut pose_transitions);
@@ -639,7 +695,7 @@ where
                     }
                     let action_started = Instant::now();
                     let output = match self
-                        .execute_step_guarded(&step, &state, &mut history, &mut pose_transitions)
+                        .execute_step_guarded(step, &state, &mut history, &mut pose_transitions)
                         .await
                     {
                         Ok(out) => out,
@@ -659,7 +715,7 @@ where
                         }
                     };
                     let action_ms = action_started.elapsed().as_millis();
-                    self.world_model.mark_step_attempted(&step);
+                    self.world_model.mark_step_attempted(step);
                     steps_executed += 1;
                     if !output.succeeded {
                         diagnostics::log_warn(
@@ -675,15 +731,14 @@ where
                     // Let the launched app / navigated page settle before observing, the same
                     // way the LLM loop does. Observing immediately after OpenApp returned the
                     // previous frontmost app, so the next skill step (e.g. Cmd+F) went to the
-                    // wrong app.
-                    let need_full_post_observe =
-                        step.kind == ActionKind::KeyCombo && is_submit_key_target(&step.target);
+                    // wrong app. Final inert steps and back-to-back keyboard steps skip the
+                    // redundant 150 ms settle + extra observation so warm replays stay snappy.
                     let settle_started = Instant::now();
-                    let after = match observe_settled_with_mode(
+                    let after = match swm_settle_after_step(
                         &self.executor,
-                        &step,
+                        step,
+                        steps.get(step_idx + 1),
                         &state,
-                        need_full_post_observe || !self.executor.uses_light_observe(),
                     )
                     .await
                     {
@@ -698,11 +753,15 @@ where
                     diagnostics::log_info(
                         "orchestrator",
                         format!(
-                            "swm_step run_id={run_id} skill_id={skill_id} kind={:?} target={:?} action_ms={action_ms} settle_ms={settle_ms} app={:?}",
-                            step.kind, step.target, after.frontmost_app
+                            "swm_step run_id={run_id} skill_id={skill_id} idx={}/{} kind={:?} target={:?} action_ms={action_ms} settle_ms={settle_ms} app={:?}",
+                            step_idx + 1,
+                            skill_step_count,
+                            step.kind,
+                            step.target,
+                            after.frontmost_app
                         ),
                     );
-                    if step.kind == ActionKind::OpenApp && !open_app_target_reached(&step, &after) {
+                    if step.kind == ActionKind::OpenApp && !open_app_target_reached(step, &after) {
                         failure_reason = Some(format!(
                             "OpenApp '{}' did not become frontmost (frontmost: '{}'); failing closed",
                             step.target, after.frontmost_app
@@ -787,6 +846,9 @@ where
 
         let initial_llm_state = state.clone();
         let mut executed_trace: Vec<(ActionStep, WorldState)> = Vec::new();
+        let mut consecutive_failures = 0usize;
+        let mut previous_batch_signatures: Option<Vec<String>> = None;
+        let mut stalled_batches = 0usize;
         let mut compaction = RollingCompactionState::new(
             self.compaction_config,
             Arc::clone(&self.compactor),
@@ -919,7 +981,12 @@ where
                         self.spending.record_usage_now(&model, tokens);
                     }
                     let total_steps = steps.len();
-                    for (idx, step) in steps.into_iter().enumerate() {
+                    let batch_signatures: Vec<String> =
+                        steps.iter().map(action_signature).collect();
+                    let world_before_batch = world_fingerprint(&state);
+                    let batch_has_pointer = steps.iter().any(|s| s.kind == ActionKind::Click);
+                    let mut batch_failed = false;
+                    for (idx, step) in steps.iter().enumerate() {
                         if steps_executed >= self.config.max_steps {
                             diagnostics::log_error(
                                 "orchestrator",
@@ -935,12 +1002,7 @@ where
                         let state_before_step = state.clone();
                         let action_started = Instant::now();
                         let output = match self
-                            .execute_step_guarded(
-                                &step,
-                                &state,
-                                &mut history,
-                                &mut pose_transitions,
-                            )
+                            .execute_step_guarded(step, &state, &mut history, &mut pose_transitions)
                             .await
                         {
                             Ok(output) => output,
@@ -961,38 +1023,87 @@ where
                         };
                         let action_ms = action_started.elapsed().as_millis();
                         if !output.succeeded {
+                            consecutive_failures += 1;
+                            batch_failed = true;
+                            let failure_budget = self.recovery.max_consecutive_step_failures;
                             diagnostics::log_error(
                                 "orchestrator",
                                 format!(
-                                    "step_failed run_id={run_id} turn={turn_num} kind={:?} target={:?} action_ms={} summary={:?}",
-                                    step.kind, step.target, action_ms, output.summary
+                                    "step_failed run_id={run_id} turn={turn_num} kind={:?} target={:?} action_ms={action_ms} failures={consecutive_failures}/{failure_budget} summary={:?}",
+                                    step.kind, step.target, output.summary
                                 ),
                             );
-                            self.last_compaction_metrics = compaction.metrics;
-                            self.set_pose(CuePose::Error, &mut pose_transitions);
-                            return Err(OrchestratorError::ExecutorError(output.summary));
-                        }
-                        executed_trace.push((step.clone(), state_before_step));
-                        steps_executed += 1;
-                        let is_last_in_batch = idx + 1 >= total_steps;
-                        let settle_started = Instant::now();
-                        state = if !is_last_in_batch
-                            && !waits_for_desktop_change(&step)
-                            && self.executor.uses_light_observe()
-                        {
-                            // Keep SafetyGate context fresh between intermediate in-app batch
-                            // actions without capturing an unused full screenshot on every click.
-                            tokio::time::sleep(settle_delay(&step)).await;
-                            match self.executor.observe_light().await {
+                            if consecutive_failures > failure_budget {
+                                self.last_compaction_metrics = compaction.metrics;
+                                self.set_pose(CuePose::Error, &mut pose_transitions);
+                                return Err(OrchestratorError::ExecutorError(output.summary));
+                            }
+                            let skipped_steps = total_steps - (idx + 1);
+                            diagnostics::log_warn(
+                                "orchestrator",
+                                format!(
+                                    "step_recovery run_id={run_id} turn={turn_num} skipped_steps={skipped_steps} action=reobserve_and_replan"
+                                ),
+                            );
+                            // Drop dependent remaining steps, let the UI settle after the
+                            // partial action, then capture a fresh full observation so the
+                            // next plan can recover with a different control or coordinates.
+                            let recovery_started = Instant::now();
+                            state = match observe_settled(&self.executor, step, &state).await {
                                 Ok(s) => s,
                                 Err(err) => {
                                     self.last_compaction_metrics = compaction.metrics;
                                     self.set_pose(CuePose::Error, &mut pose_transitions);
                                     return Err(err);
                                 }
+                            };
+                            diagnostics::log_info(
+                                "orchestrator",
+                                format!(
+                                    "reobserve run_id={run_id} turn={turn_num} reason=step_failed observe_ms={} app={:?} controls={}",
+                                    recovery_started.elapsed().as_millis(),
+                                    state.frontmost_app,
+                                    state.visible_controls.len()
+                                ),
+                            );
+                            break;
+                        }
+                        consecutive_failures = 0;
+                        executed_trace.push((step.clone(), state_before_step));
+                        steps_executed += 1;
+                        let is_last_in_batch = idx + 1 >= total_steps;
+                        let next_step = steps.get(idx + 1);
+                        let settle_started = Instant::now();
+                        state = if !is_last_in_batch
+                            && !waits_for_desktop_change(step)
+                            && self.executor.uses_light_observe()
+                        {
+                            if let Some(next) = next_step
+                                && is_keyboard_only_step(step)
+                                && is_keyboard_chain_step(next)
+                            {
+                                // Back-to-back keystrokes in one batch: keystrokes are queued
+                                // in order, so a short pause replaces the 150 ms settle and
+                                // the redundant intermediate light observation.
+                                tokio::time::sleep(SWM_KEYSTEP_DELAY).await;
+                                state.clone()
+                            } else {
+                                // Keep SafetyGate context fresh between intermediate in-app
+                                // batch actions without capturing an unused full screenshot on
+                                // every click, while retaining the last known controls/focus so
+                                // the final submit observation can detect control-level changes.
+                                tokio::time::sleep(settle_delay(step)).await;
+                                match self.executor.observe_light().await {
+                                    Ok(light) => merge_light_observation(&state, &light),
+                                    Err(err) => {
+                                        self.last_compaction_metrics = compaction.metrics;
+                                        self.set_pose(CuePose::Error, &mut pose_transitions);
+                                        return Err(err);
+                                    }
+                                }
                             }
                         } else {
-                            match observe_settled(&self.executor, &step, &state).await {
+                            match observe_settled(&self.executor, step, &state).await {
                                 Ok(s) => s,
                                 Err(err) => {
                                     self.last_compaction_metrics = compaction.metrics;
@@ -1014,9 +1125,92 @@ where
                             ),
                         );
                     }
-                    // At turn 7 of 10, spawn non-blocking background pre-compaction +
-                    // standby session prewarm while turns 8..10 run uninterrupted.
-                    compaction.after_turn_executed(goal, &history);
+
+                    if !batch_failed {
+                        // Loop detection: identical batch repeated with an unchanged world.
+                        let world_after_batch = world_fingerprint(&state);
+                        let identical_batch = previous_batch_signatures.as_deref()
+                            == Some(batch_signatures.as_slice());
+                        if identical_batch && world_before_batch == world_after_batch {
+                            stalled_batches += 1;
+                            diagnostics::log_warn(
+                                "orchestrator",
+                                format!(
+                                    "stall run_id={run_id} turn={turn_num} repeats={stalled_batches} steps={} pointer={batch_has_pointer}",
+                                    batch_signatures.len()
+                                ),
+                            );
+                            let abort_after = self.recovery.stall_abort_after.max(1);
+                            if batch_has_pointer && stalled_batches >= abort_after {
+                                diagnostics::log_error(
+                                    "orchestrator",
+                                    format!(
+                                        "task_end run_id={run_id} ok=false turn={turn_num} steps={steps_executed} total_ms={} error=no_progress",
+                                        run_started.elapsed().as_millis()
+                                    ),
+                                );
+                                self.last_compaction_metrics = compaction.metrics;
+                                self.set_pose(CuePose::Error, &mut pose_transitions);
+                                return Err(OrchestratorError::NoProgress {
+                                    repeats: stalled_batches,
+                                });
+                            }
+                            if stalled_batches >= self.recovery.stall_warning_after.max(1) {
+                                // Adaptive re-observation for pointer batches: give animations /
+                                // lazy UI a beat, then capture fresh state so the next plan sees
+                                // what changed. Keyboard-only batches already ended with a full
+                                // post-step observation, so they only get the advisory hint.
+                                if batch_has_pointer {
+                                    let reobserve_started = Instant::now();
+                                    tokio::time::sleep(self.recovery.stall_reobserve_delay).await;
+                                    state = match self.executor.observe().await {
+                                        Ok(s) => s,
+                                        Err(err) => {
+                                            diagnostics::log_error(
+                                                "orchestrator",
+                                                format!(
+                                                    "task_end run_id={run_id} ok=false turn={turn_num} total_ms={} error={err}",
+                                                    run_started.elapsed().as_millis()
+                                                ),
+                                            );
+                                            self.last_compaction_metrics = compaction.metrics;
+                                            self.set_pose(CuePose::Error, &mut pose_transitions);
+                                            return Err(err);
+                                        }
+                                    };
+                                    diagnostics::log_info(
+                                        "orchestrator",
+                                        format!(
+                                            "reobserve run_id={run_id} turn={turn_num} reason=stalled repeats={stalled_batches} observe_ms={} app={:?} controls={}",
+                                            reobserve_started.elapsed().as_millis(),
+                                            state.frontmost_app,
+                                            state.visible_controls.len()
+                                        ),
+                                    );
+                                }
+                                history.push(StepRecord {
+                                    step: ActionStep::new(
+                                        ActionKind::MenuAction,
+                                        STALL_WARNING_TARGET,
+                                    )
+                                    .with_label(
+                                        "Repeated identical batch with no observable change",
+                                    ),
+                                    outcome: StepOutcome::Executed(StepOutput::ok(format!(
+                                        "No observable change after the same {} step(s) were repeated {} times. The desktop was re-observed after an extra settle. Do not repeat the same action: inspect the fresh screenshot and use a different control or coordinates, or report blocked.",
+                                        batch_signatures.len(),
+                                        stalled_batches + 1
+                                    ))),
+                                });
+                            }
+                        } else {
+                            stalled_batches = 0;
+                        }
+                        previous_batch_signatures = Some(batch_signatures);
+                        // At turn 7 of 10, spawn non-blocking background pre-compaction +
+                        // standby session prewarm while turns 8..10 run uninterrupted.
+                        compaction.after_turn_executed(goal, &history);
+                    }
                 }
             }
         }
@@ -1170,6 +1364,59 @@ fn launch_state_changed(before: &WorldState, after: &WorldState) -> bool {
         || before.page_url != after.page_url
 }
 
+/// Richer post-submit change detector: a `Return`/`Enter` press frequently updates controls,
+/// focuses another cell, clears an input, or opens a dialog without changing app/title/URL.
+fn world_observation_changed(before: &WorldState, after: &WorldState) -> bool {
+    launch_state_changed(before, after)
+        || before.visible_controls != after.visible_controls
+        || before.focused_role != after.focused_role
+        || before.focused_value != after.focused_value
+        || before.dialog_text != after.dialog_text
+}
+
+/// Merges fresh light-observation fields (app, window title, URL, dialog) onto the last
+/// richer [`WorldState`] so intermediate batch steps keep up-to-date SafetyGate context
+/// without discarding previously observed controls and focus information.
+fn merge_light_observation(base: &WorldState, light: &WorldState) -> WorldState {
+    let mut merged = base.clone();
+    if !light.frontmost_app.is_empty() || base.frontmost_app.is_empty() {
+        merged.frontmost_app = light.frontmost_app.clone();
+    }
+    merged.window_title = light.window_title.clone();
+    merged.page_host = light.page_host.clone();
+    merged.page_url = light.page_url.clone();
+    if light.dialog_text.is_some() {
+        merged.dialog_text = light.dialog_text.clone();
+    }
+    if !light.visible_controls.is_empty() {
+        merged.visible_controls = light.visible_controls.clone();
+        merged.focused_role = light.focused_role.clone();
+        merged.focused_value = light.focused_value.clone();
+    }
+    merged
+}
+
+/// Observable desktop fingerprint used to detect repeated batches that changed nothing.
+type WorldFingerprint = (
+    String,
+    String,
+    String,
+    Vec<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn world_fingerprint(state: &WorldState) -> WorldFingerprint {
+    (
+        state.frontmost_app.clone(),
+        state.window_title.clone(),
+        state.page_url.clone(),
+        state.visible_controls.clone(),
+        state.focused_role.clone(),
+        state.focused_value.clone(),
+    )
+}
+
 /// SWM-Lite submit verification: a Return/Enter step counts as verified only when the
 /// observable state (app, window, URL, or focus) actually moved away from the pre-step state.
 fn return_outcome_unverified(before: &WorldState, after: &WorldState) -> bool {
@@ -1186,6 +1433,55 @@ fn return_outcome_unverified(before: &WorldState, after: &WorldState) -> bool {
 const SETTLE_FIRST_POLL: Duration = Duration::from_millis(30);
 /// Poll cadence while waiting for a launch/navigation to change observable state.
 const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(40);
+
+/// Short pause between back-to-back keyboard-only steps in a warm SWM skill replay.
+/// Keystrokes are queued in order by the target app, so no full settle or fresh desktop
+/// observation is needed between e.g. `Cmd+K`, `TypeText`, `Cmd+F`.
+const SWM_KEYSTEP_DELAY: Duration = Duration::from_millis(35);
+
+fn is_keyboard_only_step(step: &ActionStep) -> bool {
+    matches!(step.kind, ActionKind::TypeText)
+        || (step.kind == ActionKind::KeyCombo && !is_submit_key_target(&step.target))
+}
+
+/// Whether `step` can follow a keyboard step without waiting for the UI to settle:
+/// typing or any key chord, including a final `Return`/`Enter` submit (keystrokes are
+/// queued in order by the target app).
+fn is_keyboard_chain_step(step: &ActionStep) -> bool {
+    matches!(step.kind, ActionKind::TypeText | ActionKind::KeyCombo)
+}
+
+/// Decides whether (and how long) an SWM-Lite skill step must settle/observe afterward.
+///
+/// - Launches (`OpenApp`), navigations (`OpenUrl`), and submits (`Return`/`Enter`) always
+///   wait for the desktop transition and return the freshly observed state so the next
+///   step or the fail-closed verifier sees the real frontmost app / URL.
+/// - The final inert step (a click/type/key that completes the skill) skips the trailing
+///   settle + observation entirely because its outcome is already verified by execution.
+/// - Back-to-back keyboard steps use a tiny pause instead of a full 150 ms settle.
+async fn swm_settle_after_step<E: StepExecutor>(
+    executor: &E,
+    step: &ActionStep,
+    next: Option<&ActionStep>,
+    before: &WorldState,
+) -> Result<WorldState, OrchestratorError> {
+    let is_submit = step.kind == ActionKind::KeyCombo && is_submit_key_target(&step.target);
+    if matches!(step.kind, ActionKind::OpenApp | ActionKind::OpenUrl) || is_submit {
+        // Match the original SWM settle contract: submits always return a full observation;
+        // launches/navigations only upgrade the light poll to a full observe on executors
+        // that cannot do light observation at all.
+        let full_final_observe = is_submit || !executor.uses_light_observe();
+        return observe_settled_with_mode(executor, step, before, full_final_observe).await;
+    }
+    let Some(next) = next else {
+        return Ok(before.clone());
+    };
+    if is_keyboard_only_step(step) && is_keyboard_chain_step(next) {
+        tokio::time::sleep(SWM_KEYSTEP_DELAY).await;
+        return Ok(before.clone());
+    }
+    observe_settled_with_mode(executor, step, before, false).await
+}
 
 /// Waits for `step` to settle, then captures the new [`WorldState`].
 ///
@@ -1211,15 +1507,14 @@ async fn observe_settled_with_mode<E: StepExecutor>(
     if !waits_for_desktop_change(step) {
         tokio::time::sleep(settle_delay(step)).await;
         return if !full_final_observe && light_poll {
-            executor.observe_light().await
+            let light = executor.observe_light().await?;
+            Ok(merge_light_observation(before, &light))
         } else {
             executor.observe().await
         };
     }
-    let bound = if step.kind == ActionKind::KeyCombo
-        && is_submit_key_target(&step.target)
-        && before.page_url.is_empty()
-    {
+    let is_submit = step.kind == ActionKind::KeyCombo && is_submit_key_target(&step.target);
+    let bound = if is_submit && before.page_url.is_empty() {
         // Native non-browser apps (e.g. Calculator, dialogs) rarely change window title or URL
         // on Return; cap polling at 200 ms instead of burning the full 800 ms browser-navigation
         // budget while still giving fast UI transitions time to land.
@@ -1227,6 +1522,31 @@ async fn observe_settled_with_mode<E: StepExecutor>(
     } else {
         settle_delay(step)
     };
+    if is_submit && full_final_observe {
+        // Submit-first settle: most `Return` presses are followed by a control/focus/value
+        // change (results list, next spreadsheet cell, cleared input) rather than a URL change.
+        // Take one complete observation after a short beat and return immediately if anything
+        // observable moved; otherwise keep polling the cheap light probe for a late navigation
+        // until the bound elapses, then take one final fresh full observation.
+        let deadline = Instant::now() + bound;
+        tokio::time::sleep(SETTLE_FIRST_POLL).await;
+        let full = executor.observe().await?;
+        if world_observation_changed(before, &full) || !light_poll {
+            return Ok(full);
+        }
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return executor.observe().await;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(remaining.min(SETTLE_POLL_INTERVAL)).await;
+            let observed = executor.observe_light().await?;
+            if launch_state_changed(before, &observed) {
+                return executor.observe().await;
+            }
+        }
+    }
     let deadline = Instant::now() + bound;
     tokio::time::sleep(SETTLE_FIRST_POLL).await;
     loop {
@@ -1419,7 +1739,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsuccessful_execution_stops_without_planning_again() {
+    async fn failed_step_reobserves_and_recovers_via_replanning() {
+        struct FailOnceExecutor {
+            failed_once: AtomicBool,
+            executed: Mutex<Vec<String>>,
+        }
+        impl StepExecutor for FailOnceExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                Box::pin(async { Ok(default_world()) })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.executed.lock().unwrap().push(step.target.clone());
+                if step.target == "Wrong" && !self.failed_once.swap(true, Ordering::SeqCst) {
+                    return Box::pin(async { Ok(StepOutput::failed("control missing")) });
+                }
+                Box::pin(async { Ok(StepOutput::ok("ok")) })
+            }
+        }
+        let planner = MockPlanner::new(vec![
+            // Turn 1: first step fails; the dependent second step must be dropped.
+            PlannerOutput::Steps {
+                steps: vec![
+                    ActionStep::new(ActionKind::Click, "Wrong"),
+                    ActionStep::new(ActionKind::Click, "Dependent"),
+                ],
+                usage: None,
+            },
+            // Turn 2: planner sees the failure and recovers with a different control.
+            PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::Click, "Right")],
+                usage: None,
+            },
+            PlannerOutput::Done {
+                summary: "recovered".into(),
+                usage: None,
+            },
+        ]);
+        let executor = FailOnceExecutor {
+            failed_once: AtomicBool::new(false),
+            executed: Mutex::new(Vec::new()),
+        };
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::default(),
+            executor,
+            MockConfirmer::approving(),
+            planner,
+        );
+        let res = orch.run_goal("search").await.unwrap();
+        assert_eq!(res.summary, "recovered");
+        assert_eq!(res.steps_executed, 1);
+        assert_eq!(orch.planner.call_count(), 3);
+        assert_eq!(
+            *orch.executor.executed.lock().unwrap(),
+            vec!["Wrong".to_string(), "Right".to_string()],
+            "dependent batch steps must be dropped and the planner must get a recovery turn"
+        );
+        let failed_records = res
+            .history
+            .iter()
+            .filter(|r| matches!(&r.outcome, StepOutcome::Executed(o) if !o.succeeded))
+            .count();
+        assert_eq!(
+            failed_records, 1,
+            "failed step must stay in the audit history"
+        );
+        assert_eq!(orch.pose(), CuePose::Done);
+    }
+
+    #[tokio::test]
+    async fn repeated_failed_steps_abort_after_failure_budget() {
         struct FailingExecutor;
         impl StepExecutor for FailingExecutor {
             fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
@@ -1433,6 +1826,14 @@ mod tests {
             }
         }
         let planner = MockPlanner::new(vec![
+            PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::Click, "Search")],
+                usage: None,
+            },
+            PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::Click, "Search")],
+                usage: None,
+            },
             PlannerOutput::Steps {
                 steps: vec![ActionStep::new(ActionKind::Click, "Search")],
                 usage: None,
@@ -1454,8 +1855,32 @@ mod tests {
             orch.run_goal("search").await,
             Err(OrchestratorError::ExecutorError(_))
         ));
-        assert_eq!(orch.planner.call_count(), 1);
+        // Default budget: 2 tolerated consecutive failures, abort on the 3rd.
+        assert_eq!(orch.planner.call_count(), 3);
         assert_eq!(orch.pose(), CuePose::Error);
+
+        // A custom zero budget preserves the strict single-attempt behavior.
+        let planner = MockPlanner::new(vec![PlannerOutput::Steps {
+            steps: vec![ActionStep::new(ActionKind::Click, "Search")],
+            usage: None,
+        }]);
+        let mut strict = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::default(),
+            FailingExecutor,
+            MockConfirmer::approving(),
+            planner,
+        )
+        .with_recovery_config(RecoveryConfig {
+            max_consecutive_step_failures: 0,
+            ..Default::default()
+        });
+        assert!(matches!(
+            strict.run_goal("search").await,
+            Err(OrchestratorError::ExecutorError(_))
+        ));
+        assert_eq!(strict.planner.call_count(), 1);
     }
 
     #[tokio::test]
@@ -2733,5 +3158,595 @@ mod tests {
         let after = observe_settled(&executor, &step, &before).await.unwrap();
         assert_eq!(after.frontmost_app, "Calculator");
         assert!(executor.polls.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[tokio::test]
+    async fn repeated_identical_no_change_clicks_inject_stall_hint_then_abort() {
+        struct RecordingPlanner {
+            histories: Mutex<Vec<Vec<StepRecord>>>,
+        }
+        impl ActionPlanner for RecordingPlanner {
+            fn next_plan<'a>(
+                &'a self,
+                _goal: &'a str,
+                _state: &'a WorldState,
+                history: &'a [StepRecord],
+            ) -> BoxFuture<'a, Result<PlannerOutput, OrchestratorError>> {
+                self.histories.lock().unwrap().push(history.to_vec());
+                Box::pin(async {
+                    Ok(PlannerOutput::Steps {
+                        steps: vec![
+                            ActionStep::new(ActionKind::Click, "420,310").with_label("Guessed cup"),
+                        ],
+                        usage: None,
+                    })
+                })
+            }
+        }
+        let executor = MockExecutor::new(default_world());
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::default(),
+            executor,
+            MockConfirmer::approving(),
+            RecordingPlanner {
+                histories: Mutex::new(Vec::new()),
+            },
+        )
+        .with_recovery_config(RecoveryConfig {
+            stall_warning_after: 2,
+            stall_abort_after: 4,
+            stall_reobserve_delay: Duration::from_millis(1),
+            ..Default::default()
+        });
+
+        let err = orch.run_goal("click the right cup").await.unwrap_err();
+        assert!(
+            matches!(err, OrchestratorError::NoProgress { repeats: 4 }),
+            "unexpected error: {err:?}"
+        );
+        // 5 identical batches executed: batch 5 trips the abort threshold (4 repeats),
+        // and the planner saw the synthetic stall hint from batch 4 onward.
+        assert_eq!(orch.executor.executed_count(), 5);
+        let histories = orch.planner.histories.lock().unwrap();
+        assert_eq!(
+            histories.len(),
+            5,
+            "planner must be called once per aborted repeat"
+        );
+        let has_hint = |turn: usize| {
+            histories[turn].iter().any(|r| {
+                r.step.target == STALL_WARNING_TARGET
+                    && matches!(&r.outcome, StepOutcome::Executed(o) if o.succeeded)
+            })
+        };
+        assert!(
+            !has_hint(2),
+            "no hint before the warning threshold is reached"
+        );
+        assert!(has_hint(3), "stall hint must be injected after 2 repeats");
+        assert!(has_hint(4), "stall hint must persist for the planner");
+        assert_eq!(orch.pose(), CuePose::Error);
+    }
+
+    #[tokio::test]
+    async fn repeated_keyboard_only_batches_never_abort_as_no_progress() {
+        // Canvas/rhythm apps may legitimately need repeated identical key presses that do
+        // not change the AX tree, so keyboard-only repeats get a hint but never auto-abort.
+        let planner = MockPlanner::new(vec![
+            PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::KeyCombo, "a")],
+                usage: None,
+            },
+            PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::KeyCombo, "a")],
+                usage: None,
+            },
+            PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::KeyCombo, "a")],
+                usage: None,
+            },
+            PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::KeyCombo, "a")],
+                usage: None,
+            },
+            PlannerOutput::Done {
+                summary: "kept rhythm".into(),
+                usage: None,
+            },
+        ]);
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::default(),
+            MockExecutor::new(default_world()),
+            MockConfirmer::approving(),
+            planner,
+        )
+        .with_recovery_config(RecoveryConfig {
+            stall_warning_after: 1,
+            stall_abort_after: 1,
+            stall_reobserve_delay: Duration::from_millis(1),
+            ..Default::default()
+        });
+        let res = orch.run_goal("tap a four times").await.unwrap();
+        assert_eq!(res.steps_executed, 4);
+        assert_eq!(res.summary, "kept rhythm");
+        assert!(
+            res.history
+                .iter()
+                .any(|r| r.step.target == STALL_WARNING_TARGET),
+            "keyboard-only repeats still receive an advisory stall hint"
+        );
+        assert_eq!(orch.pose(), CuePose::Done);
+    }
+
+    #[tokio::test]
+    async fn swm_fast_path_skips_trailing_settle_and_shrinks_keyboard_chain_delays() {
+        struct LightCountingExecutor {
+            state: WorldState,
+            full_observes: AtomicUsize,
+            light_observes: AtomicUsize,
+            executed: Mutex<Vec<String>>,
+        }
+        impl StepExecutor for LightCountingExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.full_observes.fetch_add(1, Ordering::SeqCst);
+                let state = self.state.clone();
+                Box::pin(async move { Ok(state) })
+            }
+            fn uses_light_observe(&self) -> bool {
+                true
+            }
+            fn observe_light(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.light_observes.fetch_add(1, Ordering::SeqCst);
+                let state = self.state.clone();
+                Box::pin(async move { Ok(state) })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.executed.lock().unwrap().push(step.target.clone());
+                Box::pin(async { Ok(StepOutput::ok("ok")) })
+            }
+        }
+
+        let mut model = WorldModel::new();
+        model.register_skill(Skill {
+            id: "type-and-pick".into(),
+            name: "Type and pick".into(),
+            intent_patterns: vec!["type and pick".into()],
+            precondition: StatePredicate::default(),
+            steps: vec![
+                ActionStep::new(ActionKind::KeyCombo, "cmd+k"),
+                ActionStep::new(ActionKind::TypeText, "san-tics"),
+                ActionStep::new(ActionKind::TypeText, " today"),
+                ActionStep::new(ActionKind::Click, "Done"),
+            ],
+            confidence: 0.99,
+            verified_runs: 3,
+            failed_runs: 0,
+        });
+        let executor = LightCountingExecutor {
+            state: default_world(),
+            full_observes: AtomicUsize::new(0),
+            light_observes: AtomicUsize::new(0),
+            executed: Mutex::new(Vec::new()),
+        };
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            model,
+            executor,
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![]),
+        );
+        let started = Instant::now();
+        let res = orch.run_goal("type and pick").await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(res.used_swm_fast_path);
+        assert_eq!(res.steps_executed, 4);
+        assert_eq!(
+            orch.executor.full_observes.load(Ordering::SeqCst),
+            0,
+            "light executor must never fall back to a full observe for inert SWM steps"
+        );
+        assert_eq!(
+            orch.executor.light_observes.load(Ordering::SeqCst),
+            2,
+            "one initial fast-path probe plus one light observe at the keyboard-to-click boundary"
+        );
+        // Old behavior: 150 ms settle after every step (600 ms + 4 observes). New behavior:
+        // 35 ms + 35 ms for the two keyboard transitions, 150 ms before the final click, and
+        // no trailing settle/observe after it (~220 ms total).
+        assert!(
+            elapsed < Duration::from_millis(330),
+            "warm SWM replay took {elapsed:?}, expected the keyboard-chain fast path"
+        );
+        assert_eq!(
+            *orch.executor.executed.lock().unwrap(),
+            vec!["cmd+k", "san-tics", " today", "Done"]
+        );
+    }
+
+    #[tokio::test]
+    async fn swm_single_final_click_skill_returns_without_any_post_observe() {
+        struct CountingExecutor {
+            state: WorldState,
+            observes: AtomicUsize,
+        }
+        impl StepExecutor for CountingExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.observes.fetch_add(1, Ordering::SeqCst);
+                let state = self.state.clone();
+                Box::pin(async move { Ok(state) })
+            }
+            fn execute_step(
+                &self,
+                _: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                Box::pin(async { Ok(StepOutput::ok("clicked")) })
+            }
+        }
+        let mut model = WorldModel::new();
+        model.register_skill(Skill {
+            id: "click-search".into(),
+            name: "Click Search".into(),
+            intent_patterns: vec!["click search".into()],
+            precondition: StatePredicate::default(),
+            steps: vec![ActionStep::new(ActionKind::Click, "Search")],
+            confidence: 0.99,
+            verified_runs: 3,
+            failed_runs: 0,
+        });
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            model,
+            CountingExecutor {
+                state: default_world(),
+                observes: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![]),
+        );
+        let started = Instant::now();
+        let res = orch.run_goal("click search").await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(res.used_swm_fast_path);
+        // One initial light observe for the fast-path probe, then zero post-step observes.
+        assert_eq!(orch.executor.observes.load(Ordering::SeqCst), 1);
+        assert!(
+            elapsed < Duration::from_millis(80),
+            "single final click SWM replay took {elapsed:?}, expected no 150 ms trailing settle"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_settle_early_exits_on_control_change_without_waiting_browser_bound() {
+        struct SubmitUpdatesControls {
+            submitted: AtomicBool,
+            full_observes: AtomicUsize,
+            light_observes: AtomicUsize,
+        }
+        impl StepExecutor for SubmitUpdatesControls {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.full_observes.fetch_add(1, Ordering::SeqCst);
+                let submitted = self.submitted.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Safari".into(),
+                        window_title: "Sheet".into(),
+                        page_url: "http://127.0.0.1:18923/#desk".into(),
+                        visible_controls: if submitted {
+                            vec!["A1 12".into(), "A2 empty".into()]
+                        } else {
+                            vec!["A1 empty".into(), "A2 empty".into()]
+                        },
+                        focused_role: Some("TextField".into()),
+                        focused_value: submitted.then(|| "A2".into()),
+                        ..Default::default()
+                    })
+                })
+            }
+            fn uses_light_observe(&self) -> bool {
+                true
+            }
+            fn observe_light(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.light_observes.fetch_add(1, Ordering::SeqCst);
+                // Light observation never changes (same app/title/URL), so only the
+                // full-observation change detector can notice the committed cell value.
+                Box::pin(async {
+                    Ok(WorldState {
+                        frontmost_app: "Safari".into(),
+                        window_title: "Sheet".into(),
+                        page_url: "http://127.0.0.1:18923/#desk".into(),
+                        ..Default::default()
+                    })
+                })
+            }
+            fn execute_step(
+                &self,
+                _: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.submitted.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(StepOutput::ok("Pressed return")) })
+            }
+        }
+
+        let before = WorldState {
+            frontmost_app: "Safari".into(),
+            window_title: "Sheet".into(),
+            page_url: "http://127.0.0.1:18923/#desk".into(),
+            visible_controls: vec!["A1 empty".into(), "A2 empty".into()],
+            focused_role: Some("TextField".into()),
+            focused_value: Some("12".into()),
+            ..Default::default()
+        };
+        let executor = SubmitUpdatesControls {
+            submitted: AtomicBool::new(false),
+            full_observes: AtomicUsize::new(0),
+            light_observes: AtomicUsize::new(0),
+        };
+        let step = ActionStep::new(ActionKind::KeyCombo, "return");
+        executor.submitted.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        let after = observe_settled(&executor, &step, &before).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(after.visible_controls[0], "A1 12");
+        assert_eq!(after.focused_value.as_deref(), Some("A2"));
+        assert_eq!(
+            executor.full_observes.load(Ordering::SeqCst),
+            1,
+            "a control-level change must be detected by the first full observation"
+        );
+        assert_eq!(executor.light_observes.load(Ordering::SeqCst), 0);
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "submit settle took {elapsed:?}; expected early exit instead of the 800 ms browser bound"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_settle_still_catches_late_navigation_via_light_polls() {
+        struct LateNavigation {
+            light_polls: AtomicUsize,
+        }
+        impl StepExecutor for LateNavigation {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let navigated = self.light_polls.load(Ordering::SeqCst) >= 2;
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Safari".into(),
+                        window_title: if navigated { "Results" } else { "Search" }.into(),
+                        page_url: if navigated {
+                            "https://search.example/?q=rust"
+                        } else {
+                            "https://search.example/"
+                        }
+                        .into(),
+                        visible_controls: vec!["Search box".into()],
+                        ..Default::default()
+                    })
+                })
+            }
+            fn uses_light_observe(&self) -> bool {
+                true
+            }
+            fn observe_light(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.light_polls.fetch_add(1, Ordering::SeqCst);
+                let navigated = self.light_polls.load(Ordering::SeqCst) >= 2;
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Safari".into(),
+                        window_title: if navigated { "Results" } else { "Search" }.into(),
+                        page_url: if navigated {
+                            "https://search.example/?q=rust"
+                        } else {
+                            "https://search.example/"
+                        }
+                        .into(),
+                        ..Default::default()
+                    })
+                })
+            }
+            fn execute_step(
+                &self,
+                _: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                Box::pin(async { Ok(StepOutput::ok("Pressed return")) })
+            }
+        }
+        let before = WorldState {
+            frontmost_app: "Safari".into(),
+            window_title: "Search".into(),
+            page_url: "https://search.example/".into(),
+            visible_controls: vec!["Search box".into()],
+            ..Default::default()
+        };
+        let executor = LateNavigation {
+            light_polls: AtomicUsize::new(0),
+        };
+        let started = Instant::now();
+        let after = observe_settled(
+            &executor,
+            &ActionStep::new(ActionKind::KeyCombo, "return"),
+            &before,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(after.page_url, "https://search.example/?q=rust");
+        assert_eq!(after.window_title, "Results");
+        assert_eq!(executor.light_polls.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "late navigation should be caught by light polling well before the 800 ms bound, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_settle_returns_immediately_for_non_light_executor_without_changes() {
+        struct StaticNonLight {
+            observes: AtomicUsize,
+        }
+        impl StepExecutor for StaticNonLight {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.observes.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(default_world()) })
+            }
+            fn execute_step(
+                &self,
+                _: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                Box::pin(async { Ok(StepOutput::ok("Pressed return")) })
+            }
+        }
+        let before = default_world();
+        let executor = StaticNonLight {
+            observes: AtomicUsize::new(0),
+        };
+        let started = Instant::now();
+        let after = observe_settled(
+            &executor,
+            &ActionStep::new(ActionKind::KeyCombo, "return"),
+            &before,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after, before);
+        assert_eq!(executor.observes.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn initial_light_probe_is_skipped_for_non_swm_goals_but_kept_for_builtins() {
+        struct ProbeCountingExecutor {
+            full_observes: AtomicUsize,
+            light_observes: AtomicUsize,
+        }
+        impl StepExecutor for ProbeCountingExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.full_observes.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(default_world()) })
+            }
+            fn uses_light_observe(&self) -> bool {
+                true
+            }
+            fn observe_light(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.light_observes.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(default_world()) })
+            }
+            fn execute_step(
+                &self,
+                _: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                Box::pin(async { Ok(StepOutput::ok("ok")) })
+            }
+        }
+
+        // Free-form multi-step goal: no skill/builtin can match, so skip the light probe and
+        // pay only the single full observation the LLM planner needs.
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            ProbeCountingExecutor {
+                full_observes: AtomicUsize::new(0),
+                light_observes: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![PlannerOutput::Done {
+                summary: "free-form done".into(),
+                usage: None,
+            }]),
+        );
+        let res = orch.run_goal("play the SkyDive-Arena game").await.unwrap();
+        assert_eq!(res.summary, "free-form done");
+        assert_eq!(orch.executor.full_observes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            orch.executor.light_observes.load(Ordering::SeqCst),
+            0,
+            "non-SWM goals must not pay for a pointless light-observation probe"
+        );
+
+        // Built-in fast path candidate: the light probe is still used and avoids full observe.
+        struct BuiltinLaunchExecutor {
+            launched: AtomicBool,
+            full_observes: AtomicUsize,
+            light_observes: AtomicUsize,
+        }
+        impl StepExecutor for BuiltinLaunchExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.full_observes.fetch_add(1, Ordering::SeqCst);
+                self.observe_light()
+            }
+            fn uses_light_observe(&self) -> bool {
+                true
+            }
+            fn observe_light(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.light_observes.fetch_add(1, Ordering::SeqCst);
+                let app = if self.launched.load(Ordering::SeqCst) {
+                    "Calculator"
+                } else {
+                    "Finder"
+                };
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: app.into(),
+                        window_title: app.into(),
+                        ..WorldState::default()
+                    })
+                })
+            }
+            fn execute_step(
+                &self,
+                _: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.launched.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(StepOutput::ok("Opened Calculator")) })
+            }
+        }
+        let mut fast = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            BuiltinLaunchExecutor {
+                launched: AtomicBool::new(false),
+                full_observes: AtomicUsize::new(0),
+                light_observes: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![]),
+        );
+        let res = fast.run_goal("Open Calculator").await.unwrap();
+        assert!(res.used_swm_fast_path);
+        assert_eq!(fast.executor.full_observes.load(Ordering::SeqCst), 0);
+        assert!(fast.executor.light_observes.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn merge_light_observation_preserves_controls_and_tracks_navigation() {
+        let base = default_world();
+        let light = WorldState {
+            frontmost_app: String::new(),
+            window_title: "New Title".into(),
+            page_url: "https://example.com/next".into(),
+            page_host: "example.com".into(),
+            ..Default::default()
+        };
+        let merged = merge_light_observation(&base, &light);
+        assert_eq!(
+            merged.frontmost_app, "Safari",
+            "empty light app must not erase base app"
+        );
+        assert_eq!(merged.window_title, "New Title");
+        assert_eq!(merged.page_url, "https://example.com/next");
+        assert_eq!(
+            merged.visible_controls, base.visible_controls,
+            "last known controls must be retained between full observations"
+        );
     }
 }

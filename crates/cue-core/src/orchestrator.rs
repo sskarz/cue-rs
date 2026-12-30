@@ -2430,6 +2430,12 @@ where
                                 }
                             }
                             Err(err) => {
+                                diagnostics::log_warn(
+                                    "orchestrator",
+                                    format!(
+                                        "system2_reflect_error run_id={run_id} turn={turn_num} trigger=system1_done error={err}"
+                                    ),
+                                );
                                 warn!(%run_id, error = %err, "System 2 reflector failed on done; accepting System 1 completion");
                             }
                         }
@@ -2748,15 +2754,16 @@ where
                                 }
                             }
                         };
-                        if world_observation_changed(&state_before_step, &state) {
-                            had_recent_world_delta = true;
-                        }
                         let world_after_step = world_fingerprint(&state);
                         let same_fingerprint = world_before_step == world_after_step;
                         let visibly_changed = self
                             .executor
                             .last_observation_visibly_changed()
                             .unwrap_or(!same_fingerprint);
+                        if world_observation_changed(&state_before_step, &state) || visibly_changed
+                        {
+                            had_recent_world_delta = true;
+                        }
                         loop_detector.record(
                             step,
                             visibly_changed,

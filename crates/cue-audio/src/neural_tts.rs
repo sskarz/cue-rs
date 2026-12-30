@@ -2550,7 +2550,14 @@ impl DarianTtsPlayer {
                 ReplyVoiceEngine::SystemVoice => {
                     let was_neural_requested = voice.is_paradee() || voice.is_darian();
                     let _ = self.system_fallback.speak_system(&sentence, speed);
-                    (ReplyVoiceEngine::SystemVoice, was_neural_requested, false)
+                    // `speak_system` launches native speech asynchronously; wait for it to
+                    // finish so the next sentence does not cancel/cut off this one.
+                    let cancelled = self.wait_for_system_speech(expected_gen).await;
+                    (
+                        ReplyVoiceEngine::SystemVoice,
+                        was_neural_requested,
+                        cancelled,
+                    )
                 }
                 ReplyVoiceEngine::Paradee(choice) => {
                     if let Some(pcm) = self
@@ -2571,7 +2578,8 @@ impl DarianTtsPlayer {
                     } else {
                         self.mark_force_system_for_reply(expected_gen);
                         let _ = self.system_fallback.speak_system(&sentence, speed);
-                        (ReplyVoiceEngine::SystemVoice, true, false)
+                        let cancelled = self.wait_for_system_speech(expected_gen).await;
+                        (ReplyVoiceEngine::SystemVoice, true, cancelled)
                     }
                 }
                 ReplyVoiceEngine::Darian(choice) => {
@@ -2596,13 +2604,15 @@ impl DarianTtsPlayer {
                             _ => {
                                 self.mark_force_system_for_reply(expected_gen);
                                 let _ = self.system_fallback.speak_system(&sentence, speed);
-                                (ReplyVoiceEngine::SystemVoice, true, false)
+                                let cancelled = self.wait_for_system_speech(expected_gen).await;
+                                (ReplyVoiceEngine::SystemVoice, true, cancelled)
                             }
                         }
                     } else {
                         self.mark_force_system_for_reply(expected_gen);
                         let _ = self.system_fallback.speak_system(&sentence, speed);
-                        (ReplyVoiceEngine::SystemVoice, true, false)
+                        let cancelled = self.wait_for_system_speech(expected_gen).await;
+                        (ReplyVoiceEngine::SystemVoice, true, cancelled)
                     }
                 }
             };
@@ -2629,6 +2639,20 @@ impl DarianTtsPlayer {
             .expect("DarianTtsPlayer mutex poisoned")
             .generation
             != expected_gen
+    }
+
+    /// Wait for an asynchronous native-OS speech utterance to finish, returning `true`
+    /// immediately if the turn was cancelled (barge-in / stop).
+    async fn wait_for_system_speech(&self, expected_gen: u64) -> bool {
+        loop {
+            if self.is_cancelled(expected_gen) {
+                return true;
+            }
+            if !self.system_fallback.is_system_speaking() {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     fn mark_force_system_for_reply(&self, expected_gen: u64) {
@@ -2663,7 +2687,7 @@ impl DarianTtsPlayer {
                 warn!(error = %err, "24 kHz PCM playback failed; falling back to SystemTts");
                 self.mark_force_system_for_reply(expected_gen);
                 let _ = self.system_fallback.speak_system(sentence, speed);
-                return false;
+                return self.wait_for_system_speech(expected_gen).await;
             }
         };
 
@@ -3450,6 +3474,118 @@ mod tests {
             .await;
         assert_eq!(off_outcome.engine_used, ReplyVoiceEngine::Silent);
         assert_eq!(off_outcome.sentences_spoken, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct SlowSystemFallback {
+        duration: Duration,
+        active_started: Mutex<Option<std::time::Instant>>,
+        spoken: Mutex<Vec<String>>,
+        cut_off: AtomicUsize,
+        stop_calls: AtomicUsize,
+    }
+
+    impl SlowSystemFallback {
+        fn new(duration: Duration) -> Self {
+            Self {
+                duration,
+                active_started: Mutex::new(None),
+                spoken: Mutex::new(Vec::new()),
+                cut_off: AtomicUsize::new(0),
+                stop_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SystemSpeechFallback for SlowSystemFallback {
+        fn speak_system(&self, sentence: &str, _speed: ReplyVoiceSpeed) -> Result<(), TtsError> {
+            if self.is_system_speaking() {
+                // A real SystemTts::speak call would kill the currently playing utterance here.
+                self.cut_off.fetch_add(1, Ordering::SeqCst);
+            }
+            *self.active_started.lock().unwrap() = Some(std::time::Instant::now());
+            self.spoken.lock().unwrap().push(sentence.to_string());
+            Ok(())
+        }
+
+        fn stop_system(&self) {
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            *self.active_started.lock().unwrap() = None;
+        }
+
+        fn is_system_speaking(&self) -> bool {
+            self.active_started
+                .lock()
+                .unwrap()
+                .is_some_and(|started| started.elapsed() < self.duration)
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_sentence_system_fallback_waits_between_sentences_and_barge_in_stops_it() {
+        let tmp = std::env::temp_dir().join(format!("cue-syswait-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fetcher = Arc::new(MockFetcher::new(HashMap::new()));
+        let synth = Arc::new(MockParadeeSynth::new(vec![0.25; 2_400], Duration::ZERO));
+        let paradee = ParadeeVoiceSpeaker::with_backends(
+            tmp.join("empty-models"),
+            Vec::new(),
+            Duration::from_secs(30),
+            Duration::from_secs(6),
+            fetcher,
+            synth,
+        );
+        let sys = Arc::new(SlowSystemFallback::new(Duration::from_millis(40)));
+        let player = DarianTtsPlayer::with_components(
+            paradee,
+            Arc::new(MockPcmOutput::instant()),
+            sys.clone(),
+            Duration::from_secs(8),
+        );
+        player.set_helper_search_dirs(vec![tmp.join("no-helpers")]);
+
+        // All three sentences are spoken to completion, with no sentence cut off by the next.
+        let outcome = player
+            .speak(
+                "Opening Calculator. Calculating twelve plus thirty four. The answer is forty six.",
+                CueVoiceChoice::System,
+                ReplyVoiceSpeed::Normal,
+            )
+            .await;
+        assert_eq!(outcome.engine_used, ReplyVoiceEngine::SystemVoice);
+        assert_eq!(outcome.sentences_spoken, 3);
+        assert!(!outcome.was_cancelled);
+        assert_eq!(sys.cut_off.load(Ordering::SeqCst), 0);
+        assert_eq!(sys.spoken.lock().unwrap().len(), 3);
+
+        // Barge-in during the first sentence cancels the rest of the reply promptly.
+        let sys = Arc::new(SlowSystemFallback::new(Duration::from_millis(100)));
+        let player = DarianTtsPlayer::with_components(
+            player.paradee().clone(),
+            Arc::new(MockPcmOutput::instant()),
+            sys.clone(),
+            Duration::from_secs(8),
+        );
+        player.set_helper_search_dirs(vec![tmp.join("no-helpers")]);
+        let started = std::time::Instant::now();
+        let player_task = player.clone();
+        let task = tokio::spawn(async move {
+            player_task
+                .speak(
+                    "First sentence here. Second sentence here. Third sentence here. Fourth sentence here.",
+                    CueVoiceChoice::System,
+                    ReplyVoiceSpeed::Normal,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        player.barge_in();
+        let outcome = task.await.unwrap();
+        assert!(outcome.was_cancelled);
+        assert_eq!(sys.spoken.lock().unwrap().len(), 1);
+        assert_eq!(sys.cut_off.load(Ordering::SeqCst), 0);
+        assert!(started.elapsed() < Duration::from_millis(500));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

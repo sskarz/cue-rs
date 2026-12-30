@@ -1788,7 +1788,13 @@ pub fn decode_wav_to_pcm16_16k_mono(wav_bytes: &[u8]) -> Result<Vec<i16>, SttErr
         let chunk = &wav_bytes[pos..end];
 
         if chunk_id == b"fmt " && chunk.len() >= 16 {
-            audio_format = Some(u16::from_le_bytes([chunk[0], chunk[1]]));
+            let mut format = u16::from_le_bytes([chunk[0], chunk[1]]);
+            // WAVE_FORMAT_EXTENSIBLE (0xFFFE): the real format tag lives in the first two
+            // bytes of the SubFormat GUID at offset 24 (e.g. PCM = 1, IEEE float = 3).
+            if format == 0xFFFE && chunk.len() >= 40 {
+                format = u16::from_le_bytes([chunk[24], chunk[25]]);
+            }
+            audio_format = Some(format);
             channels = Some(u16::from_le_bytes([chunk[2], chunk[3]]));
             sample_rate = Some(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
             bits_per_sample = Some(u16::from_le_bytes([chunk[14], chunk[15]]));
@@ -2882,6 +2888,58 @@ mod tests {
         let down = pcm16_to_16k_mono(&hi_rate, 48_000, 1).unwrap();
         assert_eq!(down.len(), 160);
         assert!(down.iter().all(|&s| s == 1000));
+    }
+
+    #[test]
+    fn wav_extensible_pcm_is_decoded_and_float_subtype_rejected() {
+        fn build_extensible(subformat_tag: u16, frames: usize) -> Vec<u8> {
+            let channels: u16 = 2;
+            let sample_rate: u32 = 48_000;
+            let bits: u16 = 16;
+            let block_align = channels * (bits / 8);
+            let mut fmt = Vec::new();
+            fmt.extend_from_slice(&0xFFFEu16.to_le_bytes()); // WAVE_FORMAT_EXTENSIBLE
+            fmt.extend_from_slice(&channels.to_le_bytes());
+            fmt.extend_from_slice(&sample_rate.to_le_bytes());
+            fmt.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+            fmt.extend_from_slice(&block_align.to_le_bytes());
+            fmt.extend_from_slice(&bits.to_le_bytes());
+            fmt.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+            fmt.extend_from_slice(&bits.to_le_bytes()); // valid bits
+            fmt.extend_from_slice(&3u32.to_le_bytes()); // channel mask
+            fmt.extend_from_slice(&subformat_tag.to_le_bytes());
+            fmt.extend_from_slice(&[
+                0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+            ]);
+
+            let mut data = Vec::new();
+            for _ in 0..frames {
+                data.extend_from_slice(&1000i16.to_le_bytes());
+                data.extend_from_slice(&1000i16.to_le_bytes());
+            }
+            let mut out = Vec::new();
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(
+                &(4u32 + (8 + fmt.len() as u32) + (8 + data.len() as u32)).to_le_bytes(),
+            );
+            out.extend_from_slice(b"WAVE");
+            out.extend_from_slice(b"fmt ");
+            out.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+            out.extend_from_slice(&fmt);
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&data);
+            out
+        }
+
+        // 48 frames @ 48 kHz stereo PCM inside WAVE_FORMAT_EXTENSIBLE -> 16 mono samples @ 16 kHz.
+        let pcm = decode_wav_to_pcm16_16k_mono(&build_extensible(1, 48)).unwrap();
+        assert_eq!(pcm.len(), 16);
+        assert!(pcm.iter().all(|&s| s == 1000));
+
+        // IEEE float (subformat 3) is still rejected as unsupported.
+        let err = decode_wav_to_pcm16_16k_mono(&build_extensible(3, 48)).unwrap_err();
+        assert!(matches!(err, SttError::InvalidAudio(_)));
     }
 
     #[test]

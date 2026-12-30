@@ -456,6 +456,9 @@ pub fn default_domain_replacements() -> Vec<DomainReplacement> {
         ("era cue", "Aere Cue"),
         ("hey queue", "hey Cue"),
         ("hey kew", "hey Cue"),
+        // Parakeet frequently spells the spoken wake word "Cue" as the letter "Q"
+        // ("Hey Q, open GitHub"); normalize it so wake-word stripping and early launch work.
+        ("hey q", "hey Cue"),
         ("open router", "OpenRouter"),
         ("open-router", "OpenRouter"),
         ("open ai", "OpenAI"),
@@ -483,6 +486,7 @@ pub fn default_domain_replacements() -> Vec<DomainReplacement> {
         ("post gres", "Postgres"),
         ("kuber netes", "Kubernetes"),
         ("stack overflow", "Stack Overflow"),
+        ("rost", "Rust"),
         ("sherpa on x", "sherpa-onnx"),
         ("sherpa onnx", "sherpa-onnx"),
     ];
@@ -3440,6 +3444,11 @@ mod tests {
             normalize_stt_transcript("launch air cue with para keet and o llama"),
             "launch Aere Cue with Parakeet and Ollama"
         );
+        assert_eq!(
+            normalize_stt_transcript("Hey Q, open GitHub."),
+            "hey Cue, open GitHub."
+        );
+        assert_eq!(normalize_stt_transcript("what is Rost?"), "what is Rust?");
     }
 
     #[test]

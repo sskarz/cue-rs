@@ -6,6 +6,10 @@
 #include <string.h>
 
 static const int32_t kParakeetChunkSamples = 240000; // 15.0s at 16 kHz
+// Overlap between consecutive 15 s windows. The model always consumes a 15 s window, so
+// long utterances advance by (15 s - 1 s) and the overlapping 1 s of audio lets us stitch
+// transcripts without splitting words at the window boundary.
+static const int32_t kParakeetChunkOverlapSamples = 16000; // 1.0s at 16 kHz
 static const int32_t kParakeetMelBins = 128;
 static const int32_t kParakeetMelFrames = 1501;
 static const int32_t kParakeetEncDim = 1024;
@@ -572,6 +576,115 @@ static NSString *cue_decode_tokens(
     return [nonEmpty componentsJoinedByString:@" "];
 }
 
+// Lowercase a word and strip surrounding punctuation for overlap comparison.
+static NSString *cue_normalize_overlap_word(NSString *word) {
+    NSCharacterSet *nonAlnum = [[NSCharacterSet alphanumericCharacterSet] invertedSet];
+    NSCharacterSet *apostrophe = [NSCharacterSet characterSetWithCharactersInString:@"'"];
+    NSString *lower = word.lowercaseString;
+    NSMutableString *kept = [NSMutableString stringWithCapacity:lower.length];
+    for (NSUInteger i = 0; i < lower.length; i++) {
+        unichar c = [lower characterAtIndex:i];
+        if (![nonAlnum characterIsMember:c] || [apostrophe characterIsMember:c]) {
+            [kept appendFormat:@"%C", c];
+        }
+    }
+    // Trim apostrophes from both ends (e.g. "'hello'").
+    return [kept stringByTrimmingCharactersInSet:apostrophe];
+}
+
+static BOOL cue_words_overlap(NSString *a, NSString *b) {
+    NSString *na = cue_normalize_overlap_word(a);
+    NSString *nb = cue_normalize_overlap_word(b);
+    if (na.length == 0 || nb.length == 0) {
+        return NO;
+    }
+    if ([na isEqualToString:nb]) {
+        return YES;
+    }
+    // A window boundary can clip the final word of chunk N ("close") while chunk N+1
+    // hears the full word ("closest"). Treat a >=3-character prefix relationship as the
+    // same word so the more complete form wins instead of duplicating it.
+    NSUInteger minLen = 3;
+    if (na.length >= minLen && nb.length > na.length && [nb hasPrefix:na]) {
+        return YES;
+    }
+    if (nb.length >= minLen && na.length > nb.length && [na hasPrefix:nb]) {
+        return YES;
+    }
+    return NO;
+}
+
+// Stitch per-window transcripts that overlap by ~1 s of audio: drop the duplicated
+// suffix/prefix words and prefer the more complete spelling of a boundary-split word.
+static NSString *cue_merge_overlapping_transcripts(NSArray<NSString *> *chunkTexts) {
+    if (chunkTexts.count == 0) {
+        return @"";
+    }
+    NSMutableArray<NSString *> *merged = [NSMutableArray array];
+    for (NSString *chunk in chunkTexts) {
+        NSArray<NSString *> *next = [chunk componentsSeparatedByCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSMutableArray<NSString *> *nextWords = [NSMutableArray arrayWithCapacity:next.count];
+        for (NSString *w in next) {
+            if (w.length > 0) {
+                [nextWords addObject:w];
+            }
+        }
+        if (nextWords.count == 0) {
+            continue;
+        }
+        if (merged.count == 0) {
+            [merged addObjectsFromArray:nextWords];
+            continue;
+        }
+        NSUInteger maxK = MIN((NSUInteger)6, MIN(merged.count, nextWords.count));
+        NSUInteger matched = 0;
+        for (NSUInteger k = maxK; k >= 1; k--) {
+            BOOL allOverlap = YES;
+            for (NSUInteger i = 0; i < k; i++) {
+                NSString *tail = merged[merged.count - k + i];
+                NSString *head = nextWords[i];
+                BOOL exact = [cue_normalize_overlap_word(tail) isEqualToString:cue_normalize_overlap_word(head)];
+                BOOL lastFuzzy = (i == k - 1) && cue_words_overlap(tail, head);
+                if (!exact && !lastFuzzy) {
+                    allOverlap = NO;
+                    break;
+                }
+            }
+            if (allOverlap) {
+                matched = k;
+                break;
+            }
+        }
+        if (matched > 0) {
+            // Resolve a fuzzy final word in favour of the longer (less clipped) spelling.
+            NSString *tail = merged[merged.count - 1];
+            NSString *head = nextWords[matched - 1];
+            if (cue_normalize_overlap_word(head).length > cue_normalize_overlap_word(tail).length) {
+                merged[merged.count - 1] = head;
+            }
+            for (NSUInteger i = matched; i < nextWords.count; i++) {
+                [merged addObject:nextWords[i]];
+            }
+        } else {
+            // Even without a clean multi-word overlap, check the single boundary word.
+            NSString *tail = merged.lastObject;
+            NSString *head = nextWords.firstObject;
+            if (cue_words_overlap(tail, head)) {
+                if (cue_normalize_overlap_word(head).length > cue_normalize_overlap_word(tail).length) {
+                    merged[merged.count - 1] = head;
+                }
+                for (NSUInteger i = 1; i < nextWords.count; i++) {
+                    [merged addObject:nextWords[i]];
+                }
+            } else {
+                [merged addObjectsFromArray:nextWords];
+            }
+        }
+    }
+    return [merged componentsJoinedByString:@" "];
+}
+
 int cue_macos_parakeet_is_bundle_valid(const char *model_dir) {
     if (model_dir == NULL || model_dir[0] == '\0') {
         return 0;
@@ -649,22 +762,33 @@ int cue_macos_parakeet_transcribe_f32(
             return 2;
         }
 
-        NSMutableArray<NSNumber *> *allTokens = [NSMutableArray array];
+        NSMutableArray<NSString *> *chunkTexts = [NSMutableArray array];
         size_t offset = 0;
         BOOL ok = YES;
         while (offset < sample_count) {
             size_t remaining = sample_count - offset;
             int32_t chunkLen = (int32_t)MIN(remaining, (size_t)kParakeetChunkSamples);
             @autoreleasepool {
-                ok = cue_run_chunk(cache, samples + offset, chunkLen, allTokens, out_err);
+                NSMutableArray<NSNumber *> *chunkTokens = [NSMutableArray array];
+                ok = cue_run_chunk(cache, samples + offset, chunkLen, chunkTokens, out_err);
+                if (ok) {
+                    NSString *chunkText = cue_decode_tokens(chunkTokens, cache.vocab, cache.blankId);
+                    if (chunkText.length > 0) {
+                        [chunkTexts addObject:chunkText];
+                    }
+                }
             }
             if (!ok) {
                 break;
             }
-            offset += (size_t)chunkLen;
+            if (remaining <= (size_t)kParakeetChunkSamples) {
+                break;
+            }
+            // Advance by 14 s so the next 15 s window overlaps the previous one by 1 s.
+            offset += (size_t)(kParakeetChunkSamples - kParakeetChunkOverlapSamples);
         }
 
-        NSString *text = ok ? cue_decode_tokens(allTokens, cache.vocab, cache.blankId) : nil;
+        NSString *text = ok ? cue_merge_overlapping_transcripts(chunkTexts) : nil;
         [lock unlock];
 
         if (!ok) {

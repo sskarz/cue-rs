@@ -330,9 +330,10 @@ async fn main() {
     let silero_ctrl = SileroVadController::new();
     let silero_loaded = silero_ctrl.warm_load_if_cached();
     println!(
-        "SileroVadController: cached={}, ready={}, path={:?}",
+        "SileroVadController: cached={}, ready={}, neural_backend={}, path={:?}",
         silero_ctrl.is_model_cached_on_disk(),
         silero_loaded,
+        silero_ctrl.uses_neural_backend(),
         silero_ctrl.loaded_model_path()
     );
 
@@ -433,7 +434,20 @@ async fn main() {
 
     // SileroVadController (BuiltinSpectralSileroBackend) + CappedHysteresisRmsVad
     let silero_bench = SileroVadController::with_cache_dir(None);
-    silero_bench.attach_backend(Arc::new(BuiltinSpectralSileroBackend::default()));
+    // Prefer the real neural CoreML Silero model when a cached FluidAudio bundle is present;
+    // fall back to the built-in spectral scorer otherwise.
+    if !silero_bench.warm_load_if_cached() || !silero_bench.uses_neural_backend() {
+        silero_bench.attach_backend(Arc::new(BuiltinSpectralSileroBackend::default()));
+    }
+    println!(
+        "  Silero backend: {} (neural CoreML={})",
+        if silero_bench.uses_neural_backend() {
+            "CoreML Silero v6"
+        } else {
+            "BuiltinSpectral heuristic"
+        },
+        silero_bench.uses_neural_backend()
+    );
     let mut fused_vad = CappedHysteresisRmsVad::default();
     let t2 = Instant::now();
     for _ in 0..iters {

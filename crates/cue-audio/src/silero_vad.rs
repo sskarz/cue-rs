@@ -177,6 +177,13 @@ pub trait SileroVadBackend: Send + Sync {
 
     /// Reset internal LSTM hidden/cell state cleanly.
     fn reset_state(&self);
+
+    /// Optional fast-onset probe: score a 256 ms window ending at `recent_16k` from a fresh
+    /// state without mutating streaming state. Backends that can answer this quickly (native
+    /// CoreML Silero) let the fused VAD confirm speech onset between aligned 256 ms chunks.
+    fn peek_probability(&self, _recent_16k: &[f32]) -> Option<f32> {
+        None
+    }
 }
 
 /// Built-in lightweight spectral/energy heuristic scorer used when weights are loaded on disk
@@ -215,6 +222,190 @@ impl SileroVadBackend for BuiltinSpectralSileroBackend {
 
     fn reset_state(&self) {
         self.prev_prob.store(0.0f32.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Resolve the `.mlmodelc` bundle directory from a cached model file path such as
+/// `.../silero-vad-unified-256ms-v6.2.1.mlmodelc/coremldata.bin`.
+pub fn coreml_bundle_dir_for_cache_path(path: &Path) -> Option<PathBuf> {
+    if path.file_name().and_then(|n| n.to_str()) != Some("coremldata.bin") {
+        return None;
+    }
+    let bundle = path.parent()?;
+    let is_bundle = bundle
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mlmodelc"));
+    is_bundle.then(|| bundle.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+mod macos_silero_ffi {
+    use std::ffi::{CStr, CString, c_char, c_float, c_int, c_void};
+
+    unsafe extern "C" {
+        pub(super) fn cue_macos_silero_bundle_valid(bundle_path: *const c_char) -> c_int;
+        pub(super) fn cue_macos_silero_create(
+            bundle_path: *const c_char,
+            out_err: *mut *mut c_char,
+        ) -> *mut c_void;
+        pub(super) fn cue_macos_silero_destroy(handle: *mut c_void);
+        pub(super) fn cue_macos_silero_reset(handle: *mut c_void);
+        pub(super) fn cue_macos_silero_score(
+            handle: *mut c_void,
+            samples: *const c_float,
+            sample_count: usize,
+            out_prob: *mut c_float,
+            out_err: *mut *mut c_char,
+        ) -> c_int;
+        pub(super) fn cue_macos_silero_peek(
+            handle: *mut c_void,
+            samples: *const c_float,
+            sample_count: usize,
+            out_prob: *mut c_float,
+            out_err: *mut *mut c_char,
+        ) -> c_int;
+        pub(super) fn cue_macos_silero_free_string(ptr: *mut c_char);
+    }
+
+    pub(super) fn take_c_string(ptr: *mut c_char) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let text = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { cue_macos_silero_free_string(ptr) };
+        Some(text)
+    }
+
+    pub(super) fn to_cstring(path: &std::path::Path) -> Option<CString> {
+        CString::new(path.to_string_lossy().as_bytes()).ok()
+    }
+}
+
+/// Native CoreML Silero VAD backend for the FluidAudio `silero-vad-unified-256ms` bundle.
+///
+/// Runs the real neural model (STFT + LSTM encoder/decoder) on the Neural Engine / CPU instead of
+/// the spectral heuristic fallback. Carries the 64-sample context prefix and LSTM hidden/cell state
+/// across consecutive chunks, matching the FluidAudio streaming contract.
+#[cfg(target_os = "macos")]
+pub struct CoreMlSileroBackend {
+    handle: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
+}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Debug for CoreMlSileroBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreMlSileroBackend")
+            .field("loaded", &!self.handle.load(Ordering::Relaxed).is_null())
+            .finish()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl CoreMlSileroBackend {
+    /// Returns `true` when `bundle_dir` is a loadable `.mlmodelc` Silero CoreML bundle.
+    pub fn is_bundle_valid(bundle_dir: &Path) -> bool {
+        let Some(c_path) = macos_silero_ffi::to_cstring(bundle_dir) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated string for the duration of the call.
+        unsafe { macos_silero_ffi::cue_macos_silero_bundle_valid(c_path.as_ptr()) == 1 }
+    }
+
+    /// Load the CoreML Silero model from `bundle_dir`.
+    pub fn load(bundle_dir: &Path) -> Result<Self, String> {
+        let c_path = macos_silero_ffi::to_cstring(bundle_dir)
+            .ok_or_else(|| "Silero bundle path contains an interior NUL byte".to_string())?;
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        // SAFETY: `c_path` is valid; `err_ptr` receives an owned C string freed below.
+        let handle =
+            unsafe { macos_silero_ffi::cue_macos_silero_create(c_path.as_ptr(), &mut err_ptr) };
+        if handle.is_null() {
+            let err = macos_silero_ffi::take_c_string(err_ptr)
+                .unwrap_or_else(|| "Failed to load Silero CoreML model".to_string());
+            return Err(err);
+        }
+        Ok(Self {
+            handle: std::sync::atomic::AtomicPtr::new(handle),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SileroVadBackend for CoreMlSileroBackend {
+    fn score_chunk(&self, chunk_16k: &[f32]) -> f32 {
+        let handle = self.handle.load(Ordering::Acquire);
+        if handle.is_null() || chunk_16k.is_empty() {
+            return 0.0;
+        }
+        let mut prob: f32 = 0.0;
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        // SAFETY: `handle` is an owned runner pointer valid until `Drop`; chunk pointer/len are valid.
+        let code = unsafe {
+            macos_silero_ffi::cue_macos_silero_score(
+                handle,
+                chunk_16k.as_ptr(),
+                chunk_16k.len(),
+                &mut prob,
+                &mut err_ptr,
+            )
+        };
+        if code != 0 {
+            let err = macos_silero_ffi::take_c_string(err_ptr);
+            if let Some(err) = err {
+                warn!(error = %err, "Silero CoreML inference failed");
+            }
+            return 0.0;
+        }
+        prob
+    }
+
+    fn reset_state(&self) {
+        let handle = self.handle.load(Ordering::Acquire);
+        if !handle.is_null() {
+            // SAFETY: `handle` is an owned runner pointer valid until `Drop`.
+            unsafe { macos_silero_ffi::cue_macos_silero_reset(handle) };
+        }
+    }
+
+    fn peek_probability(&self, recent_16k: &[f32]) -> Option<f32> {
+        let handle = self.handle.load(Ordering::Acquire);
+        if handle.is_null() || recent_16k.is_empty() {
+            return None;
+        }
+        let mut prob: f32 = 0.0;
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        // SAFETY: `handle` is valid until `Drop`; `recent_16k` pointer/len are valid for the call.
+        let code = unsafe {
+            macos_silero_ffi::cue_macos_silero_peek(
+                handle,
+                recent_16k.as_ptr(),
+                recent_16k.len(),
+                &mut prob,
+                &mut err_ptr,
+            )
+        };
+        if code != 0 {
+            let err = macos_silero_ffi::take_c_string(err_ptr);
+            if let Some(err) = err {
+                warn!(error = %err, "Silero CoreML peek failed");
+            }
+            return None;
+        }
+        Some(prob.clamp(0.0, 1.0))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for CoreMlSileroBackend {
+    fn drop(&mut self) {
+        let handle = self.handle.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !handle.is_null() {
+            // SAFETY: `handle` was created by `cue_macos_silero_create` and is destroyed once here.
+            unsafe { macos_silero_ffi::cue_macos_silero_destroy(handle) };
+        }
     }
 }
 
@@ -439,9 +630,12 @@ pub struct SileroVadController {
     updated_at_bits: AtomicU64,
     last_speech_at_bits: AtomicU64,
     downloading: AtomicBool,
+    neural_backend: AtomicBool,
+    peek_streak: AtomicU32,
     threshold_bits: AtomicU32,
     cache_dir_override: Option<PathBuf>,
     ring: Mutex<ChunkRing>,
+    recent: Mutex<Vec<f32>>,
     backend: Mutex<Option<Arc<dyn SileroVadBackend>>>,
     download_state: Mutex<SileroDownloadState>,
     loaded_model_path: Mutex<Option<PathBuf>>,
@@ -492,9 +686,12 @@ impl SileroVadController {
             updated_at_bits: AtomicU64::new(0.0f64.to_bits()),
             last_speech_at_bits: AtomicU64::new(0.0f64.to_bits()),
             downloading: AtomicBool::new(false),
+            neural_backend: AtomicBool::new(false),
+            peek_streak: AtomicU32::new(0),
             threshold_bits: AtomicU32::new(SILERO_DEFAULT_THRESHOLD.to_bits()),
             cache_dir_override: cache_dir,
             ring: Mutex::new(ChunkRing::new(SILERO_CHUNK_SAMPLES * 4)),
+            recent: Mutex::new(Vec::with_capacity(SILERO_CHUNK_SAMPLES)),
             backend: Mutex::new(None),
             download_state: Mutex::new(initial_state),
             loaded_model_path: Mutex::new(None),
@@ -645,6 +842,7 @@ impl SileroVadController {
             .backend
             .lock()
             .expect("SileroVadController backend poisoned") = Some(backend);
+        self.neural_backend.store(false, Ordering::Release);
         self.ready.store(true, Ordering::Release);
         *self
             .download_state
@@ -665,6 +863,10 @@ impl SileroVadController {
                 .lock()
                 .expect("SileroVadController ring poisoned")
                 .reset();
+            if let Ok(mut recent) = self.recent.lock() {
+                recent.clear();
+            }
+            self.peek_streak.store(0, Ordering::Release);
         } else if !self.ready.load(Ordering::Acquire) {
             let _ = self.warm_load_if_cached();
         }
@@ -688,12 +890,40 @@ impl SileroVadController {
     }
 
     fn activate_loaded_model(&self, path: PathBuf) {
+        // Prefer the real neural CoreML Silero model when a FluidAudio `.mlmodelc` bundle is cached.
+        #[cfg(target_os = "macos")]
+        let coreml_backend: Option<Arc<dyn SileroVadBackend>> = coreml_bundle_dir_for_cache_path(
+            &path,
+        )
+        .and_then(|bundle_dir| match CoreMlSileroBackend::load(&bundle_dir) {
+            Ok(backend) => {
+                debug!(bundle = %bundle_dir.display(), "loaded native CoreML Silero VAD model");
+                Some(Arc::new(backend) as Arc<dyn SileroVadBackend>)
+            }
+            Err(err) => {
+                warn!(
+                    bundle = %bundle_dir.display(),
+                    error = %err,
+                    "failed to load CoreML Silero VAD model; using built-in spectral fallback"
+                );
+                None
+            }
+        });
+        #[cfg(not(target_os = "macos"))]
+        let coreml_backend: Option<Arc<dyn SileroVadBackend>> = None;
+
         let mut backend_guard = self
             .backend
             .lock()
             .expect("SileroVadController backend poisoned");
-        if backend_guard.is_none() {
-            *backend_guard = Some(Arc::new(BuiltinSpectralSileroBackend::default()));
+        if let Some(backend) = coreml_backend {
+            *backend_guard = Some(backend);
+            self.neural_backend.store(true, Ordering::Release);
+        } else {
+            if backend_guard.is_none() {
+                *backend_guard = Some(Arc::new(BuiltinSpectralSileroBackend::default()));
+            }
+            self.neural_backend.store(false, Ordering::Release);
         }
         drop(backend_guard);
         *self
@@ -705,6 +935,12 @@ impl SileroVadController {
             .download_state
             .lock()
             .expect("SileroVadController download_state poisoned") = SileroDownloadState::Ready;
+    }
+
+    /// Returns `true` when the active VAD backend is the native neural CoreML Silero model
+    /// (as opposed to the built-in spectral/energy fallback or a custom attached backend).
+    pub fn uses_neural_backend(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && self.neural_backend.load(Ordering::Acquire)
     }
 
     /// Explicit 1-click download & load of Silero VAD weights (~2 MB) with streaming progress
@@ -887,12 +1123,74 @@ impl SileroVadController {
     }
 
     /// Enqueue 16 kHz mono Float32 samples and immediately process any completed 4096-sample chunks.
+    ///
+    /// When a backend supports `peek_probability` (native CoreML Silero), frames between aligned
+    /// 256 ms chunk boundaries are also probed with a stateless 256 ms window ending at the newest
+    /// audio. This confirms speech onset in ~30-60 ms instead of waiting up to a full chunk,
+    /// while noise windows stay well below threshold.
     pub fn push_audio_float_16k(&self, samples: &[f32]) -> Option<SileroVadSnapshot> {
         let chunks = self.enqueue_audio_float_16k(samples);
         let mut latest = None;
         let now = unix_now_secs();
+        if !samples.is_empty()
+            && self.is_ready_for_audio_tap()
+            && let Ok(mut recent) = self.recent.lock()
+        {
+            recent.extend_from_slice(samples);
+            if recent.len() > SILERO_CHUNK_SAMPLES {
+                let overflow = recent.len() - SILERO_CHUNK_SAMPLES;
+                recent.drain(..overflow);
+            }
+        }
+        let had_chunk = !chunks.is_empty();
         for chunk in chunks {
             latest = self.process_chunk_at(&chunk, now);
+        }
+        if had_chunk || samples.is_empty() || latest.is_some() {
+            self.peek_streak.store(0, Ordering::Release);
+        }
+        if !had_chunk
+            && !samples.is_empty()
+            && self.is_ready_for_audio_tap()
+            && !self.voice_active.load(Ordering::Acquire)
+            && latest.is_none()
+        {
+            let tail = if samples.len() > 320 {
+                &samples[samples.len() - 320..]
+            } else {
+                samples
+            };
+            let sq: f64 = tail.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+            let rms = (sq / tail.len().max(1) as f64).sqrt() as f32;
+            let recent_snapshot = if rms > 0.002 {
+                self.recent
+                    .lock()
+                    .ok()
+                    .filter(|r| r.len() >= SILERO_CHUNK_SAMPLES)
+                    .map(|r| r.clone())
+            } else {
+                None
+            };
+            let probe = recent_snapshot.and_then(|recent| {
+                let backend = self.backend.lock().ok().and_then(|guard| guard.clone())?;
+                backend.peek_probability(&recent)
+            });
+            // Require a conservative probability across two consecutive frames so abrupt
+            // stationary-noise or tone transients (single-frame spikes) never trip onset.
+            let threshold = f32::from_bits(self.threshold_bits.load(Ordering::Acquire)).max(0.50);
+            if let Some(prob) = probe.filter(|&p| p >= threshold) {
+                let streak = self
+                    .peek_streak
+                    .fetch_add(1, Ordering::AcqRel)
+                    .saturating_add(1);
+                if streak >= 2 {
+                    self.peek_streak.store(0, Ordering::Release);
+                    self.publish_verdict(prob, true, now);
+                    latest = Some(self.latest_snapshot());
+                }
+            } else {
+                self.peek_streak.store(0, Ordering::Release);
+            }
         }
         latest
     }
@@ -921,6 +1219,10 @@ impl SileroVadController {
             .lock()
             .expect("SileroVadController ring poisoned")
             .reset();
+        if let Ok(mut recent) = self.recent.lock() {
+            recent.clear();
+        }
+        self.peek_streak.store(0, Ordering::Release);
         if let Some(backend) = self
             .backend
             .lock()
@@ -934,6 +1236,7 @@ impl SileroVadController {
     /// Unload Silero VAD from memory (falls back to RMS VAD until re-warmed).
     pub fn unload(&self) {
         self.ready.store(false, Ordering::Release);
+        self.neural_backend.store(false, Ordering::Release);
         self.reset_stream_state();
         *self
             .backend
@@ -944,10 +1247,16 @@ impl SileroVadController {
     /// Remove cached Silero weights from disk and unload from memory.
     pub fn remove_cached_model(&self) -> std::io::Result<()> {
         self.unload();
-        if let Some(path) = Self::find_cached_model_in(self.cache_dir_override.as_deref())
-            && path.is_file()
-        {
-            std::fs::remove_file(&path)?;
+        if let Some(path) = Self::find_cached_model_in(self.cache_dir_override.as_deref()) {
+            if let Some(bundle_dir) = coreml_bundle_dir_for_cache_path(&path) {
+                if bundle_dir.is_dir() {
+                    std::fs::remove_dir_all(&bundle_dir)?;
+                } else if path.is_file() {
+                    std::fs::remove_file(&path)?;
+                }
+            } else if path.is_file() {
+                std::fs::remove_file(&path)?;
+            }
         }
         *self
             .loaded_model_path
@@ -1180,6 +1489,87 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SileroVadError::InvalidUrl(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct PeekBackend {
+        prob_bits: AtomicU32,
+    }
+
+    impl PeekBackend {
+        fn new(prob: f32) -> Self {
+            Self {
+                prob_bits: AtomicU32::new(prob.to_bits()),
+            }
+        }
+        fn set(&self, prob: f32) {
+            self.prob_bits.store(prob.to_bits(), Ordering::SeqCst);
+        }
+    }
+
+    impl SileroVadBackend for PeekBackend {
+        fn score_chunk(&self, _chunk_16k: &[f32]) -> f32 {
+            0.0
+        }
+        fn reset_state(&self) {}
+        fn peek_probability(&self, recent_16k: &[f32]) -> Option<f32> {
+            // Only answers once a full 256 ms window of recent audio is available.
+            (recent_16k.len() >= SILERO_CHUNK_SAMPLES)
+                .then(|| f32::from_bits(self.prob_bits.load(Ordering::SeqCst)))
+        }
+    }
+
+    #[test]
+    fn coreml_silero_bundle_dir_resolves_from_cached_model_file() {
+        let dir = Path::new(
+            "/Users/x/Library/Application Support/FluidAudio/Models/silero-vad/silero-vad-unified-256ms-v6.2.1.mlmodelc",
+        );
+        let cache_file = dir.join("coremldata.bin");
+        assert_eq!(
+            coreml_bundle_dir_for_cache_path(&cache_file),
+            Some(dir.to_path_buf())
+        );
+        assert_eq!(
+            coreml_bundle_dir_for_cache_path(Path::new("/tmp/silero_vad.onnx")),
+            None
+        );
+        assert_eq!(
+            coreml_bundle_dir_for_cache_path(Path::new("/tmp/silero_vad.mlmodelc/model.mil")),
+            None
+        );
+    }
+
+    #[test]
+    fn fast_onset_peek_requires_full_window_and_two_consecutive_frames() {
+        let dir = temp_cache_dir("peek");
+        let ctrl = SileroVadController::with_cache_dir(Some(dir.clone()));
+        let backend = Arc::new(PeekBackend::new(0.0));
+        ctrl.attach_backend(backend.clone());
+        let frame = vec![0.05f32; 320];
+        // Fill 256 ms + one extra 20 ms frame: aligned chunk scores 0.0, so nothing is active.
+        for _ in 0..13 {
+            let _ = ctrl.push_audio_float_16k(&frame);
+        }
+        assert!(!ctrl.latest_snapshot().is_voice_active);
+
+        // Single-frame noise spike (high prob for one frame) must not trigger onset.
+        backend.set(0.85);
+        let _ = ctrl.push_audio_float_16k(&frame);
+        assert!(!ctrl.latest_snapshot().is_voice_active);
+        backend.set(0.1);
+        let _ = ctrl.push_audio_float_16k(&frame);
+        assert!(!ctrl.latest_snapshot().is_voice_active);
+
+        // Two consecutive high frames confirm onset between chunk boundaries.
+        backend.set(0.9);
+        let _ = ctrl.push_audio_float_16k(&frame);
+        assert!(!ctrl.latest_snapshot().is_voice_active);
+        let snap = ctrl.push_audio_float_16k(&frame);
+        assert!(snap.is_some_and(|s| s.is_voice_active));
+        assert!(ctrl.latest_snapshot().is_voice_active);
+
+        ctrl.reset_stream_state();
+        assert!(!ctrl.latest_snapshot().is_voice_active);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

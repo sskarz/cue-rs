@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "cue-audio"
-version = "0.1.0-alpha.14"
+version = "0.1.0-alpha.15"
 dependencies = [
  "cc",
  "cpal",
@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "cue-core"
-version = "0.1.0-alpha.14"
+version = "0.1.0-alpha.15"
 dependencies = [
  "base64 0.22.1",
  "cue-audio",
@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "cue-gpui"
-version = "0.1.0-alpha.14"
+version = "0.1.0-alpha.15"
 dependencies = [
  "cue-audio",
  "cue-core",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "cue-platform"
-version = "0.1.0-alpha.14"
+version = "0.1.0-alpha.15"
 dependencies = [
  "cue-core",
  "serde",

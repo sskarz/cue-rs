@@ -27,6 +27,15 @@ const TILE_WIDTH: usize = GRID_WIDTH / TILE_COLS;
 const TILE_HEIGHT: usize = GRID_HEIGHT / TILE_ROWS;
 const TILE_PIXELS: f32 = (TILE_WIDTH * TILE_HEIGHT) as f32;
 
+/// Top chrome/menu-bar exclusion rows in the `96x54` grid (`y < 3`, top ~5.5%).
+pub const CHROME_TOP_MASK_ROWS: usize = 3;
+/// Bottom chrome/HUD exclusion row threshold in the `96x54` grid (`y >= 52`, bottom ~3.7%).
+pub const CHROME_BOTTOM_MASK_ROW: usize = 52;
+/// Minimum per-tile mean luma delta required for a body tile to count as changed.
+pub const BODY_TILE_LUMA_THRESHOLD: f32 = 14.0;
+/// Minimum number of changed unmasked body tiles required for [`LumaFrame::diff_body_changed`].
+pub const BODY_MIN_CHANGED_TILES: usize = 3;
+
 /// Brightness and Sobel edge energy summary for a single `12×9` tile.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TileStats {
@@ -217,13 +226,18 @@ fn sample_offsets(width: usize, stride: usize) -> [usize; GRID_WIDTH] {
 }
 
 impl LumaFrame {
-    /// Builds a [`LumaFrame`] from an exact `96×54` (`5,184`-byte) grayscale buffer.
+    /// Builds a [`LumaFrame`] from an exact `96x54` (`5,184`-byte) grayscale buffer.
     pub fn from_luma_96x54(pixels: &[u8]) -> Option<Self> {
-        if pixels.len() != GRID_PIXELS {
+        Self::from_raw_luma_96x54(pixels)
+    }
+
+    /// Builds a [`LumaFrame`] from an exact `96x54` (`5,184`-byte) raw 8-bit grayscale luma slice.
+    pub fn from_raw_luma_96x54(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != GRID_PIXELS {
             return None;
         }
         let mut grid = [0u8; GRID_PIXELS];
-        grid.copy_from_slice(pixels);
+        grid.copy_from_slice(bytes);
         Some(Self::from_grid(grid))
     }
 
@@ -298,12 +312,10 @@ impl LumaFrame {
         Some(Self::from_grid(grid))
     }
 
-    /// Builds a [`LumaFrame`] from encoded image bytes (PNG, JPEG, or raw byte payload).
+    /// Builds a [`LumaFrame`] from encoded image bytes (PNG or JPEG) by decoding real pixels.
     ///
-    /// For uncompressed (stored-block) PNGs, decodes exact RGB/RGBA/Grayscale pixels; for
-    /// compressed PNG/JPEG payloads, projects the entropy-coded image stream evenly across
-    /// the `96×54` grid in `< 0.1 ms` so identical frames yield zero diff and visual changes
-    /// trigger immediate tile + Sobel deltas without external codec dependencies.
+    /// Never falls back to sampling raw compressed JPEG/PNG entropy bytes. Returns `None` if
+    /// the image payload cannot be decoded to real pixels on the current platform.
     pub fn from_image_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.is_empty() {
             return None;
@@ -311,27 +323,53 @@ impl LumaFrame {
         if let Some(frame) = try_decode_stored_png(bytes) {
             return Some(frame);
         }
+        decode_image_to_luma_96x54(bytes).and_then(|luma| Self::from_raw_luma_96x54(&luma))
+    }
 
-        // Skip fixed header bytes (PNG signature+IHDR or JPEG SOI/APP headers) when possible
-        // so the sampled payload reflects actual image data.
-        let payload = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-            jpeg_scan_payload(bytes).unwrap_or(bytes)
-        } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            png_idat_payload(bytes).unwrap_or(bytes)
-        } else {
-            bytes
-        };
-        if payload.is_empty() {
-            return None;
+    /// Counts how many tiles in the unmasked body region (`CHROME_TOP_MASK_ROWS <= y <
+    /// CHROME_BOTTOM_MASK_ROW`) have a mean luma delta of at least `BODY_TILE_LUMA_THRESHOLD`.
+    pub fn diff_body_changed_tiles(&self, other: &Self) -> usize {
+        let mut changed = 0usize;
+        for tr in 0..TILE_ROWS {
+            let y_start = (tr * TILE_HEIGHT).max(CHROME_TOP_MASK_ROWS);
+            let y_end = ((tr + 1) * TILE_HEIGHT).min(CHROME_BOTTOM_MASK_ROW);
+            if y_start >= y_end {
+                continue;
+            }
+            for tc in 0..TILE_COLS {
+                let x_start = tc * TILE_WIDTH;
+                let x_end = x_start + TILE_WIDTH;
+                let mut sum_a = 0u32;
+                let mut sum_b = 0u32;
+                let mut count = 0u32;
+                for y in y_start..y_end {
+                    let row_off = y * GRID_WIDTH;
+                    for x in x_start..x_end {
+                        sum_a += u32::from(self.pixels[row_off + x]);
+                        sum_b += u32::from(other.pixels[row_off + x]);
+                        count += 1;
+                    }
+                }
+                if count == 0 {
+                    continue;
+                }
+                let mean_a = sum_a as f32 / count as f32;
+                let mean_b = sum_b as f32 / count as f32;
+                if (mean_a - mean_b).abs() >= BODY_TILE_LUMA_THRESHOLD {
+                    changed += 1;
+                }
+            }
         }
+        changed
+    }
 
-        let mut grid = [0u8; GRID_PIXELS];
-        let len = payload.len();
-        for (i, cell) in grid.iter_mut().enumerate() {
-            let idx = (i * len) / GRID_PIXELS;
-            *cell = payload[idx.min(len - 1)];
-        }
-        Some(Self::from_grid(grid))
+    /// Returns `true` when at least `BODY_MIN_CHANGED_TILES` (`3`) unmasked body tiles changed
+    /// by at least `BODY_TILE_LUMA_THRESHOLD` (`14.0`) mean luma.
+    ///
+    /// Top menu-bar rows (`y < 3`) and bottom HUD/dock rows (`y >= 52`) are masked out so a
+    /// ticking clock, 1-tile HUD countdown timer, or blinking caret never triggers false motion.
+    pub fn diff_body_changed(&self, other: &Self) -> bool {
+        self.diff_body_changed_tiles(other) >= BODY_MIN_CHANGED_TILES
     }
 
     /// Returns the raw `96×54` grayscale pixel grid.
@@ -437,51 +475,151 @@ pub fn diff_frames(prev: &LumaFrame, next: &LumaFrame, config: &SettleConfig) ->
     }
 }
 
-/// Locates the entropy-coded scan payload after the JPEG `SOS` (`FF DA`) marker.
-fn jpeg_scan_payload(bytes: &[u8]) -> Option<&[u8]> {
-    let mut i = 2usize;
-    while i + 3 < bytes.len() {
-        if bytes[i] != 0xFF {
-            i += 1;
-            continue;
-        }
-        let marker = bytes[i + 1];
-        if marker == 0xDA {
-            // SOS segment: 2-byte length follows marker.
-            let seg_len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
-            let start = i + 2 + seg_len;
-            return bytes.get(start..).filter(|s| !s.is_empty());
-        }
-        if matches!(marker, 0x00 | 0x01 | 0xD0..=0xD9) {
-            i += 2;
-        } else {
-            let seg_len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
-            if seg_len < 2 {
-                return None;
-            }
-            i = i.saturating_add(2 + seg_len);
+/// Decodes encoded image bytes (JPEG, PNG, etc.) into a `96x54` (`5,184`-byte) grayscale
+/// luma thumbnail using real decoded pixels.
+///
+/// On macOS this uses CoreGraphics `CGImageSource` to decode any JPEG/PNG directly into a
+/// `96x54` BGRA bitmap and converts to Rec.601 luma. On other platforms it decodes supported
+/// pure-Rust PNG streams and returns `None` rather than sampling compressed entropy bytes.
+pub fn decode_image_to_luma_96x54(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(luma) = decode_image_to_luma_96x54_macos(bytes) {
+            return Some(luma);
         }
     }
-    None
+    try_decode_stored_png(bytes).map(|frame| frame.pixels().to_vec())
 }
 
-/// Locates the first `IDAT` chunk payload in a PNG stream.
-fn png_idat_payload(bytes: &[u8]) -> Option<&[u8]> {
-    let mut i = 8usize;
-    while i + 12 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
-        let kind = &bytes[i + 4..i + 8];
-        let data_start = i + 8;
-        let data_end = data_start.checked_add(len)?;
-        if data_end + 4 > bytes.len() {
+#[cfg(target_os = "macos")]
+fn decode_image_to_luma_96x54_macos(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::ffi::c_void;
+
+    type CFTypeRef = *const c_void;
+    type CFIndex = isize;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    const K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST: u32 = 6;
+    const K_CG_BITMAP_BYTE_ORDER_32_LITTLE: u32 = 2 << 12;
+    const K_CG_INTERPOLATION_LOW: i32 = 2;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFDataCreate(allocator: CFTypeRef, bytes: *const u8, length: CFIndex) -> CFTypeRef;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageSourceCreateWithData(data: CFTypeRef, options: CFTypeRef) -> CFTypeRef;
+        fn CGImageSourceCreateImageAtIndex(
+            isrc: CFTypeRef,
+            index: usize,
+            options: CFTypeRef,
+        ) -> CFTypeRef;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGColorSpaceCreateDeviceRGB() -> CFTypeRef;
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: CFTypeRef,
+            bitmap_info: u32,
+        ) -> *mut c_void;
+        fn CGContextSetInterpolationQuality(context: *mut c_void, quality: i32);
+        fn CGContextDrawImage(context: *mut c_void, rect: CGRect, image: CFTypeRef);
+        fn CGContextRelease(context: *mut c_void);
+        fn CGImageRelease(image: CFTypeRef);
+    }
+
+    if bytes.len() > isize::MAX as usize {
+        return None;
+    }
+
+    unsafe {
+        let cf_data = CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex);
+        if cf_data.is_null() {
             return None;
         }
-        if kind == b"IDAT" && len > 0 {
-            return Some(&bytes[data_start..data_end]);
+        let img_src = CGImageSourceCreateWithData(cf_data, std::ptr::null());
+        CFRelease(cf_data);
+        if img_src.is_null() {
+            return None;
         }
-        i = data_end + 4;
+        let cg_image = CGImageSourceCreateImageAtIndex(img_src, 0, std::ptr::null());
+        CFRelease(img_src);
+        if cg_image.is_null() {
+            return None;
+        }
+
+        let color_space = CGColorSpaceCreateDeviceRGB();
+        if color_space.is_null() {
+            CGImageRelease(cg_image);
+            return None;
+        }
+
+        let mut bgra = vec![0u8; GRID_PIXELS * 4];
+        let ctx = CGBitmapContextCreate(
+            bgra.as_mut_ptr().cast::<c_void>(),
+            GRID_WIDTH,
+            GRID_HEIGHT,
+            8,
+            GRID_WIDTH * 4,
+            color_space,
+            K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST | K_CG_BITMAP_BYTE_ORDER_32_LITTLE,
+        );
+        CFRelease(color_space);
+        if ctx.is_null() {
+            CGImageRelease(cg_image);
+            return None;
+        }
+
+        CGContextSetInterpolationQuality(ctx, K_CG_INTERPOLATION_LOW);
+        let draw_rect = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: GRID_WIDTH as f64,
+                height: GRID_HEIGHT as f64,
+            },
+        };
+        CGContextDrawImage(ctx, draw_rect, cg_image);
+        CGContextRelease(ctx);
+        CGImageRelease(cg_image);
+
+        let mut luma = Vec::with_capacity(GRID_PIXELS);
+        for px in bgra.as_chunks::<4>().0 {
+            luma.push(rgb_to_luma(px[2], px[1], px[0]));
+        }
+        Some(luma)
     }
-    None
 }
 
 /// Decodes a minimal uncompressed (DEFLATE stored-block, filter 0) 8-bit PNG into a [`LumaFrame`].
@@ -727,20 +865,63 @@ mod tests {
     }
 
     #[test]
-    fn encoded_bytes_fallback_detects_identical_vs_changed_jpeg_payloads() {
-        let mut jpeg_a = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02];
-        jpeg_a.extend((0..16_384).map(|i| ((i * 31) % 251) as u8));
-        let mut jpeg_b = jpeg_a.clone();
-        for byte in &mut jpeg_b[4000..12000] {
-            *byte = byte.wrapping_add(97);
+    fn raw_compressed_jpeg_bytes_are_never_diffed_as_pixels() {
+        // Fake/corrupt JPEG with raw entropy bytes after SOS must return None rather than
+        // sampling Huffman-compressed bytes as grayscale pixels.
+        let mut fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02];
+        fake_jpeg.extend((0..4_096).map(|i| ((i * 31) % 251) as u8));
+        assert!(LumaFrame::from_image_bytes(&fake_jpeg).is_none());
+    }
+
+    #[test]
+    fn diff_body_changed_masks_chrome_and_ignores_single_tile_timer() {
+        let base_pixels = [100u8; GRID_PIXELS];
+        let base = LumaFrame::from_raw_luma_96x54(&base_pixels).expect("valid 96x54");
+
+        // 1. Top menu bar change (y < 3) across the entire width must NOT trigger body change.
+        let mut menu_changed = base_pixels;
+        for y in 0..CHROME_TOP_MASK_ROWS {
+            for x in 0..GRID_WIDTH {
+                menu_changed[y * GRID_WIDTH + x] = 250;
+            }
         }
+        let menu_frame = LumaFrame::from_raw_luma_96x54(&menu_changed).unwrap();
+        assert!(!base.diff_body_changed(&menu_frame));
+        assert_eq!(base.diff_body_changed_tiles(&menu_frame), 0);
 
-        let fa = LumaFrame::from_image_bytes(&jpeg_a).expect("jpeg a");
-        let fa2 = LumaFrame::from_image_bytes(&jpeg_a).expect("jpeg a2");
-        let fb = LumaFrame::from_image_bytes(&jpeg_b).expect("jpeg b");
+        // 2. Bottom HUD bar change (y >= 52) across the entire width must NOT trigger body change.
+        let mut bottom_changed = base_pixels;
+        for y in CHROME_BOTTOM_MASK_ROW..GRID_HEIGHT {
+            for x in 0..GRID_WIDTH {
+                bottom_changed[y * GRID_WIDTH + x] = 250;
+            }
+        }
+        let bottom_frame = LumaFrame::from_raw_luma_96x54(&bottom_changed).unwrap();
+        assert!(!base.diff_body_changed(&bottom_frame));
+        assert_eq!(base.diff_body_changed_tiles(&bottom_frame), 0);
 
-        assert!(fa.diff(&fa2).is_settled);
-        assert!(!fa.diff(&fb).is_settled);
-        assert!(fa.diff(&fb).changed_tiles > 4);
+        // 3. Single-tile HUD timer change in the body must NOT trigger body change.
+        let mut timer_changed = base_pixels;
+        for y in TILE_HEIGHT..(2 * TILE_HEIGHT) {
+            for x in TILE_WIDTH..(2 * TILE_WIDTH) {
+                timer_changed[y * GRID_WIDTH + x] = 240;
+            }
+        }
+        let timer_frame = LumaFrame::from_raw_luma_96x54(&timer_changed).unwrap();
+        assert_eq!(base.diff_body_changed_tiles(&timer_frame), 1);
+        assert!(!base.diff_body_changed(&timer_frame));
+
+        // 4. Real >=3-tile body change with mean luma delta >= 14 MUST trigger body change.
+        let mut body_changed = base_pixels;
+        for tc in 1..4 {
+            for y in (2 * TILE_HEIGHT)..(3 * TILE_HEIGHT) {
+                for x in (tc * TILE_WIDTH)..((tc + 1) * TILE_WIDTH) {
+                    body_changed[y * GRID_WIDTH + x] = 160;
+                }
+            }
+        }
+        let body_frame = LumaFrame::from_raw_luma_96x54(&body_changed).unwrap();
+        assert_eq!(base.diff_body_changed_tiles(&body_frame), 3);
+        assert!(base.diff_body_changed(&body_frame));
     }
 }

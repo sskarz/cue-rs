@@ -47,6 +47,10 @@ pub enum RecordedInput {
         to_y: f32,
         duration_ms: u64,
     },
+    Stroke {
+        points: Vec<(f32, f32)>,
+        duration_ms: u64,
+    },
     TypeText(String),
     PressKeys(KeyChord),
     Scroll {
@@ -404,6 +408,25 @@ impl InputInjector for MockPlatform {
             from_y,
             to_x,
             to_y,
+            duration_ms,
+        });
+        Ok(())
+    }
+
+    fn stroke(&self, points: &[(f32, f32)], duration_ms: u64) -> PlatformResult<()> {
+        if points.len() < 2 {
+            return Err(PlatformError::InvalidInput(
+                "stroke requires at least 2 points".into(),
+            ));
+        }
+        let mut guard = self.state.lock().unwrap();
+        if !guard.accessibility_granted {
+            return Err(PlatformError::PermissionDenied(
+                "mock accessibility permission denied".into(),
+            ));
+        }
+        guard.inputs.push(RecordedInput::Stroke {
+            points: points.to_vec(),
             duration_ms,
         });
         Ok(())

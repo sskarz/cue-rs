@@ -214,6 +214,72 @@ impl PngFrame {
     }
 }
 
+/// Downsamples a raw BGRA pixel buffer (`4` bytes/pixel: `[B, G, R, A]`) into a `96x54`
+/// (`5,184`-byte) 8-bit Rec.601 grayscale luma thumbnail before JPEG encoding.
+pub fn compute_luma_thumb_96x54(bgra: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    cue_core::cv_watch::LumaFrame::from_bgra(bgra, width, height).map(|f| f.pixels().to_vec())
+}
+
+/// Decodes encoded image bytes (JPEG, PNG, etc.) into a `96x54` (`5,184`-byte) 8-bit grayscale
+/// luma thumbnail using real decoded pixels.
+pub fn decode_image_to_luma_96x54(bytes: &[u8]) -> Option<Vec<u8>> {
+    cue_core::cv_watch::decode_image_to_luma_96x54(bytes)
+}
+
+/// Draws a crisp 14px white-outlined red calibration crosshair directly into a packed BGRA
+/// pixel buffer (`4` bytes/pixel: `[B, G, R, A]`) centered at `(px, py)`.
+///
+/// Out-of-bounds pixels are clipped safely so markers near or outside image edges never panic.
+pub fn draw_red_crosshair_bgra(buf: &mut [u8], width: usize, height: usize, px: i32, py: i32) {
+    let Some(expected_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    if width == 0 || height == 0 || buf.len() < expected_len {
+        return;
+    }
+
+    const ARM_RADIUS: i32 = 14;
+    const OUTLINE_RADIUS: i32 = ARM_RADIUS + 1;
+
+    let set_pixel = |buf: &mut [u8], x: i32, y: i32, bgra: [u8; 4]| {
+        if x < 0 || y < 0 {
+            return;
+        }
+        let (ux, uy) = (x as usize, y as usize);
+        if ux >= width || uy >= height {
+            return;
+        }
+        let idx = (uy * width + ux) * 4;
+        buf[idx..idx + 4].copy_from_slice(&bgra);
+    };
+
+    // Pass 1: white outline around both crosshair arms for high contrast on dark or light UIs.
+    let white = [255u8, 255, 255, 255];
+    for dy in -2..=2 {
+        for dx in -OUTLINE_RADIUS..=OUTLINE_RADIUS {
+            set_pixel(buf, px.saturating_add(dx), py.saturating_add(dy), white);
+        }
+    }
+    for dy in -OUTLINE_RADIUS..=OUTLINE_RADIUS {
+        for dx in -2..=2 {
+            set_pixel(buf, px.saturating_add(dx), py.saturating_add(dy), white);
+        }
+    }
+
+    // Pass 2: vivid red crosshair core (BGRA = [0, 0, 255, 255]).
+    let red = [0u8, 0, 255, 255];
+    for dy in -1..=1 {
+        for dx in -ARM_RADIUS..=ARM_RADIUS {
+            set_pixel(buf, px.saturating_add(dx), py.saturating_add(dy), red);
+        }
+    }
+    for dy in -ARM_RADIUS..=ARM_RADIUS {
+        for dx in -1..=1 {
+            set_pixel(buf, px.saturating_add(dx), py.saturating_add(dy), red);
+        }
+    }
+}
+
 /// Candidate on-screen window owned by the frontmost application, in front-to-back Z-order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowCandidate {
@@ -2227,6 +2293,24 @@ pub trait ScreenCapture: Send + Sync {
     fn capture_active_window_or_primary(&self) -> PlatformResult<PngFrame> {
         self.capture_primary_png()
     }
+
+    /// Captures the primary display and optionally composites a visual calibration crosshair at
+    /// `marker_logical` (global logical screen coordinates) before JPEG encoding.
+    ///
+    /// Backends that do not override this fall back to [`Self::capture_primary_png`].
+    fn capture_screen_with_marker(
+        &self,
+        marker_logical: Option<(f32, f32)>,
+    ) -> PlatformResult<PngFrame> {
+        let _ = marker_logical;
+        self.capture_primary_png()
+    }
+
+    /// Returns the most recent pre-compression `96x54` grayscale luma thumbnail computed from
+    /// raw captured pixels, when supported by the backend.
+    fn latest_luma_thumb_96x54(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Reads the focused application, window title, browser URL, and bounded accessibility tree,
@@ -2297,6 +2381,22 @@ pub trait InputInjector: Send + Sync {
             os: crate::current_os_name(),
             capability: "drag",
         })
+    }
+
+    /// Drags smoothly through a multi-point polyline of logical screen coordinates `(x, y)` over
+    /// roughly `duration_ms` (a backend default applies when `duration_ms` is `0`).
+    ///
+    /// Default implementation falls back cleanly to [`Self::drag`] between the first and last
+    /// points.
+    fn stroke(&self, points: &[(f32, f32)], duration_ms: u64) -> PlatformResult<()> {
+        if points.len() < 2 {
+            return Err(PlatformError::InvalidInput(
+                "stroke requires at least 2 points".into(),
+            ));
+        }
+        let first = points[0];
+        let last = points[points.len() - 1];
+        self.drag(first.0, first.1, last.0, last.1, duration_ms)
     }
 }
 
@@ -4949,5 +5049,69 @@ mod tests {
             None,
             None
         ));
+    }
+
+    #[test]
+    fn draw_red_crosshair_bgra_paints_red_center_with_white_outline_and_clips_edges() {
+        let w = 64usize;
+        let h = 64usize;
+        let mut buf = vec![40u8; w * h * 4];
+        draw_red_crosshair_bgra(&mut buf, w, h, 32, 32);
+
+        let pixel = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let idx = (y * w + x) * 4;
+            [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+        };
+
+        // Center and arm interiors are solid red in BGRA ([0, 0, 255, 255]).
+        assert_eq!(pixel(&buf, 32, 32), [0, 0, 255, 255]);
+        assert_eq!(pixel(&buf, 32 + 14, 32), [0, 0, 255, 255]);
+        assert_eq!(pixel(&buf, 32 - 14, 32), [0, 0, 255, 255]);
+        assert_eq!(pixel(&buf, 32, 32 + 14), [0, 0, 255, 255]);
+        assert_eq!(pixel(&buf, 32, 32 - 14), [0, 0, 255, 255]);
+
+        // 1px outer border around the red arms is solid white ([255, 255, 255, 255]).
+        assert_eq!(pixel(&buf, 32 + 15, 32), [255, 255, 255, 255]);
+        assert_eq!(pixel(&buf, 32, 32 + 15), [255, 255, 255, 255]);
+        assert_eq!(pixel(&buf, 32 + 6, 32 + 2), [255, 255, 255, 255]);
+
+        // Distant background pixel remains untouched.
+        assert_eq!(pixel(&buf, 0, 0), [40, 40, 40, 40]);
+
+        // Edge and out-of-bounds centers stay bounds-safe without panicking.
+        draw_red_crosshair_bgra(&mut buf, w, h, 0, 0);
+        assert_eq!(pixel(&buf, 0, 0), [0, 0, 255, 255]);
+        draw_red_crosshair_bgra(&mut buf, w, h, (w as i32) - 1, (h as i32) - 1);
+        assert_eq!(pixel(&buf, w - 1, h - 1), [0, 0, 255, 255]);
+        draw_red_crosshair_bgra(&mut buf, w, h, -50, -50);
+        draw_red_crosshair_bgra(&mut buf, w, h, 500, 500);
+    }
+
+    #[test]
+    fn compute_luma_thumb_96x54_downsamples_bgra_buffer() {
+        let w = 192usize;
+        let h = 108usize;
+        // Pure white BGRA buffer -> luma 255 (or 254 due to Rec.601 integer shift).
+        let bgra = vec![255u8; w * h * 4];
+        let thumb = compute_luma_thumb_96x54(&bgra, w, h).expect("valid thumb");
+        assert_eq!(thumb.len(), cue_core::cv_watch::GRID_PIXELS);
+        assert!(thumb.iter().all(|&v| v >= 254));
+    }
+
+    #[test]
+    fn mock_platform_stroke_records_polyline_and_validates_points() {
+        let mock = crate::mock::MockPlatform::default();
+        let pts = [(10.0, 20.0), (50.0, 60.0), (90.0, 30.0)];
+        mock.stroke(&pts, 300).expect("stroke should succeed");
+        let recorded = mock.recorded_inputs();
+        assert_eq!(
+            recorded,
+            vec![crate::mock::RecordedInput::Stroke {
+                points: pts.to_vec(),
+                duration_ms: 300,
+            }]
+        );
+        // Fewer than 2 points is rejected cleanly.
+        assert!(mock.stroke(&[(10.0, 20.0)], 100).is_err());
     }
 }

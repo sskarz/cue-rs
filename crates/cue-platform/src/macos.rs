@@ -143,8 +143,22 @@ const RETURN_KEY_GAP: Duration = Duration::from_millis(15);
 const POST_TYPE_SETTLE_GAP: Duration = Duration::from_millis(12);
 /// Settle pause between focus click, `Cmd+A`, and typing in `AxAction::SetValue` fallback.
 const SET_VALUE_FOCUS_SETTLE: Duration = Duration::from_millis(25);
+/// Settle pause after `mouseMoved` before `mouseDown` on a click so hover states warm up.
+const CLICK_HOVER_SETTLE: Duration = Duration::from_millis(12);
+/// Hold duration between `mouseDown` and `mouseUp` on a click so web/app hit-testing registers it.
+const CLICK_PRESS_HOLD: Duration = Duration::from_millis(22);
+/// Settle pause after `mouseMoved` before `mouseDown` on drag/stroke.
+const DRAG_HOVER_SETTLE: Duration = Duration::from_millis(15);
+/// Grab hold duration after `mouseDown` before moving on drag/stroke.
+const DRAG_GRAB_HOLD: Duration = Duration::from_millis(20);
+/// Dwell duration at destination before `mouseUp` on drag/stroke.
+const DRAG_END_DWELL: Duration = Duration::from_millis(20);
 /// Default drag duration when the caller passes `0`.
-const DEFAULT_DRAG_DURATION_MS: u64 = 180;
+const DEFAULT_DRAG_DURATION_MS: u64 = 240;
+/// Character length threshold above which non-terminal `type_text` uses guarded clipboard paste.
+const CLIPBOARD_PASTE_CHAR_THRESHOLD: usize = 48;
+/// Pause after posting `Cmd+V` so the target app reads the pasteboard before restore.
+const CLIPBOARD_PASTE_SETTLE: Duration = Duration::from_millis(100);
 
 /// Native in-memory screen capture JPEG quality (`0.0..=1.0`).
 const MACOS_CAPTURE_JPEG_QUALITY: f64 = 0.65;
@@ -4789,16 +4803,37 @@ fn resolve_display_scale_factor(
     .unwrap_or(1.0)
 }
 
-/// Downscales `src_image` to `(dst_w, dst_h)` in memory using a CoreGraphics bitmap context.
-/// Returns `None` if CoreGraphics fails to allocate the bitmap context or output image.
-fn downscale_cg_image(src_image: CFTypeRef, dst_w: u32, dst_h: u32) -> Option<CfRef> {
+fn last_macos_luma_thumb() -> &'static Mutex<Option<Vec<u8>>> {
+    static THUMB: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
+    THUMB.get_or_init(|| Mutex::new(None))
+}
+
+fn store_last_macos_luma_thumb(thumb: Option<Vec<u8>>) {
+    if let Ok(mut guard) = last_macos_luma_thumb().lock() {
+        *guard = thumb;
+    }
+}
+
+/// Renders `src_image` into an owned `(dst_w, dst_h)` BGRA bitmap context, computes the pre-JPEG
+/// `96x54` luma thumbnail from the raw pixels, optionally composites a visual red calibration
+/// crosshair at `marker_px`, and returns the resulting `CGImage` plus the luma thumbnail.
+fn render_cg_image_with_luma_and_marker(
+    src_image: CFTypeRef,
+    dst_w: u32,
+    dst_h: u32,
+    marker_px: Option<(i32, i32)>,
+) -> Option<(CfRef, Option<Vec<u8>>)> {
     if src_image.is_null() || dst_w == 0 || dst_h == 0 {
         return None;
     }
+    let byte_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)?
+        .checked_mul(4)?;
+    let mut bgra = vec![0u8; byte_len];
     unsafe {
         let color_space = CfRef::from_owned(CGColorSpaceCreateDeviceRGB())?;
         let ctx = CGBitmapContextCreate(
-            std::ptr::null_mut(),
+            bgra.as_mut_ptr().cast::<c_void>(),
             dst_w as usize,
             dst_h as usize,
             8,
@@ -4818,9 +4853,18 @@ fn downscale_cg_image(src_image: CFTypeRef, dst_w: u32, dst_h: u32) -> Option<Cf
             },
         };
         CGContextDrawImage(ctx, draw_rect, src_image);
-        let scaled = CfRef::from_owned(CGBitmapContextCreateImage(ctx));
+
+        // Compute the 96x54 luma thumbnail from raw decoded pixels BEFORE compositing any marker
+        // or JPEG encoding so frame diffing is unaffected by compression or crosshair overlays.
+        let luma_thumb = crate::compute_luma_thumb_96x54(&bgra, dst_w as usize, dst_h as usize);
+
+        if let Some((px, py)) = marker_px {
+            crate::draw_red_crosshair_bgra(&mut bgra, dst_w as usize, dst_h as usize, px, py);
+        }
+
+        let image = CfRef::from_owned(CGBitmapContextCreateImage(ctx));
         CGContextRelease(ctx);
-        scaled
+        image.map(|img| (img, luma_thumb))
     }
 }
 
@@ -4969,12 +5013,14 @@ fn active_window_crop_rect_for_pid(frontmost_pid: u32, display: &DisplayBounds) 
 
 /// Captures either the primary macOS display (`crop_rect == None`) or a display-local
 /// active-window crop (`crop_rect == Some(rect)`) directly in memory via CoreGraphics + ImageIO
-/// JPEG with zero disk I/O and zero subprocess spawns.
-fn capture_rect_cg_jpeg_with_options(
+/// JPEG with zero disk I/O and zero subprocess spawns, optionally compositing a red calibration
+/// crosshair at `marker_logical` before JPEG encoding.
+fn capture_rect_cg_jpeg_with_options_and_marker(
     display: &DisplayBounds,
     crop_rect: Option<RectF>,
     max_dim: u32,
     jpeg_quality: f64,
+    marker_logical: Option<(f32, f32)>,
 ) -> Option<PngFrame> {
     let display_id = unsafe { CGMainDisplayID() };
     let (raw_image, logical_rect) = match crop_rect {
@@ -5006,21 +5052,27 @@ fn capture_rect_cg_jpeg_with_options(
     }
 
     let (dst_w, dst_h) = crate::compute_downscaled_dimensions_max_dim(src_w, src_h, max_dim);
-    let scaled_image = if dst_w < src_w || dst_h < src_h {
-        Some(downscale_cg_image(raw_image.as_ptr(), dst_w, dst_h)?)
-    } else {
-        None
-    };
-    let image_to_encode = scaled_image
-        .as_ref()
-        .map_or(raw_image.as_ptr(), CfRef::as_ptr);
+    let marker_px = marker_logical.and_then(|(lx, ly)| {
+        if lx.is_finite() && ly.is_finite() && logical_rect.width > 0.0 && logical_rect.height > 0.0
+        {
+            let px = ((lx - logical_rect.x) / logical_rect.width * dst_w as f32).round() as i32;
+            let py = ((ly - logical_rect.y) / logical_rect.height * dst_h as f32).round() as i32;
+            Some((px, py))
+        } else {
+            None
+        }
+    });
+
+    let (rendered_image, luma_thumb) =
+        render_cg_image_with_luma_and_marker(raw_image.as_ptr(), dst_w, dst_h, marker_px)?;
+    store_last_macos_luma_thumb(luma_thumb);
 
     let clamped_quality = if jpeg_quality.is_finite() {
         jpeg_quality.clamp(0.1, 1.0)
     } else {
         MACOS_CAPTURE_JPEG_QUALITY
     };
-    let jpeg_bytes = encode_cg_image_to_jpeg(image_to_encode, clamped_quality)?;
+    let jpeg_bytes = encode_cg_image_to_jpeg(rendered_image.as_ptr(), clamped_quality)?;
     if jpeg_bytes.is_empty() {
         return None;
     }
@@ -5032,6 +5084,15 @@ fn capture_rect_cg_jpeg_with_options(
         PngFrame::new(width, height, scale_factor, jpeg_bytes)
             .with_origin(logical_rect.x, logical_rect.y),
     )
+}
+
+fn capture_rect_cg_jpeg_with_options(
+    display: &DisplayBounds,
+    crop_rect: Option<RectF>,
+    max_dim: u32,
+    jpeg_quality: f64,
+) -> Option<PngFrame> {
+    capture_rect_cg_jpeg_with_options_and_marker(display, crop_rect, max_dim, jpeg_quality, None)
 }
 
 fn capture_rect_cg_jpeg(display: &DisplayBounds, crop_rect: Option<RectF>) -> Option<PngFrame> {
@@ -5226,6 +5287,37 @@ pub fn ocr_all_labels(frame: &PngFrame) -> Vec<crate::OcrLabel> {
 }
 
 impl ScreenCapture for MacOsPlatform {
+    fn capture_screen_with_marker(
+        &self,
+        marker_logical: Option<(f32, f32)>,
+    ) -> PlatformResult<PngFrame> {
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            return Err(PlatformError::PermissionDenied(
+                "macOS Screen Recording permission is required (System Settings > Privacy & Security > Screen & System Audio Recording)".into(),
+            ));
+        }
+
+        let display = self.display_bounds()?;
+        if let Some(frame) = capture_rect_cg_jpeg_with_options_and_marker(
+            &display,
+            None,
+            DEFAULT_CAPTURE_MAX_WIDTH,
+            MACOS_CAPTURE_JPEG_QUALITY,
+            marker_logical,
+        ) {
+            return Ok(frame);
+        }
+
+        self.capture_primary_png()
+    }
+
+    fn latest_luma_thumb_96x54(&self) -> Option<Vec<u8>> {
+        last_macos_luma_thumb()
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
     fn capture_primary_with_max_dim(&self, max_dim: u32, quality: f32) -> PlatformResult<PngFrame> {
         if !unsafe { CGPreflightScreenCaptureAccess() } {
             return Err(PlatformError::PermissionDenied(
@@ -5910,14 +6002,189 @@ fn resolve_macos_key_chord(chord: &str) -> PlatformResult<(u16, u64)> {
     parse_macos_chord(chord)
 }
 
+/// Smoothstep easing curve `t^2 * (3 - 2t)` for natural pointer acceleration and deceleration.
+fn smoothstep(t: f64) -> f64 {
+    let clamped = t.clamp(0.0, 1.0);
+    clamped * clamped * (3.0 - 2.0 * clamped)
+}
+
+/// Samples a smooth Catmull-Rom spline through `points` (with clamped endpoints) so multi-point
+/// canvas strokes follow natural curves while passing through every control point.
+fn sample_catmull_rom_polyline(
+    points: &[(f32, f32)],
+    samples_per_segment: usize,
+) -> Vec<(f32, f32)> {
+    if points.len() < 2 {
+        return points.to_vec();
+    }
+    let steps = samples_per_segment.max(1);
+    let n = points.len();
+    let mut out = Vec::with_capacity((n - 1) * steps + 1);
+    out.push(points[0]);
+
+    for i in 0..(n - 1) {
+        let p0 = if i == 0 { points[0] } else { points[i - 1] };
+        let p1 = points[i];
+        let p2 = points[i + 1];
+        let p3 = if i + 2 < n {
+            points[i + 2]
+        } else {
+            points[n - 1]
+        };
+
+        for s in 1..=steps {
+            let t = s as f32 / steps as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let x = 0.5
+                * ((2.0 * p1.0)
+                    + (-p0.0 + p2.0) * t
+                    + (2.0 * p0.0 - 5.0 * p1.0 + 4.0 * p2.0 - p3.0) * t2
+                    + (-p0.0 + 3.0 * p1.0 - 3.0 * p2.0 + p3.0) * t3);
+            let y = 0.5
+                * ((2.0 * p1.1)
+                    + (-p0.1 + p2.1) * t
+                    + (2.0 * p0.1 - 5.0 * p1.1 + 4.0 * p2.1 - p3.1) * t2
+                    + (-p0.1 + 3.0 * p1.1 - 3.0 * p2.1 + p3.1) * t3);
+            out.push((x, y));
+        }
+    }
+    // Pin the final sample strictly to the requested endpoint.
+    if let Some(last) = out.last_mut() {
+        *last = points[n - 1];
+    }
+    out
+}
+
+/// Returns `true` when `type_text` should use the guarded clipboard paste+restore fast path:
+/// non-ASCII (CJK/emoji), multiline, or `> 48` char strings outside terminal emulators.
+fn should_use_clipboard_paste(text: &str, is_terminal: bool) -> bool {
+    if is_terminal || text.is_empty() {
+        return false;
+    }
+    !text.is_ascii()
+        || text.contains('\n')
+        || text.contains('\r')
+        || text.chars().count() > CLIPBOARD_PASTE_CHAR_THRESHOLD
+}
+
+unsafe fn msg_send_bool_id_id(receiver: ObjcId, sel: ObjcSel, arg1: ObjcId, arg2: ObjcId) -> bool {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcId) -> bool =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel, arg1, arg2) }
+}
+
+impl MacOsPlatform {
+    /// Pastes `text` via `NSPasteboard` + `Cmd+V` and restores the previous string clipboard
+    /// entry only if `changeCount` still matches our write (never clobbering user copies).
+    fn paste_text_via_clipboard(&self, text: &str) -> PlatformResult<bool> {
+        let Some(uti) = cf_string_from_str("public.utf8-plain-text") else {
+            return Ok(false);
+        };
+        let Some(new_ns_str) = cf_string_from_str(text) else {
+            return Ok(false);
+        };
+
+        let (prev_text, our_change_count) = unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+            if pb_cls.is_null() {
+                objc_autoreleasePoolPop(pool);
+                return Ok(false);
+            }
+            let pb = msg_send_id0(pb_cls, objc_sel(c"generalPasteboard"));
+            if pb.is_null() {
+                objc_autoreleasePoolPop(pool);
+                return Ok(false);
+            }
+
+            let prev_obj = msg_send_id_id(pb, objc_sel(c"stringForType:"), uti.as_ptr() as ObjcId);
+            let prev_text = if !prev_obj.is_null() {
+                let utf8 = msg_send_id0(prev_obj, objc_sel(c"UTF8String"));
+                if !utf8.is_null() {
+                    Some(
+                        CStr::from_ptr(utf8.cast::<c_char>())
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let _ = msg_send_isize0(pb, objc_sel(c"clearContents"));
+            let ok = msg_send_bool_id_id(
+                pb,
+                objc_sel(c"setString:forType:"),
+                new_ns_str.as_ptr() as ObjcId,
+                uti.as_ptr() as ObjcId,
+            );
+            if !ok {
+                if let Some(prev) = prev_text.as_deref()
+                    && let Some(prev_cf) = cf_string_from_str(prev)
+                {
+                    let _ = msg_send_isize0(pb, objc_sel(c"clearContents"));
+                    let _ = msg_send_bool_id_id(
+                        pb,
+                        objc_sel(c"setString:forType:"),
+                        prev_cf.as_ptr() as ObjcId,
+                        uti.as_ptr() as ObjcId,
+                    );
+                }
+                objc_autoreleasePoolPop(pool);
+                return Ok(false);
+            }
+            let change_count = msg_send_isize0(pb, objc_sel(c"changeCount"));
+            objc_autoreleasePoolPop(pool);
+            (prev_text, change_count)
+        };
+
+        let paste_res = self.press_keys("Cmd+V");
+        std::thread::sleep(CLIPBOARD_PASTE_SETTLE);
+
+        // Restore previous clipboard string ONLY if nothing else wrote to the pasteboard.
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+            if !pb_cls.is_null() {
+                let pb = msg_send_id0(pb_cls, objc_sel(c"generalPasteboard"));
+                if !pb.is_null() {
+                    let current_count = msg_send_isize0(pb, objc_sel(c"changeCount"));
+                    if current_count == our_change_count {
+                        let _ = msg_send_isize0(pb, objc_sel(c"clearContents"));
+                        if let Some(prev) = prev_text.as_deref()
+                            && let Some(prev_cf) = cf_string_from_str(prev)
+                        {
+                            let _ = msg_send_bool_id_id(
+                                pb,
+                                objc_sel(c"setString:forType:"),
+                                prev_cf.as_ptr() as ObjcId,
+                                uti.as_ptr() as ObjcId,
+                            );
+                        }
+                    }
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+        }
+
+        paste_res?;
+        Ok(true)
+    }
+}
+
 impl InputInjector for MacOsPlatform {
     fn click(&self, x: f32, y: f32, button: MouseButton) -> PlatformResult<()> {
         self.ensure_accessibility()?;
         let pt = Self::validated_point(x, y)?;
         let (down_type, up_type, cg_button) = Self::mouse_event_pair(button);
-        // Move first so hover/first-mouse tracking state is warm before the press lands.
+        // Move first and settle 12ms so hover/first-mouse tracking state is warm before press.
         Self::post_mouse_event(K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT, None)?;
+        std::thread::sleep(CLICK_HOVER_SETTLE);
         Self::post_mouse_event(down_type, pt, cg_button, Some(1))?;
+        std::thread::sleep(CLICK_PRESS_HOLD);
         Self::post_mouse_event(up_type, pt, cg_button, Some(1))
     }
 
@@ -5926,11 +6193,14 @@ impl InputInjector for MacOsPlatform {
         let pt = Self::validated_point(x, y)?;
         let (down_type, up_type, cg_button) = Self::mouse_event_pair(button);
         Self::post_mouse_event(K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT, None)?;
+        std::thread::sleep(CLICK_HOVER_SETTLE);
         Self::post_mouse_event(down_type, pt, cg_button, Some(1))?;
+        std::thread::sleep(CLICK_PRESS_HOLD);
         Self::post_mouse_event(up_type, pt, cg_button, Some(1))?;
         // A short gap lets AppKit/Chromium advance click-count state before the second click.
         std::thread::sleep(DOUBLE_CLICK_GAP);
         Self::post_mouse_event(down_type, pt, cg_button, Some(2))?;
+        std::thread::sleep(CLICK_PRESS_HOLD);
         Self::post_mouse_event(up_type, pt, cg_button, Some(2))
     }
 
@@ -5957,17 +6227,20 @@ impl InputInjector for MacOsPlatform {
             duration_ms.min(10_000)
         });
         let steps = drag_step_count(duration).max(1);
-        // Warm hover/first-mouse state, then press at the origin.
+        // Warm hover/first-mouse state (15ms), press, and hold (20ms) so canvas/drag handlers grab.
         Self::post_mouse_event(K_CG_EVENT_MOUSE_MOVED, from, K_CG_MOUSE_BUTTON_LEFT, None)?;
+        std::thread::sleep(DRAG_HOVER_SETTLE);
         Self::post_mouse_event(
             K_CG_EVENT_LEFT_MOUSE_DOWN,
             from,
             K_CG_MOUSE_BUTTON_LEFT,
             Some(1),
         )?;
+        std::thread::sleep(DRAG_GRAB_HOLD);
         let started = Instant::now();
         for step in 1..=steps {
             let progress = step as f64 / steps as f64;
+            let eased = smoothstep(progress);
             // Pace each dragged event against absolute elapsed time so timer coalescing on
             // `sleep` does not stretch the drag far past the requested duration.
             let target = duration.mul_f64(progress);
@@ -5976,8 +6249,8 @@ impl InputInjector for MacOsPlatform {
                 std::thread::sleep(target - elapsed);
             }
             let pt = CGPoint {
-                x: from.x + (to.x - from.x) * progress,
-                y: from.y + (to.y - from.y) * progress,
+                x: from.x + (to.x - from.x) * eased,
+                y: from.y + (to.y - from.y) * eased,
             };
             Self::post_mouse_event(
                 K_CG_EVENT_LEFT_MOUSE_DRAGGED,
@@ -5986,10 +6259,68 @@ impl InputInjector for MacOsPlatform {
                 None,
             )?;
         }
-        // Always release the button at the destination, even if a dragged event failed above.
+        // Dwell at destination (20ms) before release so drop targets settle cleanly.
+        std::thread::sleep(DRAG_END_DWELL);
         Self::post_mouse_event(
             K_CG_EVENT_LEFT_MOUSE_UP,
             to,
+            K_CG_MOUSE_BUTTON_LEFT,
+            Some(1),
+        )
+    }
+
+    fn stroke(&self, points: &[(f32, f32)], duration_ms: u64) -> PlatformResult<()> {
+        self.ensure_accessibility()?;
+        if points.len() < 2 {
+            return Err(PlatformError::InvalidInput(
+                "stroke requires at least 2 points".into(),
+            ));
+        }
+        for &(x, y) in points {
+            let _ = Self::validated_point(x, y)?;
+        }
+        let sampled = sample_catmull_rom_polyline(points, 8);
+        let first = Self::validated_point(sampled[0].0, sampled[0].1)?;
+        let last_pt = sampled[sampled.len() - 1];
+        let last = Self::validated_point(last_pt.0, last_pt.1)?;
+        let duration = Duration::from_millis(if duration_ms == 0 {
+            DEFAULT_DRAG_DURATION_MS
+        } else {
+            duration_ms.min(10_000)
+        });
+
+        Self::post_mouse_event(K_CG_EVENT_MOUSE_MOVED, first, K_CG_MOUSE_BUTTON_LEFT, None)?;
+        std::thread::sleep(DRAG_HOVER_SETTLE);
+        Self::post_mouse_event(
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            first,
+            K_CG_MOUSE_BUTTON_LEFT,
+            Some(1),
+        )?;
+        std::thread::sleep(DRAG_GRAB_HOLD);
+
+        let total_steps = (sampled.len() - 1).max(1);
+        let started = Instant::now();
+        for (idx, &(sx, sy)) in sampled.iter().enumerate().skip(1) {
+            let progress = idx as f64 / total_steps as f64;
+            let target = duration.mul_f64(progress);
+            let elapsed = started.elapsed();
+            if target > elapsed {
+                std::thread::sleep(target - elapsed);
+            }
+            let pt = Self::validated_point(sx, sy)?;
+            Self::post_mouse_event(
+                K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                pt,
+                K_CG_MOUSE_BUTTON_LEFT,
+                None,
+            )?;
+        }
+
+        std::thread::sleep(DRAG_END_DWELL);
+        Self::post_mouse_event(
+            K_CG_EVENT_LEFT_MOUSE_UP,
+            last,
             K_CG_MOUSE_BUTTON_LEFT,
             Some(1),
         )
@@ -6010,6 +6341,15 @@ impl InputInjector for MacOsPlatform {
         let is_terminal = frontmost
             .as_ref()
             .is_some_and(|app| is_terminal_app(&app.name, app.bundle_id.as_deref()));
+
+        // Guarded clipboard paste+restore fast path for non-ASCII (CJK/emoji), multiline, or
+        // long (> 48 char) text outside terminal emulators.
+        if should_use_clipboard_paste(text, is_terminal)
+            && self.paste_text_via_clipboard(text).unwrap_or(false)
+        {
+            std::thread::sleep(POST_TYPE_SETTLE_GAP);
+            return Ok(());
+        }
         let source_guard = private_event_source();
         let source = source_guard
             .as_ref()
@@ -8019,5 +8359,74 @@ mod popover_anchor_tests {
         assert!(should_enrich_datetime_segment_title("PM", Some("pm")));
         assert!(!should_enrich_datetime_segment_title("hour", Some("12")));
         assert!(!should_enrich_datetime_segment_title("AM/PM", Some("PM")));
+    }
+
+    #[test]
+    fn sample_catmull_rom_polyline_starts_and_ends_at_control_points() {
+        let pts = [(10.0, 20.0), (50.0, 80.0), (110.0, 40.0)];
+        let sampled = sample_catmull_rom_polyline(&pts, 6);
+        assert_eq!(sampled.len(), 13);
+        assert_eq!(sampled[0], pts[0]);
+        assert_eq!(*sampled.last().unwrap(), pts[2]);
+        assert!(sampled.iter().all(|(x, y)| x.is_finite() && y.is_finite()));
+    }
+
+    #[test]
+    fn should_use_clipboard_paste_respects_terminals_ascii_and_length() {
+        assert!(!should_use_clipboard_paste("", false));
+        assert!(!should_use_clipboard_paste("short ascii", false));
+        assert!(should_use_clipboard_paste("line 1\nline 2", false));
+        assert!(should_use_clipboard_paste("hello 世界", false));
+        assert!(should_use_clipboard_paste(&"a".repeat(49), false));
+        assert!(!should_use_clipboard_paste(&"a".repeat(48), false));
+        // Terminal emulators always keep CGEvent typing.
+        assert!(!should_use_clipboard_paste("line 1\nline 2", true));
+        assert!(!should_use_clipboard_paste("hello 世界", true));
+        assert!(!should_use_clipboard_paste(&"a".repeat(120), true));
+    }
+
+    #[test]
+    fn decode_image_to_luma_96x54_decodes_real_cg_jpeg_pixels() {
+        // Build two 192x108 BGRA images (dark vs bright), encode via CoreGraphics JPEG,
+        // and verify decode_image_to_luma_96x54 recovers accurate decoded luma values.
+        let make_jpeg = |fill: u8| -> Vec<u8> {
+            let w = 192u32;
+            let h = 108u32;
+            let mut bgra = vec![fill; (w * h * 4) as usize];
+            unsafe {
+                let cs = CfRef::from_owned(CGColorSpaceCreateDeviceRGB()).expect("colorspace");
+                let ctx = CGBitmapContextCreate(
+                    bgra.as_mut_ptr().cast::<c_void>(),
+                    w as usize,
+                    h as usize,
+                    8,
+                    (w as usize) * 4,
+                    cs.as_ptr(),
+                    K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST | K_CG_BITMAP_BYTE_ORDER_32_LITTLE,
+                );
+                assert!(!ctx.is_null());
+                let img = CfRef::from_owned(CGBitmapContextCreateImage(ctx)).expect("CGImage");
+                CGContextRelease(ctx);
+                encode_cg_image_to_jpeg(img.as_ptr(), 0.75).expect("JPEG bytes")
+            }
+        };
+
+        let dark_jpeg = make_jpeg(30);
+        let bright_jpeg = make_jpeg(220);
+
+        let dark_luma = crate::decode_image_to_luma_96x54(&dark_jpeg).expect("dark decoded");
+        let bright_luma = crate::decode_image_to_luma_96x54(&bright_jpeg).expect("bright decoded");
+        assert_eq!(dark_luma.len(), cue_core::cv_watch::GRID_PIXELS);
+        assert_eq!(bright_luma.len(), cue_core::cv_watch::GRID_PIXELS);
+
+        let dark_mean: f32 =
+            dark_luma.iter().map(|&v| f32::from(v)).sum::<f32>() / dark_luma.len() as f32;
+        let bright_mean: f32 =
+            bright_luma.iter().map(|&v| f32::from(v)).sum::<f32>() / bright_luma.len() as f32;
+        assert!(dark_mean < 45.0, "expected dark mean < 45, got {dark_mean}");
+        assert!(
+            bright_mean > 205.0,
+            "expected bright mean > 205, got {bright_mean}"
+        );
     }
 }

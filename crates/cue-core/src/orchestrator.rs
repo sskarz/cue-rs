@@ -673,9 +673,14 @@ fn is_wait_seconds_step(step: &ActionStep) -> bool {
     step.kind == ActionKind::KeyCombo && step.target.trim().starts_with("__cue_wait_seconds__:")
 }
 
-/// Returns `true` when `step` is an encoded pointer drag action (`__cue_drag__:...`).
+/// Returns `true` when `step` is an encoded pointer drag or stroke action
+/// (`__cue_drag__:...` or `__cue_stroke__:...`).
 fn is_drag_step(step: &ActionStep) -> bool {
-    step.kind == ActionKind::Click && step.target.trim().starts_with("__cue_drag__:")
+    if step.kind != ActionKind::Click {
+        return false;
+    }
+    let target = step.target.trim();
+    target.starts_with("__cue_drag__:") || target.starts_with("__cue_stroke__:")
 }
 
 /// Post-action verification gate evaluated before accepting [`PlannerOutput::Done`].
@@ -964,7 +969,7 @@ const COMMIT_ACTION_KEYWORDS: &[&str] = &["submit", "confirm", "send", "save", "
 
 /// Terminal commit control labels that immediately bypass post-action visual completion checks.
 const TERMINAL_COMMIT_KEYWORDS: &[&str] = &[
-    "submit", "send", "save", "ok", "confirm", "done", "close", "apply", "login",
+    "submit", "send", "save", "ok", "confirm", "done", "close", "apply", "login", "finish",
 ];
 
 /// Entry/navigation control verbs that open or enter a workspace without completing task work.
@@ -1191,12 +1196,44 @@ fn is_entry_verb_phrase(raw: &str) -> bool {
         .any(|kw| contains_ascii_word(&cleaned, kw))
 }
 
+/// Parses an opaque snapshot-scoped AX control ID (`c1`, `c2`, ...).
+fn parse_snapshot_control_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let digits = trimmed.strip_prefix('c')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok().filter(|&n| n >= 1)?;
+    Some(trimmed)
+}
+
+/// Looks up a formatted control line in `visible_controls` matching snapshot ID `cN`
+/// (for example `[c4 btn "Submit" (500,720)]`).
+fn find_visible_control_by_id<'a>(
+    visible_controls: &'a [String],
+    control_id: &str,
+) -> Option<&'a str> {
+    visible_controls.iter().find_map(|control| {
+        let rest = control.trim().strip_prefix('[')?;
+        let (id, _) = rest.split_once(' ')?;
+        id.eq_ignore_ascii_case(control_id)
+            .then_some(control.as_str())
+    })
+}
+
 /// Returns `true` when `step` is an entry or navigation action (`OpenApp`, `OpenUrl`, or
 /// clicking an entry verb control) rather than substantive task work.
 fn is_entry_or_navigation_step(step: &ActionStep, state_before: &WorldState) -> bool {
     match step.kind {
         ActionKind::OpenApp | ActionKind::OpenUrl => true,
         ActionKind::Click if !is_drag_step(step) => {
+            if let Some(control_id) = parse_snapshot_control_id(&step.target) {
+                if step.label.as_deref().is_some_and(is_entry_verb_phrase) {
+                    return true;
+                }
+                return find_visible_control_by_id(&state_before.visible_controls, control_id)
+                    .is_some_and(is_entry_verb_phrase);
+            }
             if let Some((cx, cy)) = parse_xy_pair(&step.target) {
                 if step.label.as_deref().is_some_and(is_entry_verb_phrase) {
                     return true;
@@ -1262,6 +1299,14 @@ fn is_terminal_commit_step(
     if matches_terminal_commit_label(&target_lower) || matches_terminal_commit_label(&label_lower) {
         return true;
     }
+    if let Some(control_id) = parse_snapshot_control_id(&step.target) {
+        return find_visible_control_by_id(&state_before.visible_controls, control_id).is_some_and(
+            |control| {
+                let lower = control.to_ascii_lowercase();
+                matches_terminal_commit_label(&lower) && !contains_ascii_word(&lower, "disabled")
+            },
+        );
+    }
     if let Some((cx, cy)) = parse_xy_pair(&step.target) {
         return state_before.visible_controls.iter().any(|control| {
             let lower = control.to_ascii_lowercase();
@@ -1322,6 +1367,17 @@ fn is_commit_action_step(
         .any(|kw| contains_ascii_word(&target_lower, kw) || contains_ascii_word(&label_lower, kw))
     {
         return true;
+    }
+    if let Some(control_id) = parse_snapshot_control_id(&step.target) {
+        return find_visible_control_by_id(&state_before.visible_controls, control_id).is_some_and(
+            |control| {
+                let lower = control.to_ascii_lowercase();
+                let matches_commit = COMMIT_ACTION_KEYWORDS
+                    .iter()
+                    .any(|kw| contains_ascii_word(&lower, kw));
+                matches_commit && !contains_ascii_word(&lower, "disabled")
+            },
+        );
     }
     if let Some((cx, cy)) = parse_xy_pair(&step.target) {
         return state_before.visible_controls.iter().any(|control| {
@@ -3197,6 +3253,7 @@ fn settle_delay(step: &ActionStep) -> Duration {
         ActionKind::OpenApp | ActionKind::OpenUrl => Duration::from_millis(4000),
         ActionKind::KeyCombo if is_submit_key_target(&step.target) => Duration::from_millis(800),
         ActionKind::KeyCombo if is_wait_seconds_step(step) => Duration::ZERO,
+        ActionKind::Click if is_drag_step(step) => DRAG_SETTLE_DELAY,
         _ => Duration::from_millis(150),
     }
 }
@@ -3402,6 +3459,8 @@ fn return_outcome_unverified(before: &WorldState, after: &WorldState) -> bool {
 const SETTLE_FIRST_POLL: Duration = Duration::from_millis(30);
 /// Poll cadence while waiting for a launch/navigation to change observable state.
 const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(40);
+/// Single fixed settle delay after a coordinate pointer drag or stroke before observing once.
+const DRAG_SETTLE_DELAY: Duration = Duration::from_millis(120);
 
 /// Short pause between back-to-back keyboard-only steps in a warm SWM skill replay.
 /// Keystrokes are queued in order by the target app, so no full settle or fresh desktop
@@ -3519,8 +3578,23 @@ async fn observe_settled_with_mode<E: StepExecutor>(
     full_final_observe: bool,
 ) -> Result<WorldState, OrchestratorError> {
     let light_poll = executor.uses_light_observe();
+    if is_wait_seconds_step(step) {
+        // The timed wait already slept for the requested duration; capture a single fresh
+        // observation immediately with no extra settle sleep or polling loop.
+        return if !full_final_observe && light_poll {
+            let light = executor.observe_light().await?;
+            Ok(merge_light_observation(before, &light))
+        } else {
+            executor.observe().await
+        };
+    }
     if !waits_for_desktop_change(step) {
-        tokio::time::sleep(settle_delay(step)).await;
+        // In-app clicks and coordinate drags/strokes wait one brief fixed settle delay and
+        // capture a single observation instead of polling accessibility APIs in a loop.
+        let delay = settle_delay(step);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         return if !full_final_observe && light_poll {
             let light = executor.observe_light().await?;
             Ok(merge_light_observation(before, &light))
@@ -8809,5 +8883,198 @@ mod tests {
                 .any(|m| m.contains("validationFeedback(scroll_oscillation)")),
             "expected scroll_oscillation feedback in history: {feedback_messages:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn ended_with_terminal_commit_matches_control_id_by_label_or_visible_control() {
+        let submit_state = WorldState {
+            frontmost_app: "Browser".into(),
+            window_title: "Form".into(),
+            visible_controls: vec![
+                "[c1 input \"Name\" (300,200)]".into(),
+                "[c4 btn \"Submit\" (500,720)]".into(),
+                "[c5 btn \"Finish\" (500,780)]".into(),
+                "[c6 btn \"Submit\" disabled (500,840)]".into(),
+                "[c7 btn \"Next\" (500,900)]".into(),
+            ],
+            ..Default::default()
+        };
+
+        // 1. Control ID target with terminal commit label on the step itself.
+        let with_label = vec![(
+            ActionStep::new(ActionKind::Click, "c4").with_label("Submit"),
+            WorldState::default(),
+        )];
+        assert!(ended_with_terminal_commit(&with_label));
+
+        // 2. Control ID target without step.label resolves against state_before.visible_controls.
+        let by_control_id = vec![(
+            ActionStep::new(ActionKind::Click, "c4"),
+            submit_state.clone(),
+        )];
+        assert!(ended_with_terminal_commit(&by_control_id));
+
+        // 3. Finish control ID also counts as terminal commit.
+        let finish_id = vec![(
+            ActionStep::new(ActionKind::Click, "c5"),
+            submit_state.clone(),
+        )];
+        assert!(ended_with_terminal_commit(&finish_id));
+
+        // 4. Disabled Submit control ID does NOT count as terminal commit.
+        let disabled_id = vec![(
+            ActionStep::new(ActionKind::Click, "c6"),
+            submit_state.clone(),
+        )];
+        assert!(!ended_with_terminal_commit(&disabled_id));
+
+        // 5. Non-terminal control ID (Next) does NOT count as terminal commit.
+        let next_id = vec![(
+            ActionStep::new(ActionKind::Click, "c7"),
+            submit_state.clone(),
+        )];
+        assert!(!ended_with_terminal_commit(&next_id));
+
+        // 6. End-to-end: short <= 4-turn run ending in Click("c4") bypasses System 2 reflector.
+        struct CountingReflector {
+            calls: Arc<AtomicUsize>,
+        }
+        impl ActionReflector for CountingReflector {
+            fn reflect<'a>(
+                &'a self,
+                _goal: &'a str,
+                _world: &'a WorldState,
+                _history: &'a [StepRecord],
+                _milestones: &'a [String],
+                _trigger_reason: ReflectorTrigger,
+            ) -> BoxFuture<'a, Result<ReflectorVerdict, OrchestratorError>> {
+                let calls = Arc::clone(&self.calls);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(ReflectorVerdict {
+                        task_completed: false,
+                        should_continue: true,
+                        next_action_plan: Some("Retry".into()),
+                        summary: Some("Should not be called".into()),
+                    })
+                })
+            }
+        }
+
+        let reflect_calls = Arc::new(AtomicUsize::new(0));
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MockExecutor::new(submit_state),
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "c4")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Submitted".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::disabled())
+        .with_reflector(Arc::new(CountingReflector {
+            calls: Arc::clone(&reflect_calls),
+        }));
+
+        let result = orch.run_goal("Submit the form").await.unwrap();
+        assert_eq!(result.final_pose, CuePose::Done);
+        assert_eq!(
+            reflect_calls.load(Ordering::SeqCst),
+            0,
+            "short cN terminal commit must bypass System 2 reflector via fast_committed_done"
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_settled_does_single_observe_without_polling_for_wait_and_drag() {
+        struct CountingLightExecutor {
+            full_observes: AtomicUsize,
+            light_observes: AtomicUsize,
+            state: WorldState,
+        }
+        impl StepExecutor for CountingLightExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.full_observes.fetch_add(1, Ordering::SeqCst);
+                let s = self.state.clone();
+                Box::pin(async move { Ok(s) })
+            }
+            fn uses_light_observe(&self) -> bool {
+                true
+            }
+            fn observe_light(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.light_observes.fetch_add(1, Ordering::SeqCst);
+                let s = self.state.clone();
+                Box::pin(async move { Ok(s) })
+            }
+            fn execute_step(
+                &self,
+                _step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                Box::pin(async { Ok(StepOutput::ok("ok")) })
+            }
+        }
+
+        let before = WorldState {
+            frontmost_app: "Browser".into(),
+            window_title: "Canvas".into(),
+            page_url: "https://example.com/canvas".into(),
+            ..Default::default()
+        };
+
+        // 1. Timed wait: immediate single observe, zero light polls, zero extra sleep.
+        let wait_step = ActionStep::new(ActionKind::KeyCombo, "__cue_wait_seconds__:2000");
+        assert_eq!(settle_delay(&wait_step), Duration::ZERO);
+        let wait_exec = CountingLightExecutor {
+            full_observes: AtomicUsize::new(0),
+            light_observes: AtomicUsize::new(0),
+            state: before.clone(),
+        };
+        let started = Instant::now();
+        let _ = observe_settled(&wait_exec, &wait_step, &before)
+            .await
+            .unwrap();
+        let wait_elapsed = started.elapsed();
+        assert!(
+            wait_elapsed < Duration::from_millis(80),
+            "timed wait settle should not sleep again, took {wait_elapsed:?}"
+        );
+        assert_eq!(wait_exec.full_observes.load(Ordering::SeqCst), 1);
+        assert_eq!(wait_exec.light_observes.load(Ordering::SeqCst), 0);
+
+        // 2. Coordinate drag and stroke: fixed 120ms settle, single observe, zero light polls.
+        for target in [
+            "__cue_drag__:200,300->400,300",
+            "__cue_stroke__:200,300->400,300",
+        ] {
+            let drag_step = ActionStep::new(ActionKind::Click, target);
+            assert!(is_drag_step(&drag_step));
+            assert_eq!(settle_delay(&drag_step), DRAG_SETTLE_DELAY);
+            let drag_exec = CountingLightExecutor {
+                full_observes: AtomicUsize::new(0),
+                light_observes: AtomicUsize::new(0),
+                state: before.clone(),
+            };
+            let _ = observe_settled(&drag_exec, &drag_step, &before)
+                .await
+                .unwrap();
+            assert_eq!(
+                drag_exec.full_observes.load(Ordering::SeqCst),
+                1,
+                "expected single observe after {target}"
+            );
+            assert_eq!(
+                drag_exec.light_observes.load(Ordering::SeqCst),
+                0,
+                "expected zero light poll observes after {target}"
+            );
+        }
     }
 }

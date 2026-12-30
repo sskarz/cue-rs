@@ -35,6 +35,7 @@ use tracing::{debug, warn};
 use crate::config::resolve_codex_fast_mode_active;
 #[cfg(unix)]
 use crate::config::resolve_env_var;
+use crate::diagnostics;
 use crate::llm::{ImageAttachment, LlmMessage, LlmRole};
 
 /// ACP protocol version negotiated during `initialize`.
@@ -164,17 +165,22 @@ impl AcpAgentKind {
         }
     }
 
-    /// Returns `true` when `model` is empty or matches this agent's synthetic default ID.
+    /// Returns `true` when `model` is empty or matches any synthetic `acp/*` default ID.
     pub fn is_default_model_id(self, model: &str) -> bool {
         let trimmed = model.trim();
-        trimmed.is_empty() || trimmed == self.default_model_id()
+        trimmed.is_empty()
+            || trimmed == self.default_model_id()
+            || trimmed
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("acp/"))
     }
 
     /// Extracts a validated explicit model override for this agent, returning `None` for the
-    /// agent default or any invalid / flag-injecting model string.
+    /// agent default, any stale synthetic `acp/*` placeholder ID, or any invalid / flag-injecting
+    /// model string.
     pub fn resolve_model_override(self, model: &str) -> Option<&str> {
         let trimmed = model.trim();
-        if trimmed.is_empty() || trimmed == self.default_model_id() || !is_valid_model_id(trimmed) {
+        if self.is_default_model_id(trimmed) || !is_valid_model_id(trimmed) {
             None
         } else {
             Some(trimmed)
@@ -1429,6 +1435,14 @@ impl AcpSession {
                     "mimeType": img.media_type
                 }));
             }
+        } else if !input.images.is_empty() {
+            diagnostics::log_warn(
+                "acp",
+                format!(
+                    "images_dropped agent={agent_name} transport=acp_stdio count={} reason=agent_did_not_advertise_image_capability",
+                    input.images.len()
+                ),
+            );
         }
 
         let proc = self.process.as_mut().ok_or_else(|| AcpError::Closed {
@@ -1740,7 +1754,7 @@ impl AcpSession {
             capabilities: AcpCapabilities {
                 agent_name: "Codex".to_string(),
                 agent_version: version,
-                accepts_images: false,
+                accepts_images: true,
                 accepts_embedded_context: false,
             },
             session_id: thread_id,
@@ -1768,19 +1782,30 @@ impl AcpSession {
             detail: " (session closed)".to_string(),
         })?;
 
+        let mut input_items = vec![json!({
+            "type": "text",
+            "text": input.text,
+            "text_elements": []
+        })];
+        for img in &input.images {
+            input_items.push(json!({
+                "type": "image",
+                "url": format!("data:{};base64,{}", img.media_type, img.base64_data)
+            }));
+        }
+
         let req_id = proc.alloc_id();
         let mut turn_params = json!({
             "threadId": thread_id,
-            "input": [{
-                "type": "text",
-                "text": input.text,
-                "text_elements": []
-            }]
+            "input": input_items
         });
-        if let Some(model) = self.spec.model.as_deref()
-            && let Some(obj) = turn_params.as_object_mut()
-        {
-            obj.insert("model".to_string(), json!(model));
+        if let Some(obj) = turn_params.as_object_mut() {
+            if let Some(model) = self.spec.model.as_deref() {
+                obj.insert("model".to_string(), json!(model));
+            }
+            if let Some(effort) = resolve_codex_turn_effort() {
+                obj.insert("effort".to_string(), json!(effort));
+            }
         }
         proc.write_json(&json!({
             "id": req_id,
@@ -3165,17 +3190,45 @@ impl AcpClient {
     ) -> Result<(AcpPromptOutput, AcpTurnMetrics), AcpError> {
         let started = Instant::now();
         let input = format_messages_for_acp(messages);
+        let image_count = input.images.len();
         let effective_spec = match model {
             Some(m) => self.spec.clone().with_model(Some(m)),
             None => self.spec.clone(),
         };
-        let (mut sess, was_warm) = self.pool.acquire(&effective_spec, self.cwd.clone()).await?;
+        let (mut sess, was_warm) = match self.pool.acquire(&effective_spec, self.cwd.clone()).await
+        {
+            Ok(acquired) => acquired,
+            Err(err) => {
+                diagnostics::log_error(
+                    "acp",
+                    format!(
+                        "acquire_failed agent={} transport={:?} model={:?} elapsed_ms={} error={err}",
+                        effective_spec.agent.id(),
+                        effective_spec.transport,
+                        effective_spec.model,
+                        started.elapsed().as_millis()
+                    ),
+                );
+                return Err(err);
+            }
+        };
         let acquire_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         match sess.prompt(input, turn_timeout).await {
             Ok(out) => {
+                let accepts_images = sess.capabilities().accepts_images;
                 self.pool.release(sess).await;
                 let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                diagnostics::log_info(
+                    "acp",
+                    format!(
+                        "turn_ok agent={} transport={:?} model={:?} warm={was_warm} images={image_count} accepts_images={accepts_images} acquire_ms={acquire_ms:.1} total_ms={total_ms:.1} out_chars={}",
+                        effective_spec.agent.id(),
+                        effective_spec.transport,
+                        effective_spec.model,
+                        out.text.len()
+                    ),
+                );
                 Ok((
                     out,
                     AcpTurnMetrics {
@@ -3186,6 +3239,16 @@ impl AcpClient {
                 ))
             }
             Err(err) => {
+                let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                diagnostics::log_error(
+                    "acp",
+                    format!(
+                        "turn_err agent={} transport={:?} model={:?} warm={was_warm} images={image_count} acquire_ms={acquire_ms:.1} total_ms={total_ms:.1} error={err}",
+                        effective_spec.agent.id(),
+                        effective_spec.transport,
+                        effective_spec.model
+                    ),
+                );
                 if matches!(
                     err,
                     AcpError::Closed { .. } | AcpError::Timeout { .. } | AcpError::Io(_)
@@ -3203,6 +3266,25 @@ impl AcpClient {
     /// Closes any warm sessions for this client's agent in its pool.
     pub async fn close(&self) {
         self.pool.close_agent(self.spec.agent).await;
+    }
+}
+
+/// Resolves the reasoning effort sent on `codex app-server` `turn/start` calls.
+///
+/// Defaults to `"low"` for crisp, low-latency computer-use action planning.
+/// Set `CUE_CODEX_EFFORT=default` (or `inherit`) to defer to Codex's own config,
+/// or specify an explicit effort (`minimal`, `low`, `medium`, `high`).
+fn resolve_codex_turn_effort() -> Option<String> {
+    match std::env::var("CUE_CODEX_EFFORT") {
+        Ok(raw) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed.is_empty() || trimmed == "default" || trimmed == "inherit" {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        Err(_) => Some("low".to_string()),
     }
 }
 
@@ -4407,5 +4489,101 @@ sys.stdout.write(json.dumps({"is_error": False, "result": f"fallback-print:{prom
         assert!(!redacted.contains("sk-ant-api03-1234567890abcdef"));
         assert!(!redacted.contains("my_secret_value"));
         assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn stale_cross_agent_acp_model_ids_resolve_to_agent_default() {
+        for agent in AcpAgentKind::ALL {
+            for stale in [
+                "acp/codex",
+                "acp/claude-code",
+                "acp/antigravity",
+                "acp/opencode",
+                "ACP/default",
+                "",
+            ] {
+                assert!(
+                    agent.is_default_model_id(stale),
+                    "{agent:?} should treat {stale:?} as default"
+                );
+                assert_eq!(
+                    agent.resolve_model_override(stale),
+                    None,
+                    "{agent:?} must not pass stale {stale:?} as literal model override"
+                );
+            }
+            assert_eq!(
+                agent.resolve_model_override("gpt-5.3-codex"),
+                Some("gpt-5.3-codex")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_app_server_sends_images_and_low_effort() {
+        if !python3_available() {
+            return;
+        }
+        let dir = TempDirGuard::new("codex-vision");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"id": rid, "result": {"userAgent": "codex/0.180.0"}}) + "\n")
+    elif method == "account/read":
+        sys.stdout.write(json.dumps({"id": rid, "result": {"account": {"email": "test@example.com"}}}) + "\n")
+    elif method == "thread/start":
+        sys.stdout.write(json.dumps({"id": rid, "result": {"thread": {"id": "thr-vision"}}}) + "\n")
+    elif method == "turn/start":
+        items = params.get("input") or []
+        effort = params.get("effort")
+        img_urls = [it.get("url", "") for it in items if it.get("type") == "image"]
+        sys.stdout.write(json.dumps({"id": rid, "result": {"turn": {"id": "turn-1"}}}) + "\n")
+        reply = json.dumps({"img_count": len(img_urls), "has_data_url": any(u.startswith("data:image/png;base64,") for u in img_urls), "effort": effort})
+        sys.stdout.write(json.dumps({"method": "item/agentMessage/delta", "params": {"delta": reply}}) + "\n")
+        sys.stdout.write(json.dumps({"method": "turn/completed", "params": {"turn": {"status": "completed"}}}) + "\n")
+    sys.stdout.flush()
+"#;
+        let bin = write_executable(&dir.path, "mock-codex-vision", script);
+        let spec = AcpLaunchSpec {
+            agent: AcpAgentKind::Codex,
+            transport: AcpTransportKind::CodexAppServer,
+            executable: bin,
+            arguments: Vec::new(),
+            model: None,
+        };
+        let mut session = AcpSession::connect(spec, Some(dir.path.clone()))
+            .await
+            .unwrap();
+        assert!(session.capabilities().accepts_images);
+
+        let img = ImageAttachment {
+            media_type: "image/png".to_string(),
+            base64_data: "AAAA".to_string(),
+        };
+        let out = session
+            .prompt(
+                AcpPromptInput {
+                    text: "Describe".to_string(),
+                    images: vec![img],
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(parsed["img_count"], 1);
+        assert_eq!(parsed["has_data_url"], true);
+        assert_eq!(parsed["effort"], "low");
+        session.close().await;
     }
 }

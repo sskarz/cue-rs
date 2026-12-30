@@ -11,6 +11,7 @@ pub mod acp;
 pub mod browser_bridge;
 pub mod config;
 pub mod cv_watch;
+pub mod diagnostics;
 pub mod llm;
 pub mod mcp;
 pub mod orchestrator;
@@ -37,6 +38,10 @@ pub use config::{ConfigError, ConfigStore};
 pub use cv_watch::{
     FrameDiffMetrics, GRID_HEIGHT, GRID_PIXELS, GRID_WIDTH, LumaFrame, SettleConfig, SettleState,
     SettleWatcher, TILE_COLS, TILE_COUNT, TILE_ROWS, TileStats, diff_frames,
+};
+pub use diagnostics::{
+    MAX_LOG_FILE_BYTES, RotatingLogger, default_log_path, global_logger, log_error, log_event,
+    log_info, log_warn, redact_secrets,
 };
 pub use llm::{
     ImageAttachment, LlmClient, LlmError, LlmEventStream, LlmMessage, LlmProvider, LlmRequest,

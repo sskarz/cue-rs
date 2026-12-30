@@ -22,6 +22,7 @@ use tracing::{debug, warn};
 use url::Url;
 
 use crate::acp::{AcpAgentKind, AcpClient, AcpError};
+use crate::diagnostics;
 use crate::spending::TokenUsage;
 
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
@@ -1851,12 +1852,25 @@ impl LlmClient {
         let mut body = self.build_request_body(req, true);
         let headers = self.build_headers()?;
         let display_name = self.provider.display_name();
+        let req_started = std::time::Instant::now();
+        let image_count: usize = req.messages.iter().map(|m| m.images.len()).sum();
 
         debug!(
             provider = self.provider.label(),
             endpoint = %self.endpoint_url,
             model = %req.model.trim(),
             "Starting streaming LLM request"
+        );
+        diagnostics::log_info(
+            "llm",
+            format!(
+                "request_start provider={} model={} messages={} images={} max_tokens={}",
+                self.provider.label(),
+                req.model.trim(),
+                req.messages.len(),
+                image_count,
+                req.max_tokens
+            ),
         );
 
         let mut attempt: u32 = 0;
@@ -1885,6 +1899,15 @@ impl LlmClient {
                         attempt += 1;
                         continue;
                     }
+                    diagnostics::log_error(
+                        "llm",
+                        format!(
+                            "request_timeout provider={} model={} elapsed_ms={}",
+                            self.provider.label(),
+                            req.model.trim(),
+                            req_started.elapsed().as_millis()
+                        ),
+                    );
                     return Err(LlmError::Timeout {
                         provider: display_name,
                         timeout_ms: self.options.request_timeout.as_millis(),
@@ -1905,9 +1928,19 @@ impl LlmClient {
                         attempt += 1;
                         continue;
                     }
+                    let msg = network_error_message(&err, &self.endpoint_url);
+                    diagnostics::log_error(
+                        "llm",
+                        format!(
+                            "request_network_err provider={} model={} elapsed_ms={} error={msg}",
+                            self.provider.label(),
+                            req.model.trim(),
+                            req_started.elapsed().as_millis()
+                        ),
+                    );
                     return Err(LlmError::Network {
                         provider: display_name,
-                        message: network_error_message(&err, &self.endpoint_url),
+                        message: msg,
                     });
                 }
                 Ok(Ok(response)) => response,
@@ -1949,9 +1982,29 @@ impl LlmClient {
                     continue;
                 }
 
-                return Err(api_error_from_http(display_name, code, &body_text));
+                let err = api_error_from_http(display_name, code, &body_text);
+                diagnostics::log_error(
+                    "llm",
+                    format!(
+                        "request_http_err provider={} model={} status={code} elapsed_ms={} error={err}",
+                        self.provider.label(),
+                        req.model.trim(),
+                        req_started.elapsed().as_millis()
+                    ),
+                );
+                return Err(err);
             }
 
+            diagnostics::log_info(
+                "llm",
+                format!(
+                    "request_headers_ok provider={} model={} status={} ttfb_ms={}",
+                    self.provider.label(),
+                    req.model.trim(),
+                    status.as_u16(),
+                    req_started.elapsed().as_millis()
+                ),
+            );
             return self.open_success_response(response).await;
         }
     }
@@ -2356,6 +2409,14 @@ fn supports_openrouter_prompt_caching(model: &str) -> bool {
         || lower.contains("gemini")
 }
 
+/// Whether an OpenRouter model route is a hybrid reasoning model that can exhaust
+/// small `max_tokens` budgets (e.g. 384-token JSON action-plan turns) on hidden
+/// reasoning tokens unless reasoning is disabled for short turns.
+fn is_openrouter_hybrid_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("deepseek") || lower.contains("qwen3") || lower.contains("gemini")
+}
+
 fn build_openai_body(
     req: &LlmRequest,
     stream: bool,
@@ -2448,6 +2509,9 @@ fn build_openai_body(
     }
     if stream && include_stream_options {
         body["stream_options"] = json!({ "include_usage": true });
+    }
+    if is_openrouter && req.max_tokens <= 512 && is_openrouter_hybrid_reasoning_model(model) {
+        body["reasoning"] = json!({ "effort": "none" });
     }
     if let Some(temp) = req.temperature
         && is_valid_temperature(temp)
@@ -4291,5 +4355,28 @@ mod tests {
             anth_body["system"][0]["cache_control"],
             json!({ "type": "ephemeral" })
         );
+    }
+
+    #[test]
+    fn openrouter_short_planner_turn_disables_reasoning_for_hybrid_models() {
+        let msgs = vec![
+            LlmMessage::system("Return JSON."),
+            LlmMessage::user("Goal: Open Calculator"),
+        ];
+        let or = LlmClient::new(LlmProvider::OpenRouter, "sk-or").unwrap();
+
+        let short_deepseek =
+            LlmRequest::new("deepseek/deepseek-v4.1-flash-1214", msgs.clone()).with_max_tokens(384);
+        let body = or.build_request_body(&short_deepseek, true);
+        assert_eq!(body["reasoning"], json!({ "effort": "none" }));
+
+        let long_deepseek = LlmRequest::new("deepseek/deepseek-v4.1-flash-1214", msgs.clone())
+            .with_max_tokens(4096);
+        let long_body = or.build_request_body(&long_deepseek, true);
+        assert!(long_body.get("reasoning").is_none());
+
+        let short_claude = LlmRequest::new("anthropic/claude-sonnet-4", msgs).with_max_tokens(384);
+        let claude_body = or.build_request_body(&short_claude, true);
+        assert!(claude_body.get("reasoning").is_none());
     }
 }

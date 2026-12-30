@@ -19,6 +19,7 @@ use thiserror::Error;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::diagnostics;
 use crate::safety::{ActionKind, ActionStep, SafetyDecision, SafetyGate, SafetyRisk};
 use crate::spending::{SpendingError, SpendingGuard, TokenUsage};
 use crate::state::{AppSettings, CuePose};
@@ -553,17 +554,27 @@ where
     /// Runs the full computer-use loop for `goal`.
     pub async fn run_goal(&mut self, goal: &str) -> Result<RunResult, OrchestratorError> {
         let run_id = Uuid::new_v4();
+        let run_started = Instant::now();
         let mut history = Vec::new();
         let mut pose_transitions = vec![self.pose];
         let mut steps_executed = 0usize;
 
         info!(%run_id, goal, "Starting orchestrator run");
+        diagnostics::log_info(
+            "orchestrator",
+            format!(
+                "task_start run_id={run_id} swm_enabled={} max_steps={} goal={goal:?}",
+                self.world_model.is_enabled(),
+                self.config.max_steps
+            ),
+        );
         self.world_model.reset_session();
         self.set_pose(CuePose::Thinking, &mut pose_transitions);
 
         let used_initial_light_observe = self.world_model.is_enabled()
             && self.executor.uses_light_observe()
             && !self.world_model.has_matching_skill_requiring_controls(goal);
+        let init_obs_started = Instant::now();
         let mut state = match if used_initial_light_observe {
             self.executor.observe_light().await
         } else {
@@ -571,10 +582,31 @@ where
         } {
             Ok(s) => s,
             Err(err) => {
+                diagnostics::log_error(
+                    "orchestrator",
+                    format!(
+                        "task_end run_id={run_id} ok=false stage=initial_observe total_ms={} error={err}",
+                        run_started.elapsed().as_millis()
+                    ),
+                );
                 self.set_pose(CuePose::Error, &mut pose_transitions);
                 return Err(err);
             }
         };
+        diagnostics::log_info(
+            "orchestrator",
+            format!(
+                "observe run_id={run_id} turn=0 mode={} observe_ms={} app={:?} controls={}",
+                if used_initial_light_observe {
+                    "light"
+                } else {
+                    "full"
+                },
+                init_obs_started.elapsed().as_millis(),
+                state.frontmost_app,
+                state.visible_controls.len()
+            ),
+        );
 
         // 1. Optional SWM-Lite fast-path (fail-closed, never bypasses SafetyGate).
         match SkillComposer::compose(&self.world_model, goal, &state, &self.settings) {
@@ -590,6 +622,13 @@ where
                 skill_id, steps, ..
             } => {
                 debug!(%run_id, %skill_id, step_count = steps.len(), "Executing SWM-Lite skill");
+                diagnostics::log_info(
+                    "orchestrator",
+                    format!(
+                        "swm_fast_path run_id={run_id} skill_id={skill_id} steps={}",
+                        steps.len()
+                    ),
+                );
                 let mut all_ok = true;
                 let mut failure_reason: Option<String> = None;
                 for step in steps {
@@ -598,20 +637,38 @@ where
                         self.set_pose(CuePose::Error, &mut pose_transitions);
                         return Err(OrchestratorError::MaxStepsExceeded(self.config.max_steps));
                     }
+                    let action_started = Instant::now();
                     let output = match self
                         .execute_step_guarded(&step, &state, &mut history, &mut pose_transitions)
                         .await
                     {
                         Ok(out) => out,
                         Err(err) => {
+                            diagnostics::log_error(
+                                "orchestrator",
+                                format!(
+                                    "swm_step_error run_id={run_id} skill_id={skill_id} kind={:?} target={:?} action_ms={} error={err}",
+                                    step.kind,
+                                    step.target,
+                                    action_started.elapsed().as_millis()
+                                ),
+                            );
                             self.world_model.record_skill_outcome(&skill_id, false);
                             self.set_pose(CuePose::Error, &mut pose_transitions);
                             return Err(err);
                         }
                     };
+                    let action_ms = action_started.elapsed().as_millis();
                     self.world_model.mark_step_attempted(&step);
                     steps_executed += 1;
                     if !output.succeeded {
+                        diagnostics::log_warn(
+                            "orchestrator",
+                            format!(
+                                "swm_step_failed run_id={run_id} skill_id={skill_id} kind={:?} target={:?} action_ms={} summary={:?}",
+                                step.kind, step.target, action_ms, output.summary
+                            ),
+                        );
                         all_ok = false;
                         break;
                     }
@@ -621,6 +678,7 @@ where
                     // wrong app.
                     let need_full_post_observe =
                         step.kind == ActionKind::KeyCombo && is_submit_key_target(&step.target);
+                    let settle_started = Instant::now();
                     let after = match observe_settled_with_mode(
                         &self.executor,
                         &step,
@@ -636,6 +694,14 @@ where
                             return Err(err);
                         }
                     };
+                    let settle_ms = settle_started.elapsed().as_millis();
+                    diagnostics::log_info(
+                        "orchestrator",
+                        format!(
+                            "swm_step run_id={run_id} skill_id={skill_id} kind={:?} target={:?} action_ms={action_ms} settle_ms={settle_ms} app={:?}",
+                            step.kind, step.target, after.frontmost_app
+                        ),
+                    );
                     if step.kind == ActionKind::OpenApp && !open_app_target_reached(&step, &after) {
                         failure_reason = Some(format!(
                             "OpenApp '{}' did not become frontmost (frontmost: '{}'); failing closed",
@@ -655,6 +721,13 @@ where
                 }
                 self.world_model.record_skill_outcome(&skill_id, all_ok);
                 if all_ok {
+                    diagnostics::log_info(
+                        "orchestrator",
+                        format!(
+                            "task_end run_id={run_id} ok=true swm=true skill_id={skill_id} steps={steps_executed} total_ms={}",
+                            run_started.elapsed().as_millis()
+                        ),
+                    );
                     self.set_pose(CuePose::Done, &mut pose_transitions);
                     return Ok(RunResult {
                         run_id,
@@ -667,12 +740,18 @@ where
                     });
                 }
                 // An invoked action may have had side effects even when it reports failure.
+                let err_msg = failure_reason.unwrap_or_else(|| {
+                    "skill step failed or has an uncertain outcome; refusing to replay".into()
+                });
+                diagnostics::log_error(
+                    "orchestrator",
+                    format!(
+                        "task_end run_id={run_id} ok=false swm=true skill_id={skill_id} steps={steps_executed} total_ms={} error={err_msg}",
+                        run_started.elapsed().as_millis()
+                    ),
+                );
                 self.set_pose(CuePose::Error, &mut pose_transitions);
-                return Err(OrchestratorError::ExecutorError(
-                    failure_reason.unwrap_or_else(|| {
-                        "skill step failed or has an uncertain outcome; refusing to replay".into()
-                    }),
-                ));
+                return Err(OrchestratorError::ExecutorError(err_msg));
             }
             ComposerOutcome::Disabled | ComposerOutcome::FallbackToLlm { .. } => {}
         }
@@ -680,13 +759,30 @@ where
         // If we skipped the full initial observation for the SWM-Lite fast-path probe,
         // capture the full desktop state (including screenshot / AX tree) now before planning.
         if used_initial_light_observe {
+            let full_obs_started = Instant::now();
             state = match self.executor.observe().await {
                 Ok(s) => s,
                 Err(err) => {
+                    diagnostics::log_error(
+                        "orchestrator",
+                        format!(
+                            "task_end run_id={run_id} ok=false stage=full_observe total_ms={} error={err}",
+                            run_started.elapsed().as_millis()
+                        ),
+                    );
                     self.set_pose(CuePose::Error, &mut pose_transitions);
                     return Err(err);
                 }
             };
+            diagnostics::log_info(
+                "orchestrator",
+                format!(
+                    "observe run_id={run_id} turn=0 mode=full observe_ms={} app={:?} controls={}",
+                    full_obs_started.elapsed().as_millis(),
+                    state.frontmost_app,
+                    state.visible_controls.len()
+                ),
+            );
         }
 
         let initial_llm_state = state.clone();
@@ -699,13 +795,21 @@ where
         self.last_compaction_metrics = CompactionMetrics::default();
 
         // 2. Main LLM planning & guarded execution loop.
-        for _iteration in 0..self.config.max_steps {
+        for iteration in 0..self.config.max_steps {
+            let turn_num = iteration + 1;
             self.set_pose(CuePose::Thinking, &mut pose_transitions);
 
             if let Err(err) = self
                 .spending
                 .check_budget_now(self.config.estimated_step_cost_usd)
             {
+                diagnostics::log_error(
+                    "orchestrator",
+                    format!(
+                        "task_end run_id={run_id} ok=false turn={turn_num} total_ms={} error={err}",
+                        run_started.elapsed().as_millis()
+                    ),
+                );
                 self.last_compaction_metrics = compaction.metrics;
                 self.set_pose(CuePose::Error, &mut pose_transitions);
                 return Err(OrchestratorError::SpendingCapExceeded(err));
@@ -716,6 +820,7 @@ where
             compaction.before_plan_turn().await;
             let planner_history = compaction.planner_history(&history);
 
+            let plan_started = Instant::now();
             let plan = match self
                 .planner
                 .next_plan(goal, &state, planner_history.as_ref())
@@ -723,14 +828,39 @@ where
             {
                 Ok(p) => p,
                 Err(err) => {
+                    diagnostics::log_error(
+                        "orchestrator",
+                        format!(
+                            "task_end run_id={run_id} ok=false turn={turn_num} plan_ms={} total_ms={} error={err}",
+                            plan_started.elapsed().as_millis(),
+                            run_started.elapsed().as_millis()
+                        ),
+                    );
                     self.last_compaction_metrics = compaction.metrics;
                     self.set_pose(CuePose::Error, &mut pose_transitions);
                     return Err(err);
                 }
             };
+            let plan_ms = plan_started.elapsed().as_millis();
 
             match plan {
                 PlannerOutput::Done { summary, usage } => {
+                    if let Some((model, tokens)) = &usage {
+                        diagnostics::log_info(
+                            "orchestrator",
+                            format!(
+                                "plan run_id={run_id} turn={turn_num} plan_ms={plan_ms} outcome=done model={model} in_tok={} out_tok={}",
+                                tokens.input_tokens, tokens.output_tokens
+                            ),
+                        );
+                    } else {
+                        diagnostics::log_info(
+                            "orchestrator",
+                            format!(
+                                "plan run_id={run_id} turn={turn_num} plan_ms={plan_ms} outcome=done"
+                            ),
+                        );
+                    }
                     if let Some((model, tokens)) = usage {
                         self.spending.record_usage_now(&model, tokens);
                     }
@@ -746,6 +876,13 @@ where
                             "Recorded/updated learned SWM-Lite skill"
                         );
                     }
+                    diagnostics::log_info(
+                        "orchestrator",
+                        format!(
+                            "task_end run_id={run_id} ok=true swm=false turns={turn_num} steps={steps_executed} total_ms={} summary={summary:?}",
+                            run_started.elapsed().as_millis()
+                        ),
+                    );
                     self.last_compaction_metrics = compaction.metrics;
                     self.set_pose(CuePose::Done, &mut pose_transitions);
                     return Ok(RunResult {
@@ -759,17 +896,44 @@ where
                     });
                 }
                 PlannerOutput::Steps { steps, usage } => {
+                    if let Some((model, tokens)) = &usage {
+                        diagnostics::log_info(
+                            "orchestrator",
+                            format!(
+                                "plan run_id={run_id} turn={turn_num} plan_ms={plan_ms} outcome=steps({}) model={model} in_tok={} out_tok={}",
+                                steps.len(),
+                                tokens.input_tokens,
+                                tokens.output_tokens
+                            ),
+                        );
+                    } else {
+                        diagnostics::log_info(
+                            "orchestrator",
+                            format!(
+                                "plan run_id={run_id} turn={turn_num} plan_ms={plan_ms} outcome=steps({})",
+                                steps.len()
+                            ),
+                        );
+                    }
                     if let Some((model, tokens)) = usage {
                         self.spending.record_usage_now(&model, tokens);
                     }
                     let total_steps = steps.len();
                     for (idx, step) in steps.into_iter().enumerate() {
                         if steps_executed >= self.config.max_steps {
+                            diagnostics::log_error(
+                                "orchestrator",
+                                format!(
+                                    "task_end run_id={run_id} ok=false turn={turn_num} steps={steps_executed} total_ms={} error=max_steps_exceeded",
+                                    run_started.elapsed().as_millis()
+                                ),
+                            );
                             self.last_compaction_metrics = compaction.metrics;
                             self.set_pose(CuePose::Error, &mut pose_transitions);
                             return Err(OrchestratorError::MaxStepsExceeded(self.config.max_steps));
                         }
                         let state_before_step = state.clone();
+                        let action_started = Instant::now();
                         let output = match self
                             .execute_step_guarded(
                                 &step,
@@ -781,12 +945,29 @@ where
                         {
                             Ok(output) => output,
                             Err(err) => {
+                                diagnostics::log_error(
+                                    "orchestrator",
+                                    format!(
+                                        "step_error run_id={run_id} turn={turn_num} kind={:?} target={:?} action_ms={} error={err}",
+                                        step.kind,
+                                        step.target,
+                                        action_started.elapsed().as_millis()
+                                    ),
+                                );
                                 self.last_compaction_metrics = compaction.metrics;
                                 self.set_pose(CuePose::Error, &mut pose_transitions);
                                 return Err(err);
                             }
                         };
+                        let action_ms = action_started.elapsed().as_millis();
                         if !output.succeeded {
+                            diagnostics::log_error(
+                                "orchestrator",
+                                format!(
+                                    "step_failed run_id={run_id} turn={turn_num} kind={:?} target={:?} action_ms={} summary={:?}",
+                                    step.kind, step.target, action_ms, output.summary
+                                ),
+                            );
                             self.last_compaction_metrics = compaction.metrics;
                             self.set_pose(CuePose::Error, &mut pose_transitions);
                             return Err(OrchestratorError::ExecutorError(output.summary));
@@ -794,6 +975,7 @@ where
                         executed_trace.push((step.clone(), state_before_step));
                         steps_executed += 1;
                         let is_last_in_batch = idx + 1 >= total_steps;
+                        let settle_started = Instant::now();
                         state = if !is_last_in_batch
                             && !waits_for_desktop_change(&step)
                             && self.executor.uses_light_observe()
@@ -819,6 +1001,18 @@ where
                                 }
                             }
                         };
+                        let settle_ms = settle_started.elapsed().as_millis();
+                        diagnostics::log_info(
+                            "orchestrator",
+                            format!(
+                                "step run_id={run_id} turn={turn_num} idx={}/{total_steps} kind={:?} target={:?} action_ms={action_ms} settle_ms={settle_ms} app={:?} controls={}",
+                                idx + 1,
+                                step.kind,
+                                step.target,
+                                state.frontmost_app,
+                                state.visible_controls.len()
+                            ),
+                        );
                     }
                     // At turn 7 of 10, spawn non-blocking background pre-compaction +
                     // standby session prewarm while turns 8..10 run uninterrupted.
@@ -943,7 +1137,30 @@ fn open_app_target_reached(step: &ActionStep, observed: &WorldState) -> bool {
     if target.is_empty() || frontmost.is_empty() {
         return false;
     }
-    frontmost == target || frontmost.contains(&target) || target.contains(&frontmost)
+    if target.starts_with("folder:") {
+        return matches!(
+            frontmost.as_str(),
+            "finder" | "explorer" | "file explorer" | "files" | "nautilus" | "dolphin" | "thunar"
+        );
+    }
+    if frontmost == target || frontmost.contains(&target) || target.contains(&frontmost) {
+        return true;
+    }
+    const ALIASES: &[(&[&str], &[&str])] = &[
+        (&["calc", "calculator"], &["calculator", "calc"]),
+        (
+            &["vscode", "vs code", "code", "visual studio code"],
+            &["visual studio code", "code"],
+        ),
+        (&["chrome", "google chrome"], &["google chrome", "chrome"]),
+        (
+            &["settings", "system settings", "system preferences"],
+            &["system settings", "system preferences", "settings"],
+        ),
+    ];
+    ALIASES.iter().any(|(left, right)| {
+        left.contains(&target.as_str()) && right.iter().any(|r| frontmost.contains(r))
+    })
 }
 
 /// Cheap observable fingerprint used to decide that a launch/navigation actually took effect.
@@ -1020,7 +1237,12 @@ async fn observe_settled_with_mode<E: StepExecutor>(
         };
         let settled = if step.kind == ActionKind::OpenApp {
             open_app_target_reached(step, &observed)
-                || before.frontmost_app != observed.frontmost_app
+                || (step
+                    .target
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("folder:")
+                    && before.frontmost_app != observed.frontmost_app)
         } else {
             launch_state_changed(before, &observed)
         };
@@ -2454,5 +2676,62 @@ mod tests {
         let metrics = orch.compaction_metrics();
         assert_eq!(metrics.background_spawns, 1);
         assert_eq!(metrics.compaction_swaps, 0);
+    }
+
+    #[tokio::test]
+    async fn observe_settled_waits_through_transient_unrelated_focus_for_open_app() {
+        // Simulates macOS focus handoff where Aere Cue retracts -> previous app ("Claude")
+        // briefly becomes frontmost -> target app ("Calculator") finishes launching.
+        struct TransientFocusExecutor {
+            polls: AtomicUsize,
+        }
+
+        impl StepExecutor for TransientFocusExecutor {
+            fn uses_light_observe(&self) -> bool {
+                true
+            }
+
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                Box::pin(async {
+                    Ok(WorldState {
+                        frontmost_app: "Calculator".into(),
+                        window_title: "Calculator".into(),
+                        ..WorldState::default()
+                    })
+                })
+            }
+
+            fn observe_light(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let n = self.polls.fetch_add(1, Ordering::SeqCst);
+                let app = if n < 2 { "Claude" } else { "Calculator" };
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: app.into(),
+                        window_title: app.into(),
+                        ..WorldState::default()
+                    })
+                })
+            }
+
+            fn execute_step(
+                &self,
+                _step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                Box::pin(async { Ok(StepOutput::ok("Opened Calculator")) })
+            }
+        }
+
+        let before = WorldState {
+            frontmost_app: "Aere Cue".into(),
+            window_title: "Aere Cue".into(),
+            ..WorldState::default()
+        };
+        let executor = TransientFocusExecutor {
+            polls: AtomicUsize::new(0),
+        };
+        let step = ActionStep::new(ActionKind::OpenApp, "Calculator");
+        let after = observe_settled(&executor, &step, &before).await.unwrap();
+        assert_eq!(after.frontmost_app, "Calculator");
+        assert!(executor.polls.load(Ordering::SeqCst) >= 3);
     }
 }

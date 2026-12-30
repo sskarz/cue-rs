@@ -75,6 +75,7 @@ fn main() {
     }
     if let Ok(provider) = std::env::var("CUE_PROVIDER") {
         prefs.provider = match provider.as_str() {
+            "openrouter" => app_state::ModelProvider::OpenRouter,
             "openai" => app_state::ModelProvider::OpenAi,
             "google" => app_state::ModelProvider::Google,
             "ollama" => app_state::ModelProvider::LocalOllama,

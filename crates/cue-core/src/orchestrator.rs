@@ -494,6 +494,18 @@ impl DynamicBudgetConfig {
 /// Synthetic [`ActionStep::target`] used for post-action completion verification notices.
 pub const COMPLETION_GATE_TARGET: &str = "__completion_gate__";
 
+/// Brief settle wait before re-observing after an unverified drag/drawing action.
+const POST_DRAG_VISUAL_SETTLE: Duration = Duration::from_millis(600);
+
+/// Follow-up observation action requested by [`CompletionGate`] before the verification turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisualCheckAction {
+    /// Capture a fresh observation immediately (for example after an entry/start action).
+    ObserveNow,
+    /// Wait briefly for post-drag motion/animation to settle, then capture a fresh observation.
+    SettleAndObserve(Duration),
+}
+
 /// Returns `true` when `step` is a pure observation/wait/filmstrip step
 /// (`screen_history`, `wait_for`, or `wait_gone`) rather than a user-facing UI action.
 pub fn is_observation_only_step(step: &ActionStep) -> bool {
@@ -506,6 +518,11 @@ pub fn is_observation_only_step(step: &ActionStep) -> bool {
         || target.starts_with("__cue_wait_gone__:")
 }
 
+/// Returns `true` when `step` is an encoded pointer drag action (`__cue_drag__:...`).
+fn is_drag_step(step: &ActionStep) -> bool {
+    step.kind == ActionKind::Click && step.target.trim().starts_with("__cue_drag__:")
+}
+
 /// Single-shot post-action verification gate evaluated before accepting [`PlannerOutput::Done`].
 ///
 /// Tracks which [`CompletionGateReason`]s have already fired so each distinct reason can
@@ -516,6 +533,8 @@ pub struct CompletionGate {
     triggered: HashSet<CompletionGateReason>,
     observation_only_triggered: bool,
     zero_step_done_triggered: bool,
+    entry_exit_check_triggered: bool,
+    drag_visual_check_triggered: bool,
 }
 
 impl CompletionGate {
@@ -525,6 +544,8 @@ impl CompletionGate {
             triggered: HashSet::new(),
             observation_only_triggered: false,
             zero_step_done_triggered: false,
+            entry_exit_check_triggered: false,
+            drag_visual_check_triggered: false,
         }
     }
 
@@ -600,6 +621,31 @@ impl CompletionGate {
         preceding_turn_was_observation_only: bool,
         executed_trace: &[(ActionStep, WorldState)],
     ) -> Option<(CompletionGateReason, String)> {
+        self.evaluate_for_done(
+            "",
+            pre_state,
+            post_state,
+            last_step,
+            last_step_succeeded,
+            preceding_turn_was_observation_only,
+            executed_trace,
+        )
+        .map(|(reason, _, prompt)| (reason, prompt))
+    }
+
+    /// Evaluates all post-action completion checks for `PlannerOutput::Done`, including
+    /// single-shot visual completion checks after entry-only actions or unverified drags.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_for_done(
+        &mut self,
+        goal: &str,
+        pre_state: &WorldState,
+        post_state: &WorldState,
+        last_step: &ActionStep,
+        last_step_succeeded: bool,
+        preceding_turn_was_observation_only: bool,
+        executed_trace: &[(ActionStep, WorldState)],
+    ) -> Option<(CompletionGateReason, Option<VisualCheckAction>, String)> {
         if !self.config.enabled {
             return None;
         }
@@ -614,6 +660,7 @@ impl CompletionGate {
             {
                 return Some((
                     CompletionGateReason::UnpressedConfirmationDialog,
+                    None,
                     format!(
                         "Verification check before completing: a new confirmation/commit control or dialog appeared after the last step ({unpressed}) and has not been pressed. Inspect the current screen and press it if needed to finish the goal, or return done again if the goal is already complete."
                     ),
@@ -626,6 +673,7 @@ impl CompletionGate {
             {
                 return Some((
                     CompletionGateReason::UnpressedConfirmationDialog,
+                    None,
                     format!(
                         "Verification check before completing: form or pointer edits were executed and a visible enabled commit button ({unclicked}) is still on screen and has not been clicked. Verify whether that button needs to be clicked to finish the goal, or return done again if the goal is already complete."
                     ),
@@ -639,6 +687,7 @@ impl CompletionGate {
         {
             return Some((
                 CompletionGateReason::LastStepFailed,
+                None,
                 format!(
                     "Verification check before completing: the last attempted step ({:?} on '{}') failed. Verify the current screen state and either retry/correct the action or return done again if the goal is genuinely complete.",
                     last_step.kind, last_step.target
@@ -650,11 +699,40 @@ impl CompletionGate {
             self.observation_only_triggered = true;
             return Some((
                 CompletionGateReason::NoObservableChange,
+                None,
                 format!(
                     "Verification check before completing: the immediately preceding turn only observed or waited ('{}') and took zero user-requested actions since the last state change. Inspect the current screen carefully: if any rounds, fields, timers, or remaining parts of the goal still require action, take the next action now; otherwise return done again.",
                     last_step.label.as_deref().unwrap_or(&last_step.target)
                 ),
             ));
+        }
+
+        if self.config.check_no_observable_change
+            && last_step_succeeded
+            && !executed_trace.is_empty()
+            && !is_read_only_goal(goal)
+            && !ended_with_terminal_commit(executed_trace)
+        {
+            if !self.entry_exit_check_triggered && only_entry_or_navigation_actions(executed_trace)
+            {
+                self.entry_exit_check_triggered = true;
+                return Some((
+                    CompletionGateReason::NoObservableChange,
+                    Some(VisualCheckAction::ObserveNow),
+                    "You only triggered a Start/entry action; inspect the current screenshot carefully and complete the actual task before returning done."
+                        .to_string(),
+                ));
+            }
+
+            if !self.drag_visual_check_triggered && is_drag_step(last_step) {
+                self.drag_visual_check_triggered = true;
+                return Some((
+                    CompletionGateReason::NoObservableChange,
+                    Some(VisualCheckAction::SettleAndObserve(POST_DRAG_VISUAL_SETTLE)),
+                    "Verify the current screenshot after your drag/drawing action: confirm whether the goal is visibly complete or whether motion/animation is still in progress or additional actions are needed before returning done."
+                        .to_string(),
+                ));
+            }
         }
 
         if self.config.check_no_observable_change
@@ -665,6 +743,7 @@ impl CompletionGate {
         {
             return Some((
                 CompletionGateReason::NoObservableChange,
+                None,
                 format!(
                     "Verification check before completing: the last attempted step ({:?} on '{}') produced no observable screen, AX, or URL change. Confirm whether the action actually took effect and take a corrective step if needed, or return done again if the goal is already complete.",
                     last_step.kind, last_step.target
@@ -687,6 +766,16 @@ const FORM_COMMIT_BUTTON_LABELS: &[&str] = &["submit", "save", "confirm", "send"
 
 /// Commit/confirmation button keywords that count as an explicit user commit in executed history.
 const COMMIT_ACTION_KEYWORDS: &[&str] = &["submit", "confirm", "send", "save", "ok"];
+
+/// Terminal commit control labels that immediately bypass post-action visual completion checks.
+const TERMINAL_COMMIT_KEYWORDS: &[&str] = &[
+    "submit", "send", "save", "ok", "confirm", "done", "close", "apply", "login",
+];
+
+/// Entry/navigation control verbs that open or enter a workspace without completing task work.
+const ENTRY_VERB_KEYWORDS: &[&str] = &[
+    "start", "begin", "play", "launch", "continue", "next", "enter",
+];
 
 /// Returns `true` when `goal` is a pure read-only question or inspection request that can
 /// legitimately complete with 0 executed actions.
@@ -833,8 +922,150 @@ fn is_input_or_checkbox_click(step: &ActionStep, state_before: &WorldState) -> b
 
 fn is_form_input_edit(step: &ActionStep, state_before: &WorldState) -> bool {
     step.kind == ActionKind::TypeText
-        || (step.kind == ActionKind::Click && step.target.trim().starts_with("__cue_drag__:"))
+        || is_drag_step(step)
         || is_input_or_checkbox_click(step, state_before)
+}
+
+/// Strips optional compact AX role prefix (`[btn]`) and trailing `(x,y)` coordinates from a
+/// control description so short control labels can be matched cleanly.
+fn extract_control_label(control: &str) -> &str {
+    let mut s = control.trim();
+    if let Some(rest) = s.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        s = rest[end + 1..].trim();
+    }
+    if parse_trailing_control_xy(s).is_some()
+        && let Some(open) = s.rfind('(')
+    {
+        s = s[..open].trim();
+    }
+    s.trim_matches(|c| matches!(c, '"' | '\'' | ' '))
+}
+
+/// Returns `true` when `raw` is a case-insensitive exact entry verb or short entry phrase
+/// (such as `"Start"`, `"Begin"`, `"Play"`, `"Launch"`, `"Continue"`, `"Next"`, or `"Enter"`).
+fn is_entry_verb_phrase(raw: &str) -> bool {
+    let cleaned = extract_control_label(raw)
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return false;
+    }
+    if TERMINAL_COMMIT_KEYWORDS
+        .iter()
+        .any(|kw| contains_ascii_word(&cleaned, kw))
+        || contains_ascii_word(&cleaned, "log in")
+    {
+        return false;
+    }
+    let word_count = cleaned.split_whitespace().count();
+    if word_count == 0 || word_count > 4 {
+        return false;
+    }
+    ENTRY_VERB_KEYWORDS
+        .iter()
+        .any(|kw| contains_ascii_word(&cleaned, kw))
+}
+
+/// Returns `true` when `step` is an entry or navigation action (`OpenApp`, `OpenUrl`, or
+/// clicking an entry verb control) rather than substantive task work.
+fn is_entry_or_navigation_step(step: &ActionStep, state_before: &WorldState) -> bool {
+    match step.kind {
+        ActionKind::OpenApp | ActionKind::OpenUrl => true,
+        ActionKind::Click if !is_drag_step(step) => {
+            if let Some((cx, cy)) = parse_xy_pair(&step.target) {
+                if step.label.as_deref().is_some_and(is_entry_verb_phrase) {
+                    return true;
+                }
+                return state_before.visible_controls.iter().any(|control| {
+                    is_entry_verb_phrase(control)
+                        && parse_trailing_control_xy(control)
+                            .is_some_and(|(x, y)| (cx - x).abs() <= 40.0 && (cy - y).abs() <= 40.0)
+                });
+            }
+            is_entry_verb_phrase(&step.target)
+                || step.label.as_deref().is_some_and(is_entry_verb_phrase)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when the executed trace contains at least one entry/navigation action and
+/// zero substantive work steps (`TypeText`, `Drag`, `KeyCombo`, or non-entry `Click`).
+fn only_entry_or_navigation_actions(executed_trace: &[(ActionStep, WorldState)]) -> bool {
+    let mut saw_entry = false;
+    for (step, state_before) in executed_trace {
+        if is_observation_only_step(step) {
+            continue;
+        }
+        if is_entry_or_navigation_step(step, state_before) {
+            saw_entry = true;
+        } else {
+            return false;
+        }
+    }
+    saw_entry
+}
+
+fn matches_terminal_commit_label(text_lower: &str) -> bool {
+    TERMINAL_COMMIT_KEYWORDS
+        .iter()
+        .any(|kw| contains_ascii_word(text_lower, kw))
+        || contains_ascii_word(text_lower, "log in")
+}
+
+fn is_terminal_commit_step(
+    step: &ActionStep,
+    state_before: &WorldState,
+    had_typing_before: bool,
+) -> bool {
+    if matches!(step.kind, ActionKind::SubmitForm | ActionKind::SendMessage) {
+        return true;
+    }
+    if step.kind == ActionKind::KeyCombo && had_typing_before && is_submit_key_target(&step.target)
+    {
+        return true;
+    }
+    if !matches!(
+        step.kind,
+        ActionKind::Click | ActionKind::DialogResponse | ActionKind::MenuAction
+    ) || is_drag_step(step)
+    {
+        return false;
+    }
+    let target_lower = step.target.to_ascii_lowercase();
+    let label_lower = step.label.as_deref().unwrap_or("").to_ascii_lowercase();
+    if matches_terminal_commit_label(&target_lower) || matches_terminal_commit_label(&label_lower) {
+        return true;
+    }
+    if let Some((cx, cy)) = parse_xy_pair(&step.target) {
+        return state_before.visible_controls.iter().any(|control| {
+            let lower = control.to_ascii_lowercase();
+            matches_terminal_commit_label(&lower)
+                && !contains_ascii_word(&lower, "disabled")
+                && parse_trailing_control_xy(control)
+                    .is_some_and(|(x, y)| (cx - x).abs() <= 40.0 && (cy - y).abs() <= 40.0)
+        });
+    }
+    false
+}
+
+/// Returns `true` when the executed history already ended with a terminal commit action
+/// (`Submit`, `Send`, `Save`, `OK`, `Confirm`, `Done`, `Close`, `Apply`, `Login`, or `Return`
+/// after `TypeText`).
+fn ended_with_terminal_commit(executed_trace: &[(ActionStep, WorldState)]) -> bool {
+    let Some(last_idx) = executed_trace
+        .iter()
+        .rposition(|(step, _)| !is_observation_only_step(step))
+    else {
+        return false;
+    };
+    let had_typing_before = executed_trace[..last_idx]
+        .iter()
+        .any(|(step, _)| step.kind == ActionKind::TypeText);
+    let (last_step, state_before) = &executed_trace[last_idx];
+    is_terminal_commit_step(last_step, state_before, had_typing_before)
 }
 
 fn has_form_or_drag_edit(executed_trace: &[(ActionStep, WorldState)]) -> bool {
@@ -1581,8 +1812,9 @@ where
                     }
                     if let Some((pre_state, post_state, last_step, last_succeeded, turn_obs_only)) =
                         last_step_snapshot.take()
-                        && let Some((reason, verification_prompt)) = completion_gate
-                            .evaluate_with_run_context(
+                        && let Some((reason, visual_action, verification_prompt)) = completion_gate
+                            .evaluate_for_done(
+                                goal,
                                 &pre_state,
                                 &post_state,
                                 &last_step,
@@ -1597,6 +1829,40 @@ where
                                 "completion_gate run_id={run_id} turn={turn_num} reason={reason:?}"
                             ),
                         );
+                        if let Some(action) = visual_action {
+                            match action {
+                                VisualCheckAction::ObserveNow => {}
+                                VisualCheckAction::SettleAndObserve(delay) => {
+                                    tokio::time::sleep(delay).await;
+                                }
+                            }
+                            let reobserve_started = Instant::now();
+                            state = match self.executor.observe().await {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    diagnostics::log_error(
+                                        "orchestrator",
+                                        format!(
+                                            "task_end run_id={run_id} ok=false turn={turn_num} total_ms={} error={err}",
+                                            run_started.elapsed().as_millis()
+                                        ),
+                                    );
+                                    self.last_compaction_metrics = compaction.metrics;
+                                    self.last_budget_extensions = budget_extensions;
+                                    self.set_pose(CuePose::Error, &mut pose_transitions);
+                                    return Err(err);
+                                }
+                            };
+                            diagnostics::log_info(
+                                "orchestrator",
+                                format!(
+                                    "reobserve run_id={run_id} turn={turn_num} reason=completion_gate_visual_check observe_ms={} app={:?} controls={}",
+                                    reobserve_started.elapsed().as_millis(),
+                                    state.frontmost_app,
+                                    state.visible_controls.len()
+                                ),
+                            );
+                        }
                         history.push(StepRecord {
                             step: ActionStep::new(ActionKind::MenuAction, COMPLETION_GATE_TARGET)
                                 .with_label(format!("Completion gate ({reason:?})")),
@@ -6340,6 +6606,385 @@ mod tests {
             }),
             "after 2 no-op named clicks on \"M\", turn 3 must receive the coordinate fallback hint: {:?}",
             histories[2]
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_gate_rejects_premature_done_after_start_entry_action_once_with_fresh_observe()
+     {
+        struct WorkspaceLoadingExecutor {
+            observes: AtomicUsize,
+            steps: AtomicUsize,
+        }
+        impl StepExecutor for WorkspaceLoadingExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let n = self.observes.fetch_add(1, Ordering::SeqCst);
+                let steps = self.steps.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    let (title, controls) = if steps == 0 {
+                        (
+                            "Welcome".to_string(),
+                            vec!["[btn] \"Start\" (500,520)".to_string()],
+                        )
+                    } else if n == 1 {
+                        (
+                            "Loading workspace".to_string(),
+                            vec!["[text] \"Loading...\"".to_string()],
+                        )
+                    } else {
+                        (
+                            format!("Workspace ready {n}"),
+                            vec!["[btn] \"Arrange item\" (300,400)".to_string()],
+                        )
+                    };
+                    Ok(WorldState {
+                        frontmost_app: "Browser".into(),
+                        window_title: title,
+                        visible_controls: controls,
+                        ..Default::default()
+                    })
+                })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.steps.fetch_add(1, Ordering::SeqCst);
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Executed {target}"))) })
+            }
+        }
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            WorkspaceLoadingExecutor {
+                observes: AtomicUsize::new(0),
+                steps: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Start")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Started workspace".into(),
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Arrange item")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Arranged workspace items".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let res = orch
+            .run_goal("Start the task and arrange the items")
+            .await
+            .unwrap();
+        assert_eq!(res.final_pose, CuePose::Done);
+        assert_eq!(res.summary, "Arranged workspace items");
+        assert_eq!(orch.planner.call_count(), 4);
+        // Initial observe + post-Start observe + fresh visual-check observe + post-Arrange observe.
+        assert!(
+            orch.executor.observes.load(Ordering::SeqCst) >= 4,
+            "entry-only completion check must trigger a fresh observe() before the next planner turn"
+        );
+        let gate_records: Vec<&StepRecord> = res
+            .history
+            .iter()
+            .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+            .collect();
+        assert_eq!(gate_records.len(), 1);
+        assert!(
+            matches!(
+                &gate_records[0].outcome,
+                StepOutcome::Executed(out)
+                    if out.summary.contains("You only triggered a Start/entry action; inspect the current screenshot carefully and complete the actual task before returning done.")
+            ),
+            "{:?}",
+            gate_records[0].outcome
+        );
+
+        // Coordinate click on a visible Start button followed by two Done turns rejects once
+        // and never loops.
+        let mut coord_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            WorkspaceLoadingExecutor {
+                observes: AtomicUsize::new(0),
+                steps: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "500,520")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Clicked start".into(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Confirmed complete".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let coord_res = coord_orch
+            .run_goal("Begin and complete the workflow")
+            .await
+            .unwrap();
+        assert_eq!(coord_res.final_pose, CuePose::Done);
+        assert_eq!(coord_res.summary, "Confirmed complete");
+        assert_eq!(coord_orch.planner.call_count(), 3);
+        assert_eq!(
+            coord_res
+                .history
+                .iter()
+                .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_gate_verifies_unverified_drag_once_and_accepts_confirmed_done() {
+        struct CanvasDragExecutor {
+            observes: AtomicUsize,
+        }
+        impl StepExecutor for CanvasDragExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let n = self.observes.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Browser".into(),
+                        window_title: format!("Canvas frame {n}"),
+                        visible_controls: vec!["[canvas] \"Drawing surface\" (500,500)".into()],
+                        ..Default::default()
+                    })
+                })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Executed {target}"))) })
+            }
+        }
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            CanvasDragExecutor {
+                observes: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(
+                        ActionKind::Click,
+                        "__cue_drag__:180,320->520,320",
+                    )],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Drew path".into(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Verified path and motion completed".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let res = orch.run_goal("Draw a bridge across the gap").await.unwrap();
+        assert_eq!(res.final_pose, CuePose::Done);
+        assert_eq!(res.summary, "Verified path and motion completed");
+        assert_eq!(orch.planner.call_count(), 3);
+        // Initial observe + post-drag observe + post-settle visual verification observe.
+        assert!(
+            orch.executor.observes.load(Ordering::SeqCst) >= 3,
+            "unverified drag check must re-observe after settling before the verification turn"
+        );
+        let gate_records: Vec<&StepRecord> = res
+            .history
+            .iter()
+            .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+            .collect();
+        assert_eq!(gate_records.len(), 1);
+        assert!(
+            matches!(
+                &gate_records[0].outcome,
+                StepOutcome::Executed(out)
+                    if out.summary.contains("Verify the current screenshot after your drag/drawing action: confirm whether the goal is visibly complete or whether motion/animation is still in progress or additional actions are needed before returning done.")
+            ),
+            "{:?}",
+            gate_records[0].outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_gate_bypasses_visual_check_for_terminal_commits_and_read_only_goals() {
+        struct CountingFastExecutor {
+            observes: AtomicUsize,
+            steps: AtomicUsize,
+        }
+        impl StepExecutor for CountingFastExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let n = self.observes.fetch_add(1, Ordering::SeqCst);
+                let s = self.steps.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Browser".into(),
+                        window_title: format!("Fast form {s}-{n}"),
+                        visible_controls: vec![
+                            "[input] \"Name\" (300,200)".into(),
+                            "[btn] \"Submit\" (300,300)".into(),
+                        ],
+                        ..Default::default()
+                    })
+                })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.steps.fetch_add(1, Ordering::SeqCst);
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Executed {target}"))) })
+            }
+        }
+
+        // 1. Clicking Submit and returning Done incurs zero extra turns and zero extra observes.
+        let mut submit_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            CountingFastExecutor {
+                observes: AtomicUsize::new(0),
+                steps: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Submit")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Submitted".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let submit_res = submit_orch.run_goal("Submit the form").await.unwrap();
+        assert_eq!(submit_res.final_pose, CuePose::Done);
+        assert_eq!(submit_orch.planner.call_count(), 2);
+        assert_eq!(submit_orch.executor.observes.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            submit_res
+                .history
+                .iter()
+                .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+                .count(),
+            0
+        );
+
+        // 2. TypeText + Return and returning Done incurs zero extra turns and zero extra observes.
+        let mut return_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            CountingFastExecutor {
+                observes: AtomicUsize::new(0),
+                steps: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![
+                        ActionStep::new(ActionKind::TypeText, "Alice"),
+                        ActionStep::new(ActionKind::KeyCombo, "Return"),
+                    ],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Entered name".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let return_res = return_orch
+            .run_goal("Enter Alice and submit")
+            .await
+            .unwrap();
+        assert_eq!(return_res.final_pose, CuePose::Done);
+        assert_eq!(return_orch.planner.call_count(), 2);
+        assert_eq!(return_orch.executor.observes.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            return_res
+                .history
+                .iter()
+                .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+                .count(),
+            0
+        );
+
+        // 3. Read-only question after an entry action bypasses the visual completion check.
+        let mut readonly_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            CountingFastExecutor {
+                observes: AtomicUsize::new(0),
+                steps: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Next")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "The next page shows two fields.".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let readonly_res = readonly_orch
+            .run_goal("What is shown on the next page?")
+            .await
+            .unwrap();
+        assert_eq!(readonly_res.final_pose, CuePose::Done);
+        assert_eq!(readonly_orch.planner.call_count(), 2);
+        assert_eq!(readonly_orch.executor.observes.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            readonly_res
+                .history
+                .iter()
+                .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+                .count(),
+            0
         );
     }
 }

@@ -139,13 +139,49 @@ pub enum ReflectorTrigger {
 }
 
 /// Structured verdict returned by the System 2 visual reflector ([`ActionReflector`]).
+fn deserialize_opt_string_or_seq<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrSeq {
+        Single(String),
+        List(Vec<String>),
+    }
+    let opt = Option::<StringOrSeq>::deserialize(deserializer)?;
+    Ok(opt.and_then(|value| match value {
+        StringOrSeq::Single(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        StringOrSeq::List(items) => {
+            let joined = items
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("; ");
+            if joined.is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        }
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReflectorVerdict {
     pub task_completed: bool,
     pub should_continue: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_seq")]
     pub next_action_plan: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_seq")]
     pub summary: Option<String>,
 }
 

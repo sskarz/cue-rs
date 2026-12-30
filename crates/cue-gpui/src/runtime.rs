@@ -2879,6 +2879,14 @@ struct WorldFingerprint {
 const SEMANTIC_WAIT_FOR_PREFIX: &str = "__cue_wait_for__:";
 /// Internal target prefix for local semantic `wait_gone` steps encoded inside `ActionKind::KeyCombo`.
 const SEMANTIC_WAIT_GONE_PREFIX: &str = "__cue_wait_gone__:";
+/// Internal target prefix for timed `wait` steps encoded inside `ActionKind::KeyCombo`.
+const WAIT_SECONDS_TARGET_PREFIX: &str = "__cue_wait_seconds__:";
+/// Default duration for timed `wait` steps when the planner omits `seconds`.
+const DEFAULT_WAIT_SECONDS: f32 = 2.0;
+/// Minimum allowed duration for timed `wait` steps in seconds.
+const MIN_WAIT_SECONDS: f32 = 0.5;
+/// Maximum allowed duration for timed `wait` steps in seconds.
+const MAX_WAIT_SECONDS: f32 = 8.0;
 /// Polling cadence for local AX semantic waits (`wait_for` / `wait_gone`).
 const SEMANTIC_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Minimum interval between Vision OCR checks during semantic waits on browser/canvas/thin-AX surfaces.
@@ -2974,6 +2982,28 @@ fn encode_semantic_wait_step(
         format!("{prefix}{clamped_ms}:{trimmed}"),
     )
     .with_label(format!("{op_label} {trimmed}")))
+}
+
+fn encode_wait_seconds_step(seconds: Option<f32>, timeout_ms: Option<u64>) -> ActionStep {
+    let raw_secs = seconds
+        .filter(|v| v.is_finite())
+        .or_else(|| timeout_ms.map(|ms| ms as f32 / 1000.0))
+        .unwrap_or(DEFAULT_WAIT_SECONDS);
+    let clamped_secs = raw_secs.clamp(MIN_WAIT_SECONDS, MAX_WAIT_SECONDS);
+    let ms = (clamped_secs * 1000.0).round() as u64;
+    ActionStep::new(
+        ActionKind::KeyCombo,
+        format!("{WAIT_SECONDS_TARGET_PREFIX}{ms}"),
+    )
+    .with_label(format!("wait {clamped_secs:.1}s"))
+}
+
+fn parse_wait_seconds_target(target: &str) -> Option<Duration> {
+    let rest = target.trim().strip_prefix(WAIT_SECONDS_TARGET_PREFIX)?;
+    let ms = rest.trim().parse::<u64>().ok()?;
+    let min_ms = (MIN_WAIT_SECONDS * 1000.0).round() as u64;
+    let max_ms = (MAX_WAIT_SECONDS * 1000.0).round() as u64;
+    Some(Duration::from_millis(ms.clamp(min_ms, max_ms)))
 }
 
 fn parse_semantic_wait_target(target: &str) -> Option<SemanticWaitSpec> {
@@ -3805,6 +3835,9 @@ impl PlatformStepExecutor {
                 open_app_step(&step.target).await
             }
             ActionKind::KeyCombo => {
+                if let Some(duration) = parse_wait_seconds_target(&step.target) {
+                    return self.wait_seconds_step(duration).await;
+                }
                 if let Some(spec) = parse_screen_history_target(&step.target) {
                     return self.screen_history_step(spec).await;
                 }
@@ -3923,6 +3956,16 @@ impl PlatformStepExecutor {
             .map_err(|err| OrchestratorError::ExecutorError(format!("Scroll failed: {err}")))?;
         Ok(StepOutput::ok(format!(
             "Scrolled ({dx:.0}, {dy:.0}) at ({x:.0}, {y:.0})"
+        )))
+    }
+
+    /// Executes a timed `wait` step by sleeping asynchronously (interruptible by task
+    /// cancellation) so the orchestrator can capture a fresh full observation on the next turn.
+    async fn wait_seconds_step(&self, duration: Duration) -> Result<StepOutput, OrchestratorError> {
+        tokio::time::sleep(duration).await;
+        Ok(StepOutput::ok(format!(
+            "Waited {:.1}s before re-observing",
+            duration.as_secs_f32()
         )))
     }
 
@@ -4707,6 +4750,13 @@ impl StepExecutor for PlatformStepExecutor {
         })
     }
 
+    fn last_observation_visibly_changed(&self) -> Option<bool> {
+        self.vision_state
+            .lock()
+            .ok()
+            .and_then(|vs| vs.last_cv_metrics.map(|metrics| !metrics.is_settled))
+    }
+
     fn uses_light_observe(&self) -> bool {
         true
     }
@@ -4946,6 +4996,7 @@ const PLANNER_SYSTEM_PROMPT: &str = concat!(
     "In a browser, focus the address bar with key \"Cmd+L\", then type_text the URL or search query with no target, then key \"Return\". ",
     "key (only keyboard chords such as Return, Tab, Escape, Cmd+K, Cmd+N; never an app or button name; Cmd maps to the platform modifier on Windows/Linux), ",
     "open_app (target is the application name), open_url (url is the address), ",
+    "wait (pause briefly and re-observe: {\"op\":\"wait\",\"seconds\":3}, clamped to 0.5-8s; use wait when an animation, timer, or async process is still running, or a Submit button is temporarily disabled, instead of returning done early), ",
     "wait_for (target is pipe-separated text like \"Save|Done\" to wait for locally; optional timeout_ms), ",
     "wait_gone (target is pipe-separated text like \"Uploading|Loading\" to wait until it disappears locally; optional timeout_ms), ",
     "screen_history (inspect recent motion, animations, or changing UI over time: {\"op\":\"screen_history\",\"seconds\":2} to review buffered frames or {\"op\":\"screen_history\",\"frames\":4,\"interval_ms\":450} to capture a 2-6 frame burst for the next turn). ",
@@ -6117,7 +6168,7 @@ fn plan_retry_correction(err: &OrchestratorError) -> String {
          (no prose, no markdown fences, no tool calls), either \
          {{\"status\":\"done\",\"summary\":\"concise result\"}} or \
          {{\"status\":\"steps\",\"steps\":[{{\"op\":\"press\",\"target\":\"exact visible control title\"}}]}}. \
-         Allowed ops are press, drag, type_text, key, open_app, open_url, wait_for, and wait_gone. \
+         Allowed ops are press, drag, type_text, key, open_app, open_url, wait, wait_for, and wait_gone. \
          When using coordinates, always output concrete numeric pixel coordinates like \"420,310\" from the screenshot (never literal placeholders like \"x,y\")."
     )
 }
@@ -6839,6 +6890,7 @@ const SAFE_FUZZY_REPAIR_OPS: &[&str] = &[
     "open_app",
     "drag",
     "scroll",
+    "wait",
     "wait_for",
     "wait_gone",
     "screen_history",
@@ -6919,6 +6971,7 @@ fn normalize_and_repair_op_name(raw: &str) -> String {
         "scroll_at" | "scroll_down" | "scroll_up" | "mouse_scroll" | "wheel" => "scroll",
         "press_keys" | "press_key" | "key_combo" | "hotkey" | "shortcut" | "keypress" => "key",
         "open_application" | "launch_app" | "launch_application" => "open_app",
+        "sleep" | "pause" => "wait",
         "wait_until" => "wait_for",
         "wait_until_gone" | "wait_disappear" => "wait_gone",
         "filmstrip" | "screen_filmstrip" | "capture_filmstrip" | "history_frames" => {
@@ -6932,7 +6985,7 @@ fn normalize_and_repair_op_name(raw: &str) -> String {
         || is_ignored_action_token(canonical)
         || matches!(
             canonical,
-            "drag" | "scroll" | "wait_for" | "wait_gone" | "screen_history"
+            "drag" | "scroll" | "wait" | "wait_for" | "wait_gone" | "screen_history"
         )
         || HIGH_RISK_OP_TOKENS.contains(&canonical)
     {
@@ -6967,7 +7020,7 @@ fn is_recognized_action_op(raw: &str) -> bool {
     let repaired = normalize_and_repair_op_name(raw);
     matches!(
         repaired.as_str(),
-        "drag" | "scroll" | "wait_for" | "wait_gone" | "screen_history"
+        "drag" | "scroll" | "wait" | "wait_for" | "wait_gone" | "screen_history"
     ) || action_kind_from_op_name(&repaired).is_some()
         || action_kind_from_kind_name(&repaired).is_some()
 }
@@ -7220,6 +7273,13 @@ fn parse_plan_strict(
             // are dropped (the orchestrator already settles between steps).
             let mut parsed_steps = Vec::new();
             for raw_step in steps {
+                if is_wait_seconds_action_raw(raw_step.kind.as_deref(), raw_step.op.as_deref()) {
+                    parsed_steps.push(encode_wait_seconds_step(
+                        raw_step.seconds,
+                        raw_step.timeout_ms,
+                    ));
+                    continue;
+                }
                 if let Some(wait_kind) =
                     semantic_wait_kind_from_raw(raw_step.kind.as_deref(), raw_step.op.as_deref())
                 {
@@ -7274,6 +7334,22 @@ fn parse_plan_strict(
             })
         }
     }
+}
+
+fn is_wait_seconds_action_raw(kind: Option<&str>, op: Option<&str>) -> bool {
+    for raw in [kind, op].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(
+            canonical_action_token(trimmed).as_str(),
+            "wait" | "sleep" | "pause"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_screen_history_action_raw(kind: Option<&str>, op: Option<&str>) -> bool {
@@ -7474,10 +7550,7 @@ fn action_kind_from_op_name(token: &str) -> Option<ActionKind> {
 }
 
 fn is_ignored_action_token(token: &str) -> bool {
-    matches!(
-        token,
-        "wait" | "sleep" | "pause" | "done" | "finish" | "skip" | "noop" | "none"
-    )
+    matches!(token, "done" | "finish" | "skip" | "noop" | "none")
 }
 
 /// Resolves the action kind from a step's `kind` / `op` fields. Returns `Ok(None)` for
@@ -10225,6 +10298,7 @@ mod tests {
 
         let plan = parse_plan_strict(
             r#"{"status":"steps","steps":[
+                {"op":"noop"},
                 {"op":"WAIT"},
                 {"op":"press","target":5},
                 {"op":"press","text":"Search"},
@@ -10237,25 +10311,29 @@ mod tests {
         .unwrap();
         match plan {
             PlannerOutput::Steps { steps, .. } => {
-                assert_eq!(steps.len(), 5);
+                assert_eq!(steps.len(), 6);
                 assert_eq!(
                     (steps[0].kind.clone(), steps[0].target.as_str()),
-                    (ActionKind::Click, "5")
+                    (ActionKind::KeyCombo, "__cue_wait_seconds__:2000")
                 );
                 assert_eq!(
                     (steps[1].kind.clone(), steps[1].target.as_str()),
-                    (ActionKind::Click, "Search")
+                    (ActionKind::Click, "5")
                 );
                 assert_eq!(
                     (steps[2].kind.clone(), steps[2].target.as_str()),
-                    (ActionKind::Click, "300,400")
+                    (ActionKind::Click, "Search")
                 );
                 assert_eq!(
                     (steps[3].kind.clone(), steps[3].target.as_str()),
-                    (ActionKind::OpenApp, "Calculator")
+                    (ActionKind::Click, "300,400")
                 );
                 assert_eq!(
                     (steps[4].kind.clone(), steps[4].target.as_str()),
+                    (ActionKind::OpenApp, "Calculator")
+                );
+                assert_eq!(
+                    (steps[5].kind.clone(), steps[5].target.as_str()),
                     (ActionKind::KeyCombo, "Return")
                 );
             }
@@ -14217,5 +14295,56 @@ Done explaining."#;
         );
         assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2014}'));
         assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2013}'));
+    }
+
+    #[tokio::test]
+    async fn planner_parses_clamps_and_executes_wait_op() {
+        assert!(PLANNER_SYSTEM_PROMPT.contains("{\"op\":\"wait\",\"seconds\":3}"));
+        assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2014}'));
+        assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2013}'));
+
+        let raw = r#"{
+            "status": "steps",
+            "steps": [
+                {"op": "wait", "seconds": 2},
+                {"op": "wait", "seconds": 0.1},
+                {"op": "wait", "seconds": 25},
+                {"op": "wait"}
+            ]
+        }"#;
+        let parsed = parse_plan_strict(raw, None).expect("wait steps should parse");
+        let PlannerOutput::Steps { steps, .. } = parsed else {
+            panic!("expected Steps");
+        };
+        assert_eq!(steps.len(), 4);
+        assert_eq!(
+            parse_wait_seconds_target(&steps[0].target),
+            Some(Duration::from_millis(2_000))
+        );
+        assert_eq!(
+            parse_wait_seconds_target(&steps[1].target),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            parse_wait_seconds_target(&steps[2].target),
+            Some(Duration::from_millis(8_000))
+        );
+        assert_eq!(
+            parse_wait_seconds_target(&steps[3].target),
+            Some(Duration::from_millis(2_000))
+        );
+
+        let mock = Arc::new(MockPlatform::new());
+        mock.set_accessibility_permission(true);
+        let executor = test_executor(Arc::clone(&mock) as Arc<dyn PlatformBackend>, None);
+        let started = Instant::now();
+        let out = executor.execute_step(&steps[1]).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(out.succeeded, "{}", out.summary);
+        assert!(out.summary.contains("Waited 0.5s"), "{}", out.summary);
+        assert!(
+            elapsed >= Duration::from_millis(450),
+            "wait step should sleep for clamped duration, elapsed={elapsed:?}"
+        );
     }
 }

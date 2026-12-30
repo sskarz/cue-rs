@@ -115,6 +115,13 @@ pub trait StepExecutor: Send + Sync {
     /// Captures the current [`WorldState`] (frontmost app, window title, URL, visible controls).
     fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>>;
 
+    /// Returns whether the most recent full observation visibly changed relative to the
+    /// immediately preceding full observation (for example via pixel/luma frame diffing),
+    /// if the executor tracks visual frames. `None` falls back to `world_observation_changed`.
+    fn last_observation_visibly_changed(&self) -> Option<bool> {
+        None
+    }
+
     /// Whether this executor provides a fast [`Self::observe_light`] implementation that skips
     /// expensive screenshot capture and deep AX tree walks during settle-polling and intermediate
     /// multi-step batch actions.
@@ -431,6 +438,8 @@ pub const DEFAULT_BASE_TURN_BUDGET: usize = 30;
 pub const DEFAULT_BUDGET_EXTENSION_STEP: usize = 10;
 /// Hard upper cap for progress-gated dynamic turn budget extensions.
 pub const DEFAULT_BUDGET_HARD_CAP: usize = 120;
+/// Maximum step-equivalents charged to the dynamic turn budget for a single multi-action batch.
+const MAX_DYNAMIC_BATCH_STEP_EQUIVALENTS: usize = 2;
 
 /// Tunable limits for [`Orchestrator`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -494,20 +503,21 @@ impl DynamicBudgetConfig {
 /// Synthetic [`ActionStep::target`] used for post-action completion verification notices.
 pub const COMPLETION_GATE_TARGET: &str = "__completion_gate__";
 
-/// Brief settle wait before re-observing after an unverified drag/drawing action.
-const POST_DRAG_VISUAL_SETTLE: Duration = Duration::from_millis(600);
+/// Brief settle wait before re-observing to check for live motion, animation, or timer activity.
+const MOTION_CHECK_SETTLE: Duration = Duration::from_millis(650);
+
+/// Maximum number of times the motion-aware completion gate can reject `done` in a single run.
+const MAX_MOTION_CHECK_REJECTIONS: usize = 3;
 
 /// Follow-up observation action requested by [`CompletionGate`] before the verification turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VisualCheckAction {
     /// Capture a fresh observation immediately (for example after an entry/start action).
     ObserveNow,
-    /// Wait briefly for post-drag motion/animation to settle, then capture a fresh observation.
-    SettleAndObserve(Duration),
 }
 
 /// Returns `true` when `step` is a pure observation/wait/filmstrip step
-/// (`screen_history`, `wait_for`, or `wait_gone`) rather than a user-facing UI action.
+/// (`screen_history`, `wait_for`, `wait_gone`, or `wait`) rather than a user-facing UI action.
 pub fn is_observation_only_step(step: &ActionStep) -> bool {
     if step.kind != ActionKind::KeyCombo {
         return false;
@@ -516,6 +526,12 @@ pub fn is_observation_only_step(step: &ActionStep) -> bool {
     target.starts_with("__cue_screen_history__:")
         || target.starts_with("__cue_wait_for__:")
         || target.starts_with("__cue_wait_gone__:")
+        || target.starts_with("__cue_wait_seconds__:")
+}
+
+/// Returns `true` when `step` is an encoded timed `wait` step (`__cue_wait_seconds__:...`).
+fn is_wait_seconds_step(step: &ActionStep) -> bool {
+    step.kind == ActionKind::KeyCombo && step.target.trim().starts_with("__cue_wait_seconds__:")
 }
 
 /// Returns `true` when `step` is an encoded pointer drag action (`__cue_drag__:...`).
@@ -523,10 +539,11 @@ fn is_drag_step(step: &ActionStep) -> bool {
     step.kind == ActionKind::Click && step.target.trim().starts_with("__cue_drag__:")
 }
 
-/// Single-shot post-action verification gate evaluated before accepting [`PlannerOutput::Done`].
+/// Post-action verification gate evaluated before accepting [`PlannerOutput::Done`].
 ///
-/// Tracks which [`CompletionGateReason`]s have already fired so each distinct reason can
-/// trigger at most once per run, guaranteeing the gate can never loop.
+/// Tracks which [`CompletionGateReason`]s have already fired so single-shot checks trigger
+/// at most once per run, and bounds motion-aware rejections to [`MAX_MOTION_CHECK_REJECTIONS`]
+/// so the gate can never loop infinitely.
 #[derive(Debug, Clone)]
 pub struct CompletionGate {
     config: CompletionGateConfig,
@@ -534,7 +551,7 @@ pub struct CompletionGate {
     observation_only_triggered: bool,
     zero_step_done_triggered: bool,
     entry_exit_check_triggered: bool,
-    drag_visual_check_triggered: bool,
+    motion_check_rejections: usize,
 }
 
 impl CompletionGate {
@@ -545,7 +562,7 @@ impl CompletionGate {
             observation_only_triggered: false,
             zero_step_done_triggered: false,
             entry_exit_check_triggered: false,
-            drag_visual_check_triggered: false,
+            motion_check_rejections: 0,
         }
     }
 
@@ -695,7 +712,10 @@ impl CompletionGate {
             ));
         }
 
-        if preceding_turn_was_observation_only && !self.observation_only_triggered {
+        if preceding_turn_was_observation_only
+            && !self.observation_only_triggered
+            && !(self.motion_check_rejections > 0 && is_wait_seconds_step(last_step))
+        {
             self.observation_only_triggered = true;
             return Some((
                 CompletionGateReason::NoObservableChange,
@@ -712,27 +732,16 @@ impl CompletionGate {
             && !executed_trace.is_empty()
             && !is_read_only_goal(goal)
             && !ended_with_terminal_commit(executed_trace)
+            && !self.entry_exit_check_triggered
+            && only_entry_or_navigation_actions(executed_trace)
         {
-            if !self.entry_exit_check_triggered && only_entry_or_navigation_actions(executed_trace)
-            {
-                self.entry_exit_check_triggered = true;
-                return Some((
-                    CompletionGateReason::NoObservableChange,
-                    Some(VisualCheckAction::ObserveNow),
-                    "You only triggered a Start/entry action; inspect the current screenshot carefully and complete the actual task before returning done."
-                        .to_string(),
-                ));
-            }
-
-            if !self.drag_visual_check_triggered && is_drag_step(last_step) {
-                self.drag_visual_check_triggered = true;
-                return Some((
-                    CompletionGateReason::NoObservableChange,
-                    Some(VisualCheckAction::SettleAndObserve(POST_DRAG_VISUAL_SETTLE)),
-                    "Verify the current screenshot after your drag/drawing action: confirm whether the goal is visibly complete or whether motion/animation is still in progress or additional actions are needed before returning done."
-                        .to_string(),
-                ));
-            }
+            self.entry_exit_check_triggered = true;
+            return Some((
+                CompletionGateReason::NoObservableChange,
+                Some(VisualCheckAction::ObserveNow),
+                "You only triggered a Start/entry action; inspect the current screenshot carefully and complete the actual task before returning done."
+                    .to_string(),
+            ));
         }
 
         if self.config.check_no_observable_change
@@ -752,6 +761,54 @@ impl CompletionGate {
         }
 
         None
+    }
+
+    /// Returns `true` when the orchestrator should settle briefly and re-observe to verify
+    /// that live animation, motion, or a countdown timer is not still running before accepting
+    /// `PlannerOutput::Done`.
+    fn should_run_motion_check(
+        &self,
+        goal: &str,
+        state: &WorldState,
+        executed_trace: &[(ActionStep, WorldState)],
+        last_visual_changed: Option<bool>,
+    ) -> bool {
+        if !self.config.enabled
+            || !self.config.check_no_observable_change
+            || self.motion_check_rejections >= MAX_MOTION_CHECK_REJECTIONS
+            || executed_trace.is_empty()
+            || is_read_only_goal(goal)
+            || ended_with_terminal_commit(executed_trace)
+        {
+            return false;
+        }
+        let has_drag = executed_trace.iter().any(|(step, _)| is_drag_step(step));
+        let has_canvas = state
+            .visible_controls
+            .iter()
+            .any(|c| c.to_ascii_lowercase().contains("[canvas]"));
+        let has_disabled_commit = state.visible_controls.iter().any(|c| {
+            let lower = c.to_ascii_lowercase();
+            contains_ascii_word(&lower, "disabled")
+                && FORM_COMMIT_BUTTON_LABELS
+                    .iter()
+                    .any(|kw| contains_ascii_word(&lower, kw))
+        });
+        let last_was_wait_or_history = executed_trace
+            .last()
+            .is_some_and(|(step, _)| is_observation_only_step(step));
+        has_drag
+            || has_canvas
+            || has_disabled_commit
+            || last_was_wait_or_history
+            || last_visual_changed == Some(true)
+    }
+
+    /// Records an active-motion rejection and returns the planner guidance prompt.
+    fn record_motion_rejection(&mut self) -> String {
+        self.motion_check_rejections += 1;
+        "Screen is still actively changing (live animation, motion, or timer in progress). Do not finish yet: use wait or take the next action until the task visibly reaches its final state."
+            .to_string()
     }
 }
 
@@ -1686,10 +1743,13 @@ where
         let initial_llm_state = state.clone();
         let mut executed_trace: Vec<(ActionStep, WorldState)> = Vec::new();
         let mut consecutive_failures = 0usize;
+        let mut last_failed_click_target: Option<String> = None;
+        let mut consecutive_same_target_click_misses = 0usize;
         let mut previous_batch_signatures: Option<Vec<String>> = None;
         let mut stalled_batches = 0usize;
         let mut last_noop_named_click: Option<(String, usize)> = None;
         let mut current_budget = self.config.max_steps;
+        let mut budget_steps_used = 0usize;
         let mut had_recent_world_delta = false;
         let mut budget_extensions = 0usize;
         let mut completion_gate = CompletionGate::new(self.completion_gate_config);
@@ -1832,9 +1892,6 @@ where
                         if let Some(action) = visual_action {
                             match action {
                                 VisualCheckAction::ObserveNow => {}
-                                VisualCheckAction::SettleAndObserve(delay) => {
-                                    tokio::time::sleep(delay).await;
-                                }
                             }
                             let reobserve_started = Instant::now();
                             state = match self.executor.observe().await {
@@ -1873,6 +1930,70 @@ where
                             current_budget = current_budget.saturating_add(1);
                         }
                         continue;
+                    }
+                    if completion_gate.should_run_motion_check(
+                        goal,
+                        &state,
+                        &executed_trace,
+                        self.executor.last_observation_visibly_changed(),
+                    ) {
+                        let before_motion_check = state.clone();
+                        tokio::time::sleep(MOTION_CHECK_SETTLE).await;
+                        let reobserve_started = Instant::now();
+                        let after_motion_check = match self.executor.observe().await {
+                            Ok(s) => s,
+                            Err(err) => {
+                                diagnostics::log_error(
+                                    "orchestrator",
+                                    format!(
+                                        "task_end run_id={run_id} ok=false turn={turn_num} total_ms={} error={err}",
+                                        run_started.elapsed().as_millis()
+                                    ),
+                                );
+                                self.last_compaction_metrics = compaction.metrics;
+                                self.last_budget_extensions = budget_extensions;
+                                self.set_pose(CuePose::Error, &mut pose_transitions);
+                                return Err(err);
+                            }
+                        };
+                        let motion_detected =
+                            world_observation_changed(&before_motion_check, &after_motion_check)
+                                || self
+                                    .executor
+                                    .last_observation_visibly_changed()
+                                    .unwrap_or(false);
+                        diagnostics::log_info(
+                            "orchestrator",
+                            format!(
+                                "reobserve run_id={run_id} turn={turn_num} reason=completion_gate_motion_check motion={motion_detected} observe_ms={} app={:?} controls={}",
+                                reobserve_started.elapsed().as_millis(),
+                                after_motion_check.frontmost_app,
+                                after_motion_check.visible_controls.len()
+                            ),
+                        );
+                        state = after_motion_check;
+                        if motion_detected {
+                            let motion_prompt = completion_gate.record_motion_rejection();
+                            diagnostics::log_info(
+                                "orchestrator",
+                                format!(
+                                    "completion_gate run_id={run_id} turn={turn_num} reason=ActiveMotion({}/{MAX_MOTION_CHECK_REJECTIONS})",
+                                    completion_gate.motion_check_rejections
+                                ),
+                            );
+                            history.push(StepRecord {
+                                step: ActionStep::new(
+                                    ActionKind::MenuAction,
+                                    COMPLETION_GATE_TARGET,
+                                )
+                                .with_label("Completion gate (ActiveMotion)"),
+                                outcome: StepOutcome::Executed(StepOutput::ok(motion_prompt)),
+                            });
+                            if iteration >= current_budget {
+                                current_budget = current_budget.saturating_add(1);
+                            }
+                            continue;
+                        }
                     }
                     if let Some(learned_id) = self.world_model.record_learned_skill(
                         goal,
@@ -1936,8 +2057,16 @@ where
                     let batch_has_pointer = steps.iter().any(|s| s.kind == ActionKind::Click);
                     let mut batch_failed = false;
                     let mut turn_had_user_action = false;
+                    let mut batch_budget_steps = 0usize;
                     for (idx, step) in steps.iter().enumerate() {
-                        if steps_executed >= current_budget {
+                        let charge_budget_step = !self.dynamic_budget.enabled
+                            || batch_budget_steps < MAX_DYNAMIC_BATCH_STEP_EQUIVALENTS;
+                        let effective_budget_used = if self.dynamic_budget.enabled {
+                            budget_steps_used
+                        } else {
+                            steps_executed
+                        };
+                        if charge_budget_step && effective_budget_used >= current_budget {
                             try_extend_dynamic_budget(
                                 self.dynamic_budget,
                                 &mut current_budget,
@@ -1948,7 +2077,7 @@ where
                                 run_id,
                             );
                         }
-                        if steps_executed >= current_budget {
+                        if charge_budget_step && effective_budget_used >= current_budget {
                             diagnostics::log_error(
                                 "orchestrator",
                                 format!(
@@ -1986,9 +2115,45 @@ where
                         };
                         let action_ms = action_started.elapsed().as_millis();
                         if !output.succeeded {
-                            consecutive_failures += 1;
                             batch_failed = true;
                             let failure_budget = self.recovery.max_consecutive_step_failures;
+                            let missing_ax_click = is_missing_ax_control_failure(step, &output);
+                            let recoverable_canvas_click_miss = missing_ax_click
+                                && failure_budget > 0
+                                && steps_executed > 0
+                                && is_canvas_or_web_surface(&state);
+                            if missing_ax_click {
+                                let target =
+                                    named_click_target(step).unwrap_or_else(|| step.target.trim());
+                                if last_failed_click_target.as_deref() == Some(target) {
+                                    consecutive_same_target_click_misses += 1;
+                                    consecutive_failures += 1;
+                                } else {
+                                    // Planner switched targets: reset the consecutive identical-click
+                                    // abort counter so recovery attempts on a new target do not crash.
+                                    last_failed_click_target = Some(target.to_string());
+                                    consecutive_same_target_click_misses = 1;
+                                    consecutive_failures = if recoverable_canvas_click_miss {
+                                        1
+                                    } else {
+                                        consecutive_failures + 1
+                                    };
+                                }
+                                history.push(StepRecord {
+                                    step: ActionStep::new(
+                                        ActionKind::MenuAction,
+                                        STALL_WARNING_TARGET,
+                                    )
+                                    .with_label("Non-AX control lookup miss; use coordinates"),
+                                    outcome: StepOutcome::Executed(StepOutput::ok(format!(
+                                        "Control \"{target}\" is not an accessibility element; you MUST use norm1000 integer coordinates \"x,y\" (or a keyboard shortcut) instead of a title string."
+                                    ))),
+                                });
+                            } else {
+                                last_failed_click_target = None;
+                                consecutive_same_target_click_misses = 0;
+                                consecutive_failures += 1;
+                            }
                             diagnostics::log_error(
                                 "orchestrator",
                                 format!(
@@ -1996,7 +2161,13 @@ where
                                     step.kind, step.target, output.summary
                                 ),
                             );
-                            if consecutive_failures > failure_budget {
+                            let should_abort_on_failure = if recoverable_canvas_click_miss {
+                                consecutive_same_target_click_misses
+                                    > failure_budget.saturating_add(3)
+                            } else {
+                                consecutive_failures > failure_budget
+                            };
+                            if should_abort_on_failure {
                                 self.last_compaction_metrics = compaction.metrics;
                                 self.last_budget_extensions = budget_extensions;
                                 self.set_pose(CuePose::Error, &mut pose_transitions);
@@ -2046,8 +2217,14 @@ where
                             break;
                         }
                         consecutive_failures = 0;
+                        last_failed_click_target = None;
+                        consecutive_same_target_click_misses = 0;
                         executed_trace.push((step.clone(), state_before_step.clone()));
                         steps_executed += 1;
+                        if charge_budget_step {
+                            batch_budget_steps += 1;
+                            budget_steps_used += 1;
+                        }
                         let is_last_in_batch = idx + 1 >= total_steps;
                         let next_step = steps.get(idx + 1);
                         let settle_started = Instant::now();
@@ -2402,8 +2579,27 @@ fn settle_delay(step: &ActionStep) -> Duration {
     match step.kind {
         ActionKind::OpenApp | ActionKind::OpenUrl => Duration::from_millis(4000),
         ActionKind::KeyCombo if is_submit_key_target(&step.target) => Duration::from_millis(800),
+        ActionKind::KeyCombo if is_wait_seconds_step(step) => Duration::ZERO,
         _ => Duration::from_millis(150),
     }
+}
+
+/// Returns `true` when `output` represents a missing AX/OCR title-lookup failure on a named click.
+fn is_missing_ax_control_failure(step: &ActionStep, output: &StepOutput) -> bool {
+    step.kind == ActionKind::Click
+        && named_click_target(step).is_some()
+        && output.summary.contains("Could not locate UI control")
+}
+
+/// Returns `true` when the active surface is a web view or canvas where non-AX pixel targets
+/// are expected and should be clicked via `norm1000` coordinates rather than title lookup.
+fn is_canvas_or_web_surface(state: &WorldState) -> bool {
+    !state.page_url.is_empty()
+        || !state.page_host.is_empty()
+        || state
+            .visible_controls
+            .iter()
+            .any(|c| c.to_ascii_lowercase().contains("[canvas]"))
 }
 
 fn is_submit_key_target(target: &str) -> bool {
@@ -6760,10 +6956,12 @@ mod tests {
 
     #[tokio::test]
     async fn completion_gate_verifies_unverified_drag_once_and_accepts_confirmed_done() {
-        struct CanvasDragExecutor {
+        // 1. Actively changing canvas after a drag rejects `done` up to MAX_MOTION_CHECK_REJECTIONS
+        //    (3) with the active-motion prompt, then accepts on the 4th `done` so it never loops.
+        struct ActiveCanvasDragExecutor {
             observes: AtomicUsize,
         }
-        impl StepExecutor for CanvasDragExecutor {
+        impl StepExecutor for ActiveCanvasDragExecutor {
             fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
                 let n = self.observes.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {
@@ -6784,11 +6982,11 @@ mod tests {
             }
         }
 
-        let mut orch = Orchestrator::new(
+        let mut active_orch = Orchestrator::new(
             AppSettings::default(),
             SpendingGuard::default(),
             WorldModel::new(),
-            CanvasDragExecutor {
+            ActiveCanvasDragExecutor {
                 observes: AtomicUsize::new(0),
             },
             MockConfirmer::approving(),
@@ -6805,6 +7003,14 @@ mod tests {
                     usage: None,
                 },
                 PlannerOutput::Done {
+                    summary: "Still checking".into(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Still checking 2".into(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
                     summary: "Verified path and motion completed".into(),
                     usage: None,
                 },
@@ -6812,30 +7018,302 @@ mod tests {
         )
         .with_completion_gate(CompletionGateConfig::full());
 
-        let res = orch.run_goal("Draw a bridge across the gap").await.unwrap();
-        assert_eq!(res.final_pose, CuePose::Done);
-        assert_eq!(res.summary, "Verified path and motion completed");
-        assert_eq!(orch.planner.call_count(), 3);
-        // Initial observe + post-drag observe + post-settle visual verification observe.
-        assert!(
-            orch.executor.observes.load(Ordering::SeqCst) >= 3,
-            "unverified drag check must re-observe after settling before the verification turn"
-        );
-        let gate_records: Vec<&StepRecord> = res
+        let active_res = active_orch
+            .run_goal("Draw a bridge across the gap")
+            .await
+            .unwrap();
+        assert_eq!(active_res.final_pose, CuePose::Done);
+        assert_eq!(active_res.summary, "Verified path and motion completed");
+        assert_eq!(active_orch.planner.call_count(), 5);
+        let gate_records: Vec<&StepRecord> = active_res
             .history
             .iter()
             .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
             .collect();
-        assert_eq!(gate_records.len(), 1);
-        assert!(
-            matches!(
-                &gate_records[0].outcome,
-                StepOutcome::Executed(out)
-                    if out.summary.contains("Verify the current screenshot after your drag/drawing action: confirm whether the goal is visibly complete or whether motion/animation is still in progress or additional actions are needed before returning done.")
-            ),
-            "{:?}",
-            gate_records[0].outcome
+        assert_eq!(gate_records.len(), MAX_MOTION_CHECK_REJECTIONS);
+        for rec in &gate_records {
+            assert!(
+                matches!(
+                    &rec.outcome,
+                    StepOutcome::Executed(out)
+                        if out.summary.contains("Screen is still actively changing (live animation, motion, or timer in progress). Do not finish yet: use wait or take the next action until the task visibly reaches its final state.")
+                ),
+                "{:?}",
+                rec.outcome
+            );
+        }
+
+        // 2. Static canvas after a drag accepts `done` immediately on the first `done` turn.
+        struct StaticCanvasDragExecutor {
+            steps: AtomicUsize,
+            observes: AtomicUsize,
+        }
+        impl StepExecutor for StaticCanvasDragExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.observes.fetch_add(1, Ordering::SeqCst);
+                let stepped = self.steps.load(Ordering::SeqCst) > 0;
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Browser".into(),
+                        window_title: if stepped {
+                            "Canvas settled".into()
+                        } else {
+                            "Canvas initial".into()
+                        },
+                        visible_controls: vec!["[canvas] \"Drawing surface\" (500,500)".into()],
+                        ..Default::default()
+                    })
+                })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.steps.fetch_add(1, Ordering::SeqCst);
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Executed {target}"))) })
+            }
+        }
+
+        let mut static_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            StaticCanvasDragExecutor {
+                steps: AtomicUsize::new(0),
+                observes: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(
+                        ActionKind::Click,
+                        "__cue_drag__:180,320->520,320",
+                    )],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Static drawing complete".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let static_res = static_orch
+            .run_goal("Draw a line on the static canvas")
+            .await
+            .unwrap();
+        assert_eq!(static_res.final_pose, CuePose::Done);
+        assert_eq!(static_res.summary, "Static drawing complete");
+        assert_eq!(static_orch.planner.call_count(), 2);
+        assert_eq!(
+            static_res
+                .history
+                .iter()
+                .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+                .count(),
+            0
         );
+    }
+
+    #[tokio::test]
+    async fn fair_step_accounting_for_multi_action_batches_under_dynamic_budget() {
+        struct BatchProgressExecutor {
+            steps: AtomicUsize,
+        }
+        impl StepExecutor for BatchProgressExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let s = self.steps.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Browser".into(),
+                        window_title: format!("Form progress {s}"),
+                        page_url: format!("https://example.com/step/{s}"),
+                        visible_controls: vec![format!("[input] \"Field {s}\" (300,200)")],
+                        ..Default::default()
+                    })
+                })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.steps.fetch_add(1, Ordering::SeqCst);
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Executed {target}"))) })
+            }
+        }
+
+        let make_five_step_batch = |idx: usize| PlannerOutput::Steps {
+            steps: vec![
+                ActionStep::new(ActionKind::Click, format!("Field {idx}")),
+                ActionStep::new(ActionKind::TypeText, format!("Value {idx}")),
+                ActionStep::new(ActionKind::KeyCombo, "Tab"),
+                ActionStep::new(ActionKind::TypeText, format!("Second {idx}")),
+                ActionStep::new(ActionKind::KeyCombo, "Return"),
+            ],
+            usage: None,
+        };
+
+        // Dynamic budget enabled with max_steps=6: 4 turns x 5 steps = 20 executed steps,
+        // charging only 2 step-equivalents per batch (8 budget units total, 1 extension).
+        let mut dynamic_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            BatchProgressExecutor {
+                steps: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                make_five_step_batch(1),
+                make_five_step_batch(2),
+                make_five_step_batch(3),
+                make_five_step_batch(4),
+                PlannerOutput::Done {
+                    summary: "All four batches complete".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_config(OrchestratorConfig {
+            max_steps: 6,
+            estimated_step_cost_usd: 0.0,
+        })
+        .with_dynamic_budget(DynamicBudgetConfig {
+            enabled: true,
+            extension_step: 4,
+            hard_cap: 20,
+        });
+
+        let res = dynamic_orch
+            .run_goal("Fill four multi-field entries")
+            .await
+            .unwrap();
+        assert_eq!(res.final_pose, CuePose::Done);
+        assert_eq!(res.steps_executed, 20);
+        assert_eq!(dynamic_orch.last_budget_extensions(), 1);
+
+        // Fixed max_steps=6 (dynamic budget disabled) still enforces exact step cap.
+        let mut fixed_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            BatchProgressExecutor {
+                steps: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![make_five_step_batch(1), make_five_step_batch(2)]),
+        )
+        .with_config(OrchestratorConfig {
+            max_steps: 6,
+            estimated_step_cost_usd: 0.0,
+        });
+        let err = fixed_orch
+            .run_goal("Fill entries with strict step cap")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OrchestratorError::MaxStepsExceeded(6)));
+    }
+
+    #[tokio::test]
+    async fn missing_ax_title_click_recovery_injects_coordinate_guidance_without_crashing() {
+        struct CanvasTitleMissExecutor {
+            succeeded_steps: AtomicUsize,
+        }
+        impl StepExecutor for CanvasTitleMissExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let s = self.succeeded_steps.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Browser".into(),
+                        window_title: format!("Interactive canvas {s}"),
+                        page_url: "https://example.com/canvas".into(),
+                        visible_controls: vec!["[canvas] \"Surface\" (500,500)".into()],
+                        ..Default::default()
+                    })
+                })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                let target = step.target.clone();
+                if step.kind == ActionKind::Click
+                    && parse_xy_pair(&target).is_none()
+                    && target != "Start"
+                {
+                    return Box::pin(async move {
+                        Ok(StepOutput::failed(format!(
+                            "Could not locate UI control \"{target}\" by title; click its visible norm1000 (x,y) coordinates instead."
+                        )))
+                    });
+                }
+                self.succeeded_steps.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { Ok(StepOutput::ok(format!("Clicked {target}"))) })
+            }
+        }
+
+        // Prior progress ("Start"), then 3 missing AX title misses ("2", "2", "2") on a canvas
+        // must NOT crash; then switching to norm1000 coordinates ("520,410") succeeds cleanly.
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            CanvasTitleMissExecutor {
+                succeeded_steps: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Start")],
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "2")],
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "2")],
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "2")],
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "520,410")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Selected target via coordinates".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let res = orch
+            .run_goal("Start and select the second target on the canvas")
+            .await
+            .unwrap();
+        assert_eq!(res.final_pose, CuePose::Done);
+        assert_eq!(res.summary, "Selected target via coordinates");
+        assert_eq!(res.steps_executed, 2);
+        let recovery_notes: Vec<&StepRecord> = res
+            .history
+            .iter()
+            .filter(|r| {
+                r.step.target == STALL_WARNING_TARGET
+                    && matches!(
+                        &r.outcome,
+                        StepOutcome::Executed(out)
+                            if out.summary.contains("Control \"2\" is not an accessibility element; you MUST use norm1000 integer coordinates \"x,y\" (or a keyboard shortcut) instead of a title string.")
+                    )
+            })
+            .collect();
+        assert_eq!(recovery_notes.len(), 3);
     }
 
     #[tokio::test]

@@ -36,8 +36,8 @@ use std::time::Instant;
 use cue_core::{CuePose, ThemeMode};
 use gpui::{
     AnyElement, App, Bounds, Div, FontWeight, Hsla, InteractiveElement, IntoElement, LineCap,
-    LineJoin, ParentElement, PathStyle, Pixels, Point, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement, StrokeOptions, Styled, Window, canvas, div, point,
+    LineJoin, MouseButton, ParentElement, PathStyle, Pixels, Point, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement, StrokeOptions, Styled, Window, canvas, div, point,
     prelude::FluentBuilder, px, rgb,
 };
 
@@ -1222,6 +1222,16 @@ pub fn render_ambient_hud(
         })
 }
 
+/// Whether clicking the `HUD_NOTCH_H` (32 pt) hardware-notch header strip above the expanded
+/// HUD row should open and focus the typing prompt.
+///
+/// When hover-peek expands the tucked notch to `HudMode::Ready` ("Ask Cue…"), the pointer is
+/// already resting inside the top 32 pt notch strip. Keeping that strip interactive ensures
+/// clicking the notch never hits a dead zone and snaps shut when the pointer moves away.
+pub const fn hud_notch_cap_opens_typing(mode: &HudMode) -> bool {
+    matches!(mode, HudMode::Ready { .. })
+}
+
 /// The single morphing Seamless Ink Notch shell:
 /// - Tucked into the notch (`retract_xform.border_opacity < 0.05` on notched displays): pure
 ///   hardware black (`#000000`), zero border, bottom radius 13, showing Cue's razor-thin
@@ -1292,6 +1302,29 @@ fn render_hud_bar(
                     .into_any_element()
             }
         };
+        let notch_cap = if hud_notch_cap_opens_typing(mode) {
+            div()
+                .id("hud-notch-cap")
+                .w_full()
+                .h(px(HUD_NOTCH_H))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    actions.mouse_down(|this, window, cx| {
+                        this.expand_hud();
+                        this.focus_prompt_input(window, cx);
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .h(px(HUD_NOTCH_H))
+                .flex_shrink_0()
+                .into_any_element()
+        };
         div()
             .relative()
             .top(px(retract_xform.offset_y))
@@ -1300,8 +1333,8 @@ fn render_hud_bar(
             .flex_col()
             .flex_1()
             .min_h_0()
-            .pt(px(HUD_NOTCH_H))
-            .child(row)
+            .child(notch_cap)
+            .child(div().flex_1().min_h_0().w_full().child(row))
             .into_any_element()
     };
 
@@ -1377,11 +1410,14 @@ fn render_tucked_resting_content(
         .w_full()
         .h_full()
         .opacity(whisper_opacity)
-        .on_click(actions.click(|this, window, cx| {
-            this.expand_hud();
-            this.focus_prompt_input(window, cx);
-            cx.notify();
-        }));
+        .on_mouse_down(
+            MouseButton::Left,
+            actions.mouse_down(|this, window, cx| {
+                this.expand_hud();
+                this.focus_prompt_input(window, cx);
+                cx.notify();
+            }),
+        );
 
     if has_notch {
         let whisper_w = if state.notch_hovered && !reduce_motion {
@@ -1495,8 +1531,7 @@ fn render_ready_row(
         .w_full()
         .h_full()
         .pl(px(5.0))
-        .pr(px(10.0))
-        .gap(px(8.0))
+        .when(open_mic, |this| this.pr(px(10.0)))
         // The mascot is the voice button (Swift `UnifiedVoiceIndicatorButton`), kept as a sibling
         // of the text/typing target and the open-mic Stop button so no click bubbles into another
         // handler.
@@ -1533,14 +1568,20 @@ fn render_ready_row(
                 .flex_1()
                 .min_w_0()
                 .h_full()
+                .pl(px(8.0))
+                .when(!open_mic, |this| this.pr(px(10.0)))
+                .when(open_mic, |this| this.pr(px(8.0)))
                 .gap(px(6.0))
-                .on_click(actions.click(|this, window, cx| {
-                    // One click opens the typing drawer *and* puts the caret in it, including from
-                    // an implicit Done-reply surface where `hud_expanded` was still false.
-                    this.expand_hud();
-                    this.focus_prompt_input(window, cx);
-                    cx.notify();
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    actions.mouse_down(|this, window, cx| {
+                        // One click opens the typing drawer *and* puts the caret in it, including from
+                        // an implicit Done-reply surface where `hud_expanded` was still false.
+                        this.expand_hud();
+                        this.focus_prompt_input(window, cx);
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
                         .min_w_0()
@@ -3021,7 +3062,7 @@ mod tests {
             false,
             false,
         );
-        for _ in 0..16 {
+        for _ in 0..20 {
             anim.tick(
                 FRAME_60FPS_DT,
                 ambient_expanded(&typing),
@@ -3164,7 +3205,7 @@ mod tests {
         // 1b. Hover-peeked collapsed resting pill.
         state.hud_retracted = false;
         let _ = anim.sync_retract_from_state(&state, false);
-        for _ in 0..16 {
+        for _ in 0..20 {
             anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
         }
         assert_eq!(
@@ -3190,7 +3231,7 @@ mod tests {
             false,
             false,
         );
-        for _ in 0..14 {
+        for _ in 0..20 {
             anim.tick(
                 FRAME_60FPS_DT,
                 ambient_expanded(&state),
@@ -3629,7 +3670,7 @@ mod tests {
             mid_h > HUD_TUCKED_H && mid_h < HUD_COLLAPSED_H,
             "mid-expand height should be between 36 and 72, got {mid_h}"
         );
-        for _ in 0..10 {
+        for _ in 0..16 {
             anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
         }
         assert_eq!(
@@ -3637,10 +3678,10 @@ mod tests {
             (HUD_COLLAPSED_W, HUD_COLLAPSED_H)
         );
 
-        // Returning to tucked retracts smoothly back to 36 pt (200 ms = 12 frames at 60 fps).
+        // Returning to tucked retracts smoothly back to 36 pt (Weighted Silk 240 ms = 15 frames at 60 fps).
         state.set_hud_retracted_immediately(true);
         assert!(anim.sync_retract_from_state(&state, false));
-        for _ in 0..13 {
+        for _ in 0..16 {
             anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
         }
         assert_eq!(
@@ -3712,7 +3753,7 @@ mod tests {
         // 5. Animated window size tracks the multiline typing height smoothly without clipping.
         let mut anim = HudAnimationState::default();
         anim.tick(0.0, ambient_expanded(&state), None, None, None, true, false);
-        for _ in 0..16 {
+        for _ in 0..20 {
             anim.tick(
                 FRAME_60FPS_DT,
                 ambient_expanded(&state),
@@ -4257,5 +4298,76 @@ mod tests {
             held, typing_win,
             "window must not shrink mid-collapse while retract timer is pending"
         );
+    }
+
+    #[test]
+    fn notch_cap_opens_typing_in_ready_mode_only() {
+        assert!(hud_notch_cap_opens_typing(&HudMode::Ready {
+            open_mic: false
+        }));
+        assert!(hud_notch_cap_opens_typing(&HudMode::Ready {
+            open_mic: true
+        }));
+        assert!(!hud_notch_cap_opens_typing(&HudMode::Typing {
+            steering: false
+        }));
+        assert!(!hud_notch_cap_opens_typing(&HudMode::Typing {
+            steering: true
+        }));
+        assert!(!hud_notch_cap_opens_typing(&HudMode::Working));
+        assert!(!hud_notch_cap_opens_typing(&HudMode::UndoChip {
+            summary: "Opened Notes".to_string()
+        }));
+    }
+
+    #[test]
+    fn hover_peek_then_notch_cap_click_keeps_typing_open_after_cursor_leaves() {
+        use std::time::{Duration, Instant};
+
+        let mut state = CueAppState::default();
+        let t0 = Instant::now();
+
+        // 1. Cursor hovers tucked notch and dwells past 80 ms -> peeks open to Ready ("Ask Cue…").
+        assert!(state.hud_retracted);
+        assert!(state.set_notch_hovered(true, t0));
+        assert!(state.tick_notch_retract(t0 + Duration::from_millis(90)));
+        assert!(!state.hud_retracted);
+        let peeked_mode = resolve_hud_mode(&state);
+        assert_eq!(peeked_mode, HudMode::Ready { open_mic: false });
+        assert!(
+            hud_notch_cap_opens_typing(&peeked_mode),
+            "top 32 pt notch cap must stay clickable after hover-peek so clicks never hit a dead zone"
+        );
+
+        // 2. Clicking the notch cap expands and focuses the typing bar.
+        state.expand_hud();
+        state.set_focused_input(Some(InputField::HudPrompt));
+        assert_eq!(
+            resolve_hud_mode(&state),
+            HudMode::Typing { steering: false }
+        );
+        assert!(ambient_expanded(&state));
+        assert!(!state.hud_retracted);
+
+        // 3. Moving the cursor away from the notch must NOT snap the typing bar shut.
+        let t_leave = t0 + Duration::from_millis(200);
+        let _ = state.set_notch_hovered(false, t_leave);
+        for step_ms in [100_u64, 350, 500, 1_000] {
+            assert!(
+                !state.tick_notch_retract(t_leave + Duration::from_millis(step_ms)),
+                "focused typing bar must not retract after cursor leaves"
+            );
+            assert!(!state.hud_retracted);
+            assert_eq!(
+                resolve_hud_mode(&state),
+                HudMode::Typing { steering: false }
+            );
+        }
+
+        // 4. Clicking outside deactivates and cleanly retracts to tucked.
+        assert!(state.dismiss_hud_prompt_on_deactivate());
+        assert!(state.hud_retracted);
+        assert!(!state.hud_expanded);
+        assert_eq!(state.focused_input, None);
     }
 }

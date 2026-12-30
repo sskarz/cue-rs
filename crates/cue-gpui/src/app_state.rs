@@ -2878,11 +2878,11 @@ mod animation_tests {
         let mut anim = HudAnimationState::default();
         // Expand then retract the notch until both transitions settle back at rest.
         anim.tick(0.0, true, None, None, None, false, false);
-        for _ in 0..14 {
+        for _ in 0..19 {
             anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
         }
         anim.tick(0.0, false, None, None, None, false, false);
-        for _ in 0..12 {
+        for _ in 0..16 {
             anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
         }
         assert!(!anim.wants_animation_clock(false));
@@ -2945,28 +2945,28 @@ mod animation_tests {
         let mut anim = HudAnimationState::default();
         assert_eq!(anim.notch_progress(), 0.0);
 
-        // Expand: silky ease-out 0.22 s (Timing::NOTCH_EXPAND).
+        // Expand: Weighted Silk 0.30 s (Timing::NOTCH_EXPAND).
         assert!(anim.tick(0.0, true, None, None, None, false, false));
         assert!(anim.notch.is_active());
         assert_eq!(anim.notch.animation().duration, Timing::NOTCH_EXPAND);
         assert_eq!(anim.notch.animation().curve, CubicBezier::SILK_OUT);
-        for _ in 0..7 {
+        for _ in 0..9 {
             anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
         }
         let mid = anim.notch_progress();
         assert!(mid > 0.4 && mid < 1.0, "mid-expand progress was {mid}");
-        for _ in 0..7 {
+        for _ in 0..10 {
             anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
         }
         assert_eq!(anim.notch_progress(), 1.0);
         assert!(!anim.notch.is_active());
 
-        // Retract: silky ease 0.20 s (Timing::NOTCH_RETRACT).
+        // Retract: Weighted Silk 0.24 s (Timing::NOTCH_RETRACT).
         assert!(anim.tick(0.0, false, None, None, None, false, false));
         assert!(anim.notch.is_active());
         assert_eq!(anim.notch.animation().duration, Timing::NOTCH_RETRACT);
         assert_eq!(anim.notch.animation().curve, CubicBezier::SILK_RETRACT);
-        for _ in 0..11 {
+        for _ in 0..14 {
             anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
         }
         assert!(anim.notch_progress() > 0.0);
@@ -3093,7 +3093,7 @@ mod animation_tests {
         assert_eq!(anim.bar_animation().duration, Timing::NOTCH_EXPAND);
         assert_eq!(anim.bar_animation().curve, CubicBezier::SILK_OUT);
 
-        for _ in 0..7 {
+        for _ in 0..9 {
             anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
             let (w, h) = anim.bar_size(456.0, 48.0);
             anim.record_rendered_bar(w, h);
@@ -3101,7 +3101,7 @@ mod animation_tests {
         let (w, h) = anim.bar_size(456.0, 48.0);
         assert!(w > 264.0 && w < 456.0, "mid-expand width was {w}");
         assert!(h > 40.0 && h < 48.0, "mid-expand height was {h}");
-        for _ in 0..7 {
+        for _ in 0..10 {
             anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
         }
         assert_eq!(anim.bar_size(456.0, 48.0), (456.0, 48.0));
@@ -3130,7 +3130,7 @@ mod animation_tests {
         // Typing ↔ Working inside an expanded HUD: notch is already at 1.0, only the bar changes.
         let mut anim = HudAnimationState::default();
         anim.tick(0.0, true, None, None, None, false, false);
-        for _ in 0..14 {
+        for _ in 0..19 {
             anim.tick(FRAME_60FPS_DT, true, None, None, None, false, false);
         }
         assert_eq!(anim.notch_progress(), 1.0);
@@ -3744,24 +3744,24 @@ mod hud_state_tests {
         assert_eq!(anim.retract_progress(), 0.0);
         assert!(!anim.wants_animation_clock(false));
 
-        // Expand out of notch: silky ease-out 0.22 s.
+        // Expand out of notch: Weighted Silk 0.30 s.
         assert!(anim.sync_retract(false, false));
         assert!(anim.retract.is_active());
         assert_eq!(anim.retract.animation().curve, CubicBezier::SILK_OUT);
         assert_eq!(anim.retract.animation().duration, Timing::NOTCH_EXPAND);
         assert!(anim.wants_animation_clock(false));
-        for _ in 0..14 {
+        for _ in 0..19 {
             anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
         }
         assert_eq!(anim.retract_progress(), 1.0);
         assert!(!anim.retract.is_active());
 
-        // Retract back into notch: silky ease 0.20 s.
+        // Retract back into notch: Weighted Silk 0.24 s.
         assert!(anim.sync_retract(true, false));
         assert!(anim.retract.is_active());
         assert_eq!(anim.retract.animation().curve, CubicBezier::SILK_RETRACT);
         assert_eq!(anim.retract.animation().duration, Timing::NOTCH_RETRACT);
-        for _ in 0..13 {
+        for _ in 0..16 {
             anim.tick(FRAME_60FPS_DT, false, None, None, None, false, false);
         }
         assert_eq!(anim.retract_progress(), 0.0);

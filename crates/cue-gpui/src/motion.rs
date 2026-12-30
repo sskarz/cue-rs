@@ -73,12 +73,12 @@ impl Timing {
     pub const OVERLAY_IN: f32 = 0.14;
     /// Pose morph, tilt blend and accessory crossfade (`morph`).
     pub const MORPH: f32 = 0.15;
-    /// Notch / drawer collapse (`notchRetract`, 200 ms silky ease).
-    pub const NOTCH_RETRACT: f32 = 0.20;
+    /// Notch / drawer collapse (`notchRetract`, Option D: Weighted Silk 240 ms, response 0.24 s).
+    pub const NOTCH_RETRACT: f32 = 0.24;
     /// Panel entrance & default `softStart` duration (`panel`, 180 ms).
     pub const PANEL: f32 = 0.18;
-    /// Notch / drawer expansion (`notchExpand`, 220 ms silky ease-out).
-    pub const NOTCH_EXPAND: f32 = 0.22;
+    /// Notch / drawer expansion (`notchExpand`, Option D: Weighted Silk 300 ms, response 0.28 s).
+    pub const NOTCH_EXPAND: f32 = 0.30;
     /// Global hard cap (`cap`, 250 ms).
     pub const CAP: f32 = 0.25;
     /// Standard Reduce Motion fade (`reduceMotionFade`, linear 100 ms).
@@ -218,19 +218,106 @@ pub const SOFT_START_CURVE: CubicBezier = CubicBezier::SOFT_START;
 /// Module-level alias for [`CubicBezier::LINEAR`].
 pub const LINEAR_CURVE: CubicBezier = CubicBezier::LINEAR;
 
-/// A single Cue animation: an easing curve plus a duration, always clamped to [`Timing::CAP`].
+/// Normalized critically damped spring (`zeta = 1.0`, zero overshoot/bounce) for
+/// Option D: Weighted Silk notch motion.
+///
+/// Evaluates `x(t) = 1 - (1 + omega * t) * exp(-omega * t)` normalized by
+/// `x(eval_duration_secs)`, where `omega = 2*pi / response_secs`.
+/// Strictly monotonic (`dx/dt = omega^2 * t * exp(-omega * t) >= 0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CriticallyDampedSpring {
+    pub response_secs: f32,
+    pub eval_duration_secs: f32,
+}
+
+impl CriticallyDampedSpring {
+    /// Option D: Weighted Silk open (`zeta = 1.0`, `response = 0.28 s`, `eval = 0.32 s`).
+    pub const WEIGHTED_SILK_OPEN: Self = Self {
+        response_secs: 0.28,
+        eval_duration_secs: 0.32,
+    };
+    /// Option D: Weighted Silk close (`zeta = 1.0`, `response = 0.24 s`, `eval = 0.26 s`).
+    pub const WEIGHTED_SILK_CLOSE: Self = Self {
+        response_secs: 0.24,
+        eval_duration_secs: 0.26,
+    };
+
+    /// Evaluates the normalized critically damped spring at linear progress `u` in `0.0..=1.0`.
+    pub fn sample(&self, u: f32) -> f32 {
+        if u.is_nan() || u <= 0.0 {
+            return 0.0;
+        }
+        if u >= 1.0 {
+            return 1.0;
+        }
+        if !self.response_secs.is_finite()
+            || self.response_secs <= 0.0
+            || !self.eval_duration_secs.is_finite()
+            || self.eval_duration_secs <= 0.0
+        {
+            return u;
+        }
+        let omega = std::f32::consts::TAU / self.response_secs;
+        let end_val = 1.0
+            - (1.0 + omega * self.eval_duration_secs) * (-omega * self.eval_duration_secs).exp();
+        if end_val <= 1.0e-6 {
+            return u;
+        }
+        let t = u * self.eval_duration_secs;
+        let raw = 1.0 - (1.0 + omega * t) * (-omega * t).exp();
+        (raw / end_val).clamp(0.0, 1.0)
+    }
+}
+
+/// Hermite smoothstep `0..=1` between `edge0` and `edge1`.
+pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if !x.is_finite() || !edge0.is_finite() || !edge1.is_finite() {
+        return 0.0;
+    }
+    let span = edge1 - edge0;
+    if span.abs() <= 1.0e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / span).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// A single Cue animation: an easing curve (or critically damped Weighted Silk spring) plus a
+/// duration. Standard cubic-bezier presets clamp to [`Timing::CAP`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CueAnimation {
     pub curve: CubicBezier,
     pub duration: f32,
+    pub spring: Option<CriticallyDampedSpring>,
 }
 
 impl CueAnimation {
-    /// Creates an animation, clamping `duration_secs` into `0.0..=Timing::CAP`.
+    /// Creates a cubic-bezier animation, clamping `duration_secs` into `0.0..=Timing::CAP`.
     pub const fn new(curve: CubicBezier, duration_secs: f32) -> Self {
         Self {
             curve,
             duration: Timing::clamped(duration_secs),
+            spring: None,
+        }
+    }
+
+    /// Creates a critically damped Weighted Silk animation (`zeta = 1.0`, zero overshoot).
+    pub const fn weighted_silk(
+        curve: CubicBezier,
+        spring: CriticallyDampedSpring,
+        duration_secs: f32,
+    ) -> Self {
+        let clamped = if duration_secs.is_nan() || duration_secs <= 0.0 {
+            0.0
+        } else if duration_secs > 0.35 {
+            0.35
+        } else {
+            duration_secs
+        };
+        Self {
+            curve,
+            duration: clamped,
+            spring: Some(spring),
         }
     }
 
@@ -291,21 +378,31 @@ impl CueAnimation {
     // Swift call-site presets (exact direction / duration decisions)
     // -----------------------------------------------------------------------
 
-    /// Notch / drawer expansion: silky ease-out (`SILK_OUT`, 220 ms) or Reduce Motion linear fade.
+    /// Notch / drawer expansion: Option D Weighted Silk (critically damped `zeta = 1.0`,
+    /// `response = 0.28 s`, 300 ms, zero overshoot) or Reduce Motion linear fade.
     pub const fn notch_expand(reduce_motion: bool) -> Self {
         if reduce_motion {
             Self::reduce_motion_fade()
         } else {
-            Self::new(CubicBezier::SILK_OUT, Timing::NOTCH_EXPAND)
+            Self::weighted_silk(
+                CubicBezier::SILK_OUT,
+                CriticallyDampedSpring::WEIGHTED_SILK_OPEN,
+                Timing::NOTCH_EXPAND,
+            )
         }
     }
 
-    /// Notch / drawer retraction: silky ease (`SILK_RETRACT`, 200 ms) or Reduce Motion linear fade.
+    /// Notch / drawer retraction: Option D Weighted Silk (critically damped `zeta = 1.0`,
+    /// `response = 0.24 s`, 240 ms, zero overshoot) or Reduce Motion linear fade.
     pub const fn notch_retract(reduce_motion: bool) -> Self {
         if reduce_motion {
             Self::reduce_motion_fade()
         } else {
-            Self::new(CubicBezier::SILK_RETRACT, Timing::NOTCH_RETRACT)
+            Self::weighted_silk(
+                CubicBezier::SILK_RETRACT,
+                CriticallyDampedSpring::WEIGHTED_SILK_CLOSE,
+                Timing::NOTCH_RETRACT,
+            )
         }
     }
 
@@ -314,7 +411,7 @@ impl CueAnimation {
         Self::adaptive_fast_start(Timing::PANEL, reduce_motion)
     }
 
-    /// Bar presentation out: silky retract (`SILK_RETRACT`, 200 ms) or Reduce Motion linear fade.
+    /// Bar presentation out: Weighted Silk retract (240 ms) or Reduce Motion linear fade.
     pub const fn panel_dismiss(reduce_motion: bool) -> Self {
         Self::notch_retract(reduce_motion)
     }
@@ -330,12 +427,12 @@ impl CueAnimation {
     }
 
     /// Status-bar mode swap (`ready ↔ typing ↔ working ↔ paused ↔ undo`):
-    /// silky ease-out (`SILK_OUT`, 220 ms when opening typing, 150 ms morph otherwise).
+    /// Option D Weighted Silk (300 ms, `zeta = 1.0`) when opening typing, 150 ms morph otherwise.
     pub const fn state_switch(is_typing: bool, reduce_motion: bool) -> Self {
         if reduce_motion {
             Self::reduce_motion_fade()
         } else if is_typing {
-            Self::new(CubicBezier::SILK_OUT, Timing::NOTCH_EXPAND)
+            Self::notch_expand(false)
         } else {
             Self::new(CubicBezier::SILK_OUT, Timing::MORPH)
         }
@@ -376,9 +473,13 @@ impl CueAnimation {
         Self::adaptive_fast_start(Timing::MORPH, reduce_motion)
     }
 
-    /// Evaluates the easing curve for a linear progress in `0.0..=1.0`.
+    /// Evaluates the easing curve (or critically damped spring) for linear progress in `0.0..=1.0`.
     pub fn sample(&self, linear_progress: f32) -> f32 {
-        self.curve.sample(linear_progress)
+        if let Some(spring) = self.spring {
+            spring.sample(linear_progress)
+        } else {
+            self.curve.sample(linear_progress)
+        }
     }
 
     /// Duration in milliseconds (always ≤ 250 ms).
@@ -902,6 +1003,7 @@ pub struct TransitionProgress {
     elapsed: f32,
     duration: f32,
     curve: CubicBezier,
+    spring: Option<CriticallyDampedSpring>,
     eased: f32,
     value: f32,
     active: bool,
@@ -922,6 +1024,7 @@ impl TransitionProgress {
             elapsed: 0.0,
             duration: 0.0,
             curve: CubicBezier::LINEAR,
+            spring: None,
             eased: 1.0,
             value,
             active: false,
@@ -947,12 +1050,13 @@ impl TransitionProgress {
         self.to = to;
         self.duration = animation.duration;
         self.curve = animation.curve;
+        self.spring = animation.spring;
         self.elapsed = 0.0;
         if animation.duration.is_nan() || animation.duration <= 0.0 || to == self.value {
             self.from = to;
             self.finish_at(to);
         } else {
-            self.eased = animation.curve.sample(0.0);
+            self.eased = animation.sample(0.0);
             self.active = true;
         }
     }
@@ -974,6 +1078,7 @@ impl TransitionProgress {
         if !self.active && to == self.value {
             // Already resting at the target: adopt the curve for bookkeeping but stay settled.
             self.curve = animation.curve;
+            self.spring = animation.spring;
             self.duration = animation.duration;
             return;
         }
@@ -1019,7 +1124,7 @@ impl TransitionProgress {
             let target = self.to;
             self.finish_at(target);
         } else {
-            self.eased = self.curve.sample(raw);
+            self.eased = self.animation().sample(raw);
             self.value = self.from + (self.to - self.from) * self.eased;
         }
         self.value
@@ -1091,11 +1196,12 @@ impl TransitionProgress {
         self.duration
     }
 
-    /// Animation (curve + duration) of the current (or last) transition.
+    /// Animation (curve + duration + optional Weighted Silk spring) of the current (or last) transition.
     pub fn animation(&self) -> CueAnimation {
         CueAnimation {
             curve: self.curve,
             duration: self.duration,
+            spring: self.spring,
         }
     }
 
@@ -1155,9 +1261,14 @@ impl TransitionProgress {
         let height = tucked_size.1 + (expanded_size.1 - tucked_size.1) * p;
         let bottom_radius = tucked_radius + (expanded_radius - tucked_radius) * p;
         let offset_y = if reduce_motion { 0.0 } else { (1.0 - p) * -4.0 };
-        // Whisper fades out over the first half of expansion; full row fades in over the second.
+        // Whisper fades out over the first half of expansion; inner content stays hidden until
+        // ~32% of the reveal (and fades out in the first 42% of close) so text/icons never squish.
         let whisper_opacity = (1.0 - p * 2.0).clamp(0.0, 1.0);
-        let content_opacity = ((p - 0.35) / 0.65).clamp(0.0, 1.0);
+        let content_opacity = if self.active && self.to < self.from {
+            1.0 - smoothstep(0.0, 0.42, self.raw())
+        } else {
+            smoothstep(0.32, 0.88, p)
+        };
         NotchRetractTransform {
             width,
             height,
@@ -1436,13 +1547,15 @@ mod tests {
         assert_eq!(Timing::BAR_IN, 0.12);
         assert_eq!(Timing::OVERLAY_IN, 0.14);
         assert_eq!(Timing::MORPH, 0.15);
-        assert_eq!(Timing::NOTCH_RETRACT, 0.20);
+        assert_eq!(Timing::NOTCH_RETRACT, 0.24);
         assert_eq!(Timing::PANEL, 0.18);
-        assert_eq!(Timing::NOTCH_EXPAND, 0.22);
+        assert_eq!(Timing::NOTCH_EXPAND, 0.30);
         assert_eq!(Timing::CAP, 0.25);
         assert_eq!(Timing::REDUCE_MOTION_FADE, 0.10);
 
-        // Every timing sits inside the global hard cap.
+        // Every standard cubic-bezier CueMotion timing sits inside the 250 ms cap;
+        // Option D Weighted Silk notch expand (300 ms, response 280 ms) and retract (240 ms)
+        // use critically damped zeta=1.0 physics.
         for value in [
             Timing::QUICK_EXIT,
             Timing::OVERLAY_OUT,
@@ -1451,7 +1564,6 @@ mod tests {
             Timing::MORPH,
             Timing::NOTCH_RETRACT,
             Timing::PANEL,
-            Timing::NOTCH_EXPAND,
             Timing::CAP,
             Timing::REDUCE_MOTION_FADE,
         ] {
@@ -1655,13 +1767,13 @@ mod tests {
         );
 
         let cases: [(CueAnimation, CubicBezier, f32); 13] = [
-            (CueAnimation::notch_expand(false), silk_out, 0.22),
-            (CueAnimation::notch_retract(false), silk_retract, 0.20),
+            (CueAnimation::notch_expand(false), silk_out, 0.30),
+            (CueAnimation::notch_retract(false), silk_retract, 0.24),
             (CueAnimation::panel_present(false), fast_start, 0.18),
-            (CueAnimation::panel_dismiss(false), silk_retract, 0.20),
+            (CueAnimation::panel_dismiss(false), silk_retract, 0.24),
             (CueAnimation::confirm_card_in(false), fast_start, 0.18),
             (CueAnimation::confirm_card_out(false), exit, 0.14),
-            (CueAnimation::state_switch(true, false), silk_out, 0.22),
+            (CueAnimation::state_switch(true, false), silk_out, 0.30),
             (CueAnimation::state_switch(false, false), silk_out, 0.15),
             (CueAnimation::reply_in(false), fast_start, 0.14),
             (CueAnimation::reply_out(false), exit, 0.10),
@@ -1714,7 +1826,7 @@ mod tests {
         assert!(t.is_settled());
         assert_eq!(t.value(), 0.0);
 
-        t.retarget(1.0, CueAnimation::fast_start(Timing::NOTCH_EXPAND));
+        t.retarget(1.0, CueAnimation::fast_start(Timing::PANEL));
         assert!(t.is_active());
         assert_eq!(t.value(), 0.0);
         assert_eq!(t.raw(), 0.0);
@@ -1728,17 +1840,14 @@ mod tests {
             last = value;
             frames += 1;
         }
-        assert_eq!(frames, 14, "0.22 s at 60 fps must settle in 14 frames");
+        assert_eq!(frames, 11, "0.18 s at 60 fps must settle in 11 frames");
         assert_eq!(t.value(), 1.0);
         assert_eq!(t.eased(), 1.0);
         assert_eq!(t.raw(), 1.0);
         assert_eq!(t.target(), 1.0);
         assert_eq!(t.start(), 0.0);
-        assert_eq!(t.duration(), Timing::NOTCH_EXPAND);
-        assert_eq!(
-            t.animation(),
-            CueAnimation::fast_start(Timing::NOTCH_EXPAND)
-        );
+        assert_eq!(t.duration(), Timing::PANEL);
+        assert_eq!(t.animation(), CueAnimation::fast_start(Timing::PANEL));
     }
 
     #[test]
@@ -1909,9 +2018,13 @@ mod tests {
 
         notch.retarget_notch(true, false);
         assert_eq!(notch.animation(), CueAnimation::notch_expand(false));
-        assert_close(notch.animation().duration_ms(), 220.0, 1.0e-3);
+        assert_eq!(
+            notch.animation().spring,
+            Some(CriticallyDampedSpring::WEIGHTED_SILK_OPEN)
+        );
+        assert_close(notch.animation().duration_ms(), 300.0, 1.0e-3);
 
-        // 6 frames = 0.10 s of 0.22 s.
+        // 6 frames = 0.10 s of 0.30 s.
         for _ in 0..6 {
             notch.advance(FRAME_60FPS_DT);
         }
@@ -1919,14 +2032,17 @@ mod tests {
         assert_close(notch.raw(), expected_raw, 1.0e-4);
         assert_close(
             notch.value(),
-            CubicBezier::SILK_OUT.sample(expected_raw),
+            CriticallyDampedSpring::WEIGHTED_SILK_OPEN.sample(expected_raw),
             1.0e-4,
         );
 
-        // Retract mid-expand: silky curve, 200 ms, continuous from current value.
+        // Retract mid-expand: Weighted Silk close, 240 ms, continuous from current value.
         let mid = notch.value();
         notch.retarget_notch(false, false);
-        assert_eq!(notch.animation().curve, CubicBezier::SILK_RETRACT);
+        assert_eq!(
+            notch.animation().spring,
+            Some(CriticallyDampedSpring::WEIGHTED_SILK_CLOSE)
+        );
         assert_close(notch.duration(), Timing::NOTCH_RETRACT, 1.0e-7);
         assert_eq!(notch.start(), mid);
         let mut frames = 0;
@@ -1934,7 +2050,7 @@ mod tests {
             notch.advance(FRAME_60FPS_DT);
             frames += 1;
         }
-        assert_eq!(frames, 12, "0.20 s at 60 fps must be exactly 12 frames");
+        assert_eq!(frames, 15, "0.24 s at 60 fps must settle in 15 frames");
         assert_eq!(notch.value(), 0.0);
     }
 
@@ -2633,11 +2749,11 @@ mod tests {
         assert_eq!(s120.value, 1.0);
         assert_eq!(s240.value, 1.0);
 
-        // TransitionProgress (notch expand 220ms) also matches identically across 60Hz/120Hz/240Hz.
+        // TransitionProgress (Weighted Silk notch expand 300ms) also matches identically across 60Hz/120Hz/240Hz.
         let mut t60 = TransitionProgress::transition(0.0, 1.0, CueAnimation::notch_expand(false));
         let mut t120 = TransitionProgress::transition(0.0, 1.0, CueAnimation::notch_expand(false));
         let mut t240 = TransitionProgress::transition(0.0, 1.0, CueAnimation::notch_expand(false));
-        for _ in 1..=14 {
+        for _ in 1..=18 {
             t60.advance(FRAME_60FPS_DT);
             t120.advance(FRAME_120FPS_DT);
             t120.advance(FRAME_120FPS_DT);
@@ -2651,5 +2767,61 @@ mod tests {
         assert!(!t120.is_active());
         t240.advance(frame_240_dt);
         assert!(!t240.is_active());
+    }
+
+    #[test]
+    fn weighted_silk_is_critically_damped_monotonic_and_fades_content_after_32_percent() {
+        // 1. Open curve (zeta=1.0, response=0.28s, duration=0.30s): strictly monotonic, 0% overshoot.
+        let mut t = TransitionProgress::settled(0.0);
+        t.retarget_notch(true, false);
+        assert_eq!(
+            t.animation().spring,
+            Some(CriticallyDampedSpring::WEIGHTED_SILK_OPEN)
+        );
+        let mut prev = 0.0_f32;
+        while t.is_active() {
+            let cur = t.advance(FRAME_120FPS_DT);
+            assert!(
+                cur >= prev && cur <= 1.0,
+                "Weighted Silk open must be strictly monotonic with zero overshoot: prev={prev}, cur={cur}"
+            );
+            let xform = t.notch_retract_transform((185.0, 36.0), (456.0, 80.0), 13.0, 15.0, false);
+            if cur <= 0.32 {
+                assert_eq!(
+                    xform.content_opacity, 0.0,
+                    "content must stay hidden before 32% reveal so text/icons never squish"
+                );
+            }
+            if cur >= 0.88 {
+                assert_eq!(xform.content_opacity, 1.0);
+            }
+            prev = cur;
+        }
+        assert_eq!(t.value(), 1.0);
+
+        // 2. Close curve (zeta=1.0, response=0.24s, duration=0.24s): strictly monotonic, 0% undershoot,
+        //    and content fades out cleanly within the first 42% of the close.
+        t.retarget_notch(false, false);
+        assert_eq!(
+            t.animation().spring,
+            Some(CriticallyDampedSpring::WEIGHTED_SILK_CLOSE)
+        );
+        let mut prev = 1.0_f32;
+        while t.is_active() {
+            let cur = t.advance(FRAME_120FPS_DT);
+            assert!(
+                cur <= prev && cur >= 0.0,
+                "Weighted Silk close must be strictly monotonic with zero undershoot: prev={prev}, cur={cur}"
+            );
+            let xform = t.notch_retract_transform((185.0, 36.0), (456.0, 80.0), 13.0, 15.0, false);
+            if t.raw() >= 0.42 {
+                assert_eq!(
+                    xform.content_opacity, 0.0,
+                    "content must be fully faded out by 42% of close so text/icons never squish"
+                );
+            }
+            prev = cur;
+        }
+        assert_eq!(t.value(), 0.0);
     }
 }

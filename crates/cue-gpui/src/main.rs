@@ -44,10 +44,10 @@ use cue_platform::{
 use futures::StreamExt;
 use gpui::{
     App, Application, Bounds, ClipboardItem, Context, DisplayId, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*,
-    px, size,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point,
+    prelude::*, px, size,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -603,6 +603,30 @@ impl AppActions {
         &self,
         handler: F,
     ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static
+    where
+        F: Fn(&mut ScribbleApp, &mut Window, &mut Context<ScribbleApp>) + 'static,
+    {
+        let app = self.app.clone();
+        let handler = std::rc::Rc::new(handler);
+        move |_event, window, cx| {
+            let app = app.clone();
+            let handler = handler.clone();
+            window.defer(cx, move |window, cx| {
+                app.update(cx, |this, cx| {
+                    handler(this, window, cx);
+                    cx.notify();
+                });
+            });
+        }
+    }
+
+    /// Deferred left-mouse-down variant of [`Self::click`]. Used by the morphing notch shell so
+    /// pressing down while tucked and releasing after hover-expand swaps out the tucked child
+    /// never drops the click.
+    pub fn mouse_down<F>(
+        &self,
+        handler: F,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static
     where
         F: Fn(&mut ScribbleApp, &mut Window, &mut Context<ScribbleApp>) + 'static,
     {
@@ -4802,8 +4826,8 @@ mod tests {
         assert!(!anim.retract.is_active());
         assert_eq!(anim.retract_progress(), 1.0);
         assert!(
-            (24..=30).contains(&frames),
-            "220ms expand at 120Hz should take ~27 frames, got {frames}"
+            (33..=39).contains(&frames),
+            "300ms Weighted Silk expand at 120Hz should take ~36 frames, got {frames}"
         );
 
         // An OS hitch (90 ms < 150 ms idle gap) is clamped to MAX_ANIMATION_DT (33.3 ms).
@@ -4827,7 +4851,7 @@ mod tests {
         state.prepare_type_mode();
         let _ = anim.sync_retract_from_state(&state, false);
         let _ = anim.sync_targets(ambient_expanded(&state), None, None, None, false);
-        for _ in 0..35 {
+        for _ in 0..40 {
             let _ = anim.tick(
                 FRAME_120FPS_DT,
                 ambient_expanded(&state),
@@ -4854,10 +4878,10 @@ mod tests {
             ambient_surface_size(&state)
         );
 
-        // Even if cursor jitters near the shrinking pill for >80ms during the 200ms retract,
+        // Even if cursor jitters near the shrinking pill for >80ms during the 240ms retract,
         // suppression prevents `hud_retracted` from bouncing back to false mid-collapse.
         let mut now = t0;
-        for _ in 0..26 {
+        for _ in 0..32 {
             now += Duration::from_secs_f32(FRAME_120FPS_DT);
             let effective_in_zone = !super::should_suppress_hover_reexpand(&anim);
             let _ = state.set_notch_hovered(effective_in_zone, now);

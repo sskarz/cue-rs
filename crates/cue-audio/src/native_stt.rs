@@ -1,10 +1,12 @@
 //! Zero-config native OS Speech-to-Text (`NativeOsStt` / `AppleSpeechStt` on macOS)
 //! and generic fallback combinator [`FallbackSttProvider`].
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tracing::{debug, warn};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use uuid::Uuid;
 
 use crate::stt::{SttConfig, SttError, SttFuture, SttProvider, TranscriptChunk};
@@ -126,7 +128,9 @@ impl Drop for TempWavGuard {
 /// - **Linux**: reports unavailable so callers fall through to local Parakeet/Whisper or cloud STT.
 #[derive(Debug, Clone)]
 pub struct NativeOsStt {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     default_locale: Option<String>,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     timeout: Duration,
 }
 

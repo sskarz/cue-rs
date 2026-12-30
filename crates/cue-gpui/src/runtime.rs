@@ -2728,7 +2728,7 @@ async fn execute_live_task(
         audio: audio.clone(),
         event_tx: event_tx.clone(),
         cursor: cursor.clone(),
-        snapshot_cache,
+        snapshot_cache: Arc::clone(&snapshot_cache),
         pending_confirms,
         next_confirm_id,
     };
@@ -2738,6 +2738,7 @@ async fn execute_live_task(
         backend: Arc::clone(&backend),
         event_tx: event_tx.clone(),
         screen_map,
+        snapshot_cache,
         screenshot_cache: Arc::clone(&screenshot_cache),
         vision_state,
         conversation: Mutex::new(PlannerConversation::default()),
@@ -2862,6 +2863,10 @@ async fn execute_live_task(
 
 /// Accessibility tree depth used for observation and control lookup.
 const SNAPSHOT_DEPTH: usize = 6;
+/// Standard wall-clock budget for accessibility tree snapshots during observation and actions.
+const STANDARD_AX_SNAPSHOT_BUDGET: Duration = Duration::from_millis(150);
+/// Tighter wall-clock budget for rapid semantic-wait AX polling.
+const RAPID_AX_SNAPSHOT_BUDGET: Duration = Duration::from_millis(80);
 /// How long the observation snapshot may be reused by the immediately following action.
 const ACTION_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(8);
 
@@ -2890,6 +2895,100 @@ fn parse_snapshot_control_id(raw: &str) -> Option<&str> {
     }
     digits.parse::<usize>().ok().filter(|&n| n >= 1)?;
     Some(trimmed)
+}
+
+/// Extracts an opaque snapshot control ID (`c1`, `c2`, ...) from either a bare target (`c4`)
+/// or an encoded pointer-op target (`__cue_double_click__:c4`, `__cue_right_click__:c4`,
+/// `__cue_hover__:c4`).
+fn extract_snapshot_control_id_from_target(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix(DOUBLE_CLICK_TARGET_PREFIX)
+        .or_else(|| trimmed.strip_prefix(RIGHT_CLICK_TARGET_PREFIX))
+        .or_else(|| trimmed.strip_prefix(HOVER_TARGET_PREFIX))
+        .unwrap_or(trimmed);
+    parse_snapshot_control_id(inner)
+}
+
+/// Extracts an opaque snapshot control ID from a `TypeText` field label, supporting both
+/// raw `"c4"` and safety-enriched `"c4: Email"` forms.
+fn extract_snapshot_control_id_from_label(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if let Some(id) = parse_snapshot_control_id(trimmed) {
+        return Some(id);
+    }
+    let (prefix, _) = trimmed.split_once(':')?;
+    parse_snapshot_control_id(prefix)
+}
+
+fn resolved_control_safety_label(entry: &SnapshotControlEntry) -> String {
+    let title = entry.title.trim();
+    if entry.is_secure {
+        if title.is_empty() {
+            "Password".to_string()
+        } else {
+            let low = title.to_ascii_lowercase();
+            if low.contains("password") || low.contains("passcode") {
+                title.to_string()
+            } else {
+                format!("{title} password")
+            }
+        }
+    } else {
+        title.to_string()
+    }
+}
+
+fn merge_resolved_control_label(
+    resolved: &str,
+    existing: Option<&str>,
+    control_id: &str,
+) -> String {
+    let existing = existing.map(str::trim).filter(|s| {
+        !s.is_empty() && !s.eq_ignore_ascii_case(control_id) && !s.eq_ignore_ascii_case(resolved)
+    });
+    if let Some(model_label) = existing {
+        format!("{resolved} ({model_label})")
+    } else {
+        resolved.to_string()
+    }
+}
+
+/// Resolves opaque `cN` control IDs in planned steps against the active snapshot control map
+/// and populates `step.label` with the trusted AX control title before returning steps to
+/// `Orchestrator` so `SafetyGate` evaluates the real control label.
+fn enrich_steps_with_snapshot_control_labels(
+    steps: &mut [ActionStep],
+    control_ids: &HashMap<String, SnapshotControlEntry>,
+) {
+    if control_ids.is_empty() {
+        return;
+    }
+    for step in steps {
+        if let Some(control_id) = extract_snapshot_control_id_from_target(&step.target) {
+            if let Some(entry) = control_ids.get(control_id) {
+                let resolved_title = resolved_control_safety_label(entry);
+                if !resolved_title.is_empty() {
+                    step.label = Some(merge_resolved_control_label(
+                        &resolved_title,
+                        step.label.as_deref(),
+                        control_id,
+                    ));
+                }
+            }
+            continue;
+        }
+        if step.kind == ActionKind::TypeText
+            && let Some(label_ref) = step.label.as_deref()
+            && let Some(control_id) = parse_snapshot_control_id(label_ref)
+            && let Some(entry) = control_ids.get(control_id)
+        {
+            let resolved_title = resolved_control_safety_label(entry);
+            if !resolved_title.is_empty() {
+                step.label = Some(format!("{control_id}: {resolved_title}"));
+            }
+        }
+    }
 }
 
 fn stale_control_id_output(id: &str) -> StepOutput {
@@ -3817,7 +3916,7 @@ impl PlatformStepExecutor {
         }
         let snapshot = self
             .backend
-            .snapshot_tree(SNAPSHOT_DEPTH)
+            .snapshot_tree_with_budget(SNAPSHOT_DEPTH, STANDARD_AX_SNAPSHOT_BUDGET)
             .map_err(|err| err.to_string())?;
         self.store_snapshot(snapshot.clone());
         Ok(snapshot)
@@ -3844,9 +3943,30 @@ impl PlatformStepExecutor {
         }
     }
 
+    /// Peeks the exact logical `(x, y)` of the most recent pointer action (`Click`,
+    /// `DoubleClick`, `RightClick`, `Drag` end, `MoveMouse`) without consuming it, so
+    /// `observe()` only clears the slot once a screenshot with the marker is actually produced.
+    fn peek_pending_capture_pointer(&self) -> Option<(f32, f32)> {
+        self.vision_state
+            .lock()
+            .ok()
+            .and_then(|vs| vs.pending_capture_pointer)
+    }
+
+    /// Clears `pending_capture_pointer` only if it still holds `drawn_pointer` (avoiding
+    /// clobbering a newer pointer action).
+    fn clear_pending_capture_pointer(&self, drawn_pointer: (f32, f32)) {
+        if let Ok(mut vs) = self.vision_state.lock()
+            && vs.pending_capture_pointer == Some(drawn_pointer)
+        {
+            vs.pending_capture_pointer = None;
+        }
+    }
+
     /// Returns the exact logical `(x, y)` of the most recent pointer action (`Click`,
     /// `DoubleClick`, `RightClick`, `Drag` end, `MoveMouse`) from the current turn and clears
-    /// the slot so it is consumed once by `observe()`.
+    /// the slot.
+    #[cfg(test)]
     fn last_pointer_logical_for_next_capture(&self) -> Option<(f32, f32)> {
         self.vision_state
             .lock()
@@ -4135,11 +4255,12 @@ impl PlatformStepExecutor {
         let mut last_ocr_check: Option<Instant> = None;
         loop {
             let backend = Arc::clone(&self.backend);
-            let snapshot =
-                tokio::task::spawn_blocking(move || backend.snapshot_tree(SNAPSHOT_DEPTH))
-                    .await
-                    .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?
-                    .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?;
+            let snapshot = tokio::task::spawn_blocking(move || {
+                backend.snapshot_tree_with_budget(SNAPSHOT_DEPTH, RAPID_AX_SNAPSHOT_BUDGET)
+            })
+            .await
+            .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?
+            .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?;
 
             let ax_hit = snapshot_matches_pattern(&snapshot, &spec.pattern);
             let use_ocr = self.capture_screenshots && should_use_ocr_for_semantic_wait(&snapshot);
@@ -4230,16 +4351,19 @@ impl PlatformStepExecutor {
 
         loop {
             let backend = Arc::clone(&self.backend);
-            let frame = tokio::task::spawn_blocking(move || {
-                backend.capture_active_window_or_primary().ok()
+            let frame_and_luma = tokio::task::spawn_blocking(move || {
+                let frame = backend.capture_screen_fast_visual_only().ok()?;
+                let luma = backend
+                    .latest_luma_thumb_96x54()
+                    .and_then(|bytes| LumaFrame::from_raw_luma_96x54(&bytes))
+                    .or_else(|| LumaFrame::from_image_bytes(&frame.png_bytes));
+                Some((frame, luma))
             })
             .await
             .ok()
             .flatten();
 
-            if let Some(frame) = frame
-                && let Some(luma) = LumaFrame::from_image_bytes(&frame.png_bytes)
-            {
+            if let Some((_frame, Some(luma))) = frame_and_luma {
                 let (state, metrics) = watcher.push(luma);
                 if metrics.is_some() {
                     last_metrics = metrics;
@@ -4577,7 +4701,7 @@ impl PlatformStepExecutor {
             .map(str::trim)
             .filter(|label| !label.is_empty())
         {
-            if let Some(control_id) = parse_snapshot_control_id(label) {
+            if let Some(control_id) = extract_snapshot_control_id_from_label(label) {
                 let Some(entry) = self.resolve_snapshot_control_id(control_id) else {
                     return Ok(stale_control_id_output(control_id));
                 };
@@ -4836,16 +4960,18 @@ impl StepExecutor for PlatformStepExecutor {
                     })
                     .unwrap_or_default();
 
-            // Consume the most recent pointer action's logical coordinates once per observe()
-            // so post-action screenshot capture can composite the red calibration crosshair.
-            let next_capture_pointer = this.last_pointer_logical_for_next_capture();
+            // Peek the most recent pointer action's logical coordinates without consuming it yet;
+            // only clear `pending_capture_pointer` once a screenshot with the marker is actually
+            // produced so skipped or marker-free sharp captures do not discard calibration feedback.
+            let next_capture_pointer = this.peek_pending_capture_pointer();
 
-            // Run AX tree walk, optional screenshot + display geometry capture, and focused
-            // browser URL lookup concurrently inside a blocking worker so wall-clock
-            // observation time is max(...) instead of the sequential sum.
+            // Run budgeted AX tree walk and optional screenshot + display geometry capture
+            // concurrently inside a blocking worker so wall-clock observation time is max(...)
+            // instead of the sequential sum. Browser URL is read from `snapshot.browser_url`
+            // first and only queried sequentially as a fallback when absent on a known browser.
             let backend = Arc::clone(&this.backend);
             let capture_screenshots = this.capture_screenshots;
-            let (snapshot_res, screenshot_pair, used_sharp, frontmost_res, browser_url_res) =
+            let (snapshot_res, screenshot_triple, used_sharp, frontmost_res) =
                 tokio::task::spawn_blocking(move || {
                     let frontmost_res = backend.frontmost_app().ok();
                     let current_app = frontmost_res
@@ -4871,45 +4997,58 @@ impl StepExecutor for PlatformStepExecutor {
                             }));
 
                     std::thread::scope(|s| {
-                        let snap_handle = s.spawn(|| backend.snapshot_tree(SNAPSHOT_DEPTH));
+                        let snap_handle = s.spawn(|| {
+                            backend.snapshot_tree_with_budget(
+                                SNAPSHOT_DEPTH,
+                                STANDARD_AX_SNAPSHOT_BUDGET,
+                            )
+                        });
                         let screen_handle = s.spawn(|| {
                             if !should_capture {
                                 return None;
                             }
-                            let frame = if use_sharp {
-                                backend.capture_sharp_png()
+                            let (frame_res, drew_marker) = if use_sharp {
+                                (
+                                    backend.capture_sharp_with_marker(next_capture_pointer),
+                                    next_capture_pointer.is_some(),
+                                )
                             } else if next_capture_pointer.is_some() {
-                                backend.capture_screen_with_marker(next_capture_pointer)
+                                (
+                                    backend.capture_screen_with_marker(next_capture_pointer),
+                                    true,
+                                )
                             } else {
-                                backend.capture_active_window_or_primary()
-                            }
-                            .ok()
-                            .filter(|frame| {
+                                (backend.capture_active_window_or_primary(), false)
+                            };
+                            let frame = frame_res.ok().filter(|frame| {
                                 !frame.png_bytes.is_empty() && frame.width > 0 && frame.height > 0
                             })?;
                             let mapping = backend
                                 .display_bounds()
                                 .ok()
                                 .and_then(|display| ScreenMapping::from_frame(&frame, &display));
-                            Some((frame, mapping))
+                            Some((frame, mapping, drew_marker))
                         });
-                        let url_handle = s.spawn(|| backend.focused_browser_url().ok().flatten());
 
                         (
                             snap_handle.join().unwrap_or_else(|_| {
                                 Err(cue_platform::PlatformError::Backend(
-                                    "snapshot_tree thread panicked".into(),
+                                    "snapshot_tree_with_budget thread panicked".into(),
                                 ))
                             }),
                             screen_handle.join().ok().flatten(),
                             use_sharp,
                             frontmost_res,
-                            url_handle.join().ok().flatten(),
                         )
                     })
                 })
                 .await
                 .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?;
+
+            let mut drew_marker = screenshot_triple
+                .as_ref()
+                .is_some_and(|(_, _, marked)| *marked);
+            let screenshot_pair = screenshot_triple.map(|(frame, mapping, _)| (frame, mapping));
 
             let snapshot =
                 snapshot_res.map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?;
@@ -4921,12 +5060,23 @@ impl StepExecutor for PlatformStepExecutor {
                 frontmost_res.map(|app| app.name).unwrap_or_default()
             };
             let window_title = snapshot.window_title.clone();
-            let page_url = snapshot
+            let page_url = if let Some(url) = snapshot
                 .browser_url
                 .clone()
                 .filter(|url| !url.trim().is_empty())
-                .or_else(|| browser_url_res.filter(|url| !url.trim().is_empty()))
-                .unwrap_or_default();
+            {
+                url
+            } else if is_known_browser(&app_name) {
+                let backend = Arc::clone(&this.backend);
+                tokio::task::spawn_blocking(move || backend.focused_browser_url().ok().flatten())
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|url| !url.trim().is_empty())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let page_host = Url::parse(&page_url)
                 .ok()
                 .and_then(|url| url.host_str().map(str::to_string))
@@ -4961,7 +5111,38 @@ impl StepExecutor for PlatformStepExecutor {
                 }
                 let backend = Arc::clone(&this.backend);
                 let upgraded = tokio::task::spawn_blocking(move || {
-                    let frame = backend.capture_sharp_png().ok().filter(|frame| {
+                    let frame = backend
+                        .capture_sharp_with_marker(next_capture_pointer)
+                        .ok()
+                        .filter(|frame| {
+                            !frame.png_bytes.is_empty() && frame.width > 0 && frame.height > 0
+                        })?;
+                    let mapping = backend
+                        .display_bounds()
+                        .ok()
+                        .and_then(|display| ScreenMapping::from_frame(&frame, &display));
+                    Some((frame, mapping))
+                })
+                .await
+                .ok()
+                .flatten();
+                if upgraded.is_some() {
+                    drew_marker = next_capture_pointer.is_some();
+                }
+                upgraded.or(screenshot_pair)
+            } else if !need_sharp
+                && used_sharp
+                && is_known_browser(&app_name)
+                && screenshot_pair.is_some()
+            {
+                let backend = Arc::clone(&this.backend);
+                let downgraded = tokio::task::spawn_blocking(move || {
+                    let frame_res = if next_capture_pointer.is_some() {
+                        backend.capture_screen_with_marker(next_capture_pointer)
+                    } else {
+                        backend.capture_active_window_or_primary()
+                    };
+                    let frame = frame_res.ok().filter(|frame| {
                         !frame.png_bytes.is_empty() && frame.width > 0 && frame.height > 0
                     })?;
                     let mapping = backend
@@ -4973,34 +5154,16 @@ impl StepExecutor for PlatformStepExecutor {
                 .await
                 .ok()
                 .flatten();
-                upgraded.or(screenshot_pair)
-            } else if !need_sharp
-                && used_sharp
-                && is_known_browser(&app_name)
-                && screenshot_pair.is_some()
-            {
-                let backend = Arc::clone(&this.backend);
-                let downgraded = tokio::task::spawn_blocking(move || {
-                    let frame =
-                        backend
-                            .capture_active_window_or_primary()
-                            .ok()
-                            .filter(|frame| {
-                                !frame.png_bytes.is_empty() && frame.width > 0 && frame.height > 0
-                            })?;
-                    let mapping = backend
-                        .display_bounds()
-                        .ok()
-                        .and_then(|display| ScreenMapping::from_frame(&frame, &display));
-                    Some((frame, mapping))
-                })
-                .await
-                .ok()
-                .flatten();
+                if downgraded.is_some() && next_capture_pointer.is_some() {
+                    drew_marker = true;
+                }
                 downgraded.or(screenshot_pair)
             } else {
                 screenshot_pair
             };
+            if drew_marker && let Some(drawn_ptr) = next_capture_pointer {
+                this.clear_pending_capture_pointer(drawn_ptr);
+            }
             let final_mapping = screenshot_pair.as_ref().and_then(|(_, m)| *m);
             if final_mapping != initial_mapping {
                 let (rebuilt_controls, rebuilt_ids) = collect_control_titles_with_mapping_and_ids(
@@ -5507,8 +5670,8 @@ impl PlannerConversation {
             image_archived: false,
             assistant_plan,
         });
-        // Hysteresis compaction: retain append-only history up to 24 turns before
-        // compacting oldest turns down to 12 turns.
+        // Hysteresis compaction: retain append-only history up to 16 turns before
+        // compacting oldest turns down to 8 turns.
         if self.turns.len() > PLANNER_HISTORY_COMPACT_TRIGGER_TURNS {
             while self.turns.len() > PLANNER_HISTORY_COMPACT_TARGET_TURNS {
                 self.turns.pop_front();
@@ -5537,12 +5700,25 @@ struct LlmActionPlanner {
     backend: Arc<dyn PlatformBackend>,
     event_tx: TaskEventSink,
     screen_map: ScreenMapSlot,
+    snapshot_cache: Arc<Mutex<Option<CachedSnapshot>>>,
     screenshot_cache: ScreenshotCacheSlot,
     vision_state: VisionStateSlot,
     conversation: Mutex<PlannerConversation>,
 }
 
 impl LlmActionPlanner {
+    fn enrich_steps_with_snapshot_controls(&self, steps: &mut [ActionStep]) {
+        let Ok(guard) = self.snapshot_cache.lock() else {
+            return;
+        };
+        let Some(cached) = guard.as_ref() else {
+            return;
+        };
+        if cached.captured_at.elapsed() > ACTION_SNAPSHOT_MAX_AGE {
+            return;
+        }
+        enrich_steps_with_snapshot_control_labels(steps, &cached.control_ids);
+    }
     fn take_fresh_screenshot(&self) -> Option<(PngFrame, Option<ScreenMapping>)> {
         let mut guard = self.screenshot_cache.lock().ok()?;
         let cached = guard.take()?;
@@ -5816,7 +5992,10 @@ impl LlmActionPlanner {
 
                 let usage_pair = total_usage.map(|usage| (self.model.clone(), usage));
                 match parse_plan_decision_strict(&accumulated, usage_pair.clone()) {
-                    Ok(decision) => {
+                    Ok(mut decision) => {
+                        if let PlannerOutput::Steps { ref mut steps, .. } = decision.output {
+                            self.enrich_steps_with_snapshot_controls(steps);
+                        }
                         let history_image = screenshot.as_ref().and_then(history_image_for_frame);
                         if let Ok(mut conv) = self.conversation.lock() {
                             conv.record_turn(
@@ -11314,6 +11493,7 @@ mod tests {
                     task_generation: 1,
                 },
                 screen_map: Arc::clone(&screen_map),
+                snapshot_cache: Arc::new(Mutex::new(None)),
                 screenshot_cache: Arc::new(Mutex::new(None)),
                 vision_state: Arc::new(Mutex::new(VisionState::default())),
                 conversation: Mutex::new(PlannerConversation::default()),
@@ -13352,6 +13532,7 @@ Done explaining."#;
                 task_generation: 1,
             },
             screen_map: Arc::new(Mutex::new(None)),
+            snapshot_cache: Arc::new(Mutex::new(None)),
             screenshot_cache: Arc::new(Mutex::new(None)),
             vision_state: Arc::clone(&executor.vision_state),
             conversation: Mutex::new(PlannerConversation::default()),
@@ -15262,7 +15443,8 @@ Done explaining."#;
             logical_width: 1000.0,
             logical_height: 1000.0,
         };
-        let executor = test_executor(Arc::clone(&mock) as Arc<dyn PlatformBackend>, Some(mapping));
+        let mut executor =
+            test_executor(Arc::clone(&mock) as Arc<dyn PlatformBackend>, Some(mapping));
 
         // 1. double_click by AX title (center of Invoice.pdf = 140, 220)
         assert!(executor.execute_step(&steps[0]).await.unwrap().succeeded);
@@ -15305,13 +15487,14 @@ Done explaining."#;
             Some((750.0, 250.0))
         );
 
-        // 6. drag with custom duration_ms=480 records drag end point and clears on observe()
+        // 6. drag with custom duration_ms=480 records drag end point and clears on marked observe()
         assert!(executor.execute_step(&steps[8]).await.unwrap().succeeded);
+        executor.capture_screenshots = true;
         let _ = executor.observe().await.unwrap();
         assert_eq!(
             executor.last_pointer_logical_for_next_capture(),
             None,
-            "observe() must consume and clear pending_capture_pointer"
+            "marked observe() must consume and clear pending_capture_pointer"
         );
 
         assert_eq!(
@@ -15406,7 +15589,7 @@ Done explaining."#;
         assert_eq!(msgs[1 + 4 * 2].images.len(), 1);
         assert_eq!(msgs[1 + 5 * 2].images.len(), 1);
 
-        // Hysteresis compaction: exceeding 24 turns compacts down to 12 turns.
+        // Hysteresis compaction: exceeding 16 turns compacts down to 8 turns.
         for turn in 6..=PLANNER_HISTORY_COMPACT_TRIGGER_TURNS {
             conv.record_turn(
                 format!("turn {turn} obs"),
@@ -15700,5 +15883,178 @@ Done explaining."#;
         assert!(PLANNER_SYSTEM_PROMPT.contains("validationFeedback"));
         assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2014}'));
         assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2013}'));
+    }
+
+    #[test]
+    fn enrich_steps_resolves_cn_ids_for_safety_gate_checks() {
+        let mut control_ids = HashMap::new();
+        control_ids.insert(
+            "c1".to_string(),
+            SnapshotControlEntry {
+                node_id: 1,
+                anchor: Some((100.0, 100.0)),
+                bounds: rect(80.0, 80.0, 40.0, 40.0),
+                title: "Place Order".to_string(),
+                is_secure: false,
+            },
+        );
+        control_ids.insert(
+            "c2".to_string(),
+            SnapshotControlEntry {
+                node_id: 2,
+                anchor: Some((200.0, 100.0)),
+                bounds: rect(180.0, 80.0, 40.0, 40.0),
+                title: "Pay Now".to_string(),
+                is_secure: false,
+            },
+        );
+        control_ids.insert(
+            "c3".to_string(),
+            SnapshotControlEntry {
+                node_id: 3,
+                anchor: Some((300.0, 100.0)),
+                bounds: rect(280.0, 80.0, 40.0, 40.0),
+                title: "Delete".to_string(),
+                is_secure: false,
+            },
+        );
+        control_ids.insert(
+            "c4".to_string(),
+            SnapshotControlEntry {
+                node_id: 4,
+                anchor: Some((400.0, 100.0)),
+                bounds: rect(380.0, 80.0, 40.0, 40.0),
+                title: "CVV".to_string(),
+                is_secure: false,
+            },
+        );
+        control_ids.insert(
+            "c5".to_string(),
+            SnapshotControlEntry {
+                node_id: 5,
+                anchor: Some((500.0, 100.0)),
+                bounds: rect(480.0, 80.0, 40.0, 40.0),
+                title: String::new(),
+                is_secure: true,
+            },
+        );
+        control_ids.insert(
+            "c6".to_string(),
+            SnapshotControlEntry {
+                node_id: 6,
+                anchor: Some((600.0, 100.0)),
+                bounds: rect(580.0, 80.0, 40.0, 40.0),
+                title: "Email".to_string(),
+                is_secure: false,
+            },
+        );
+
+        let mut steps = vec![
+            ActionStep::new(ActionKind::Click, "c1"),
+            encode_pointer_op_step(PointerOpKind::DoubleClick, "c2", Some("Next".to_string())),
+            encode_pointer_op_step(PointerOpKind::RightClick, "c3", None),
+            encode_pointer_op_step(PointerOpKind::Hover, "c4", None),
+            ActionStep::new(ActionKind::TypeText, "123").with_label("c4"),
+            ActionStep::new(ActionKind::TypeText, "hunter2").with_label("c5"),
+            ActionStep::new(ActionKind::TypeText, "a@b.com").with_label("c6"),
+        ];
+
+        enrich_steps_with_snapshot_control_labels(&mut steps, &control_ids);
+
+        assert_eq!(steps[0].label.as_deref(), Some("Place Order"));
+        assert_eq!(steps[1].label.as_deref(), Some("Pay Now (Next)"));
+        assert_eq!(steps[2].label.as_deref(), Some("Delete"));
+        assert_eq!(steps[3].label.as_deref(), Some("CVV"));
+        assert_eq!(steps[4].label.as_deref(), Some("c4: CVV"));
+        assert_eq!(steps[5].label.as_deref(), Some("c5: Password"));
+        assert_eq!(steps[6].label.as_deref(), Some("c6: Email"));
+        assert_eq!(
+            extract_snapshot_control_id_from_label(steps[6].label.as_deref().unwrap()),
+            Some("c6")
+        );
+
+        let ctx = cue_core::SafetyOutboundContext::default();
+        let defaults = cue_core::AppSettings::default();
+        let dangerous = cue_core::AppSettings {
+            live_dangerously: true,
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            cue_core::SafetyGate::evaluate_decision(&steps[0], &ctx, &defaults),
+            cue_core::SafetyDecision::RequireConfirmation(ref risk)
+                if risk.is_absolute_checkout_safeguard
+        ));
+        assert!(matches!(
+            cue_core::SafetyGate::evaluate_decision(&steps[0], &ctx, &dangerous),
+            cue_core::SafetyDecision::RequireConfirmation(ref risk)
+                if risk.is_absolute_checkout_safeguard
+        ));
+        assert!(matches!(
+            cue_core::SafetyGate::evaluate_decision(&steps[1], &ctx, &dangerous),
+            cue_core::SafetyDecision::RequireConfirmation(ref risk)
+                if risk.is_absolute_checkout_safeguard
+        ));
+        assert!(matches!(
+            cue_core::SafetyGate::evaluate_decision(&steps[2], &ctx, &defaults),
+            cue_core::SafetyDecision::RequireConfirmation(_)
+        ));
+        assert!(matches!(
+            cue_core::SafetyGate::evaluate_decision(&steps[3], &ctx, &dangerous),
+            cue_core::SafetyDecision::HardBlock(_)
+        ));
+        assert!(matches!(
+            cue_core::SafetyGate::evaluate_decision(&steps[4], &ctx, &dangerous),
+            cue_core::SafetyDecision::HardBlock(_)
+        ));
+        assert!(matches!(
+            cue_core::SafetyGate::evaluate_decision(&steps[5], &ctx, &dangerous),
+            cue_core::SafetyDecision::HardBlock(_)
+        ));
+        assert_eq!(
+            cue_core::SafetyGate::evaluate_decision(&steps[6], &ctx, &defaults),
+            cue_core::SafetyDecision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_preserves_pending_crosshair_when_marker_not_drawn() {
+        let platform = Arc::new(MockPlatform::new());
+        let mut executor = test_executor(platform.clone(), None);
+        executor.capture_screenshots = false;
+        executor.record_last_pointer(320.0, 240.0, "click");
+
+        // Skipped screenshot capture must not consume pending_capture_pointer.
+        let _ = executor.observe().await.unwrap();
+        assert_eq!(
+            executor.peek_pending_capture_pointer(),
+            Some((320.0, 240.0)),
+            "skipped capture must preserve pending_capture_pointer"
+        );
+
+        // Sharp capture (triggered by last_step_failed) now composites the red crosshair via
+        // `capture_sharp_with_marker`, so it draws and consumes pending_capture_pointer.
+        executor.capture_screenshots = true;
+        if let Ok(mut vs) = executor.vision_state.lock() {
+            vs.last_step_failed = true;
+        }
+        let _ = executor.observe().await.unwrap();
+        assert_eq!(
+            executor.peek_pending_capture_pointer(),
+            None,
+            "sharp marked capture must draw and consume pending_capture_pointer"
+        );
+
+        // Normal non-sharp marked capture also draws and consumes pending_capture_pointer.
+        executor.record_last_pointer(180.0, 120.0, "click");
+        if let Ok(mut vs) = executor.vision_state.lock() {
+            vs.last_step_failed = false;
+        }
+        let _ = executor.observe().await.unwrap();
+        assert_eq!(
+            executor.peek_pending_capture_pointer(),
+            None,
+            "marked capture must clear pending_capture_pointer"
+        );
     }
 }

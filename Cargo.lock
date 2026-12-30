@@ -973,6 +973,7 @@ dependencies = [
 name = "cue-audio"
 version = "0.1.0-alpha.14"
 dependencies = [
+ "cc",
  "cpal",
  "cue-core",
  "reqwest",

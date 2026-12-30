@@ -213,6 +213,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Aere Cue listens for voice commands when voice mode is active.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Aere Cue uses on-device speech recognition to transcribe your voice commands.</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Aere Cue inspects the active screen to assist with desktop automation.</string>
 </dict>
@@ -233,12 +235,18 @@ else
   SIGN_IDENTITY="$(pick_dev_id)"
 fi
 
+ENTITLEMENTS_PLIST="${SCRIPT_DIR}/macos_entitlements.plist"
+if [[ ! -f "$ENTITLEMENTS_PLIST" ]]; then
+  echo "Error: ${ENTITLEMENTS_PLIST} not found; required for hardened runtime microphone access." >&2
+  exit 1
+fi
+
 if [[ -n "$SIGN_IDENTITY" && "$SIGN_IDENTITY" != "-" ]]; then
   echo "==> Signing Cue.app with Developer ID: ${SIGN_IDENTITY}"
-  codesign --force --deep --options runtime --timestamp --sign "${SIGN_IDENTITY}" "$APP_DIR"
+  codesign --force --deep --options runtime --timestamp --entitlements "$ENTITLEMENTS_PLIST" --sign "${SIGN_IDENTITY}" "$APP_DIR"
 else
   echo "==> Ad-hoc signing Cue.app"
-  codesign --force --deep --sign - "$APP_DIR"
+  codesign --force --deep --entitlements "$ENTITLEMENTS_PLIST" --sign - "$APP_DIR"
 fi
 
 echo "==> Verifying Cue.app code signature..."

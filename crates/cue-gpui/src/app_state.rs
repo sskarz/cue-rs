@@ -227,10 +227,14 @@ impl Default for EffortLevel {
 pub enum SettingsDestination {
     /// The Settings root (current / General page).
     General,
-    /// Settings → Model & Keys (model row in the popover).
+    /// Settings -> Model & Keys (model row in the popover).
     ModelKeys,
-    /// Settings → Activity (Activity… row in the popover).
+    /// Settings -> Activity (Activity row in the popover).
     Activity,
+    /// Settings -> Voice & Keys (clicking a voice error in the HUD).
+    Voice,
+    /// Settings -> Safety & Permissions (clicking a mic/speech permission error in the HUD).
+    Safety,
 }
 
 /// Three-step Scribble onboarding flow.

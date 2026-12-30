@@ -12,6 +12,7 @@
 pub mod capture;
 pub mod cues;
 pub mod local_stt;
+pub mod native_stt;
 pub mod pipeline;
 pub mod stt;
 pub mod tts;
@@ -276,6 +277,10 @@ pub mod steerer;
 pub mod voice_policy;
 
 pub use controller::{ControllerEvent, ListeningMode, VoiceController, WAKE_FOLLOW_UP_WINDOW};
+pub use native_stt::{
+    AppleSpeechStt, FallbackSttProvider, MicPermissionStatus, NativeOsStt,
+    current_mic_permission_status,
+};
 pub use parakeet::{
     DownloadPhase, DownloadProgressThrottle, InstalledVoicePack, MAX_RECOGNITION_SAMPLES,
     PARAKEET_RUNTIME_BINARIES, ParakeetCacheLocation, ParakeetCacheSource, ParakeetHybridStt,

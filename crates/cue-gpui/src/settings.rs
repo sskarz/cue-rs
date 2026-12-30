@@ -3579,6 +3579,8 @@ pub fn open_settings_destination(state: &mut CueAppState, destination: SettingsD
         SettingsDestination::General => (SettingsPage::General, None),
         SettingsDestination::ModelKeys => (SettingsPage::AiModels, None),
         SettingsDestination::Activity => (SettingsPage::AiModels, Some(AiBrainMode::ApiKeys)),
+        SettingsDestination::Voice => (SettingsPage::VoiceKeys, None),
+        SettingsDestination::Safety => (SettingsPage::Safety, None),
     };
     state.set_settings_tab(page_to_tab(page));
     SETTINGS_UI.with(|s| {

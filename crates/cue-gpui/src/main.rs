@@ -28,7 +28,8 @@ use std::time::{Duration, Instant};
 
 use cue_audio::cues::TactileCue;
 use cue_audio::{
-    ControllerEvent, CpalAudioCapture, HybridSttProvider, ListeningMode, LocalWhisperStt,
+    ControllerEvent, CpalAudioCapture, FallbackSttProvider, HybridSttProvider, ListeningMode,
+    LocalWhisperStt, NativeOsStt, ParakeetHybridStt, ParakeetLocalStt, ParakeetModelChoice,
     VoiceActivityDetector, VoiceController, WhisperApiStt,
 };
 use cue_core::{
@@ -221,7 +222,9 @@ enum VoiceUiEvent {
     EmergencyStop,
 }
 
-type LiveVoiceController = VoiceController<CpalAudioCapture, HybridSttProvider<WhisperApiStt>>;
+type LiveSttChain =
+    ParakeetHybridStt<HybridSttProvider<FallbackSttProvider<NativeOsStt, WhisperApiStt>>>;
+type LiveVoiceController = VoiceController<CpalAudioCapture, LiveSttChain>;
 
 fn resolve_cloud_stt_key() -> Option<String> {
     let secret_key = runtime::provider_secret_key(ModelProvider::OpenAi);
@@ -236,16 +239,30 @@ fn resolve_cloud_stt_key() -> Option<String> {
 }
 
 fn build_voice_controller() -> Result<LiveVoiceController, String> {
-    let local = LocalWhisperStt::auto_discover();
+    let parakeet = ParakeetLocalStt::auto_discover(ParakeetModelChoice::EnglishV2);
+    let local_whisper = LocalWhisperStt::auto_discover();
+    let native_os = NativeOsStt::new();
     let cloud_key = resolve_cloud_stt_key();
-    if !local.is_available() && cloud_key.is_none() {
+    if !parakeet.is_available()
+        && !local_whisper.is_available()
+        && !native_os.is_available()
+        && cloud_key.is_none()
+    {
+        if native_os.is_permission_denied() {
+            return Err(
+                "Speech Recognition permission denied. Enable Aere Cue in System Settings > Privacy & Security > Speech Recognition."
+                    .to_string(),
+            );
+        }
         return Err(
-            "Voice needs on-device Whisper or an OpenAI API key (Settings → General) for speech-to-text."
+            "Voice needs on-device speech recognition, Whisper, or an OpenAI API key in Settings > Voice."
                 .to_string(),
         );
     }
     let cloud = WhisperApiStt::new(cloud_key.unwrap_or_default());
-    let stt = HybridSttProvider::new(local, cloud);
+    let native_and_cloud = FallbackSttProvider::new(native_os, cloud);
+    let whisper_and_rest = HybridSttProvider::new(local_whisper, native_and_cloud);
+    let stt = ParakeetHybridStt::new(parakeet, whisper_and_rest);
     Ok(VoiceController::new(
         CpalAudioCapture::new(),
         VoiceActivityDetector::with_default_config(),
@@ -2007,6 +2024,26 @@ impl ScribbleApp {
             return;
         }
         self.open_aux_window(AuxRole::Settings, cx);
+    }
+
+    /// Opens the relevant Settings page for the current HUD error (Safety for permission errors,
+    /// Voice for speech/microphone issues) and clears the transient error pill.
+    pub fn open_settings_for_error(&mut self, cx: &mut Context<Self>) {
+        let destination = self
+            .state
+            .voice_error
+            .as_deref()
+            .map(|msg| {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("permission") || lower.contains("denied") {
+                    SettingsDestination::Safety
+                } else {
+                    SettingsDestination::Voice
+                }
+            })
+            .unwrap_or(SettingsDestination::General);
+        self.dismiss_error();
+        self.open_settings_destination(destination, cx);
     }
 
     /// Opens Settings → General and focuses the API key field (from Onboarding).

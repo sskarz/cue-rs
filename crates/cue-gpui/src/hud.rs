@@ -93,6 +93,9 @@ pub const HUD_REPLY_GAP: f32 = 10.0;
 pub const HUD_TYPING_W: f32 = 456.0;
 /// Swift paused working-row width.
 pub const HUD_PAUSED_W: f32 = 344.0;
+/// Width for error states in the working row so messages like "Voice unavailable" and
+/// "Mic permission denied" render cleanly without truncating to "Voice unavail...".
+pub const HUD_ERROR_W: f32 = 248.0;
 /// Docked full-row height (ready / working / undo).
 pub const HUD_ROW_H: f32 = 40.0;
 /// Typing / steering single-line row height.
@@ -483,6 +486,27 @@ pub fn reply_card_pose(text: &str, state_pose: CuePose, has_voice_error: bool) -
     }
 }
 
+/// Human-readable short error title for a voice error string (no em dashes, fits inside
+/// `HUD_ERROR_W` without truncation).
+fn voice_error_label(voice_error: Option<&str>) -> String {
+    if let Some(msg) = voice_error {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("speech recognition")
+            && (lower.contains("permission") || lower.contains("denied"))
+        {
+            return "Speech access denied".to_string();
+        }
+        if lower.contains("permission") || lower.contains("denied") {
+            return "Mic permission denied".to_string();
+        }
+        if lower.contains("no default os audio input") || lower.contains("no supported audio input")
+        {
+            return "No microphone found".to_string();
+        }
+    }
+    "Voice unavailable".to_string()
+}
+
 /// Swift `resolvedStatusTitle` error label: trimmed status text, max 24 chars, fallback `Error`.
 fn error_label(state: &CueAppState) -> Option<String> {
     let pose = state.settings.pose;
@@ -494,7 +518,7 @@ fn error_label(state: &CueAppState) -> Option<String> {
         && !state.task_running
         && state.pending_guard.is_none()
     {
-        return Some("Voice unavailable".to_string());
+        return Some(voice_error_label(state.voice_error.as_deref()));
     }
     if pose == CuePose::Error {
         // Collapse newlines/tabs so a multi-line failure can never break the single-line pill.
@@ -505,7 +529,7 @@ fn error_label(state: &CueAppState) -> Option<String> {
             .join(" ");
         let trimmed = collapsed.trim();
         if state.voice_error.is_some() || trimmed.starts_with("Voice unavailable") {
-            return Some("Voice unavailable".to_string());
+            return Some(voice_error_label(state.voice_error.as_deref()));
         }
         if trimmed.is_empty() || trimmed == CuePose::Error.status_line() {
             return Some("Error".to_string());
@@ -916,6 +940,8 @@ fn bar_dimensions(state: &CueAppState, mode: &HudMode) -> (f32, f32) {
         HudMode::Working => {
             if state.settings.pose == CuePose::Paused {
                 (HUD_PAUSED_W, docked(HUD_ROW_H))
+            } else if error_label(state).is_some() {
+                (HUD_ERROR_W, docked(HUD_ROW_H))
             } else {
                 (HUD_COLLAPSED_W, docked(HUD_ROW_H))
             }
@@ -1904,8 +1930,9 @@ fn render_working_row(
                 })
                 .when(is_error, |this| {
                     this.cursor_pointer()
-                        .on_click(actions.click(|this, _window, _cx| {
-                            this.dismiss_error();
+                        .on_click(actions.click(|this, _window, cx| {
+                            this.open_settings_for_error(cx);
+                            cx.notify();
                         }))
                 })
                 .child(
@@ -2844,6 +2871,31 @@ mod tests {
         assert_eq!(resolve_hud_mode(&state), HudMode::Working);
         assert_eq!(resolved_status_title(&state), "Voice unavailable");
         assert_eq!(error_label(&state).as_deref(), Some("Voice unavailable"));
+        // Error bar widens to HUD_ERROR_W so "Voice unavailable" never truncates.
+        assert_eq!(bar_target_size(&state).0, HUD_ERROR_W);
+        const { assert!(HUD_ERROR_W > HUD_COLLAPSED_W) };
+
+        // Specific actionable labels for permission and missing-device errors.
+        state.record_voice_error(
+            "Microphone permission denied: Enable Aere Cue in System Settings".to_string(),
+            true,
+        );
+        assert_eq!(
+            error_label(&state).as_deref(),
+            Some("Mic permission denied")
+        );
+
+        state.record_voice_error(
+            "Speech Recognition permission denied in System Settings".to_string(),
+            true,
+        );
+        assert_eq!(error_label(&state).as_deref(), Some("Speech access denied"));
+
+        state.record_voice_error(
+            "Microphone unavailable: no default OS audio input device available".to_string(),
+            true,
+        );
+        assert_eq!(error_label(&state).as_deref(), Some("No microphone found"));
     }
 
     #[test]

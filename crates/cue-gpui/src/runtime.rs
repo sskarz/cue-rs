@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use cue_audio::cues::{CueAudioPlayer, TactileCue};
 use cue_audio::local_stt::{HybridSttProvider, LocalWhisperStt, default_models_dir};
+use cue_audio::native_stt::{FallbackSttProvider, NativeOsStt};
 use cue_audio::parakeet::{
     ParakeetHybridStt, ParakeetLocalStt, ParakeetModelChoice, VoicePackError, VoicePackManager,
     VoicePackManifest, discover_cached_parakeet_model,
@@ -1557,7 +1558,7 @@ type PendingConfirmMap = Arc<Mutex<HashMap<u64, oneshot::Sender<ConfirmationResp
 /// Live speech subsystem coordinator owned by the background Tokio runtime.
 ///
 /// Wires:
-/// - [`ParakeetHybridStt`] (on-device Parakeet v2/Ultra with Whisper + Cloud fallback)
+/// - [`ParakeetHybridStt`] (on-device Parakeet v2/Ultra -> Local Whisper -> Native OS Speech -> Cloud Whisper)
 /// - [`SileroVadController`] with strict cache-only launch via `warm_load_if_cached()`
 /// - [`VoiceLexicon`] transcript normalization
 /// - [`DarianTtsPlayer`] (`ParadeeVoiceSpeaker` / Darian / automatic [`SystemTts`] fallback)
@@ -1565,7 +1566,7 @@ type PendingConfirmMap = Arc<Mutex<HashMap<u64, oneshot::Sender<ConfirmationResp
 /// - 1-click [`VoicePackManager`] / Silero / Paradee downloads streaming progress over [`UiWake`]
 #[derive(Clone)]
 pub struct VoiceRuntime {
-    stt: Arc<ParakeetHybridStt<HybridSttProvider<WhisperApiStt>>>,
+    stt: Arc<ParakeetHybridStt<HybridSttProvider<FallbackSttProvider<NativeOsStt, WhisperApiStt>>>>,
     pack_manager: Arc<VoicePackManager>,
     silero_vad: Arc<SileroVadController>,
     lexicon: VoiceLexicon,
@@ -1581,10 +1582,9 @@ pub struct VoiceRuntime {
 impl VoiceRuntime {
     fn new(prefs: &UiPreferences, cloud_stt_key: String, emitter: EventEmitter) -> Self {
         let parakeet = ParakeetLocalStt::auto_discover(prefs.parakeet_model);
-        let fallback = HybridSttProvider::new(
-            LocalWhisperStt::auto_discover(),
-            WhisperApiStt::new(cloud_stt_key),
-        );
+        let native_and_cloud =
+            FallbackSttProvider::new(NativeOsStt::new(), WhisperApiStt::new(cloud_stt_key));
+        let fallback = HybridSttProvider::new(LocalWhisperStt::auto_discover(), native_and_cloud);
         let stt = Arc::new(ParakeetHybridStt::new(parakeet, fallback));
         let silero_vad = Arc::new(SileroVadController::new());
         silero_vad.set_enabled(prefs.silero_vad_enabled);

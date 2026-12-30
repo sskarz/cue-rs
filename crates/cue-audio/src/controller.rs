@@ -312,8 +312,9 @@ impl<C: AudioCaptureSource, S: SttProvider> VoiceController<C, S> {
         }
 
         let pcm = std::mem::take(&mut self.pcm);
+        let has_audible_signal = self.speech || crate::capture::pcm_rms(&pcm) > 0.001;
         if mode == ListeningMode::PushToTalk
-            && self.speech
+            && has_audible_signal
             && !pcm.is_empty()
             && let Some(event) = self.transcribe(&pcm, mode, None).await
         {
@@ -384,6 +385,66 @@ mod tests {
             ]
         );
         assert!(!c.is_listening());
+    }
+
+    #[tokio::test]
+    async fn push_to_talk_transcribes_soft_speech_below_vad_threshold_but_skips_digital_silence() {
+        // Soft speech (amplitude 0.01 => RMS ~0.007, below default VAD threshold 0.015)
+        let soft_frames: Vec<_> = (0..6)
+            .map(|i| AudioFrame::sine_wave(16_000, 20, 380.0, 0.01, i * 20))
+            .collect();
+        let mut soft = VoiceController::new(
+            MockAudioCapture::from_frames(16_000, 1, soft_frames),
+            VoiceActivityDetector::with_default_config(),
+            MockSttProvider::with_responses(vec![TranscriptChunk {
+                text: "open calculator".into(),
+                is_final: true,
+                language: None,
+                confidence: None,
+                duration_ms: None,
+            }]),
+        );
+        assert_eq!(
+            soft.start(ListeningMode::PushToTalk),
+            ControllerEvent::Listening
+        );
+        while soft.capture.remaining_frames() > 0 {
+            soft.step().await;
+        }
+        assert_eq!(
+            soft.stop().await,
+            vec![
+                ControllerEvent::FinalTranscript {
+                    text: "open calculator".into(),
+                    via_wake_word: false
+                },
+                ControllerEvent::Stopped
+            ]
+        );
+
+        // Pure digital silence should not trigger transcription.
+        let silent_frames: Vec<_> = (0..6)
+            .map(|i| AudioFrame::silence(16_000, 20, i * 20))
+            .collect();
+        let mut silent = VoiceController::new(
+            MockAudioCapture::from_frames(16_000, 1, silent_frames),
+            VoiceActivityDetector::with_default_config(),
+            MockSttProvider::with_responses(vec![TranscriptChunk {
+                text: "should not fire".into(),
+                is_final: true,
+                language: None,
+                confidence: None,
+                duration_ms: None,
+            }]),
+        );
+        assert_eq!(
+            silent.start(ListeningMode::PushToTalk),
+            ControllerEvent::Listening
+        );
+        while silent.capture.remaining_frames() > 0 {
+            silent.step().await;
+        }
+        assert_eq!(silent.stop().await, vec![ControllerEvent::Stopped]);
     }
     #[tokio::test]
     async fn wake_word_filters_and_cancel_discards() {

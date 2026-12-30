@@ -30,6 +30,9 @@ pub enum CaptureError {
     #[error("invalid capture configuration: {0}")]
     InvalidConfig(String),
 
+    #[error("microphone permission denied: {0}")]
+    PermissionDenied(String),
+
     #[error("capture backend error: {0}")]
     Backend(String),
 }
@@ -481,6 +484,69 @@ where
     samples.iter().map(|&s| f32::from_sample(s)).collect()
 }
 
+/// Collect ordered candidate input stream configurations for `device`:
+/// 1. `device.default_input_config()` first (matches the active OS sample rate, e.g. 96 kHz
+///    MacBook Pro mic or 48 kHz AirPods/virtual audio devices, with resampling handled in
+///    [`StreamProcessor`]).
+/// 2. Additional configs from `device.supported_input_configs()` sorted by sample format
+///    preference (`F32`, `I16`, then others), channel count (mono/stereo first), and sample rate
+///    closest to `target_sample_rate` (or common rates 48 kHz / 44.1 kHz).
+fn collect_candidate_input_configs(
+    device: &cpal::Device,
+    target_sample_rate: u32,
+) -> Vec<cpal::SupportedStreamConfig> {
+    let mut candidates = Vec::new();
+    let mut seen = Vec::<(u16, u32, SampleFormat)>::new();
+
+    if let Ok(default_cfg) = device.default_input_config() {
+        seen.push((
+            default_cfg.channels(),
+            default_cfg.sample_rate().0,
+            default_cfg.sample_format(),
+        ));
+        candidates.push(default_cfg);
+    }
+
+    if let Ok(ranges) = device.supported_input_configs() {
+        let preferred_rates = [target_sample_rate, 48_000, 44_100, 96_000, 32_000, 24_000];
+        let mut extras: Vec<cpal::SupportedStreamConfig> = Vec::new();
+        for range in ranges {
+            let min_sr = range.min_sample_rate().0;
+            let max_sr = range.max_sample_rate().0;
+            let chosen_rate = preferred_rates
+                .iter()
+                .copied()
+                .find(|&r| r >= min_sr && r <= max_sr)
+                .unwrap_or(max_sr);
+            let cfg = range.with_sample_rate(cpal::SampleRate(chosen_rate));
+            let key = (cfg.channels(), cfg.sample_rate().0, cfg.sample_format());
+            if !seen.contains(&key) {
+                seen.push(key);
+                extras.push(cfg);
+            }
+        }
+        extras.sort_by_key(|cfg| {
+            let fmt_rank = match cfg.sample_format() {
+                SampleFormat::F32 => 0u8,
+                SampleFormat::I16 => 1,
+                SampleFormat::I32 => 2,
+                SampleFormat::U16 => 3,
+                _ => 4,
+            };
+            let ch_rank = match cfg.channels() {
+                1 => 0u8,
+                2 => 1,
+                _ => 2,
+            };
+            let rate_dist = cfg.sample_rate().0.abs_diff(target_sample_rate);
+            (fmt_rank, ch_rank, rate_dist)
+        });
+        candidates.extend(extras);
+    }
+
+    candidates
+}
+
 /// Build a typed cpal input stream whose callback forwards converted `f32` samples
 /// into the shared [`StreamProcessor`].
 fn build_input_stream<T>(
@@ -691,6 +757,12 @@ impl AudioCaptureSource for CpalAudioCapture {
             ));
         }
 
+        if crate::native_stt::current_mic_permission_status().is_denied() {
+            return Err(CaptureError::PermissionDenied(
+                "Enable Aere Cue in System Settings > Privacy & Security > Microphone.".into(),
+            ));
+        }
+
         let config = self.config.clone();
         let ring_buffer = Arc::clone(&self.ring_buffer);
         let frame_queue = Arc::clone(&self.frame_queue);
@@ -710,100 +782,127 @@ impl AudioCaptureSource for CpalAudioCapture {
             .name("cue-cpal-capture".into())
             .spawn(move || {
                 let host = cpal::default_host();
-                let Some(device) = host.default_input_device() else {
+                let device = host.default_input_device().or_else(|| {
+                    host.input_devices()
+                        .ok()
+                        .and_then(|mut devs| devs.find(|d| d.default_input_config().is_ok()))
+                });
+                let Some(device) = device else {
                     let _ = ready_tx.send(Err(CaptureError::Backend(
                         "no default OS audio input device available".into(),
                     )));
                     return;
                 };
 
-                let supported_config = match device.default_input_config() {
-                    Ok(cfg) => cfg,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(CaptureError::Backend(format!(
-                            "failed to query default input config: {err}"
-                        ))));
-                        return;
-                    }
-                };
-
-                let device_rate = supported_config.sample_rate().0;
-                let device_channels = supported_config.channels();
-                let sample_format = supported_config.sample_format();
-                let stream_config: cpal::StreamConfig = supported_config.into();
-
-                debug!(
-                    device_rate,
-                    device_channels,
-                    ?sample_format,
-                    target_rate = config.target_sample_rate,
-                    "opening cpal default input stream"
-                );
-
-                let processor = Arc::new(Mutex::new(StreamProcessor::new(
-                    device_rate,
-                    device_channels,
-                    &config,
-                    ring_buffer,
-                    frame_queue,
-                    frame_callback,
-                )));
-
-                let stream_result = match sample_format {
-                    SampleFormat::F32 => {
-                        build_input_stream::<f32>(&device, &stream_config, Arc::clone(&processor))
-                    }
-                    SampleFormat::F64 => {
-                        build_input_stream::<f64>(&device, &stream_config, Arc::clone(&processor))
-                    }
-                    SampleFormat::I8 => {
-                        build_input_stream::<i8>(&device, &stream_config, Arc::clone(&processor))
-                    }
-                    SampleFormat::I16 => {
-                        build_input_stream::<i16>(&device, &stream_config, Arc::clone(&processor))
-                    }
-                    SampleFormat::I32 => {
-                        build_input_stream::<i32>(&device, &stream_config, Arc::clone(&processor))
-                    }
-                    SampleFormat::I64 => {
-                        build_input_stream::<i64>(&device, &stream_config, Arc::clone(&processor))
-                    }
-                    SampleFormat::U8 => {
-                        build_input_stream::<u8>(&device, &stream_config, Arc::clone(&processor))
-                    }
-                    SampleFormat::U16 => {
-                        build_input_stream::<u16>(&device, &stream_config, Arc::clone(&processor))
-                    }
-                    SampleFormat::U32 => {
-                        build_input_stream::<u32>(&device, &stream_config, Arc::clone(&processor))
-                    }
-                    SampleFormat::U64 => {
-                        build_input_stream::<u64>(&device, &stream_config, Arc::clone(&processor))
-                    }
-                    other => {
-                        let _ = ready_tx.send(Err(CaptureError::Backend(format!(
-                            "unsupported cpal input sample format: {other:?}"
-                        ))));
-                        return;
-                    }
-                };
-
-                let stream = match stream_result {
-                    Ok(stream) => stream,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(CaptureError::Backend(format!(
-                            "failed to build cpal input stream: {err}"
-                        ))));
-                        return;
-                    }
-                };
-
-                if let Err(err) = stream.play() {
-                    let _ = ready_tx.send(Err(CaptureError::Backend(format!(
-                        "failed to start cpal input stream: {err}"
-                    ))));
+                let candidate_configs = collect_candidate_input_configs(&device, config.target_sample_rate);
+                if candidate_configs.is_empty() {
+                    let _ = ready_tx.send(Err(CaptureError::Backend(
+                        "no supported audio input configuration found on microphone".into(),
+                    )));
                     return;
                 }
+
+                let mut last_err: Option<String> = None;
+                let mut opened: Option<(cpal::Stream, Arc<Mutex<StreamProcessor>>)> = None;
+
+                for supported_config in candidate_configs {
+                    let device_rate = supported_config.sample_rate().0;
+                    let device_channels = supported_config.channels();
+                    let sample_format = supported_config.sample_format();
+                    let stream_config: cpal::StreamConfig = supported_config.into();
+
+                    debug!(
+                        device_rate,
+                        device_channels,
+                        ?sample_format,
+                        target_rate = config.target_sample_rate,
+                        "opening cpal input stream"
+                    );
+
+                    let processor = Arc::new(Mutex::new(StreamProcessor::new(
+                        device_rate,
+                        device_channels,
+                        &config,
+                        Arc::clone(&ring_buffer),
+                        Arc::clone(&frame_queue),
+                        frame_callback.clone(),
+                    )));
+
+                    let stream_result = match sample_format {
+                        SampleFormat::F32 => {
+                            build_input_stream::<f32>(&device, &stream_config, Arc::clone(&processor))
+                        }
+                        SampleFormat::F64 => {
+                            build_input_stream::<f64>(&device, &stream_config, Arc::clone(&processor))
+                        }
+                        SampleFormat::I8 => {
+                            build_input_stream::<i8>(&device, &stream_config, Arc::clone(&processor))
+                        }
+                        SampleFormat::I16 => {
+                            build_input_stream::<i16>(&device, &stream_config, Arc::clone(&processor))
+                        }
+                        SampleFormat::I32 => {
+                            build_input_stream::<i32>(&device, &stream_config, Arc::clone(&processor))
+                        }
+                        SampleFormat::I64 => {
+                            build_input_stream::<i64>(&device, &stream_config, Arc::clone(&processor))
+                        }
+                        SampleFormat::U8 => {
+                            build_input_stream::<u8>(&device, &stream_config, Arc::clone(&processor))
+                        }
+                        SampleFormat::U16 => {
+                            build_input_stream::<u16>(&device, &stream_config, Arc::clone(&processor))
+                        }
+                        SampleFormat::U32 => {
+                            build_input_stream::<u32>(&device, &stream_config, Arc::clone(&processor))
+                        }
+                        SampleFormat::U64 => {
+                            build_input_stream::<u64>(&device, &stream_config, Arc::clone(&processor))
+                        }
+                        other => {
+                            last_err = Some(format!(
+                                "unsupported cpal input sample format: {other:?}"
+                            ));
+                            continue;
+                        }
+                    };
+
+                    match stream_result {
+                        Ok(stream) => match stream.play() {
+                            Ok(()) => {
+                                opened = Some((stream, processor));
+                                break;
+                            }
+                            Err(err) => {
+                                warn!(
+                                    device_rate,
+                                    device_channels,
+                                    ?sample_format,
+                                    error = %err,
+                                    "failed to start cpal input stream with candidate config; trying next"
+                                );
+                                last_err = Some(format!("failed to start cpal input stream: {err}"));
+                            }
+                        },
+                        Err(err) => {
+                            warn!(
+                                device_rate,
+                                device_channels,
+                                ?sample_format,
+                                error = %err,
+                                "failed to build cpal input stream with candidate config; trying next"
+                            );
+                            last_err = Some(format!("failed to build cpal input stream: {err}"));
+                        }
+                    }
+                }
+
+                let Some((stream, processor)) = opened else {
+                    let _ = ready_tx.send(Err(CaptureError::Backend(last_err.unwrap_or_else(
+                        || "failed to open cpal input stream".into(),
+                    ))));
+                    return;
+                };
 
                 running_flag.store(true, Ordering::SeqCst);
                 if ready_tx.send(Ok(Arc::clone(&processor))).is_err() {

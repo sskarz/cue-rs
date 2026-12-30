@@ -440,6 +440,7 @@ unsafe extern "C" {
     static kCFTypeArrayCallBacks: c_void;
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+    fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> bool;
     fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
     fn CFStringGetTypeID() -> CFTypeID;
     fn CFStringCreateWithBytes(
@@ -1108,7 +1109,7 @@ fn unlock_browser_ax_tree(
     guard.insert(pid);
 }
 
-fn ax_focused_window_for_pid(
+fn ax_app_element_for_pid(
     pid: u32,
     app_name: &str,
     bundle_id: Option<&str>,
@@ -1118,16 +1119,18 @@ fn ax_focused_window_for_pid(
     unsafe {
         AXUIElementSetMessagingTimeout(app_elem.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
     }
-
     unlock_browser_ax_tree(pid, app_elem.as_ptr(), app_name, bundle_id, unlocked_pids);
+    Some(app_elem)
+}
 
-    if let Some(win) = ax_copy_attr(app_elem.as_ptr(), "AXFocusedWindow") {
+fn ax_focused_window_from_app(app_elem: AXUIElementRef) -> Option<CfRef> {
+    if let Some(win) = ax_copy_attr(app_elem, "AXFocusedWindow") {
         return Some(win);
     }
-    if let Some(win) = ax_copy_attr(app_elem.as_ptr(), "AXMainWindow") {
+    if let Some(win) = ax_copy_attr(app_elem, "AXMainWindow") {
         return Some(win);
     }
-    if let Some(windows) = ax_copy_attr(app_elem.as_ptr(), "AXWindows") {
+    if let Some(windows) = ax_copy_attr(app_elem, "AXWindows") {
         unsafe {
             if CFGetTypeID(windows.as_ptr()) == CFArrayGetTypeID()
                 && CFArrayGetCount(windows.as_ptr()) > 0
@@ -1140,6 +1143,94 @@ fn ax_focused_window_for_pid(
         }
     }
     None
+}
+
+fn ax_focused_window_for_pid(
+    pid: u32,
+    app_name: &str,
+    bundle_id: Option<&str>,
+    unlocked_pids: &Mutex<HashSet<u32>>,
+) -> Option<CfRef> {
+    let app_elem = ax_app_element_for_pid(pid, app_name, bundle_id, unlocked_pids)?;
+    ax_focused_window_from_app(app_elem.as_ptr())
+}
+
+/// Discovers open app-level overlay roots (`AXMenu`, `AXPopover`, `AXSheet`, `AXDialog`,
+/// `AXSystemDialog`, `AXFloatingWindow`) attached either as sibling windows in `AXWindows` or
+/// direct children of the `AXApplication` element, excluding `main_window`.
+fn ax_overlay_roots_for_app(
+    app_elem: AXUIElementRef,
+    main_window: Option<AXUIElementRef>,
+) -> Vec<CfRef> {
+    let mut overlays: Vec<CfRef> = Vec::new();
+    let is_duplicate = |cand: CFTypeRef, existing: &[CfRef]| -> bool {
+        if let Some(main) = main_window
+            && unsafe { CFEqual(cand, main) }
+        {
+            return true;
+        }
+        existing
+            .iter()
+            .any(|seen| unsafe { CFEqual(cand, seen.as_ptr()) })
+    };
+
+    if let Some(windows) = ax_copy_attr(app_elem, "AXWindows") {
+        unsafe {
+            if CFGetTypeID(windows.as_ptr()) == CFArrayGetTypeID() {
+                let count = (CFArrayGetCount(windows.as_ptr()).max(0) as usize).min(8);
+                let ax_tid = AXUIElementGetTypeID();
+                for i in 0..count {
+                    let item = CFArrayGetValueAtIndex(windows.as_ptr(), i as CFIndex);
+                    if item.is_null()
+                        || CFGetTypeID(item) != ax_tid
+                        || is_duplicate(item, &overlays)
+                    {
+                        continue;
+                    }
+                    AXUIElementSetMessagingTimeout(item, AX_MESSAGING_TIMEOUT_SECS);
+                    let role = ax_attr_string(item, "AXRole").unwrap_or_default();
+                    let subrole = ax_attr_string(item, "AXSubrole").filter(|s| !s.is_empty());
+                    if crate::is_popup_container_role(&role, subrole.as_deref())
+                        && let Some(retained) = CfRef::from_borrowed(item)
+                    {
+                        overlays.push(retained);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(app_children) = ax_copy_attr(app_elem, "AXChildren") {
+        unsafe {
+            if CFGetTypeID(app_children.as_ptr()) == CFArrayGetTypeID() {
+                let count = (CFArrayGetCount(app_children.as_ptr()).max(0) as usize).min(12);
+                let ax_tid = AXUIElementGetTypeID();
+                for i in 0..count {
+                    let item = CFArrayGetValueAtIndex(app_children.as_ptr(), i as CFIndex);
+                    if item.is_null()
+                        || CFGetTypeID(item) != ax_tid
+                        || is_duplicate(item, &overlays)
+                    {
+                        continue;
+                    }
+                    let role = ax_attr_string(item, "AXRole").unwrap_or_default();
+                    if matches!(
+                        role.as_str(),
+                        "AXMenu" | "AXPopover" | "AXSheet" | "AXDialog"
+                    ) && let Some(retained) = CfRef::from_borrowed(item)
+                    {
+                        AXUIElementSetMessagingTimeout(
+                            retained.as_ptr(),
+                            AX_MESSAGING_TIMEOUT_SECS,
+                        );
+                        overlays.push(retained);
+                    }
+                }
+            }
+        }
+    }
+
+    overlays
 }
 
 fn ax_set_bool_attr(elem: AXUIElementRef, attr: &'static str, value: bool) -> bool {
@@ -1394,6 +1485,41 @@ fn ax_child_limit_for_role(role: &str) -> usize {
     }
 }
 
+/// Picks the most specific human-readable label for a segment child inside an `AXDateTimeArea`
+/// (e.g. `"month"`, `"day"`, `"year"`, `"hour"`, `"minute"`, `"AM/PM"`), ignoring generic
+/// fallback descriptions when a more specific role description, help string, or subrole exists.
+fn resolve_datetime_segment_title(
+    role_desc: Option<&str>,
+    help: Option<&str>,
+    subrole: Option<&str>,
+) -> Option<String> {
+    let is_generic = |s: &str| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "text field" | "group" | "unknown" | "static text"
+        )
+    };
+    let clean_role_desc = role_desc
+        .map(crate::sanitize_ax_label_text)
+        .filter(|s| !s.is_empty());
+    if let Some(desc) = clean_role_desc.as_ref().filter(|s| !is_generic(s)) {
+        return Some(desc.clone());
+    }
+    if let Some(h) = help
+        .map(crate::sanitize_ax_label_text)
+        .filter(|s| !s.is_empty() && !is_generic(s))
+    {
+        return Some(h);
+    }
+    if let Some(sr) = subrole
+        .map(crate::sanitize_ax_label_text)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("AXTextField"))
+    {
+        return Some(sr.strip_prefix("AX").unwrap_or(&sr).to_string());
+    }
+    clean_role_desc
+}
+
 /// Walks every child of `elem`, holding back one node per not-yet-visited sibling so a deep or
 /// wide early subtree cannot consume the whole budget before later siblings are reached.
 fn ax_walk_children(
@@ -1402,6 +1528,7 @@ fn ax_walk_children(
     child_semantic_depth: usize,
     raw_depth: usize,
     in_popup: bool,
+    in_datetime_area: bool,
     ctx: &mut AxWalkContext<'_>,
 ) -> Vec<AxNode> {
     let children = ax_children(elem, ax_child_limit_for_role(parent_role));
@@ -1419,6 +1546,7 @@ fn ax_walk_children(
             child_semantic_depth,
             raw_depth + 1,
             in_popup,
+            in_datetime_area,
             ctx,
         );
         ctx.budget.reserved_nodes = saved_reserve;
@@ -1432,6 +1560,7 @@ fn walk_ax_element(
     semantic_depth: usize,
     raw_depth: usize,
     in_popup: bool,
+    in_datetime_area: bool,
     ctx: &mut AxWalkContext<'_>,
 ) -> Vec<AxNode> {
     if raw_depth > MAX_RAW_AX_DEPTH || !ctx.budget.try_consume_raw() {
@@ -1439,28 +1568,41 @@ fn walk_ax_element(
     }
 
     let attrs = ax_read_element_attrs(elem);
-    let bounds = RectF::new(
+    let node_in_popup =
+        in_popup || crate::is_popup_container_role(&attrs.role, attrs.subrole.as_deref());
+    let raw_bounds = RectF::new(
         attrs.pos.x as f32,
         attrs.pos.y as f32,
         attrs.size.width as f32,
         attrs.size.height as f32,
     );
-    if ax_row_is_offscreen(&attrs.role, bounds, attrs.focused, ctx.window_bounds) {
+    if !node_in_popup
+        && ax_row_is_offscreen(&attrs.role, raw_bounds, attrs.focused, ctx.window_bounds)
+    {
         return Vec::new();
     }
     // Keep reported bounds clickable: views inside a scroll area (e.g. long `AXTextArea`) can
-    // extend far past the window; clamp them to the visible window region.
-    let bounds = clamp_bounds_to_window(bounds, ctx.window_bounds);
+    // extend far past the window; clamp them to the visible window region. Popups, sheets, and
+    // open menus are independent overlays that may extend past the main window, so keep their
+    // exact screen bounds unclamped.
+    let bounds = if node_in_popup {
+        raw_bounds
+    } else {
+        clamp_bounds_to_window(raw_bounds, ctx.window_bounds)
+    };
     let actions = ax_action_names(elem);
-    let node_in_popup =
-        in_popup || crate::is_popup_container_role(&attrs.role, attrs.subrole.as_deref());
+
+    let sanitized_value = attrs
+        .value
+        .map(|v| crate::sanitize_ax_label_text(&v))
+        .filter(|v| !v.is_empty());
 
     let mut candidate = AxNode {
         id: 0,
         role: attrs.role,
         subrole: attrs.subrole,
         title: attrs.title,
-        value: attrs.value,
+        value: sanitized_value,
         placeholder: attrs.placeholder,
         url: attrs.url,
         dom_id: attrs.dom_id,
@@ -1484,9 +1626,28 @@ fn walk_ax_element(
         }
     }
 
+    // Enrich date/time segment children directly from their own AX element so month/day/year/
+    // hour/minute/AM-PM sub-segments always carry their semantic title alongside their exact
+    // individual bounding rect and value (even when wrapped inside transparent AXGroups).
+    if in_datetime_area
+        && candidate.title.is_empty()
+        && !crate::is_transparent_container_role(&candidate.role)
+    {
+        let role_desc = ax_attr_string(elem, "AXRoleDescription");
+        let help = ax_attr_string(elem, "AXHelp");
+        if let Some(seg_title) = resolve_datetime_segment_title(
+            role_desc.as_deref(),
+            help.as_deref(),
+            candidate.subrole.as_deref(),
+        ) {
+            candidate.title = truncate_chars(seg_title, MAX_AX_VALUE_CHARS);
+        }
+    }
+
     // Retain unlabeled interactive inputs (AXTextField, AXTextArea, AXSearchField, AXSlider,
-    // AXComboBox, AXPopUpButton, AXCheckBox, AXRadioButton) with valid on-screen bounds by
-    // resolving AXHelp / AXRoleDescription or a clean role fallback when no label is exposed.
+    // AXComboBox, AXPopUpButton, AXCheckBox, AXRadioButton, AXDateTimeArea) with valid on-screen
+    // bounds by resolving AXHelp / AXRoleDescription or a clean role fallback when no label is
+    // exposed.
     if crate::should_retain_unlabeled_interactive_node(&candidate) && candidate.title.is_empty() {
         if let Some(help) = ax_attr_string(elem, "AXHelp")
             .map(|s| crate::sanitize_ax_label_text(&s))
@@ -1523,6 +1684,7 @@ fn walk_ax_element(
             semantic_depth,
             raw_depth,
             node_in_popup,
+            in_datetime_area,
             ctx,
         );
     }
@@ -1540,8 +1702,12 @@ fn walk_ax_element(
         );
     }
 
+    let is_datetime_area = candidate.role == "AXDateTimeArea";
+    let child_in_datetime_area = in_datetime_area || is_datetime_area;
     let mut children = Vec::new();
-    if semantic_depth < ctx.max_depth && !ctx.budget.is_exhausted() {
+    let can_descend =
+        semantic_depth < ctx.max_depth || (is_datetime_area && raw_depth < MAX_RAW_AX_DEPTH);
+    if can_descend && !ctx.budget.is_exhausted() {
         let parent_role = candidate.role.clone();
         children = ax_walk_children(
             elem,
@@ -1549,28 +1715,18 @@ fn walk_ax_element(
             semantic_depth + 1,
             raw_depth,
             node_in_popup,
+            child_in_datetime_area,
             ctx,
         );
     }
 
     let mut node = candidate;
     node.id = id;
-    if node.role == "AXDateTimeArea" && !children.is_empty() {
-        // Enrich any unlabeled date/time segment children with their AXRoleDescription so
-        // callers can distinguish month/day/year/hour/minute segments cleanly.
-        let raw_children = ax_children(elem, ax_child_limit_for_role("AXDateTimeArea"));
-        for (child_node, raw_child) in children.iter_mut().zip(raw_children.iter()) {
-            if child_node.title.is_empty()
-                && let Some(desc) = ax_attr_string(raw_child.as_ptr(), "AXRoleDescription")
-                    .map(|s| crate::sanitize_ax_label_text(&s))
-                    .filter(|s| !s.is_empty())
-            {
-                child_node.title = desc;
-            }
-        }
-        if let Some(summary) = crate::format_datetime_area_summary(&children) {
-            node.value = Some(summary);
-        }
+    if is_datetime_area
+        && !children.is_empty()
+        && let Some(summary) = crate::format_datetime_area_summary(&children)
+    {
+        node.value = Some(summary);
     }
     node.children = children;
     vec![node]
@@ -5067,7 +5223,17 @@ end tell
         // Resolve the frontmost app and its focused AX window exactly once and reuse them for the
         // title, page URL and tree walk (previously each was fetched separately via osascript).
         let app = self.frontmost_app()?;
-        let window = self.focused_window_for_app(&app);
+        let app_elem = app.pid.and_then(|pid| {
+            ax_app_element_for_pid(
+                pid,
+                &app.name,
+                app.bundle_id.as_deref(),
+                &self.unlocked_browser_pids,
+            )
+        });
+        let window = app_elem
+            .as_ref()
+            .and_then(|ae| ax_focused_window_from_app(ae.as_ptr()));
         let window_title = self
             .window_title_for_app(window.as_ref())
             .unwrap_or_default();
@@ -5090,8 +5256,38 @@ end tell
         let mut new_cache = HashMap::new();
         let mut nodes = Vec::new();
 
+        let overlay_roots = app_elem
+            .as_ref()
+            .map(|ae| ax_overlay_roots_for_app(ae.as_ptr(), window.as_ref().map(|w| w.as_ptr())))
+            .unwrap_or_default();
+
+        let mut ctx = AxWalkContext {
+            max_depth: bounded_depth,
+            budget: AxWalkBudget::new(MAX_AX_NODES, MAX_AX_RAW_VISITS, AX_SNAPSHOT_TIME_BUDGET),
+            next_id: 1,
+            window_bounds: None,
+            cache: &mut new_cache,
+        };
+
+        // Walk active app-level overlays (open AXMenu, AXPopover, AXSheet, AXDialog) first with
+        // `in_popup = true` and unclamped bounds so popup/menu items are never starved by a large
+        // main window.
+        for overlay in &overlay_roots {
+            if ctx.budget.is_exhausted() {
+                break;
+            }
+            nodes.extend(walk_ax_element(
+                overlay.as_ptr(),
+                0,
+                0,
+                true,
+                false,
+                &mut ctx,
+            ));
+        }
+
         if let Some(root) = window.as_ref() {
-            let window_bounds = ax_attr_cgpoint(root.as_ptr(), "AXPosition").and_then(|pos| {
+            ctx.window_bounds = ax_attr_cgpoint(root.as_ptr(), "AXPosition").and_then(|pos| {
                 ax_attr_cgsize(root.as_ptr(), "AXSize").map(|size| {
                     RectF::new(
                         pos.x as f32,
@@ -5101,14 +5297,7 @@ end tell
                     )
                 })
             });
-            let mut ctx = AxWalkContext {
-                max_depth: bounded_depth,
-                budget: AxWalkBudget::new(MAX_AX_NODES, MAX_AX_RAW_VISITS, AX_SNAPSHOT_TIME_BUDGET),
-                next_id: 1,
-                window_bounds,
-                cache: &mut new_cache,
-            };
-            nodes = walk_ax_element(root.as_ptr(), 0, 0, false, &mut ctx);
+            nodes.extend(walk_ax_element(root.as_ptr(), 0, 0, false, false, &mut ctx));
         }
 
         let browser_url = if is_known_browser(&app.name, app.bundle_id.as_deref()) {
@@ -7522,5 +7711,34 @@ mod popover_anchor_tests {
             strip[0].frame.png_bytes.len() / 1024,
             strip_ms
         );
+    }
+
+    #[test]
+    fn resolve_datetime_segment_title_prefers_specific_segment_names() {
+        assert_eq!(
+            resolve_datetime_segment_title(Some("month"), Some("text field"), Some("AXTextField"))
+                .as_deref(),
+            Some("month")
+        );
+        assert_eq!(
+            resolve_datetime_segment_title(Some("text field"), Some("hour"), Some("AXTextField"))
+                .as_deref(),
+            Some("hour")
+        );
+        assert_eq!(
+            resolve_datetime_segment_title(Some("text field"), None, Some("AXMinuteField"))
+                .as_deref(),
+            Some("MinuteField")
+        );
+        assert_eq!(
+            resolve_datetime_segment_title(Some("AM/PM\u{202F}"), None, None).as_deref(),
+            Some("AM/PM")
+        );
+        assert_eq!(
+            resolve_datetime_segment_title(Some("text field"), None, Some("AXTextField"))
+                .as_deref(),
+            Some("text field")
+        );
+        assert_eq!(resolve_datetime_segment_title(None, None, None), None);
     }
 }

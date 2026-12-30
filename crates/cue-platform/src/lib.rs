@@ -915,6 +915,12 @@ pub fn is_popup_container_role(role: &str, subrole: Option<&str>) -> bool {
     })
 }
 
+fn is_datetime_punctuation_separator(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| matches!(c, '/' | ':' | ',' | '-' | '.' | '\u{2013}' | '\u{2014}'))
+}
+
 /// Formats a compact, structured summary of an `AXDateTimeArea`'s child segments (such as month,
 /// day, year, hour, minute, AM/PM) so planners can inspect and target structured date/time inputs.
 pub fn format_datetime_area_summary(children: &[AxNode]) -> Option<String> {
@@ -926,6 +932,20 @@ pub fn format_datetime_area_summary(children: &[AxNode]) -> Option<String> {
                 .map(sanitize_ax_label_text)
                 .filter(|v| !v.is_empty());
             let label = sanitize_ax_label_text(&child.title);
+            if child.role == "AXStaticText"
+                && label.is_empty()
+                && val
+                    .as_deref()
+                    .is_some_and(is_datetime_punctuation_separator)
+            {
+                continue;
+            }
+            if child.role == "AXStaticText"
+                && val.is_none()
+                && is_datetime_punctuation_separator(&label)
+            {
+                continue;
+            }
             let subrole = child
                 .subrole
                 .as_deref()
@@ -979,6 +999,7 @@ pub fn is_unlabeled_interactive_input_role(role: &str) -> bool {
             | "AXPopUpButton"
             | "AXCheckBox"
             | "AXRadioButton"
+            | "AXDateTimeArea"
     )
 }
 
@@ -1003,6 +1024,7 @@ pub fn unlabeled_interactive_fallback_label(role: &str) -> Option<&'static str> 
         "AXPopUpButton" => Some("pop-up button"),
         "AXCheckBox" => Some("check box"),
         "AXRadioButton" => Some("radio button"),
+        "AXDateTimeArea" => Some("date time"),
         _ => None,
     }
 }
@@ -1235,17 +1257,63 @@ pub fn sanitize_ax_label_text(raw: &str) -> String {
     out.trim().to_string()
 }
 
+/// Returns `true` if `ch` is a Unicode dash or minus variant commonly used in native date/time
+/// ranges or numeric labels that should normalize to an ASCII hyphen `-`.
+const fn is_unicode_dash(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2010}' // hyphen
+            | '\u{2011}' // non-breaking hyphen
+            | '\u{2012}' // figure dash
+            | '\u{2013}' // en dash
+            | '\u{2014}' // em dash
+            | '\u{2015}' // horizontal bar
+            | '\u{2212}' // minus sign
+    )
+}
+
+/// Collapses an optional space between an ASCII digit and a standalone `am`/`pm` meridiem suffix
+/// (e.g. `"11:00 pm"` -> `"11:00pm"`) so native OS time labels using narrow NBSP (`11:00\u{202F}PM`)
+/// match ASCII model outputs with or without a space (`11:00PM` or `11:00 PM`).
+fn normalize_meridiem_spacing(collapsed_lower: &str) -> String {
+    let bytes = collapsed_lower.as_bytes();
+    let mut out = String::with_capacity(collapsed_lower.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b' '
+            && i > 0
+            && bytes[i - 1].is_ascii_digit()
+            && i + 2 < bytes.len()
+            && matches!(&bytes[i + 1..i + 3], b"am" | b"pm")
+        {
+            let after_meridiem = collapsed_lower[i + 3..].chars().next();
+            if after_meridiem.is_none_or(|c| !c.is_alphabetic()) {
+                i += 1;
+                continue;
+            }
+        }
+        let ch = collapsed_lower[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn normalize_ax_label_preserving_glyphs(raw: &str) -> String {
-    let cleaned = sanitize_ax_label_text(raw)
+    let cleaned: String = sanitize_ax_label_text(raw)
         .to_lowercase()
-        .replace('…', "...");
+        .replace('…', "...")
+        .chars()
+        .map(|ch| if is_unicode_dash(ch) { '-' } else { ch })
+        .collect();
     let mut trimmed = cleaned.trim().to_string();
     while trimmed.ends_with("...") {
         trimmed.truncate(trimmed.len() - 3);
         trimmed = trimmed.trim_end().to_string();
     }
     let trimmed = trimmed.trim_start_matches('&').trim();
-    trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    normalize_meridiem_spacing(&collapsed)
 }
 
 /// Normalizes an accessibility control label for fuzzy lookup: strips zero-width characters,
@@ -1465,9 +1533,64 @@ fn ax_node_interactivity_score(node: &AxNode) -> i32 {
     }
 }
 
+fn is_fuzzy_composite_control_role(role: &str) -> bool {
+    let lower = role.to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix("ax")
+        .or_else(|| lower.strip_prefix("controltype."))
+        .unwrap_or(lower.as_str());
+    matches!(
+        stripped,
+        "datetimearea" | "popupbutton" | "menubutton" | "datefield" | "timefield"
+    )
+}
+
+fn contains_at_word_boundary(haystack: &str, needle: &str) -> bool {
+    if haystack.is_empty() || needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = haystack[search_from..].find(needle) {
+        let start = search_from + rel;
+        let end = start + needle.len();
+        if is_ocr_word_boundary(haystack, start) && is_ocr_word_boundary(haystack, end) {
+            return true;
+        }
+        search_from = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn fuzzy_prefix_or_contains_score(candidate_raw: &str, needle_norm: &str) -> Option<i32> {
+    if needle_norm.chars().count() < 3 {
+        return None;
+    }
+    let cand_no_shortcut = strip_trailing_shortcut_suffix(candidate_raw);
+    let cand_norm = normalize_ax_control_label(&cand_no_shortcut);
+    if cand_norm.chars().count() < 3 {
+        return None;
+    }
+    if (cand_norm.starts_with(needle_norm) && is_ocr_word_boundary(&cand_norm, needle_norm.len()))
+        || (needle_norm.starts_with(&cand_norm)
+            && is_ocr_word_boundary(needle_norm, cand_norm.len()))
+    {
+        return Some(24);
+    }
+    if contains_at_word_boundary(&cand_norm, needle_norm)
+        || contains_at_word_boundary(needle_norm, &cand_norm)
+    {
+        return Some(18);
+    }
+    None
+}
+
 /// Finds the best enabled [`AxNode`] matching `label` across `title` and `placeholder`, using
 /// [`match_ax_control_label`] and preferring active popup/sheet/dialog/menu controls (`in_popup`),
 /// exact matches, and interactive controls over background rows or static text.
+///
+/// For dynamic date/time and popup/menu controls (`AXDateTimeArea`, `AXPopUpButton`,
+/// `AXMenuButton`), also supports value matching and word-boundary prefix/contains fallback when
+/// exact or normalized title matching misses.
 pub fn find_ax_node_by_label<'a>(nodes: &'a [AxNode], label: &str) -> Option<&'a AxNode> {
     fn match_points(kind: AxLabelMatch) -> i32 {
         match kind {
@@ -1483,6 +1606,7 @@ pub fn find_ax_node_by_label<'a>(nodes: &'a [AxNode], label: &str) -> Option<&'a
         nodes: &'a [AxNode],
         label: &str,
         clean_label: &str,
+        needle_norm: &str,
         is_single_char: bool,
         best: &mut Option<(i32, &'a AxNode)>,
     ) {
@@ -1506,7 +1630,42 @@ pub fn find_ax_node_by_label<'a>(nodes: &'a [AxNode], label: &str) -> Option<&'a
                         .and_then(|p| match_ax_control_label(p, label))
                         .map(|m| match_points(m) + 1)
                 };
-                if let Some(label_score) = title_score.max(placeholder_score) {
+                let composite_fallback_score = if is_single_char
+                    || title_score.is_some()
+                    || placeholder_score.is_some()
+                    || !is_fuzzy_composite_control_role(&node.role)
+                {
+                    None
+                } else {
+                    let value_exact = node
+                        .value
+                        .as_deref()
+                        .and_then(|v| match_ax_control_label(v, label))
+                        .map(match_points);
+                    let title_fuzzy = fuzzy_prefix_or_contains_score(&node.title, needle_norm);
+                    let value_fuzzy = node
+                        .value
+                        .as_deref()
+                        .and_then(|v| fuzzy_prefix_or_contains_score(v, needle_norm));
+                    let combined_fuzzy = node
+                        .value
+                        .as_deref()
+                        .filter(|v| !node.title.trim().is_empty() && !v.trim().is_empty())
+                        .and_then(|v| {
+                            let combined = format!("{} {v}", node.title);
+                            match_ax_control_label(&combined, label)
+                                .map(match_points)
+                                .or_else(|| fuzzy_prefix_or_contains_score(&combined, needle_norm))
+                        });
+                    value_exact
+                        .max(title_fuzzy)
+                        .max(value_fuzzy)
+                        .max(combined_fuzzy)
+                };
+                if let Some(label_score) = title_score
+                    .max(placeholder_score)
+                    .max(composite_fallback_score)
+                {
                     let popup_bonus = if node.in_popup {
                         if is_single_char { 60 } else { 50 }
                     } else {
@@ -1529,7 +1688,14 @@ pub fn find_ax_node_by_label<'a>(nodes: &'a [AxNode], label: &str) -> Option<&'a
                     }
                 }
             }
-            visit(&node.children, label, clean_label, is_single_char, best);
+            visit(
+                &node.children,
+                label,
+                clean_label,
+                needle_norm,
+                is_single_char,
+                best,
+            );
         }
     }
 
@@ -1537,9 +1703,18 @@ pub fn find_ax_node_by_label<'a>(nodes: &'a [AxNode], label: &str) -> Option<&'a
     if clean_label.is_empty() {
         return None;
     }
+    let needle_no_shortcut = strip_trailing_shortcut_suffix(&clean_label);
+    let needle_norm = normalize_ax_control_label(&needle_no_shortcut);
     let is_single_char = clean_label.chars().count() == 1;
     let mut best = None;
-    visit(nodes, label, &clean_label, is_single_char, &mut best);
+    visit(
+        nodes,
+        label,
+        &clean_label,
+        &needle_norm,
+        is_single_char,
+        &mut best,
+    );
     best.map(|(_, node)| node)
 }
 
@@ -3595,5 +3770,275 @@ mod tests {
         assert!(!linux::ensure_frontmost_window_focused().unwrap());
         #[cfg(not(target_os = "windows"))]
         assert!(!windows::ensure_frontmost_window_focused().unwrap());
+    }
+
+    #[test]
+    fn datetime_range_label_normalization_handles_dashes_and_unicode_spaces() {
+        let macos_native = "Dec 29, 2026 11:00\u{202F}PM \u{2013} Dec 30, 2026 12:00\u{202F}AM";
+        let ascii_query = "Dec 29, 2026 11:00PM - Dec 30, 2026 12:00AM";
+        let spaced_query = "Dec 29, 2026 11:00 PM - Dec 30, 2026 12:00 AM";
+
+        assert_eq!(
+            normalize_ax_control_label(macos_native),
+            "dec 29, 2026 11:00pm - dec 30, 2026 12:00am"
+        );
+        assert_eq!(
+            normalize_ax_control_label(ascii_query),
+            "dec 29, 2026 11:00pm - dec 30, 2026 12:00am"
+        );
+        assert_eq!(
+            normalize_ax_control_label(spaced_query),
+            "dec 29, 2026 11:00pm - dec 30, 2026 12:00am"
+        );
+
+        assert_eq!(
+            match_ax_control_label(macos_native, ascii_query),
+            Some(AxLabelMatch::Normalized)
+        );
+        assert_eq!(
+            match_ax_control_label(macos_native, spaced_query),
+            Some(AxLabelMatch::Normalized)
+        );
+
+        // Em-dash, minus sign, NBSP, and thin space also normalize cleanly.
+        let em_dash_label = "Date\u{00A0}time Dec\u{2009}29, 2026 11:00\u{202F}PM \u{2014} Dec 30, 2026 12:00\u{202F}AM";
+        assert_eq!(
+            match_ax_control_label(
+                em_dash_label,
+                "Date time Dec 29, 2026 11:00PM - Dec 30, 2026 12:00AM"
+            ),
+            Some(AxLabelMatch::Normalized)
+        );
+        assert_eq!(
+            match_ax_control_label("8:00\u{202F}PM \u{2212} 9:00\u{202F}PM", "8:00PM - 9:00PM"),
+            Some(AxLabelMatch::Normalized)
+        );
+
+        // Meridiem spacing collapse never corrupts regular words like "2 amount" or "I am".
+        assert_eq!(normalize_ax_control_label("2 amount"), "2 amount");
+        assert_eq!(normalize_ax_control_label("I am ready"), "i am ready");
+    }
+
+    #[test]
+    fn find_ax_node_by_label_supports_datetime_popup_and_menu_fallbacks() {
+        let make_node = |id: u32,
+                         role: &str,
+                         title: &str,
+                         value: Option<&str>,
+                         in_popup: bool,
+                         bounds: RectF,
+                         children: Vec<AxNode>| AxNode {
+            id,
+            role: role.to_string(),
+            subrole: None,
+            title: title.to_string(),
+            value: value.map(ToString::to_string),
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds,
+            enabled: true,
+            focused: false,
+            in_popup,
+            actions: vec!["AXPress".to_string()],
+            children,
+        };
+
+        let datetime_segments = vec![
+            make_node(
+                11,
+                "AXTextField",
+                "month",
+                Some("12"),
+                true,
+                RectF::new(200.0, 120.0, 24.0, 22.0),
+                Vec::new(),
+            ),
+            make_node(
+                12,
+                "AXStaticText",
+                "",
+                Some("/"),
+                true,
+                RectF::new(224.0, 120.0, 8.0, 22.0),
+                Vec::new(),
+            ),
+            make_node(
+                13,
+                "AXTextField",
+                "day",
+                Some("29"),
+                true,
+                RectF::new(232.0, 120.0, 24.0, 22.0),
+                Vec::new(),
+            ),
+            make_node(
+                14,
+                "AXTextField",
+                "year",
+                Some("2026"),
+                true,
+                RectF::new(264.0, 120.0, 42.0, 22.0),
+                Vec::new(),
+            ),
+            make_node(
+                15,
+                "AXTextField",
+                "hour",
+                Some("11"),
+                true,
+                RectF::new(314.0, 120.0, 22.0, 22.0),
+                Vec::new(),
+            ),
+            make_node(
+                16,
+                "AXStaticText",
+                "",
+                Some(":"),
+                true,
+                RectF::new(336.0, 120.0, 6.0, 22.0),
+                Vec::new(),
+            ),
+            make_node(
+                17,
+                "AXTextField",
+                "minute",
+                Some("00"),
+                true,
+                RectF::new(342.0, 120.0, 22.0, 22.0),
+                Vec::new(),
+            ),
+            make_node(
+                18,
+                "AXTextField",
+                "AM/PM",
+                Some("PM"),
+                true,
+                RectF::new(368.0, 120.0, 28.0, 22.0),
+                Vec::new(),
+            ),
+        ];
+
+        // Punctuation separators ("/", ":") are skipped in structured summaries while segments
+        // keep their individual bounds and values.
+        let summary = format_datetime_area_summary(&datetime_segments).unwrap();
+        assert_eq!(
+            summary,
+            "month=12, day=29, year=2026, hour=11, minute=00, AM/PM=PM"
+        );
+        assert_eq!(
+            datetime_segments[4].bounds,
+            RectF::new(314.0, 120.0, 22.0, 22.0)
+        );
+        assert_eq!(datetime_segments[4].value.as_deref(), Some("11"));
+
+        let tree = vec![
+            make_node(
+                1,
+                "AXButton",
+                "Date time Dec 29, 2026 11:00\u{202F}PM \u{2013} Dec 30, 2026 12:00\u{202F}AM",
+                None,
+                true,
+                RectF::new(180.0, 80.0, 260.0, 28.0),
+                Vec::new(),
+            ),
+            make_node(
+                10,
+                "AXDateTimeArea",
+                "Start Date",
+                Some(&summary),
+                true,
+                RectF::new(200.0, 120.0, 196.0, 22.0),
+                datetime_segments,
+            ),
+            make_node(
+                20,
+                "AXPopUpButton",
+                "Repeat",
+                Some("Never"),
+                true,
+                RectF::new(200.0, 160.0, 140.0, 24.0),
+                Vec::new(),
+            ),
+            make_node(
+                21,
+                "AXMenuButton",
+                "Timezone: Pacific Time",
+                None,
+                true,
+                RectF::new(200.0, 192.0, 180.0, 24.0),
+                Vec::new(),
+            ),
+            // Background row vs open AXMenu item with in_popup = true.
+            make_node(
+                30,
+                "AXButton",
+                "Every Week",
+                None,
+                false,
+                RectF::new(20.0, 20.0, 100.0, 24.0),
+                Vec::new(),
+            ),
+            make_node(
+                31,
+                "AXMenu",
+                "",
+                None,
+                true,
+                RectF::new(200.0, 184.0, 160.0, 120.0),
+                vec![make_node(
+                    32,
+                    "AXMenuItem",
+                    "Every Week",
+                    None,
+                    true,
+                    RectF::new(200.0, 210.0, 160.0, 24.0),
+                    Vec::new(),
+                )],
+            ),
+        ];
+
+        // Dynamic date-range button matches ASCII query cleanly.
+        assert_eq!(
+            find_ax_node_by_label(
+                &tree,
+                "Date time Dec 29, 2026 11:00PM - Dec 30, 2026 12:00AM"
+            )
+            .map(|n| n.id),
+            Some(1)
+        );
+        // Individual AXDateTimeArea sub-segments are directly targetable with exact bounds.
+        let hour_seg = find_ax_node_by_label(&tree, "hour").unwrap();
+        assert_eq!(hour_seg.id, 15);
+        assert_eq!(hour_seg.bounds, RectF::new(314.0, 120.0, 22.0, 22.0));
+        assert_eq!(hour_seg.value.as_deref(), Some("11"));
+        assert!(hour_seg.in_popup);
+
+        // Prefix/contains fallback on AXDateTimeArea, AXPopUpButton, and AXMenuButton.
+        assert_eq!(
+            find_ax_node_by_label(&tree, "Start").map(|n| n.id),
+            Some(10)
+        );
+        assert_eq!(
+            find_ax_node_by_label(&tree, "Repeat Never").map(|n| n.id),
+            Some(20)
+        );
+        assert_eq!(
+            find_ax_node_by_label(&tree, "Never").map(|n| n.id),
+            Some(20)
+        );
+        assert_eq!(
+            find_ax_node_by_label(&tree, "Pacific").map(|n| n.id),
+            Some(21)
+        );
+
+        // Open AXMenuItem with in_popup = true beats background AXButton with identical title.
+        let menu_item = find_ax_node_by_label(&tree, "Every Week").unwrap();
+        assert_eq!(menu_item.id, 32);
+        assert_eq!(menu_item.role, "AXMenuItem");
+        assert!(menu_item.in_popup);
+
+        // Regular AXButton does NOT false-match partial prefix queries.
+        assert_eq!(find_ax_node_by_label(&tree, "Date time"), None);
     }
 }

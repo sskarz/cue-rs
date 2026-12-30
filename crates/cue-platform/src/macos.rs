@@ -1184,78 +1184,133 @@ fn ax_focused_window_for_pid(
     ax_focused_window_from_app(app_elem.as_ptr())
 }
 
-/// Discovers open app-level overlay roots (`AXMenu`, `AXPopover`, `AXSheet`, `AXDialog`,
-/// `AXSystemDialog`, `AXFloatingWindow`) attached either as sibling windows in `AXWindows` or
-/// direct children of the `AXApplication` element, excluding `main_window`.
+/// Reads a `CFArray` attribute (such as `AXSheets`, `AXWindows`, or `AXChildren`) as retained
+/// `AXUIElement` references, capped at `max_items`.
+fn ax_elements_from_array_attr(
+    elem: AXUIElementRef,
+    attr: &'static str,
+    max_items: usize,
+) -> Vec<CfRef> {
+    let Some(arr) = ax_copy_attr(elem, attr) else {
+        return Vec::new();
+    };
+    unsafe {
+        if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
+            return Vec::new();
+        }
+        let count = CFArrayGetCount(arr.as_ptr()).max(0) as usize;
+        let limit = count.min(max_items);
+        let ax_tid = AXUIElementGetTypeID();
+        let mut out = Vec::with_capacity(limit);
+        for i in 0..limit {
+            let item = CFArrayGetValueAtIndex(arr.as_ptr(), i as CFIndex);
+            if !item.is_null()
+                && CFGetTypeID(item) == ax_tid
+                && let Some(retained) = CfRef::from_borrowed(item)
+            {
+                out.push(retained);
+            }
+        }
+        out
+    }
+}
+
+/// Queries `kAXSheetsAttribute` (`"AXSheets"`) on a window or overlay element so attached
+/// modal sheets (such as recurrence, Save, or Print sheets) are discovered directly.
+fn ax_sheets_for_element(elem: AXUIElementRef) -> Vec<CfRef> {
+    let sheets = ax_elements_from_array_attr(elem, "AXSheets", 8);
+    for sheet in &sheets {
+        unsafe {
+            AXUIElementSetMessagingTimeout(sheet.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
+        }
+    }
+    sheets
+}
+
+/// Discovers open modal sheets and overlay roots (`AXSheet`, `AXPopover`, `AXDialog`, `AXMenu`,
+/// `AXSystemDialog`, `AXFloatingWindow`) in priority order:
+/// 1. Modal sheets attached to `main_window` via `kAXSheetsAttribute` (`AXSheets`).
+/// 2. Direct `AXSheet` / `AXPopover` / `AXDialog` / `AXMenu` children of `main_window` (plus any
+///    nested `AXSheets` attached to them).
+/// 3. App-level overlay windows in `AXWindows` (and their `AXSheets`), excluding `main_window`.
+/// 4. Direct overlay children of `AXApplication`.
 fn ax_overlay_roots_for_app(
     app_elem: AXUIElementRef,
     main_window: Option<AXUIElementRef>,
 ) -> Vec<CfRef> {
     let mut overlays: Vec<CfRef> = Vec::new();
-    let is_duplicate = |cand: CFTypeRef, existing: &[CfRef]| -> bool {
+    let push_unique = |overlays: &mut Vec<CfRef>, cand: CfRef| {
         if let Some(main) = main_window
-            && unsafe { CFEqual(cand, main) }
+            && unsafe { CFEqual(cand.as_ptr(), main) }
         {
-            return true;
+            return;
         }
-        existing
+        if overlays
             .iter()
-            .any(|seen| unsafe { CFEqual(cand, seen.as_ptr()) })
+            .any(|seen| unsafe { CFEqual(cand.as_ptr(), seen.as_ptr()) })
+        {
+            return;
+        }
+        unsafe {
+            AXUIElementSetMessagingTimeout(cand.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
+        }
+        overlays.push(cand);
     };
 
-    if let Some(windows) = ax_copy_attr(app_elem, "AXWindows") {
-        unsafe {
-            if CFGetTypeID(windows.as_ptr()) == CFArrayGetTypeID() {
-                let count = (CFArrayGetCount(windows.as_ptr()).max(0) as usize).min(8);
-                let ax_tid = AXUIElementGetTypeID();
-                for i in 0..count {
-                    let item = CFArrayGetValueAtIndex(windows.as_ptr(), i as CFIndex);
-                    if item.is_null()
-                        || CFGetTypeID(item) != ax_tid
-                        || is_duplicate(item, &overlays)
-                    {
-                        continue;
-                    }
-                    AXUIElementSetMessagingTimeout(item, AX_MESSAGING_TIMEOUT_SECS);
-                    let role = ax_attr_string(item, "AXRole").unwrap_or_default();
-                    let subrole = ax_attr_string(item, "AXSubrole").filter(|s| !s.is_empty());
-                    if crate::is_popup_container_role(&role, subrole.as_deref())
-                        && let Some(retained) = CfRef::from_borrowed(item)
-                    {
-                        overlays.push(retained);
-                    }
+    if let Some(main) = main_window {
+        // Priority 1: explicit AXSheets attached to the focused window.
+        for sheet in ax_sheets_for_element(main) {
+            for nested in ax_sheets_for_element(sheet.as_ptr()) {
+                push_unique(&mut overlays, nested);
+            }
+            push_unique(&mut overlays, sheet);
+        }
+
+        // Priority 2: direct overlay children (AXSheet, AXPopover, AXDialog, AXMenu) on the
+        // focused window, which AppKit often appends after the main window content view.
+        for child in ax_elements_from_array_attr(main, "AXChildren", 64) {
+            unsafe {
+                AXUIElementSetMessagingTimeout(child.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
+            }
+            let role = ax_attr_string(child.as_ptr(), "AXRole").unwrap_or_default();
+            let subrole = ax_attr_string(child.as_ptr(), "AXSubrole").filter(|s| !s.is_empty());
+            if crate::is_popup_container_role(&role, subrole.as_deref()) {
+                for nested in ax_sheets_for_element(child.as_ptr()) {
+                    push_unique(&mut overlays, nested);
                 }
+                push_unique(&mut overlays, child);
             }
         }
     }
 
-    if let Some(app_children) = ax_copy_attr(app_elem, "AXChildren") {
+    // Priority 3: app-level overlay windows in AXWindows (and any AXSheets attached to them).
+    for item in ax_elements_from_array_attr(app_elem, "AXWindows", 8) {
+        if let Some(main) = main_window
+            && unsafe { CFEqual(item.as_ptr(), main) }
+        {
+            continue;
+        }
         unsafe {
-            if CFGetTypeID(app_children.as_ptr()) == CFArrayGetTypeID() {
-                let count = (CFArrayGetCount(app_children.as_ptr()).max(0) as usize).min(12);
-                let ax_tid = AXUIElementGetTypeID();
-                for i in 0..count {
-                    let item = CFArrayGetValueAtIndex(app_children.as_ptr(), i as CFIndex);
-                    if item.is_null()
-                        || CFGetTypeID(item) != ax_tid
-                        || is_duplicate(item, &overlays)
-                    {
-                        continue;
-                    }
-                    let role = ax_attr_string(item, "AXRole").unwrap_or_default();
-                    if matches!(
-                        role.as_str(),
-                        "AXMenu" | "AXPopover" | "AXSheet" | "AXDialog"
-                    ) && let Some(retained) = CfRef::from_borrowed(item)
-                    {
-                        AXUIElementSetMessagingTimeout(
-                            retained.as_ptr(),
-                            AX_MESSAGING_TIMEOUT_SECS,
-                        );
-                        overlays.push(retained);
-                    }
-                }
-            }
+            AXUIElementSetMessagingTimeout(item.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
+        }
+        for sheet in ax_sheets_for_element(item.as_ptr()) {
+            push_unique(&mut overlays, sheet);
+        }
+        let role = ax_attr_string(item.as_ptr(), "AXRole").unwrap_or_default();
+        let subrole = ax_attr_string(item.as_ptr(), "AXSubrole").filter(|s| !s.is_empty());
+        if crate::is_popup_container_role(&role, subrole.as_deref()) {
+            push_unique(&mut overlays, item);
+        }
+    }
+
+    // Priority 4: direct overlay children of AXApplication (e.g. open AXMenu).
+    for item in ax_elements_from_array_attr(app_elem, "AXChildren", 12) {
+        let role = ax_attr_string(item.as_ptr(), "AXRole").unwrap_or_default();
+        if matches!(
+            role.as_str(),
+            "AXMenu" | "AXPopover" | "AXSheet" | "AXDialog"
+        ) {
+            push_unique(&mut overlays, item);
         }
     }
 
@@ -1425,7 +1480,19 @@ struct AxWalkContext<'a> {
     next_id: u32,
     /// Bounds of the root window being walked, used to prune offscreen list rows.
     window_bounds: Option<RectF>,
+    /// Overlay roots already walked at higher priority (e.g. `AXSheet`, `AXPopover`), skipped
+    /// when later walking parent windows or popovers to avoid duplicate subtrees.
+    skip_elements: &'a [CfRef],
+    skip_count: usize,
     cache: &'a mut HashMap<u32, CachedAxElement>,
+}
+
+impl AxWalkContext<'_> {
+    fn should_skip(&self, elem: AXUIElementRef) -> bool {
+        self.skip_elements[..self.skip_count]
+            .iter()
+            .any(|seen| unsafe { CFEqual(elem, seen.as_ptr()) })
+    }
 }
 
 /// Roles that represent a row/cell inside a list, table, or outline.
@@ -1575,6 +1642,7 @@ fn is_generic_datetime_segment_label(label: &str) -> bool {
 
 /// Walks every child of `elem`, holding back one node per not-yet-visited sibling so a deep or
 /// wide early subtree cannot consume the whole budget before later siblings are reached.
+/// For window/overlay containers, any attached `AXSheets` are prepended ahead of `AXChildren`.
 fn ax_walk_children(
     elem: AXUIElementRef,
     parent_role: &str,
@@ -1584,7 +1652,27 @@ fn ax_walk_children(
     in_datetime_area: bool,
     ctx: &mut AxWalkContext<'_>,
 ) -> Vec<AxNode> {
-    let children = ax_children(elem, ax_child_limit_for_role(parent_role));
+    let mut children = if matches!(
+        parent_role,
+        "AXWindow" | "AXPopover" | "AXSheet" | "AXDialog"
+    ) {
+        ax_sheets_for_element(elem)
+    } else {
+        Vec::new()
+    };
+    let regular_children = ax_children(elem, ax_child_limit_for_role(parent_role));
+    if children.is_empty() {
+        children = regular_children;
+    } else {
+        for child in regular_children {
+            let dup = children
+                .iter()
+                .any(|seen| unsafe { CFEqual(child.as_ptr(), seen.as_ptr()) });
+            if !dup {
+                children.push(child);
+            }
+        }
+    }
     let total = children.len();
     let mut out = Vec::new();
     for (index, child) in children.iter().enumerate() {
@@ -1616,7 +1704,7 @@ fn walk_ax_element(
     in_datetime_area: bool,
     ctx: &mut AxWalkContext<'_>,
 ) -> Vec<AxNode> {
-    if raw_depth > MAX_RAW_AX_DEPTH || !ctx.budget.try_consume_raw() {
+    if ctx.should_skip(elem) || raw_depth > MAX_RAW_AX_DEPTH || !ctx.budget.try_consume_raw() {
         return Vec::new();
     }
 
@@ -5344,16 +5432,19 @@ end tell
             budget: AxWalkBudget::new(MAX_AX_NODES, MAX_AX_RAW_VISITS, AX_SNAPSHOT_TIME_BUDGET),
             next_id: 1,
             window_bounds: None,
+            skip_elements: &overlay_roots,
+            skip_count: 0,
             cache: &mut new_cache,
         };
 
-        // Walk active app-level overlays (open AXMenu, AXPopover, AXSheet, AXDialog) first with
-        // `in_popup = true` and unclamped bounds so popup/menu items are never starved by a large
-        // main window.
-        for overlay in &overlay_roots {
+        // Walk active modal sheets and overlays (AXSheet, AXPopover, AXDialog, AXMenu) first with
+        // `in_popup = true` and unclamped bounds so modal dialogs and popup/menu items are never
+        // starved by a large main window.
+        for (idx, overlay) in overlay_roots.iter().enumerate() {
             if ctx.budget.is_exhausted() {
                 break;
             }
+            ctx.skip_count = idx;
             nodes.extend(walk_ax_element(
                 overlay.as_ptr(),
                 0,
@@ -5365,6 +5456,7 @@ end tell
         }
 
         if let Some(root) = window.as_ref() {
+            ctx.skip_count = overlay_roots.len();
             ctx.window_bounds = ax_attr_cgpoint(root.as_ptr(), "AXPosition").and_then(|pos| {
                 ax_attr_cgsize(root.as_ptr(), "AXSize").map(|size| {
                     RectF::new(

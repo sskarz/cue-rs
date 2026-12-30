@@ -667,77 +667,122 @@ fn is_ocr_word_boundary(text: &str, byte_idx: usize) -> bool {
     }
 }
 
-/// Finds the best matching [`OcrLabel`] for `query` from a pre-extracted list of OCR labels.
+fn ocr_match_tier_and_rank(
+    clean_text: &str,
+    clean_query: &str,
+    query_lower: &str,
+) -> Option<(u8, i32)> {
+    let text_lower = clean_text.to_lowercase();
+    let has_word_boundary = contains_at_word_boundary(&text_lower, query_lower);
+    let word_count = clean_text.split_whitespace().count();
+    let text_chars = clean_text.chars().count();
+    let query_chars = clean_query.chars().count();
+
+    if let Some(m) = match_ax_control_label(clean_text, clean_query) {
+        return match m {
+            AxLabelMatch::Exact => Some((3, 100)),
+            AxLabelMatch::Normalized => Some((3, 95)),
+            AxLabelMatch::StrippedGlyph => Some((3, 90)),
+            AxLabelMatch::CompositeSegment => {
+                if has_word_boundary && text_chars <= query_chars + 4 {
+                    Some((3, 85))
+                } else if word_count <= 4 {
+                    Some((2, 70))
+                } else {
+                    Some((1, 40))
+                }
+            }
+            AxLabelMatch::TruncatedPrefix => {
+                if has_word_boundary && text_chars <= query_chars + 4 {
+                    Some((3, 85))
+                } else if word_count <= 4 {
+                    Some((2, 65))
+                } else {
+                    Some((1, 35))
+                }
+            }
+        };
+    }
+
+    if !has_word_boundary {
+        return None;
+    }
+
+    // Tier 1: tight standalone label (at most 4 extra chars around a word-boundary match).
+    if text_chars <= query_chars + 4 {
+        Some((3, 85))
+    // Tier 2: short phrase match (up to 4 words on word boundaries).
+    } else if word_count <= 4 {
+        Some((2, 50))
+    // Tier 3: substring inside a longer sentence (> 4 words), only used as a last resort.
+    } else {
+        Some((1, 25))
+    }
+}
+
+/// Finds the best matching [`OcrLabel`] for `query` from a pre-extracted list of OCR labels,
+/// optionally preferring matches whose center lies inside `within_bounds` (e.g. the active
+/// window's logical bounds).
 ///
-/// Prefers standalone label matches over substrings embedded in longer sentences, then higher
-/// confidence and tighter bounding boxes.
-pub fn find_ocr_label_in_list<'a>(labels: &'a [OcrLabel], query: &str) -> Option<&'a OcrLabel> {
+/// Match quality is tiered so standalone labels beat short phrases, which in turn beat
+/// substrings inside longer sentences:
+/// - Tier 1: exact/normalized/glyph-stripped match, or tight standalone label
+///   (`text.chars().count() <= query.chars().count() + 4` on word boundaries).
+/// - Tier 2: short phrase match (`<= 4` words on word boundaries).
+/// - Tier 3: word-boundary substring inside a longer sentence (`> 4` words).
+pub fn find_ocr_label_in_list_in_bounds<'a>(
+    labels: &'a [OcrLabel],
+    query: &str,
+    within_bounds: Option<RectF>,
+) -> Option<&'a OcrLabel> {
     let clean_query = sanitize_ax_label_text(query);
     if clean_query.is_empty() {
         return None;
     }
     let query_lower = clean_query.to_lowercase();
-    let query_words = query_lower.split_whitespace().count();
+    let valid_bounds = within_bounds.filter(|r| !r.is_empty() && rect_is_valid(*r));
 
-    let mut best: Option<(i32, i32, f32, &'a OcrLabel)> = None;
+    let mut best: Option<(bool, u8, i32, i32, f32, &'a OcrLabel)> = None;
     for label in labels {
-        if label.bounds.is_empty() {
+        if label.bounds.is_empty() || !rect_is_valid(label.bounds) {
             continue;
         }
         let clean_text = sanitize_ax_label_text(&label.text);
         if clean_text.is_empty() {
             continue;
         }
-
-        let rank = if let Some(m) = match_ax_control_label(&clean_text, &clean_query) {
-            match m {
-                AxLabelMatch::Exact => 100,
-                AxLabelMatch::Normalized => 85,
-                AxLabelMatch::StrippedGlyph => 75,
-                AxLabelMatch::CompositeSegment => 70,
-                AxLabelMatch::TruncatedPrefix => 65,
-            }
-        } else {
-            let text_lower = clean_text.to_lowercase();
-            let mut found_boundary_sub = false;
-            let mut search_from = 0usize;
-            while let Some(rel) = text_lower[search_from..].find(&query_lower) {
-                let start = search_from + rel;
-                let end = start + query_lower.len();
-                if is_ocr_word_boundary(&text_lower, start)
-                    && is_ocr_word_boundary(&text_lower, end)
-                {
-                    found_boundary_sub = true;
-                    break;
-                }
-                search_from = start + text_lower[start..].chars().next().map_or(1, char::len_utf8);
-            }
-            if !found_boundary_sub {
-                continue;
-            }
-            let label_words = text_lower.split_whitespace().count();
-            if label_words <= query_words + 3 {
-                50
-            } else {
-                25
-            }
+        let Some((tier, sub_rank)) =
+            ocr_match_tier_and_rank(&clean_text, &clean_query, &query_lower)
+        else {
+            continue;
         };
 
+        let (cx, cy) = label.bounds.center();
+        let in_bounds = valid_bounds.is_some_and(|r| r.contains(cx, cy));
         let conf_bucket = (label.confidence.clamp(0.0, 1.0) * 100.0).round() as i32;
         let area = label.bounds.width * label.bounds.height;
+        let key = (in_bounds, tier, sub_rank, conf_bucket);
         let better = match best {
             None => true,
-            Some((best_rank, best_conf, best_area, _)) => {
-                (rank, conf_bucket) > (best_rank, best_conf)
-                    || ((rank, conf_bucket) == (best_rank, best_conf) && area < best_area)
+            Some((b_in, b_tier, b_rank, b_conf, b_area, _)) => {
+                let best_key = (b_in, b_tier, b_rank, b_conf);
+                key > best_key || (key == best_key && area < b_area)
             }
         };
         if better {
-            best = Some((rank, conf_bucket, area, label));
+            best = Some((in_bounds, tier, sub_rank, conf_bucket, area, label));
         }
     }
 
-    best.map(|(_, _, _, label)| label)
+    best.map(|(_, _, _, _, _, label)| label)
+}
+
+/// Finds the best matching [`OcrLabel`] for `query` from a pre-extracted list of OCR labels.
+///
+/// Prefers standalone label matches over short phrases and substrings embedded in longer
+/// sentences, then higher confidence and tighter bounding boxes.
+pub fn find_ocr_label_in_list<'a>(labels: &'a [OcrLabel], query: &str) -> Option<&'a OcrLabel> {
+    find_ocr_label_in_list_in_bounds(labels, query, None)
 }
 
 /// Runs on-device OCR over `frame` and returns all recognized text labels with logical screen
@@ -768,13 +813,24 @@ pub fn ocr_all_labels(frame: &PngFrame) -> Vec<OcrLabel> {
 }
 
 /// Runs on-device OCR over `frame` and returns the logical screen bounding box of the best
-/// matching text label for `query`, if found.
-pub fn ocr_find_label(frame: &PngFrame, query: &str) -> Option<RectF> {
+/// matching text label for `query`, optionally preferring matches whose center lies inside
+/// `within_bounds` (such as the active window's bounds).
+pub fn ocr_find_label_in_rect(
+    frame: &PngFrame,
+    query: &str,
+    within_bounds: Option<RectF>,
+) -> Option<RectF> {
     if sanitize_ax_label_text(query).is_empty() {
         return None;
     }
     let labels = ocr_all_labels(frame);
-    find_ocr_label_in_list(&labels, query).map(|l| l.bounds)
+    find_ocr_label_in_list_in_bounds(&labels, query, within_bounds).map(|l| l.bounds)
+}
+
+/// Runs on-device OCR over `frame` and returns the logical screen bounding box of the best
+/// matching text label for `query`, if found.
+pub fn ocr_find_label(frame: &PngFrame, query: &str) -> Option<RectF> {
+    ocr_find_label_in_rect(frame, query, None)
 }
 
 /// Computes the exact image-pixels-per-logical-point scale factor (`encoded_width / logical_width`)
@@ -4389,6 +4445,201 @@ mod tests {
             assert_eq!(found.id, expected_id);
             assert_eq!(found.bounds.x, expected_x);
             assert!(found.bounds.width >= MIN_UNLABELED_INTERACTIVE_SIZE);
+        }
+    }
+
+    #[test]
+    fn ocr_disambiguation_prefers_standalone_label_over_higher_sentence() {
+        let sentence = OcrLabel {
+            text: "Find the email by Grier and forward it".to_string(),
+            bounds: RectF::new(120.0, 28.0, 340.0, 18.0),
+            confidence: 0.99,
+        };
+        let short_phrase = OcrLabel {
+            text: "From Grier yesterday".to_string(),
+            bounds: RectF::new(140.0, 180.0, 160.0, 20.0),
+            confidence: 0.95,
+        };
+        let tight_standalone = OcrLabel {
+            text: "Grier (2)".to_string(),
+            bounds: RectF::new(140.0, 260.0, 74.0, 20.0),
+            confidence: 0.90,
+        };
+        let exact_row = OcrLabel {
+            text: "Grier".to_string(),
+            bounds: RectF::new(140.0, 340.0, 56.0, 20.0),
+            confidence: 0.86,
+        };
+
+        // Tier 1 exact match beats Tier 1 tight standalone, Tier 2 short phrase, and Tier 3 sentence.
+        let all_tiers = [
+            sentence.clone(),
+            short_phrase.clone(),
+            tight_standalone.clone(),
+            exact_row.clone(),
+        ];
+        let hit = find_ocr_label_in_list(&all_tiers, "Grier").unwrap();
+        assert_eq!(hit.bounds, exact_row.bounds);
+
+        // Tier 1 tight standalone label (len <= query.len() + 4) beats Tier 2 short phrase and Tier 3 sentence.
+        let tight_and_lower = [
+            sentence.clone(),
+            short_phrase.clone(),
+            tight_standalone.clone(),
+        ];
+        let hit = find_ocr_label_in_list(&tight_and_lower, "Grier").unwrap();
+        assert_eq!(hit.bounds, tight_standalone.bounds);
+
+        // Tier 2 short phrase (<= 4 words) beats Tier 3 long sentence (> 4 words).
+        let phrase_and_sentence = [sentence.clone(), short_phrase.clone()];
+        let hit = find_ocr_label_in_list(&phrase_and_sentence, "Grier").unwrap();
+        assert_eq!(hit.bounds, short_phrase.bounds);
+
+        // Tier 3 long sentence is still returned when no Tier 1 or Tier 2 match exists.
+        let hit = find_ocr_label_in_list(std::slice::from_ref(&sentence), "Grier").unwrap();
+        assert_eq!(hit.bounds, sentence.bounds);
+    }
+
+    #[test]
+    fn ocr_disambiguation_prefers_matches_inside_active_window_bounds() {
+        let active_window = RectF::new(200.0, 100.0, 800.0, 600.0);
+        let outside_exact = OcrLabel {
+            text: "Date:".to_string(),
+            bounds: RectF::new(40.0, 40.0, 42.0, 18.0),
+            confidence: 0.99,
+        };
+        let inside_exact = OcrLabel {
+            text: "Date:".to_string(),
+            bounds: RectF::new(320.0, 240.0, 42.0, 18.0),
+            confidence: 0.88,
+        };
+        let inside_phrase = OcrLabel {
+            text: "Date: Today".to_string(),
+            bounds: RectF::new(320.0, 280.0, 96.0, 18.0),
+            confidence: 0.90,
+        };
+
+        // Match inside active window wins even when an outside match has higher confidence.
+        let exact_pair = [outside_exact.clone(), inside_exact.clone()];
+        let hit =
+            find_ocr_label_in_list_in_bounds(&exact_pair, "Date:", Some(active_window)).unwrap();
+        assert_eq!(hit.bounds, inside_exact.bounds);
+
+        // Short phrase inside active window wins over an exact match outside active window.
+        let phrase_pair = [outside_exact.clone(), inside_phrase.clone()];
+        let hit =
+            find_ocr_label_in_list_in_bounds(&phrase_pair, "Date:", Some(active_window)).unwrap();
+        assert_eq!(hit.bounds, inside_phrase.bounds);
+
+        // Falls back to outside match when nothing matches inside active window bounds.
+        let hit = find_ocr_label_in_list_in_bounds(
+            std::slice::from_ref(&outside_exact),
+            "Date:",
+            Some(active_window),
+        )
+        .unwrap();
+        assert_eq!(hit.bounds, outside_exact.bounds);
+    }
+
+    #[test]
+    fn single_char_sheet_toggles_in_popup_are_retained_and_matched() {
+        let make_toggle = |id: u32, role: &str, title: &str, in_popup: bool, x: f32| AxNode {
+            id,
+            role: role.to_string(),
+            subrole: None,
+            title: title.to_string(),
+            value: Some("0".to_string()),
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(x, 220.0, 24.0, 24.0),
+            enabled: true,
+            focused: false,
+            in_popup,
+            actions: vec!["AXPress".to_string()],
+            children: Vec::new(),
+        };
+
+        assert!(is_popup_container_role("AXSheet", None));
+        assert!(is_popup_container_role("AXPopover", None));
+
+        // Background static text and background button with matching 1-char labels.
+        let bg_static = AxNode {
+            id: 1,
+            role: "AXStaticText".to_string(),
+            subrole: None,
+            title: "W".to_string(),
+            value: None,
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(40.0, 40.0, 16.0, 16.0),
+            enabled: true,
+            focused: false,
+            in_popup: false,
+            actions: Vec::new(),
+            children: Vec::new(),
+        };
+        let bg_button = make_toggle(2, "AXButton", "M", false, 60.0);
+
+        // Modal AXSheet containing transparent layout group wrapping 1-char toggles.
+        let sheet = AxNode {
+            id: 10,
+            role: "AXSheet".to_string(),
+            subrole: None,
+            title: String::new(),
+            value: None,
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(300.0, 160.0, 420.0, 260.0),
+            enabled: true,
+            focused: false,
+            in_popup: true,
+            actions: Vec::new(),
+            children: vec![AxNode {
+                id: 11,
+                role: "AXGroup".to_string(),
+                subrole: None,
+                title: String::new(),
+                value: None,
+                placeholder: None,
+                url: None,
+                dom_id: None,
+                bounds: RectF::new(320.0, 210.0, 260.0, 40.0),
+                enabled: true,
+                focused: false,
+                in_popup: true,
+                actions: Vec::new(),
+                children: vec![
+                    make_toggle(20, "AXCheckBox", "M", true, 320.0),
+                    make_toggle(21, "AXRadioButton", "T", true, 350.0),
+                    make_toggle(22, "AXCheckBox", "W", true, 380.0),
+                    make_toggle(23, "AXButton", "+", true, 410.0),
+                    make_toggle(24, "AXButton", "-", true, 440.0),
+                ],
+            }],
+        };
+
+        let tree = vec![bg_static, bg_button, sheet];
+        let pruned = prune_transparent_ax_nodes(&tree);
+        let flattened = flatten_semantic_web_nodes(&pruned, 32);
+
+        for (label, expected_id, expected_role) in [
+            ("M", 20, "AXCheckBox"),
+            ("T", 21, "AXRadioButton"),
+            ("W", 22, "AXCheckBox"),
+            ("+", 23, "AXButton"),
+            ("-", 24, "AXButton"),
+        ] {
+            let found = find_ax_node_by_label(&pruned, label).unwrap();
+            assert_eq!(found.id, expected_id);
+            assert_eq!(found.role, expected_role);
+            assert!(found.in_popup);
+            assert!(flattened.iter().any(|n| n.id == expected_id && n.in_popup));
+            assert!(should_retain_unlabeled_interactive_node_in_bounds(
+                found, None
+            ));
         }
     }
 }

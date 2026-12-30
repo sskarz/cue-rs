@@ -110,6 +110,94 @@ pub enum PlannerOutput {
     },
 }
 
+/// Optional structured working-memory context passed to an [`ActionPlanner`] each turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlannerContext<'a> {
+    /// Deduplicated model-authored milestones (first milestone anchored + newest 15).
+    pub milestones: &'a [String],
+    /// Current multi-step guidance plan authored by the System 2 visual reflector, if any.
+    pub active_plan: Option<&'a str>,
+}
+
+/// Extended planner result pairing [`PlannerOutput`] with an optional short working milestone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanDecision {
+    pub output: PlannerOutput,
+    pub note: Option<String>,
+}
+
+/// Reason why the System 2 semantic visual reflector was invoked during a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReflectorTrigger {
+    /// System 1 returned `PlannerOutput::Done` after non-trivial work.
+    System1Done,
+    /// System 1 reached the periodic fast-burst turn cap without completing.
+    BurstCap,
+    /// System 1 hit consecutive failures or repeated stalled batches.
+    FailureOrStall,
+}
+
+/// Structured verdict returned by the System 2 visual reflector ([`ActionReflector`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflectorVerdict {
+    pub task_completed: bool,
+    pub should_continue: bool,
+    #[serde(default)]
+    pub next_action_plan: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+/// System 2 semantic visual reflector invoked on System 1 completion, burst caps, or stalls.
+pub trait ActionReflector: Send + Sync {
+    fn reflect<'a>(
+        &'a self,
+        goal: &'a str,
+        world: &'a WorldState,
+        history: &'a [StepRecord],
+        milestones: &'a [String],
+        trigger_reason: ReflectorTrigger,
+    ) -> BoxFuture<'a, Result<ReflectorVerdict, OrchestratorError>>;
+}
+
+/// Maximum number of deduplicated working milestones retained (first anchor + newest 15).
+pub const MAX_COMPACTED_MILESTONES: usize = 16;
+/// Number of System 1 turns without completion before invoking System 2 reflection.
+pub const SYSTEM1_BURST_CAP_TURNS: usize = 10;
+/// Maximum number of times System 2 may reject System 1 `done` in a single run.
+pub const MAX_REFLECTOR_DONE_REJECTIONS: usize = 2;
+/// Maximum turn count for a short single-shot terminal commit to bypass System 2 completely.
+pub const FAST_COMMIT_MAX_TURNS: usize = 4;
+/// Synthetic [`ActionStep::target`] used for System 2 reflector feedback injected into history.
+pub const REFLECTOR_FEEDBACK_TARGET: &str = "__system2_reflector__";
+
+/// Records a model-authored working milestone note into `milestones`, deduplicating
+/// case-insensitively and preserving the first milestone as an anchor plus the newest 15.
+pub fn record_milestone(milestones: &mut Vec<String>, raw_note: &str) {
+    let cleaned: String = raw_note
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect();
+    if cleaned.is_empty() {
+        return;
+    }
+    if milestones
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&cleaned))
+    {
+        return;
+    }
+    milestones.push(cleaned);
+    while milestones.len() > MAX_COMPACTED_MILESTONES {
+        // Keep index 0 anchored as the first milestone and evict the oldest non-anchor.
+        milestones.remove(1);
+    }
+}
+
 /// Platform execution backend (implemented by `cue-platform` or mocks in tests).
 pub trait StepExecutor: Send + Sync {
     /// Captures the current [`WorldState`] (frontmost app, window title, URL, visible controls).
@@ -155,6 +243,21 @@ pub trait ActionPlanner: Send + Sync {
         state: &'a WorldState,
         history: &'a [StepRecord],
     ) -> BoxFuture<'a, Result<PlannerOutput, OrchestratorError>>;
+
+    /// Context-aware planning hook receiving persisted working milestones and any active
+    /// System 2 plan, returning a [`PlanDecision`] with an optional model-authored `note`.
+    fn next_plan_with_context<'a>(
+        &'a self,
+        goal: &'a str,
+        state: &'a WorldState,
+        history: &'a [StepRecord],
+        _context: PlannerContext<'a>,
+    ) -> BoxFuture<'a, Result<PlanDecision, OrchestratorError>> {
+        Box::pin(async move {
+            let output = self.next_plan(goal, state, history).await?;
+            Ok(PlanDecision { output, note: None })
+        })
+    }
 }
 
 /// Rolling window length (in planning turns) for zero-stall background pre-compaction.
@@ -1372,8 +1475,11 @@ pub struct Orchestrator<E, C, P> {
     compaction_config: CompactionConfig,
     compactor: Arc<dyn HistoryCompactor>,
     standby_prewarmer: Option<StandbyPrewarmer>,
+    reflector: Option<Arc<dyn ActionReflector>>,
     last_compaction_metrics: CompactionMetrics,
     last_budget_extensions: usize,
+    last_milestones: Vec<String>,
+    last_active_plan: Option<String>,
     executor: E,
     confirmer: C,
     planner: P,
@@ -1405,8 +1511,11 @@ where
             compaction_config: CompactionConfig::default(),
             compactor: Arc::new(StructuredDigestCompactor),
             standby_prewarmer: None,
+            reflector: None,
             last_compaction_metrics: CompactionMetrics::default(),
             last_budget_extensions: 0,
+            last_milestones: Vec::new(),
+            last_active_plan: None,
             executor,
             confirmer,
             planner,
@@ -1465,9 +1574,25 @@ where
         self
     }
 
+    /// Attaches an optional System 2 semantic visual reflector ([`ActionReflector`]).
+    pub fn with_reflector(mut self, reflector: Arc<dyn ActionReflector>) -> Self {
+        self.reflector = Some(reflector);
+        self
+    }
+
     /// Returns compaction telemetry from the most recent [`Self::run_goal`] call.
     pub fn compaction_metrics(&self) -> CompactionMetrics {
         self.last_compaction_metrics
+    }
+
+    /// Returns deduplicated model-authored working milestones recorded during the last run.
+    pub fn last_milestones(&self) -> &[String] {
+        &self.last_milestones
+    }
+
+    /// Returns the most recent System 2 active plan recorded during the last run, if any.
+    pub fn last_active_plan(&self) -> Option<&str> {
+        self.last_active_plan.as_deref()
     }
 
     pub fn pose(&self) -> CuePose {
@@ -1758,8 +1883,14 @@ where
             Arc::clone(&self.compactor),
             self.standby_prewarmer.clone(),
         );
+        let mut compacted_milestones: Vec<String> = Vec::new();
+        let mut active_plan: Option<String> = None;
+        let mut reflector_done_rejections = 0usize;
+        let mut turns_since_reflection = 0usize;
         self.last_compaction_metrics = CompactionMetrics::default();
         self.last_budget_extensions = 0;
+        self.last_milestones.clear();
+        self.last_active_plan = None;
 
         // 2. Main LLM planning & guarded execution loop.
         let mut iteration = 0usize;
@@ -1802,14 +1933,18 @@ where
             // verbatim delta (turns 8..10) in 0 ms without ever blocking.
             compaction.before_plan_turn().await;
             let planner_history = compaction.planner_history(&history);
+            let planner_context = PlannerContext {
+                milestones: &compacted_milestones,
+                active_plan: active_plan.as_deref(),
+            };
 
             let plan_started = Instant::now();
-            let plan = match self
+            let decision = match self
                 .planner
-                .next_plan(goal, &state, planner_history.as_ref())
+                .next_plan_with_context(goal, &state, planner_history.as_ref(), planner_context)
                 .await
             {
-                Ok(p) => p,
+                Ok(d) => d,
                 Err(err) => {
                     diagnostics::log_error(
                         "orchestrator",
@@ -1821,10 +1956,16 @@ where
                     );
                     self.last_compaction_metrics = compaction.metrics;
                     self.last_budget_extensions = budget_extensions;
+                    self.last_milestones = compacted_milestones;
+                    self.last_active_plan = active_plan;
                     self.set_pose(CuePose::Error, &mut pose_transitions);
                     return Err(err);
                 }
             };
+            if let Some(note) = decision.note.as_deref() {
+                record_milestone(&mut compacted_milestones, note);
+            }
+            let plan = decision.output;
             let plan_ms = plan_started.elapsed().as_millis();
 
             match plan {
@@ -1989,6 +2130,88 @@ where
                             continue;
                         }
                     }
+                    // System 2 semantic visual reflection on System 1 `done`.
+                    // Fast single-shot terminal commits (Submit/Save/Send/OK/Confirm/Close or
+                    // TypeText + Return on a short <= 4-turn task) bypass System 2 completely
+                    // with zero extra LLM round-trip.
+                    let fast_committed_done = turn_num <= FAST_COMMIT_MAX_TURNS
+                        && ended_with_terminal_commit(&executed_trace);
+                    if let Some(reflector) = self.reflector.as_ref()
+                        && reflector_done_rejections < MAX_REFLECTOR_DONE_REJECTIONS
+                        && !is_read_only_goal(goal)
+                        && steps_executed > 0
+                        && !fast_committed_done
+                    {
+                        let reflect_started = Instant::now();
+                        match reflector
+                            .reflect(
+                                goal,
+                                &state,
+                                &history,
+                                &compacted_milestones,
+                                ReflectorTrigger::System1Done,
+                            )
+                            .await
+                        {
+                            Ok(verdict) => {
+                                diagnostics::log_info(
+                                    "orchestrator",
+                                    format!(
+                                        "system2_reflect run_id={run_id} turn={turn_num} trigger=system1_done reflect_ms={} completed={} continue={}",
+                                        reflect_started.elapsed().as_millis(),
+                                        verdict.task_completed,
+                                        verdict.should_continue
+                                    ),
+                                );
+                                turns_since_reflection = 0;
+                                if !verdict.task_completed && verdict.should_continue {
+                                    reflector_done_rejections += 1;
+                                    if let Some(plan_text) = verdict
+                                        .next_action_plan
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        active_plan = Some(plan_text.to_string());
+                                    }
+                                    let feedback = match (
+                                        verdict
+                                            .summary
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty()),
+                                        active_plan.as_deref(),
+                                    ) {
+                                        (Some(reason), Some(plan_text)) => format!(
+                                            "Visual review found remaining work ({reason}). Follow this plan: {plan_text}"
+                                        ),
+                                        (None, Some(plan_text)) => format!(
+                                            "Visual review found remaining work. Follow this plan: {plan_text}"
+                                        ),
+                                        (Some(reason), None) => format!(
+                                            "Visual review found remaining work: {reason}. Complete the remaining parts of the goal before returning done."
+                                        ),
+                                        (None, None) => "Visual review found remaining work. Inspect the current screen and finish all parts of the goal before returning done.".to_string(),
+                                    };
+                                    history.push(StepRecord {
+                                        step: ActionStep::new(
+                                            ActionKind::MenuAction,
+                                            REFLECTOR_FEEDBACK_TARGET,
+                                        )
+                                        .with_label("System 2 visual review"),
+                                        outcome: StepOutcome::Executed(StepOutput::ok(feedback)),
+                                    });
+                                    if iteration >= current_budget {
+                                        current_budget = current_budget.saturating_add(1);
+                                    }
+                                    continue;
+                                }
+                            }
+                            Err(err) => {
+                                warn!(%run_id, error = %err, "System 2 reflector failed on done; accepting System 1 completion");
+                            }
+                        }
+                    }
                     if let Some(learned_id) = self.world_model.record_learned_skill(
                         goal,
                         &initial_llm_state,
@@ -2010,6 +2233,8 @@ where
                     );
                     self.last_compaction_metrics = compaction.metrics;
                     self.last_budget_extensions = budget_extensions;
+                    self.last_milestones = compacted_milestones;
+                    self.last_active_plan = active_plan;
                     self.set_pose(CuePose::Done, &mut pose_transitions);
                     return Ok(RunResult {
                         run_id,
@@ -2458,12 +2683,109 @@ where
                     } else {
                         last_noop_named_click = None;
                     }
+
+                    // Periodic System 2 reflection on fast burst cap or consecutive failure/stall.
+                    turns_since_reflection += 1;
+                    let reflector_trigger = if (batch_failed && consecutive_failures >= 2)
+                        || (!batch_failed
+                            && stalled_batches >= self.recovery.stall_warning_after.max(1))
+                    {
+                        Some(ReflectorTrigger::FailureOrStall)
+                    } else if turns_since_reflection >= SYSTEM1_BURST_CAP_TURNS {
+                        Some(ReflectorTrigger::BurstCap)
+                    } else {
+                        None
+                    };
+                    if let (Some(reflector), Some(trigger)) =
+                        (self.reflector.as_ref(), reflector_trigger)
+                    {
+                        let reflect_started = Instant::now();
+                        turns_since_reflection = 0;
+                        match reflector
+                            .reflect(goal, &state, &history, &compacted_milestones, trigger)
+                            .await
+                        {
+                            Ok(verdict) => {
+                                diagnostics::log_info(
+                                    "orchestrator",
+                                    format!(
+                                        "system2_reflect run_id={run_id} turn={turn_num} trigger={trigger:?} reflect_ms={} completed={} continue={}",
+                                        reflect_started.elapsed().as_millis(),
+                                        verdict.task_completed,
+                                        verdict.should_continue
+                                    ),
+                                );
+                                if verdict.task_completed && !verdict.should_continue {
+                                    let summary = verdict
+                                        .summary
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| "Task completed.".to_string());
+                                    if let Some(learned_id) = self.world_model.record_learned_skill(
+                                        goal,
+                                        &initial_llm_state,
+                                        &executed_trace,
+                                    ) {
+                                        debug!(
+                                            %run_id,
+                                            skill_id = %learned_id,
+                                            step_count = executed_trace.len(),
+                                            "Recorded/updated learned SWM-Lite skill"
+                                        );
+                                    }
+                                    diagnostics::log_info(
+                                        "orchestrator",
+                                        format!(
+                                            "task_end run_id={run_id} ok=true swm=false turns={turn_num} steps={steps_executed} total_ms={} summary={summary:?}",
+                                            run_started.elapsed().as_millis()
+                                        ),
+                                    );
+                                    self.last_compaction_metrics = compaction.metrics;
+                                    self.last_budget_extensions = budget_extensions;
+                                    self.last_milestones = compacted_milestones;
+                                    self.last_active_plan = active_plan;
+                                    self.set_pose(CuePose::Done, &mut pose_transitions);
+                                    return Ok(RunResult {
+                                        run_id,
+                                        final_pose: self.pose,
+                                        summary,
+                                        used_swm_fast_path: false,
+                                        steps_executed,
+                                        history,
+                                        pose_transitions,
+                                    });
+                                }
+                                if let Some(plan_text) = verdict
+                                    .next_action_plan
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    active_plan = Some(plan_text.to_string());
+                                    history.push(StepRecord {
+                                        step: ActionStep::new(
+                                            ActionKind::MenuAction,
+                                            REFLECTOR_FEEDBACK_TARGET,
+                                        )
+                                        .with_label("System 2 active plan"),
+                                        outcome: StepOutcome::Executed(StepOutput::ok(format!(
+                                            "Updated plan from visual review: {plan_text}"
+                                        ))),
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                warn!(%run_id, ?trigger, error = %err, "System 2 reflector failed; continuing System 1 loop");
+                            }
+                        }
+                    }
                 }
             }
         }
 
         self.last_compaction_metrics = compaction.metrics;
         self.last_budget_extensions = budget_extensions;
+        self.last_milestones = compacted_milestones;
+        self.last_active_plan = active_plan;
         self.set_pose(CuePose::Error, &mut pose_transitions);
         Err(OrchestratorError::MaxStepsExceeded(current_budget))
     }
@@ -7590,6 +7912,413 @@ mod tests {
                 .count(),
             1,
             "ActiveMotion must fire once after an unverified drag with motion, then stop after Submit"
+        );
+    }
+
+    struct ContextRecordingPlanner {
+        decisions: Mutex<VecDeque<PlanDecision>>,
+        seen_milestones: Arc<Mutex<Vec<Vec<String>>>>,
+        seen_active_plans: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl ContextRecordingPlanner {
+        #[allow(clippy::type_complexity)]
+        fn new(
+            decisions: Vec<PlanDecision>,
+        ) -> (
+            Self,
+            Arc<Mutex<Vec<Vec<String>>>>,
+            Arc<Mutex<Vec<Option<String>>>>,
+        ) {
+            let seen_milestones = Arc::new(Mutex::new(Vec::new()));
+            let seen_active_plans = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    decisions: Mutex::new(decisions.into()),
+                    seen_milestones: Arc::clone(&seen_milestones),
+                    seen_active_plans: Arc::clone(&seen_active_plans),
+                },
+                seen_milestones,
+                seen_active_plans,
+            )
+        }
+    }
+
+    impl ActionPlanner for ContextRecordingPlanner {
+        fn next_plan<'a>(
+            &'a self,
+            _goal: &'a str,
+            _state: &'a WorldState,
+            _history: &'a [StepRecord],
+        ) -> BoxFuture<'a, Result<PlannerOutput, OrchestratorError>> {
+            Box::pin(async move {
+                Ok(self
+                    .decisions
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .map(|d| d.output)
+                    .unwrap_or(PlannerOutput::Done {
+                        summary: "done".into(),
+                        usage: None,
+                    }))
+            })
+        }
+
+        fn next_plan_with_context<'a>(
+            &'a self,
+            _goal: &'a str,
+            _state: &'a WorldState,
+            _history: &'a [StepRecord],
+            context: PlannerContext<'a>,
+        ) -> BoxFuture<'a, Result<PlanDecision, OrchestratorError>> {
+            Box::pin(async move {
+                self.seen_milestones
+                    .lock()
+                    .unwrap()
+                    .push(context.milestones.to_vec());
+                self.seen_active_plans
+                    .lock()
+                    .unwrap()
+                    .push(context.active_plan.map(str::to_string));
+                Ok(self
+                    .decisions
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(PlanDecision {
+                        output: PlannerOutput::Done {
+                            summary: "done".into(),
+                            usage: None,
+                        },
+                        note: None,
+                    }))
+            })
+        }
+    }
+
+    struct MockReflector {
+        verdicts: Mutex<VecDeque<ReflectorVerdict>>,
+        triggers: Arc<Mutex<Vec<ReflectorTrigger>>>,
+    }
+
+    impl MockReflector {
+        fn new(verdicts: Vec<ReflectorVerdict>) -> (Arc<Self>, Arc<Mutex<Vec<ReflectorTrigger>>>) {
+            let triggers = Arc::new(Mutex::new(Vec::new()));
+            (
+                Arc::new(Self {
+                    verdicts: Mutex::new(verdicts.into()),
+                    triggers: Arc::clone(&triggers),
+                }),
+                triggers,
+            )
+        }
+    }
+
+    impl ActionReflector for MockReflector {
+        fn reflect<'a>(
+            &'a self,
+            _goal: &'a str,
+            _world: &'a WorldState,
+            _history: &'a [StepRecord],
+            _milestones: &'a [String],
+            trigger_reason: ReflectorTrigger,
+        ) -> BoxFuture<'a, Result<ReflectorVerdict, OrchestratorError>> {
+            Box::pin(async move {
+                self.triggers.lock().unwrap().push(trigger_reason);
+                Ok(self
+                    .verdicts
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(ReflectorVerdict {
+                        task_completed: true,
+                        should_continue: false,
+                        next_action_plan: None,
+                        summary: Some("Verified complete".into()),
+                    }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn model_authored_notes_are_deduplicated_and_anchored_in_compacted_milestones() {
+        // Unit check of anchor-first + newest-15 compaction and case-insensitive dedupe.
+        let mut compacted = Vec::new();
+        record_milestone(&mut compacted, "anchor: opened table");
+        record_milestone(&mut compacted, "  ANCHOR:   opened table ");
+        for idx in 1..=20 {
+            record_milestone(&mut compacted, &format!("filled row {idx}"));
+        }
+        assert_eq!(compacted.len(), MAX_COMPACTED_MILESTONES);
+        assert_eq!(compacted[0], "anchor: opened table");
+        assert_eq!(compacted[1], "filled row 6");
+        assert_eq!(compacted.last().unwrap(), "filled row 20");
+
+        // End-to-end check through Orchestrator::run_goal.
+        let (planner, seen_milestones, _) = ContextRecordingPlanner::new(vec![
+            PlanDecision {
+                output: PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Row 1")],
+                    usage: None,
+                },
+                note: Some("filled row 1/3".into()),
+            },
+            PlanDecision {
+                output: PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Row 2")],
+                    usage: None,
+                },
+                note: Some("  Filled Row 1/3  ".into()),
+            },
+            PlanDecision {
+                output: PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Row 3")],
+                    usage: None,
+                },
+                note: Some("filled row 3/3".into()),
+            },
+            PlanDecision {
+                output: PlannerOutput::Done {
+                    summary: "Filled all rows.".into(),
+                    usage: None,
+                },
+                note: None,
+            },
+        ]);
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MockExecutor::new(WorldState {
+                frontmost_app: "Editor".into(),
+                window_title: "Sheet".into(),
+                ..Default::default()
+            }),
+            MockConfirmer::approving(),
+            planner,
+        )
+        .with_completion_gate(CompletionGateConfig::disabled());
+
+        let result = orch.run_goal("Fill rows 1 through 3").await.unwrap();
+        assert_eq!(result.final_pose, CuePose::Done);
+        assert_eq!(
+            orch.last_milestones(),
+            &["filled row 1/3".to_string(), "filled row 3/3".to_string()]
+        );
+        let snapshots = seen_milestones.lock().unwrap().clone();
+        assert_eq!(snapshots.len(), 4);
+        assert!(snapshots[0].is_empty());
+        assert_eq!(snapshots[1], vec!["filled row 1/3"]);
+        assert_eq!(snapshots[2], vec!["filled row 1/3"]);
+        assert_eq!(snapshots[3], vec!["filled row 1/3", "filled row 3/3"]);
+    }
+
+    #[tokio::test]
+    async fn action_reflector_rejects_premature_done_injects_plan_and_accepts_when_complete() {
+        let (planner, _, seen_active_plans) = ContextRecordingPlanner::new(vec![
+            PlanDecision {
+                output: PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Row 1")],
+                    usage: None,
+                },
+                note: Some("row 1 done".into()),
+            },
+            PlanDecision {
+                output: PlannerOutput::Done {
+                    summary: "Finished early.".into(),
+                    usage: None,
+                },
+                note: None,
+            },
+            PlanDecision {
+                output: PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Row 2")],
+                    usage: None,
+                },
+                note: Some("row 2 done".into()),
+            },
+            PlanDecision {
+                output: PlannerOutput::Done {
+                    summary: "Finished all rows.".into(),
+                    usage: None,
+                },
+                note: None,
+            },
+        ]);
+
+        let (reflector, triggers) = MockReflector::new(vec![
+            ReflectorVerdict {
+                task_completed: false,
+                should_continue: true,
+                next_action_plan: Some("Fill Row 2 before finishing".into()),
+                summary: Some("Row 2 is still empty".into()),
+            },
+            ReflectorVerdict {
+                task_completed: true,
+                should_continue: false,
+                next_action_plan: None,
+                summary: Some("Both rows are complete".into()),
+            },
+        ]);
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MockExecutor::new(WorldState {
+                frontmost_app: "Editor".into(),
+                window_title: "Table".into(),
+                ..Default::default()
+            }),
+            MockConfirmer::approving(),
+            planner,
+        )
+        .with_completion_gate(CompletionGateConfig::disabled())
+        .with_reflector(reflector);
+
+        let res = orch.run_goal("Fill both rows in the table").await.unwrap();
+        assert_eq!(res.final_pose, CuePose::Done);
+        assert_eq!(res.steps_executed, 2);
+        assert_eq!(
+            triggers.lock().unwrap().as_slice(),
+            &[ReflectorTrigger::System1Done, ReflectorTrigger::System1Done]
+        );
+        let plans = seen_active_plans.lock().unwrap().clone();
+        assert_eq!(plans[0], None);
+        assert_eq!(plans[1], None);
+        assert_eq!(plans[2].as_deref(), Some("Fill Row 2 before finishing"));
+        assert_eq!(orch.last_active_plan(), Some("Fill Row 2 before finishing"));
+    }
+
+    #[tokio::test]
+    async fn action_reflector_is_bypassed_on_fast_committed_tasks_and_capped_on_rejections() {
+        // 1. Fast <=4-turn task ending with Submit bypasses System 2 completely (0 reflector calls).
+        let (reflector_submit, triggers_submit) = MockReflector::new(vec![]);
+        let mut submit_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MockExecutor::new(WorldState {
+                frontmost_app: "Browser".into(),
+                window_title: "Form".into(),
+                ..Default::default()
+            }),
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Submit")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Submitted.".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::disabled())
+        .with_reflector(reflector_submit);
+        let submit_res = submit_orch.run_goal("Submit the form").await.unwrap();
+        assert_eq!(submit_res.final_pose, CuePose::Done);
+        assert!(
+            triggers_submit.lock().unwrap().is_empty(),
+            "fast committed Submit task must bypass System 2 completely"
+        );
+
+        // 2. Fast <=4-turn task ending with TypeText + Return bypasses System 2 completely.
+        let (reflector_return, triggers_return) = MockReflector::new(vec![]);
+        let mut return_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MockExecutor::new(WorldState {
+                frontmost_app: "Browser".into(),
+                window_title: "Search".into(),
+                ..Default::default()
+            }),
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![
+                        ActionStep::new(ActionKind::TypeText, "query"),
+                        ActionStep::new(ActionKind::KeyCombo, "Return"),
+                    ],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Searched.".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::disabled())
+        .with_reflector(reflector_return);
+        let return_res = return_orch.run_goal("Search for query").await.unwrap();
+        assert_eq!(return_res.final_pose, CuePose::Done);
+        assert!(
+            triggers_return.lock().unwrap().is_empty(),
+            "fast TypeText + Return task must bypass System 2 completely"
+        );
+
+        // 3. System 2 done rejections are capped at MAX_REFLECTOR_DONE_REJECTIONS (2).
+        let (reflector_cap, triggers_cap) = MockReflector::new(vec![
+            ReflectorVerdict {
+                task_completed: false,
+                should_continue: true,
+                next_action_plan: Some("Try again 1".into()),
+                summary: None,
+            },
+            ReflectorVerdict {
+                task_completed: false,
+                should_continue: true,
+                next_action_plan: Some("Try again 2".into()),
+                summary: None,
+            },
+            ReflectorVerdict {
+                task_completed: false,
+                should_continue: true,
+                next_action_plan: Some("Should never be reached".into()),
+                summary: None,
+            },
+        ]);
+        let mut cap_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MockExecutor::new(WorldState {
+                frontmost_app: "Editor".into(),
+                window_title: "Doc 1".into(),
+                ..Default::default()
+            }),
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Cell A1")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Done 1".into(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Done 2".into(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Done 3".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::disabled())
+        .with_reflector(reflector_cap);
+        let cap_res = cap_orch.run_goal("Update the document").await.unwrap();
+        assert_eq!(cap_res.final_pose, CuePose::Done);
+        assert_eq!(
+            triggers_cap.lock().unwrap().len(),
+            MAX_REFLECTOR_DONE_REJECTIONS,
+            "System 2 done rejections must be strictly capped at MAX_REFLECTOR_DONE_REJECTIONS"
         );
     }
 }

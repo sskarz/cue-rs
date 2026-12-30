@@ -1624,27 +1624,47 @@ where
                         let is_last_in_batch = idx + 1 >= total_steps;
                         let next_step = steps.get(idx + 1);
                         let settle_started = Instant::now();
-                        state = if !is_last_in_batch
-                            && !waits_for_desktop_change(step)
-                            && self.executor.uses_light_observe()
-                        {
+                        state = if !is_last_in_batch && is_intra_batch_fast_step(step) {
                             if let Some(next) = next_step
                                 && is_keyboard_only_step(step)
                                 && is_keyboard_chain_step(next)
                             {
                                 // Back-to-back keystrokes in one batch: keystrokes are queued
-                                // in order, so a short pause replaces the 150 ms settle and
-                                // the redundant intermediate light observation.
+                                // in order, so a short pause replaces the full settle and any
+                                // redundant intermediate observation.
                                 tokio::time::sleep(SWM_KEYSTEP_DELAY).await;
                                 state.clone()
-                            } else {
-                                // Keep SafetyGate context fresh between intermediate in-app
-                                // batch actions without capturing an unused full screenshot on
-                                // every click, while retaining the last known controls/focus so
-                                // the final submit observation can detect control-level changes.
-                                tokio::time::sleep(settle_delay(step)).await;
+                            } else if self.executor.uses_light_observe() {
+                                // Snappy micro-settle between batched in-app sub-steps (e.g.
+                                // Click -> TypeText -> Click). Check light state to catch an
+                                // unexpected app switch mid-batch; skip full AX+screenshot
+                                // observation unless the frontmost app actually changed.
+                                tokio::time::sleep(INTRA_BATCH_MICRO_SETTLE).await;
                                 match self.executor.observe_light().await {
-                                    Ok(light) => merge_light_observation(&state, &light),
+                                    Ok(light) => {
+                                        let app_changed = !light.frontmost_app.is_empty()
+                                            && !state.frontmost_app.is_empty()
+                                            && !light
+                                                .frontmost_app
+                                                .eq_ignore_ascii_case(&state.frontmost_app);
+                                        if app_changed {
+                                            match self.executor.observe().await {
+                                                Ok(full) => full,
+                                                Err(err) => {
+                                                    self.last_compaction_metrics =
+                                                        compaction.metrics;
+                                                    self.last_budget_extensions = budget_extensions;
+                                                    self.set_pose(
+                                                        CuePose::Error,
+                                                        &mut pose_transitions,
+                                                    );
+                                                    return Err(err);
+                                                }
+                                            }
+                                        } else {
+                                            merge_light_observation(&state, &light)
+                                        }
+                                    }
                                     Err(err) => {
                                         self.last_compaction_metrics = compaction.metrics;
                                         self.last_budget_extensions = budget_extensions;
@@ -1652,6 +1672,12 @@ where
                                         return Err(err);
                                     }
                                 }
+                            } else {
+                                // Executor without a separate light probe: still use the snappy
+                                // micro-settle and defer full observation until batch end (or
+                                // failure / desktop-change step).
+                                tokio::time::sleep(INTRA_BATCH_MICRO_SETTLE).await;
+                                state.clone()
                             }
                         } else {
                             match observe_settled(&self.executor, step, &state).await {
@@ -2069,9 +2095,31 @@ const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(40);
 /// observation is needed between e.g. `Cmd+K`, `TypeText`, `Cmd+F`.
 const SWM_KEYSTEP_DELAY: Duration = Duration::from_millis(35);
 
+/// Snappy micro-settle pause between consecutive in-app sub-steps inside a single planned batch
+/// (e.g. `Click` input -> `TypeText` -> `Click` Submit). Avoids burning the full 150 ms settle
+/// and redundant full AX+screenshot observations while letting focus and input events land.
+const INTRA_BATCH_MICRO_SETTLE: Duration = Duration::from_millis(50);
+
+fn is_intra_batch_fast_step(step: &ActionStep) -> bool {
+    if waits_for_desktop_change(step) || is_observation_only_step(step) {
+        return false;
+    }
+    matches!(
+        step.kind,
+        ActionKind::Click
+            | ActionKind::TypeText
+            | ActionKind::MenuAction
+            | ActionKind::DialogResponse
+            | ActionKind::KeyCombo
+    )
+}
+
 fn is_keyboard_only_step(step: &ActionStep) -> bool {
     matches!(step.kind, ActionKind::TypeText)
-        || (step.kind == ActionKind::KeyCombo && !is_submit_key_target(&step.target))
+        || (step.kind == ActionKind::KeyCombo
+            && !is_submit_key_target(&step.target)
+            && !is_observation_only_step(step)
+            && !step.target.trim().starts_with("__cue_scroll__:"))
 }
 
 /// Whether `step` can follow a keyboard step without waiting for the UI to settle:
@@ -5309,6 +5357,233 @@ mod tests {
                 .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
                 .count(),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn intra_batch_fast_settle_skips_full_observe_until_batch_end_or_failure_or_app_change() {
+        struct BatchCountingExecutor {
+            use_light: bool,
+            fail_on_step: Option<usize>,
+            change_app_on_light_call: Option<usize>,
+            exec_calls: AtomicUsize,
+            full_observes: AtomicUsize,
+            light_observes: AtomicUsize,
+        }
+
+        impl StepExecutor for BatchCountingExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.full_observes.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(WorldState {
+                        frontmost_app: "Browser".into(),
+                        window_title: "Form".into(),
+                        page_url: "https://example.test/form".into(),
+                        visible_controls: vec!["Submit".into()],
+                        ..WorldState::default()
+                    })
+                })
+            }
+
+            fn uses_light_observe(&self) -> bool {
+                self.use_light
+            }
+
+            fn observe_light(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let n = self.light_observes.fetch_add(1, Ordering::SeqCst) + 1;
+                let app = if self.change_app_on_light_call == Some(n) {
+                    "Notes"
+                } else {
+                    "Browser"
+                };
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: app.into(),
+                        window_title: "Form".into(),
+                        page_url: "https://example.test/form".into(),
+                        ..WorldState::default()
+                    })
+                })
+            }
+
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                let n = self.exec_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.fail_on_step == Some(n) {
+                    let target = step.target.clone();
+                    return Box::pin(async move {
+                        Ok(StepOutput::failed(format!("failed on {target}")))
+                    });
+                }
+                Box::pin(async { Ok(StepOutput::ok("ok")) })
+            }
+        }
+
+        let form_batch = || {
+            vec![
+                ActionStep::new(ActionKind::Click, "300,200"),
+                ActionStep::new(ActionKind::TypeText, "hello@example.test"),
+                ActionStep::new(ActionKind::Click, "Submit"),
+            ]
+        };
+
+        // 1. Light executor: 3-step Click -> TypeText -> Click batch does ZERO full observes
+        // between sub-steps and exactly ONE full observe at batch end (+1 initial = 2 total).
+        let started = Instant::now();
+        let mut orch_light = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            BatchCountingExecutor {
+                use_light: true,
+                fail_on_step: None,
+                change_app_on_light_call: None,
+                exec_calls: AtomicUsize::new(0),
+                full_observes: AtomicUsize::new(0),
+                light_observes: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: form_batch(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Submitted".into(),
+                    usage: None,
+                },
+            ]),
+        );
+        let res = orch_light.run_goal("Fill and submit form").await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(res.steps_executed, 3);
+        assert_eq!(
+            orch_light.executor.full_observes.load(Ordering::SeqCst),
+            2,
+            "expected 1 initial full observe + 1 batch-end full observe, none mid-batch"
+        );
+        assert_eq!(
+            orch_light.executor.light_observes.load(Ordering::SeqCst),
+            2,
+            "expected light probe between the 2 intermediate transitions"
+        );
+        assert!(
+            elapsed < Duration::from_millis(420),
+            "intra-batch micro-settle should finish well under old 450ms settle budget, took {elapsed:?}"
+        );
+
+        // 2. Non-light executor: still defers full observe until batch end (no mid-batch full
+        // observes on consecutive in-app steps).
+        let mut orch_plain = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            BatchCountingExecutor {
+                use_light: false,
+                fail_on_step: None,
+                change_app_on_light_call: None,
+                exec_calls: AtomicUsize::new(0),
+                full_observes: AtomicUsize::new(0),
+                light_observes: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: form_batch(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Submitted".into(),
+                    usage: None,
+                },
+            ]),
+        );
+        let res_plain = orch_plain.run_goal("Fill and submit form").await.unwrap();
+        assert_eq!(res_plain.steps_executed, 3);
+        assert_eq!(orch_plain.executor.full_observes.load(Ordering::SeqCst), 2);
+        assert_eq!(orch_plain.executor.light_observes.load(Ordering::SeqCst), 0);
+
+        // 3. Sub-step failure mid-batch: drops remaining steps and triggers immediate full observe.
+        let mut orch_fail = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            BatchCountingExecutor {
+                use_light: true,
+                fail_on_step: Some(2),
+                change_app_on_light_call: None,
+                exec_calls: AtomicUsize::new(0),
+                full_observes: AtomicUsize::new(0),
+                light_observes: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: form_batch(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Recovered".into(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Recovered".into(),
+                    usage: None,
+                },
+            ]),
+        );
+        let res_fail = orch_fail.run_goal("Fill and submit form").await.unwrap();
+        assert_eq!(res_fail.steps_executed, 1);
+        assert_eq!(
+            orch_fail.executor.exec_calls.load(Ordering::SeqCst),
+            2,
+            "step 3 must be skipped after step 2 fails"
+        );
+        assert_eq!(
+            orch_fail.executor.full_observes.load(Ordering::SeqCst),
+            2,
+            "initial observe + immediate full recovery observe on step failure"
+        );
+
+        // 4. App switch detected mid-batch: upgrades immediately to full observe.
+        let mut orch_app_change = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            BatchCountingExecutor {
+                use_light: true,
+                fail_on_step: None,
+                change_app_on_light_call: Some(1),
+                exec_calls: AtomicUsize::new(0),
+                full_observes: AtomicUsize::new(0),
+                light_observes: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: form_batch(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Done after app change".into(),
+                    usage: None,
+                },
+            ]),
+        );
+        let res_app = orch_app_change
+            .run_goal("Fill and submit form")
+            .await
+            .unwrap();
+        assert_eq!(res_app.steps_executed, 3);
+        assert_eq!(
+            orch_app_change
+                .executor
+                .full_observes
+                .load(Ordering::SeqCst),
+            3,
+            "initial observe + mid-batch app-change full observe + batch-end full observe"
         );
     }
 }

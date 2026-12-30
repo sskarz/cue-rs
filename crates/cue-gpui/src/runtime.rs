@@ -2859,6 +2859,31 @@ const MIN_SEMANTIC_WAIT_TIMEOUT_MS: u64 = 50;
 const MAX_SEMANTIC_WAIT_TIMEOUT_MS: u64 = 30_000;
 /// Default scroll wheel delta (in logical points) for instant local scroll commands.
 const LOCAL_SCROLL_STEP_DELTA: f32 = 320.0;
+/// Internal `ActionStep.target` prefix for pointer drag actions (`__cue_drag__:x1,y1->x2,y2`).
+const DRAG_TARGET_PREFIX: &str = "__cue_drag__:";
+
+fn encode_drag_step(
+    from_x: f32,
+    from_y: f32,
+    to_x: f32,
+    to_y: f32,
+    label: Option<String>,
+) -> ActionStep {
+    let target = format!("{DRAG_TARGET_PREFIX}{from_x},{from_y}->{to_x},{to_y}");
+    let label = label
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| format!("drag ({from_x:.0},{from_y:.0}) to ({to_x:.0},{to_y:.0})"));
+    ActionStep::new(ActionKind::Click, target).with_label(label)
+}
+
+fn parse_drag_target(target: &str) -> Option<(f32, f32, f32, f32)> {
+    let rest = target.trim().strip_prefix(DRAG_TARGET_PREFIX)?;
+    let (from_raw, to_raw) = rest.split_once("->")?;
+    let (from_x, from_y) = parse_xy(from_raw)?;
+    let (to_x, to_y) = parse_xy(to_raw)?;
+    Some((from_x, from_y, to_x, to_y))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SemanticWaitKind {
@@ -3352,7 +3377,6 @@ impl PlatformStepExecutor {
     /// Native drag helper wired to `CursorDriver::show_drag` and the platform
     /// `InputInjector::drag` (button-down at the origin, interpolated movement, button-up).
     /// Passing `0` ms lets each platform use its own default drag duration.
-    #[allow(dead_code)]
     fn drag_between(
         &self,
         from_x: f32,
@@ -3373,10 +3397,44 @@ impl PlatformStepExecutor {
         )))
     }
 
+    fn drag_step(
+        &self,
+        step: &ActionStep,
+        raw_from_x: f32,
+        raw_from_y: f32,
+        raw_to_x: f32,
+        raw_to_y: f32,
+    ) -> Result<StepOutput, OrchestratorError> {
+        let mapping = self.current_mapping();
+        let Some((from_x, from_y)) = resolve_click_point(raw_from_x, raw_from_y, mapping) else {
+            return Ok(StepOutput::failed(format!(
+                "Invalid drag start coordinates in \"{}\". Inspect the attached screenshot and output concrete numeric coordinates like \"120,240\" to \"420,360\".",
+                step.target
+            )));
+        };
+        let Some((to_x, to_y)) = resolve_click_point(raw_to_x, raw_to_y, mapping) else {
+            return Ok(StepOutput::failed(format!(
+                "Invalid drag end coordinates in \"{}\". Inspect the attached screenshot and output concrete numeric coordinates like \"120,240\" to \"420,360\".",
+                step.target
+            )));
+        };
+        self.drag_between(from_x, from_y, to_x, to_y)
+    }
+
     fn click_step(&self, step: &ActionStep) -> Result<StepOutput, OrchestratorError> {
+        // Native pointer drags (`{"op":"drag","from":"x1,y1","to":"x2,y2"}`).
+        if let Some((from_x, from_y, to_x, to_y)) = parse_drag_target(&step.target) {
+            return self.drag_step(step, from_x, from_y, to_x, to_y);
+        }
         // Coordinate clicks (e.g. vision grounding / platforms without accessible titles).
         if let Some((raw_x, raw_y)) = parse_xy(&step.target) {
             return self.click_at_coordinates(step, raw_x, raw_y);
+        }
+        if is_coordinate_placeholder(&step.target) {
+            return Ok(StepOutput::failed(format!(
+                "Invalid coordinate placeholder \"{}\". Inspect the attached screenshot and output concrete numeric coordinates like \"420,310\", never literal placeholders like \"x,y\".",
+                step.target.trim()
+            )));
         }
         let label = step
             .label
@@ -3387,6 +3445,11 @@ impl PlatformStepExecutor {
         if label.is_empty() {
             return Ok(StepOutput::failed("Click step has an empty target"));
         }
+        if is_coordinate_placeholder(label) {
+            return Ok(StepOutput::failed(format!(
+                "Invalid coordinate placeholder \"{label}\". Inspect the attached screenshot and output concrete numeric coordinates like \"420,310\", never literal placeholders like \"x,y\"."
+            )));
+        }
         let snapshot = self.snapshot_for_action().map_err(|err| {
             OrchestratorError::ExecutorError(format!(
                 "Could not read the accessibility tree to find \"{label}\": {err}"
@@ -3394,7 +3457,7 @@ impl PlatformStepExecutor {
         })?;
         let Some(node) = find_node(&snapshot.nodes, label) else {
             return Ok(StepOutput::failed(format!(
-                "Could not locate UI control \"{label}\" on screen. Use \"x,y\" coordinates when no listed control matches."
+                "Could not locate UI control \"{label}\" on screen. Inspect the attached screenshot and retry with concrete numeric coordinates like \"420,310\" (never literal \"x,y\") or an exact title from Controls."
             )));
         };
         let center = anchor_point(&node.bounds);
@@ -3693,7 +3756,8 @@ impl StepExecutor for PlatformStepExecutor {
                     vs.observe_count > 0 && vs.last_world_fingerprint.as_ref() == Some(&fp);
                 vs.last_world_fingerprint = Some(fp);
                 vs.observe_count += 1;
-                let is_rich = !is_visual_canvas_app(&app_name, &window_title)
+                let is_rich = !is_known_browser(&app_name)
+                    && !is_visual_canvas_app(&app_name, &window_title)
                     && count_titled_interactive_controls(&visible_controls)
                         >= RICH_AX_MIN_INTERACTIVE_CONTROLS;
                 vs.last_rich_app = if is_rich && !app_name.is_empty() {
@@ -3844,6 +3908,9 @@ struct ChannelConfirmationHandler {
 
 impl ChannelConfirmationHandler {
     fn resolve_spotlight_rect(&self, step: &ActionStep) -> Option<RectF> {
+        if let Some((x, y, _, _)) = parse_drag_target(&step.target) {
+            return Some(RectF::new(x - 22.0, y - 22.0, 44.0, 44.0));
+        }
         if let Some((x, y)) = parse_xy(&step.target) {
             return Some(RectF::new(x - 22.0, y - 22.0, 44.0, 44.0));
         }
@@ -3939,13 +4006,15 @@ const PLANNER_SYSTEM_PROMPT: &str = concat!(
     "Shapes:\n",
     "1) {\"status\":\"done\",\"summary\":\"concise result for the user\"}\n",
     "2) {\"status\":\"steps\",\"steps\":[{\"op\":\"press\",\"target\":\"exact visible control title\"}]}\n",
-    "Allowed ops: press (click a visible control by its exact accessibility title; prefer titles; only when no listed control matches, use \"x,y\" coordinates as described in the screenshot note), ",
+    "Allowed ops: press (click a visible control by its exact accessibility title; prefer titles; only when no listed control matches, output concrete numeric coordinates like \"420,310\" as described in the screenshot note, never literal placeholders like \"x,y\"), ",
+    "drag (drag the pointer from start to end: {\"op\":\"drag\",\"from\":\"120,240\",\"to\":\"420,360\"} using concrete numeric coordinates from the screenshot or Controls; use drag to draw on canvases, move sliders, or reorder items), ",
     "type_text (put the words to type in \"text\"; include \"target\" only when the current screen state lists a field with that exact visible title; does not submit), ",
     "In a browser, focus the address bar with key \"Cmd+L\", then type_text the URL or search query with no target, then key \"Return\". ",
     "key (only keyboard chords such as Return, Tab, Escape, Cmd+K, Cmd+N; never an app or button name; Cmd maps to the platform modifier on Windows/Linux), ",
     "open_app (target is the application name), open_url (url is the address), ",
     "wait_for (target is pipe-separated text like \"Save|Done\" to wait for locally; optional timeout_ms), ",
     "wait_gone (target is pipe-separated text like \"Uploading|Loading\" to wait until it disappears locally; optional timeout_ms). ",
+    "If the goal names or requires an application that is not the current frontmost App (for example Safari when Google Chrome or Finder is active), ALWAYS call open_app for the requested application first; never refuse, give up, or return done on turn 1 just because a different app is currently active. ",
     "Use wait_for or wait_gone inside a batch whenever waiting for a dialog, download, or page load instead of burning another turn. ",
     "To scroll, use key \"PageDown\"/\"PageUp\"/\"Down\"/\"Up\". ",
     "Every step must use one of those ops. Never add a step with op \"done\"; to finish, return the done shape. ",
@@ -4060,14 +4129,14 @@ impl ActionPlanner for LlmActionPlanner {
 
             let screenshot_note = match (&screenshot, mapping) {
                 (Some(frame), Some(_)) => format!(
-                    "Screenshot: {}x{}px (click \"x,y\" in screenshot pixels).",
+                    "Screenshot: {}x{}px (use numeric coords like \"420,310\" in screenshot pixels for press/drag; never literal \"x,y\").",
                     frame.width, frame.height
                 ),
                 (Some(frame), None) => format!(
-                    "Screenshot: {}x{}px (click \"x,y\" in logical points from Controls).",
+                    "Screenshot: {}x{}px (use numeric coords like \"420,310\" in logical points from Controls for press/drag; never literal \"x,y\").",
                     frame.width, frame.height
                 ),
-                (None, _) => "No screenshot (AX-only turn; use exact control titles or coords from Controls).".to_string(),
+                (None, _) => "No screenshot (AX-only turn; use exact control titles or numeric coords from Controls).".to_string(),
             };
             let focused_note = match (&state.focused_role, &state.focused_value) {
                 (Some(role), Some(value)) if !value.is_empty() => {
@@ -4229,7 +4298,7 @@ fn format_step_record(idx: usize, rec: &StepRecord) -> String {
 }
 
 /// Returns `true` when the user's goal explicitly asks to read, inspect, or describe
-/// visual content on screen.
+/// visual content on screen, or involves visual/canvas/calendar/inspector/color/sheet/grid actions.
 fn goal_requires_visual_inspection(goal: &str) -> bool {
     let lower = goal.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -4267,8 +4336,47 @@ fn goal_requires_visual_inspection(goal: &str) -> bool {
         "what color",
         "what colour",
         "visually",
+        "due date",
+        "world clock",
     ];
-    PHRASES.iter().any(|phrase| lower.contains(phrase))
+    if PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return true;
+    }
+    const VISUAL_WORDS: &[&str] = &[
+        "draw",
+        "drawing",
+        "sketch",
+        "paint",
+        "canvas",
+        "calendar",
+        "inspector",
+        "popover",
+        "color",
+        "colors",
+        "colour",
+        "colours",
+        "sheet",
+        "sheets",
+        "spreadsheet",
+        "grid",
+        "cell",
+        "cells",
+        "drag",
+        "reorder",
+        "slider",
+        "chart",
+        "diagram",
+        "poster",
+        "reminder",
+        "reminders",
+        "icon",
+        "icons",
+        "symbol",
+        "symbols",
+    ];
+    VISUAL_WORDS
+        .iter()
+        .any(|word| contains_with_word_boundaries(&lower, word))
 }
 
 fn looks_like_url_token(token: &str) -> bool {
@@ -4505,6 +4613,9 @@ fn last_step_failed_or_repeated(history: &[StepRecord]) -> bool {
     let Some(last) = history.last() else {
         return false;
     };
+    if last.step.target == cue_core::orchestrator::STALL_WARNING_TARGET {
+        return true;
+    }
     match &last.outcome {
         StepOutcome::Executed(out) if out.succeeded => {}
         _ => return true,
@@ -4537,11 +4648,13 @@ fn should_skip_observe_capture(
     if observe_count == 0 && is_launch_intent_for_other_app(goal, frontmost_app, "") {
         return true;
     }
+    if is_known_browser(frontmost_app) || is_visual_canvas_app(frontmost_app, "") {
+        return false;
+    }
     if observe_count > 0
         && let Some(prev_rich) = last_rich_app
         && !frontmost_app.is_empty()
         && prev_rich.eq_ignore_ascii_case(frontmost_app)
-        && !is_visual_canvas_app(frontmost_app, "")
     {
         return true;
     }
@@ -4567,7 +4680,9 @@ fn should_attach_screenshot(
     {
         return false;
     }
-    if is_visual_canvas_app(&state.frontmost_app, &state.window_title) {
+    if is_known_browser(&state.frontmost_app)
+        || is_visual_canvas_app(&state.frontmost_app, &state.window_title)
+    {
         return true;
     }
     count_titled_interactive_controls(&state.visible_controls) < RICH_AX_MIN_INTERACTIVE_CONTROLS
@@ -4663,7 +4778,8 @@ fn plan_retry_correction(err: &OrchestratorError) -> String {
          (no prose, no markdown fences, no tool calls), either \
          {{\"status\":\"done\",\"summary\":\"concise result\"}} or \
          {{\"status\":\"steps\",\"steps\":[{{\"op\":\"press\",\"target\":\"exact visible control title\"}}]}}. \
-         Allowed ops are press, type_text, key, open_app, open_url, wait_for, and wait_gone."
+         Allowed ops are press, drag, type_text, key, open_app, open_url, wait_for, and wait_gone. \
+         When using coordinates, always output concrete numeric pixel coordinates like \"420,310\" from the screenshot (never literal placeholders like \"x,y\")."
     )
 }
 
@@ -4758,6 +4874,22 @@ struct RawStepJson {
     x: Option<f32>,
     #[serde(default, deserialize_with = "de_opt_f32")]
     y: Option<f32>,
+    #[serde(default, deserialize_with = "de_opt_lossy_string")]
+    from: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_lossy_string")]
+    to: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_lossy_string")]
+    start: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_lossy_string")]
+    end: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
+    from_x: Option<f32>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
+    from_y: Option<f32>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
+    to_x: Option<f32>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
+    to_y: Option<f32>,
 }
 
 /// Extracts the first balanced top-level JSON object from model text that may contain
@@ -4859,6 +4991,10 @@ fn parse_plan_strict(
                     )?);
                     continue;
                 }
+                if is_drag_action_raw(raw_step.kind.as_deref(), raw_step.op.as_deref()) {
+                    parsed_steps.push(parse_drag_step(raw_step)?);
+                    continue;
+                }
                 let Some(kind) =
                     parse_step_action(raw_step.kind.as_deref(), raw_step.op.as_deref())?
                 else {
@@ -4881,6 +5017,68 @@ fn parse_plan_strict(
 
 fn canonical_action_token(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace(['-', ' '], "_")
+}
+
+fn is_drag_action_raw(kind: Option<&str>, op: Option<&str>) -> bool {
+    for raw in [kind, op].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(
+            canonical_action_token(trimmed).as_str(),
+            "drag" | "drag_between" | "drag_and_drop" | "mouse_drag"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_drag_step(raw: RawStepJson) -> Result<ActionStep, OrchestratorError> {
+    let target_split = raw
+        .target
+        .split_once("->")
+        .map(|(a, b)| (a.trim(), b.trim()));
+
+    let from_point = match (raw.from_x, raw.from_y) {
+        (Some(fx), Some(fy)) if fx.is_finite() && fy.is_finite() && fx >= 0.0 && fy >= 0.0 => {
+            Some((fx, fy))
+        }
+        _ => raw
+            .from
+            .as_deref()
+            .and_then(parse_xy)
+            .or_else(|| raw.start.as_deref().and_then(parse_xy))
+            .or_else(|| target_split.and_then(|(a, _)| parse_xy(a)))
+            .or_else(|| parse_xy(&raw.target))
+            .or_else(|| match (raw.x, raw.y) {
+                (Some(x), Some(y)) if x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0 => {
+                    Some((x, y))
+                }
+                _ => None,
+            }),
+    };
+
+    let to_point = match (raw.to_x, raw.to_y) {
+        (Some(tx), Some(ty)) if tx.is_finite() && ty.is_finite() && tx >= 0.0 && ty >= 0.0 => {
+            Some((tx, ty))
+        }
+        _ => raw
+            .to
+            .as_deref()
+            .and_then(parse_xy)
+            .or_else(|| raw.end.as_deref().and_then(parse_xy))
+            .or_else(|| target_split.and_then(|(_, b)| parse_xy(b))),
+    };
+
+    let (Some((from_x, from_y)), Some((to_x, to_y))) = (from_point, to_point) else {
+        return Err(OrchestratorError::PlannerError(
+            "drag requires concrete numeric start and end coordinates such as {\"op\":\"drag\",\"from\":\"120,240\",\"to\":\"420,360\"} (never literal placeholders like \"x,y\")".into(),
+        ));
+    };
+
+    Ok(encode_drag_step(from_x, from_y, to_x, to_y, raw.label))
 }
 
 fn semantic_wait_kind_from_raw(kind: Option<&str>, op: Option<&str>) -> Option<SemanticWaitKind> {
@@ -5376,7 +5574,38 @@ fn normalize_control_name(raw: &str) -> String {
         normalized = normalized.trim_end().to_string();
     }
     let normalized = normalized.trim_start_matches('&').trim();
-    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stripped: String = collapsed
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '↗' | '↘'
+                    | '↙'
+                    | '↖'
+                    | '→'
+                    | '←'
+                    | '↑'
+                    | '↓'
+                    | '▾'
+                    | '▴'
+                    | '▸'
+                    | '◂'
+                    | '›'
+                    | '‹'
+                    | '»'
+                    | '«'
+                    | '⌄'
+                    | '⌃'
+            )
+        })
+        .collect();
+    let stripped = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if stripped.is_empty() {
+        collapsed
+    } else {
+        stripped
+    }
 }
 
 /// Matches a model-supplied control label against a visible accessibility title.
@@ -5407,13 +5636,76 @@ fn parse_xy(target: &str) -> Option<(f32, f32)> {
         .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'));
     let (xs, ys) = trimmed.split_once(',')?;
     let parse_component = |raw: &str| {
-        let cleaned = raw.trim().trim_start_matches(['x', 'X', 'y', 'Y']).trim();
-        let cleaned = cleaned.strip_prefix('=').unwrap_or(cleaned);
-        cleaned.trim().parse::<f32>().ok()
+        let trimmed = raw.trim();
+        let cleaned = if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            if matches!(lhs.trim().to_ascii_lowercase().as_str(), "x" | "y") {
+                rhs.trim()
+            } else {
+                return None;
+            }
+        } else {
+            trimmed
+        };
+        cleaned.parse::<f32>().ok()
     };
     let x = parse_component(xs)?;
     let y = parse_component(ys)?;
     (x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0).then_some((x, y))
+}
+
+/// Detects literal coordinate template placeholders emitted by LLMs (e.g. `"x,y"`, `"x1,y1"`,
+/// `"x,584"`, `"120,y"`, `"<x>,<y>"`) so `click_step` can return a targeted recovery hint
+/// instead of treating them as missing accessibility labels.
+fn is_coordinate_placeholder(target: &str) -> bool {
+    if parse_xy(target).is_some() {
+        return false;
+    }
+    let trimmed = target
+        .trim()
+        .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '{' | '}'));
+    let Some((raw_a, raw_b)) = trimmed.split_once(',') else {
+        return false;
+    };
+    // Must be a two-component coordinate pair, not prose containing commas.
+    if raw_b.contains(',') {
+        return false;
+    }
+    let is_axis_placeholder = |part: &str, axis: char| -> bool {
+        let p = part
+            .trim()
+            .trim_matches(|c| matches!(c, '<' | '>' | '"' | '\'' | '{' | '}'))
+            .to_ascii_lowercase();
+        if p.is_empty() {
+            return false;
+        }
+        let rhs = p
+            .split_once('=')
+            .map(|(_, v)| v.trim().trim_matches(|c| matches!(c, '<' | '>')))
+            .unwrap_or(p.as_str());
+        if rhs == "..." || rhs == "?" {
+            return true;
+        }
+        matches!(
+            (axis, rhs),
+            (
+                'x',
+                "x" | "x1" | "x2" | "from_x" | "to_x" | "start_x" | "end_x" | "px" | "col"
+            ) | (
+                'y',
+                "y" | "y1" | "y2" | "from_y" | "to_y" | "start_y" | "end_y" | "py" | "row"
+            )
+        )
+    };
+    let is_numeric = |part: &str| -> bool {
+        let cleaned = part.trim().trim_start_matches(['x', 'X', 'y', 'Y']).trim();
+        let cleaned = cleaned.strip_prefix('=').unwrap_or(cleaned);
+        cleaned.trim().parse::<f32>().is_ok_and(f32::is_finite)
+    };
+    let a_placeholder = is_axis_placeholder(raw_a, 'x');
+    let b_placeholder = is_axis_placeholder(raw_b, 'y');
+    (a_placeholder && b_placeholder)
+        || (a_placeholder && is_numeric(raw_b))
+        || (is_numeric(raw_a) && b_placeholder)
 }
 
 async fn open_url_maybe_in_app(app: Option<&str>, url: &str) -> Result<(), String> {
@@ -8320,6 +8612,14 @@ mod tests {
             inner: NoAxPlatform::new(),
             capture_calls: AtomicU64::new(0),
         });
+        rich_platform
+            .inner
+            .inner
+            .set_frontmost_app(cue_platform::AppInfo {
+                name: "Calculator".into(),
+                bundle_id: Some("com.apple.calculator".into()),
+                pid: Some(42),
+            });
         rich_platform.inner.inner.set_ax_nodes(vec![
             ax_node(
                 "AXButton",
@@ -8820,5 +9120,185 @@ mod tests {
             snapshot_matches_pattern(&snap, "Pick"),
             Some("pick".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn planner_parses_and_executes_drag_ops_in_all_supported_shapes() {
+        assert!(PLANNER_SYSTEM_PROMPT.contains("\"op\":\"drag\""));
+        assert!(PLANNER_SYSTEM_PROMPT.contains("open_app"));
+        assert!(PLANNER_SYSTEM_PROMPT.contains("never refuse, give up, or return done on turn 1"));
+
+        let raw = r#"{
+            "status": "steps",
+            "steps": [
+                {"op": "drag", "from": "100,200", "to": "300,400"},
+                {"op": "drag_between", "from_x": 50, "from_y": 60, "to_x": 150, "to_y": 260},
+                {"op": "drag", "target": "10,20", "to": "30,40"}
+            ]
+        }"#;
+        let PlannerOutput::Steps { steps, .. } =
+            parse_plan_strict(raw, None).expect("drag variants should parse")
+        else {
+            panic!("expected steps");
+        };
+        assert_eq!(steps.len(), 3);
+        assert_eq!(
+            parse_drag_target(&steps[0].target),
+            Some((100.0, 200.0, 300.0, 400.0))
+        );
+        assert_eq!(
+            parse_drag_target(&steps[1].target),
+            Some((50.0, 60.0, 150.0, 260.0))
+        );
+        assert_eq!(
+            parse_drag_target(&steps[2].target),
+            Some((10.0, 20.0, 30.0, 40.0))
+        );
+
+        // Execute drag step through PlatformStepExecutor with 2x Retina ScreenMapping.
+        let platform = Arc::new(MockPlatform::new());
+        let executor = test_executor(
+            platform.clone(),
+            Some(ScreenMapping {
+                pixel_width: 2880.0,
+                pixel_height: 1800.0,
+                origin_x: 0.0,
+                origin_y: 0.0,
+                logical_width: 1440.0,
+                logical_height: 900.0,
+            }),
+        );
+        let out = executor.execute_step(&steps[0]).await.unwrap();
+        assert!(out.succeeded, "{out:?}");
+        assert_eq!(
+            platform.recorded_inputs(),
+            vec![RecordedInput::Drag {
+                from_x: 50.0,
+                from_y: 100.0,
+                to_x: 150.0,
+                to_y: 200.0,
+                duration_ms: 0,
+            }]
+        );
+
+        // Placeholder coordinates in drag are rejected cleanly with a recovery hint.
+        let bad = r#"{"status":"steps","steps":[{"op":"drag","from":"x1,y1","to":"x2,y2"}]}"#;
+        let err = parse_plan_strict(bad, None).unwrap_err();
+        assert!(
+            err.to_string().contains("concrete numeric"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn should_attach_screenshot_escalates_for_browsers_visual_goals_and_stall_warnings() {
+        for browser in [
+            "Safari",
+            "Google Chrome",
+            "Aere Browser",
+            "Arc",
+            "Firefox",
+            "Brave",
+        ] {
+            let state = WorldState {
+                frontmost_app: browser.into(),
+                window_title: "Web App".into(),
+                visible_controls: rich_calculator_controls(),
+                ..Default::default()
+            };
+            assert!(
+                should_attach_screenshot("click Submit", &state, &[], false),
+                "browser {browser} must always attach screenshot even with 4+ AX controls"
+            );
+            assert!(
+                !should_skip_observe_capture(
+                    "click Submit",
+                    browser,
+                    1,
+                    false,
+                    false,
+                    Some(browser)
+                ),
+                "observe() must never skip capture for browser {browser}"
+            );
+        }
+
+        let calc_state = WorldState {
+            frontmost_app: "Calculator".into(),
+            window_title: "Calculator".into(),
+            visible_controls: rich_calculator_controls(),
+            ..Default::default()
+        };
+        for goal in [
+            "draw a bridge across the gap",
+            "open the canvas and pick red color",
+            "set the calendar event repeat to weekly",
+            "open the inspector popover and set due date",
+            "enter Sunrise in cell B2 of the sheet grid",
+        ] {
+            assert!(
+                should_attach_screenshot(goal, &calc_state, &[], false),
+                "visual/drawing/canvas/calendar/inspector/color/sheet/grid goal {goal:?} must attach screenshot"
+            );
+        }
+
+        let stall_history = vec![StepRecord {
+            step: ActionStep::new(
+                ActionKind::MenuAction,
+                cue_core::orchestrator::STALL_WARNING_TARGET,
+            ),
+            outcome: StepOutcome::Executed(StepOutput::ok("No observable change")),
+        }];
+        assert!(
+            should_attach_screenshot("calculate 12 + 34", &calc_state, &stall_history, false),
+            "STALL_WARNING_TARGET in history must force vision attachment"
+        );
+    }
+
+    #[tokio::test]
+    async fn click_step_recovers_on_xy_placeholders_and_matches_unicode_arrow_labels() {
+        let platform = Arc::new(MockPlatform::new());
+        platform.set_ax_nodes(vec![ax_node(
+            "AXButton",
+            "Submit ↗",
+            rect(400.0, 300.0, 80.0, 32.0),
+            false,
+            vec![],
+        )]);
+        let executor = test_executor(platform.clone(), None);
+
+        for placeholder in ["x,y", "x,584", "300,y", "x1,y1", "(x, y)", "<x>,<y>"] {
+            assert!(
+                is_coordinate_placeholder(placeholder),
+                "{placeholder:?} should be detected as a coordinate placeholder"
+            );
+            let out = executor
+                .execute_step(&ActionStep::new(ActionKind::Click, placeholder))
+                .await
+                .expect("placeholder should return recoverable StepOutput::failed, not fatal Err");
+            assert!(!out.succeeded);
+            assert!(
+                out.summary.contains("Inspect the attached screenshot"),
+                "expected screenshot recovery hint, got: {}",
+                out.summary
+            );
+            assert!(
+                executor.vision_state.lock().unwrap().last_step_failed,
+                "failed placeholder step must mark last_step_failed for fresh vision capture"
+            );
+        }
+
+        // Real coordinates and normal labels are not placeholders.
+        assert!(!is_coordinate_placeholder("420,310"));
+        assert!(!is_coordinate_placeholder("Submit"));
+        assert!(!is_coordinate_placeholder("Save, Close"));
+
+        // Decorative arrow glyph ("Submit ↗") matches plain "Submit".
+        assert!(control_name_matches("Submit ↗", "Submit"));
+        let out = executor
+            .execute_step(&ActionStep::new(ActionKind::Click, "Submit"))
+            .await
+            .unwrap();
+        assert!(out.succeeded, "{out:?}");
     }
 }

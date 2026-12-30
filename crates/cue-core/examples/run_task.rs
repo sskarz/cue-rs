@@ -55,6 +55,31 @@ mod app_state {
 #[path = "../../cue-gpui/src/runtime.rs"]
 mod runtime;
 
+fn parse_provider(raw: &str) -> Result<app_state::ModelProvider, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openrouter" => Ok(app_state::ModelProvider::OpenRouter),
+        "anthropic" => Ok(app_state::ModelProvider::Anthropic),
+        "openai" => Ok(app_state::ModelProvider::OpenAi),
+        "google" | "gemini" => Ok(app_state::ModelProvider::Google),
+        "ollama" | "local" | "local_ollama" | "local-ollama" => {
+            Ok(app_state::ModelProvider::LocalOllama)
+        }
+        "claude_code" | "claude-code" | "claude" => Ok(app_state::ModelProvider::ClaudeCode),
+        "codex" => Ok(app_state::ModelProvider::Codex),
+        "antigravity" | "agy" => Ok(app_state::ModelProvider::Antigravity),
+        "opencode" => Ok(app_state::ModelProvider::OpenCode),
+        other => Err(format!(
+            "Unsupported provider '{other}'. Expected one of: openrouter, anthropic, openai, google, ollama, claude-code, codex, antigravity, opencode."
+        )),
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "Usage: cargo run -p cue-core --example run_task -- [--provider claude-code|codex|antigravity|opencode|openrouter|anthropic|openai|google|ollama] [--model <model>] [--live-dangerously] '<task>'"
+    );
+}
+
 fn main() {
     use cue_core::{AppSettings, ConfigStore};
     use runtime::{RuntimeBridge, RuntimeCommand, RuntimeEvent, UiPreferences};
@@ -62,32 +87,75 @@ fn main() {
         sync::Arc,
         time::{Duration, Instant},
     };
-    let Some(prompt) = std::env::args().nth(1) else {
-        eprintln!("Usage: cargo run -p cue-core --example run_task -- 'task'");
-        std::process::exit(2)
-    };
+    let mut cli_provider: Option<String> = None;
+    let mut cli_model: Option<String> = None;
+    let mut cli_live_dangerously = false;
+    let mut prompt_parts: Vec<String> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            prompt_parts.extend(args);
+            break;
+        } else if arg == "-h" || arg == "--help" {
+            print_usage();
+            return;
+        } else if arg == "--provider" || arg == "-p" {
+            let Some(val) = args.next() else {
+                eprintln!("Missing value for {arg}");
+                print_usage();
+                std::process::exit(2);
+            };
+            cli_provider = Some(val);
+        } else if let Some(val) = arg.strip_prefix("--provider=") {
+            cli_provider = Some(val.to_string());
+        } else if arg == "--model" || arg == "-m" {
+            let Some(val) = args.next() else {
+                eprintln!("Missing value for {arg}");
+                print_usage();
+                std::process::exit(2);
+            };
+            cli_model = Some(val);
+        } else if let Some(val) = arg.strip_prefix("--model=") {
+            cli_model = Some(val.to_string());
+        } else if arg == "--live-dangerously" {
+            cli_live_dangerously = true;
+        } else {
+            prompt_parts.push(arg);
+        }
+    }
+    let prompt = prompt_parts.join(" ").trim().to_string();
+    if prompt.is_empty() {
+        print_usage();
+        std::process::exit(2);
+    }
+
     let mut prefs = UiPreferences {
         tactile_cues_enabled: false,
         ..UiPreferences::default()
     };
-    if let Ok(model) = std::env::var("CUE_MODEL") {
-        prefs.selected_model = model;
-    }
-    if let Ok(provider) = std::env::var("CUE_PROVIDER") {
-        prefs.provider = match provider.as_str() {
-            "openrouter" => app_state::ModelProvider::OpenRouter,
-            "openai" => app_state::ModelProvider::OpenAi,
-            "google" => app_state::ModelProvider::Google,
-            "ollama" => app_state::ModelProvider::LocalOllama,
-            "claude_code" | "claude-code" | "claude" => app_state::ModelProvider::ClaudeCode,
-            "codex" => app_state::ModelProvider::Codex,
-            "antigravity" | "agy" => app_state::ModelProvider::Antigravity,
-            "opencode" => app_state::ModelProvider::OpenCode,
-            _ => app_state::ModelProvider::Anthropic,
-        };
-        if std::env::var("CUE_MODEL").is_err() {
+    let env_provider = std::env::var("CUE_PROVIDER")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let env_model = std::env::var("CUE_MODEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let selected_provider = cli_provider.or(env_provider);
+    let selected_model = cli_model.or(env_model);
+
+    if let Some(provider_raw) = selected_provider {
+        match parse_provider(&provider_raw) {
+            Ok(provider) => prefs.provider = provider,
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(2);
+            }
+        }
+        if selected_model.is_none() {
             prefs.selected_model = prefs.provider.models()[0].into();
         }
+    }
+    if let Some(model) = selected_model {
+        prefs.selected_model = model;
     }
     let (state_dir, cleanup_state_dir) = match std::env::var_os("CUE_STATE_DIR") {
         Some(dir) if !dir.is_empty() => {
@@ -106,10 +174,12 @@ fn main() {
         cue_audio::cues::CueAudioPlayer::with_cache_dir(state_dir.join("audio")),
     );
     let mut settings = AppSettings::default();
-    if matches!(
-        std::env::var("CUE_LIVE_DANGEROUSLY").as_deref(),
-        Ok("1" | "true" | "TRUE" | "yes")
-    ) {
+    if cli_live_dangerously
+        || matches!(
+            std::env::var("CUE_LIVE_DANGEROUSLY").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes")
+        )
+    {
         settings.live_dangerously = true;
     }
     bridge.send(RuntimeCommand::RunTask {

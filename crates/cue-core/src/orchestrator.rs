@@ -3749,4 +3749,62 @@ mod tests {
             "last known controls must be retained between full observations"
         );
     }
+
+    #[tokio::test]
+    async fn recoverable_placeholder_failure_triggers_reobserve_and_replan() {
+        struct PlaceholderRecoveryExecutor {
+            observes: AtomicUsize,
+        }
+        impl StepExecutor for PlaceholderRecoveryExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                self.observes.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(default_world()) })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                let target = step.target.clone();
+                Box::pin(async move {
+                    if target == "x,y" {
+                        Ok(StepOutput::failed(
+                            "Invalid coordinate placeholder \"x,y\". Inspect the attached screenshot and output concrete numeric coordinates like \"420,310\".",
+                        ))
+                    } else {
+                        Ok(StepOutput::ok(format!("Clicked {target}")))
+                    }
+                })
+            }
+        }
+
+        let planner = MockPlanner::new(vec![
+            PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::Click, "x,y")],
+                usage: None,
+            },
+            PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::Click, "420,310")],
+                usage: None,
+            },
+            PlannerOutput::Done {
+                summary: "Recovered with numeric coordinates".into(),
+                usage: None,
+            },
+        ]);
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            PlaceholderRecoveryExecutor {
+                observes: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            planner,
+        );
+        let result = orch.run_goal("Reorder world clock").await.unwrap();
+        assert_eq!(result.final_pose, CuePose::Done);
+        assert_eq!(result.steps_executed, 1);
+        // Initial observe + post-failure reobserve + post-success observe = 3 full observes.
+        assert_eq!(orch.executor.observes.load(Ordering::SeqCst), 3);
+    }
 }

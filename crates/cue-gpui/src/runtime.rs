@@ -2745,7 +2745,7 @@ async fn execute_live_task(
         planner,
     )
     .with_config(OrchestratorConfig {
-        max_steps: 12,
+        max_steps: resolve_max_steps(),
         estimated_step_cost_usd: if llm_provider.is_acp() { 0.0 } else { 0.01 },
     });
 
@@ -2921,6 +2921,59 @@ fn parse_semantic_wait_target(target: &str) -> Option<SemanticWaitSpec> {
     })
 }
 
+/// Default maximum orchestrator steps per task (lifted from 12 to support multi-round desktop workflows).
+const DEFAULT_MAX_STEPS: usize = 24;
+/// Upper bound for `CUE_MAX_STEPS` overrides.
+const MAX_ALLOWED_STEPS: usize = 60;
+
+fn resolve_max_steps_from(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_ALLOWED_STEPS))
+        .unwrap_or(DEFAULT_MAX_STEPS)
+}
+
+fn resolve_max_steps() -> usize {
+    let raw = std::env::var("CUE_MAX_STEPS").ok();
+    resolve_max_steps_from(raw.as_deref())
+}
+
+/// Checks whether `needle` (already lowercase) occurs in `haystack` (already lowercase),
+/// enforcing alphanumeric word boundaries when the needle starts/ends with an alphanumeric char
+/// so short labels like `"pick"` do not false-match captions such as `"color picker"` or `"picking"`.
+fn contains_with_word_boundaries(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let check_start = needle.chars().next().is_some_and(char::is_alphanumeric);
+    let check_end = needle
+        .chars()
+        .next_back()
+        .is_some_and(char::is_alphanumeric);
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let start_ok = !check_start
+            || haystack[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+        let end_ok = !check_end
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
+        if start_ok && end_ok {
+            return true;
+        }
+        offset = start + needle.chars().next().map_or(1, char::len_utf8);
+        if offset >= haystack.len() {
+            break;
+        }
+    }
+    false
+}
+
 /// Checks whether any pipe-separated case-insensitive needle matches the AX snapshot
 /// (window title, app name, browser URL, or any AX node title/value/role).
 fn snapshot_matches_pattern(snapshot: &AxSnapshot, pattern: &str) -> Option<String> {
@@ -2937,7 +2990,10 @@ fn snapshot_matches_pattern(snapshot: &AxSnapshot, pattern: &str) -> Option<Stri
             return None;
         }
         let lower = haystack.to_ascii_lowercase();
-        needles.iter().find(|n| lower.contains(n.as_str())).cloned()
+        needles
+            .iter()
+            .find(|n| contains_with_word_boundaries(&lower, n.as_str()))
+            .cloned()
     };
 
     if let Some(hit) = matches_any(&snapshot.window_title) {
@@ -8728,5 +8784,41 @@ mod tests {
         let normalized = normalize_voice_transcript("open safari and check mail");
         assert!(!normalized.is_empty());
         assert!(normalized.to_ascii_lowercase().contains("safari"));
+    }
+
+    #[test]
+    fn resolve_max_steps_defaults_to_24_and_clamps_override() {
+        assert_eq!(resolve_max_steps_from(None), 24);
+        assert_eq!(resolve_max_steps_from(Some("invalid")), 24);
+        assert_eq!(resolve_max_steps_from(Some("0")), 1);
+        assert_eq!(resolve_max_steps_from(Some("40")), 40);
+        assert_eq!(resolve_max_steps_from(Some("999")), 60);
+    }
+
+    #[test]
+    fn wait_for_pattern_respects_word_boundaries_for_pick() {
+        let mut snap = AxSnapshot {
+            app: cue_platform::AppInfo {
+                name: "Test".to_string(),
+                bundle_id: Some("com.test.app".to_string()),
+                pid: Some(1),
+            },
+            window_title: "Color Picker - Picking items".to_string(),
+            browser_url: None,
+            nodes: vec![],
+        };
+        assert_eq!(snapshot_matches_pattern(&snap, "Pick"), None);
+
+        snap.nodes.push(ax_node(
+            "AXButton",
+            "Pick",
+            rect(10.0, 10.0, 80.0, 30.0),
+            false,
+            vec![],
+        ));
+        assert_eq!(
+            snapshot_matches_pattern(&snap, "Pick"),
+            Some("pick".to_string())
+        );
     }
 }

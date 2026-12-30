@@ -23,14 +23,14 @@ mod theme;
 mod update_card;
 
 use std::io;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use cue_audio::cues::TactileCue;
 use cue_audio::{
     ControllerEvent, CpalAudioCapture, FallbackSttProvider, HybridSttProvider, ListeningMode,
     LocalWhisperStt, NativeOsStt, ParakeetHybridStt, ParakeetLocalStt, ParakeetModelChoice,
-    VoiceActivityDetector, VoiceController, WhisperApiStt,
+    SileroVadController, VoiceActivityDetector, VoiceController, WhisperApiStt,
 };
 use cue_core::{
     ConfigStore, CuePose, McpServer, SafetyDecision, ThemeMode, UpdatePhase, UpdateSnapshot,
@@ -263,20 +263,50 @@ fn build_voice_controller() -> Result<LiveVoiceController, String> {
     let native_and_cloud = FallbackSttProvider::new(native_os, cloud);
     let whisper_and_rest = HybridSttProvider::new(local_whisper, native_and_cloud);
     let stt = ParakeetHybridStt::new(parakeet, whisper_and_rest);
+    let silero = Arc::new(SileroVadController::new());
+    let silero_ready = silero.warm_load_if_cached();
+    let silero_neural = silero.uses_neural_backend();
+    let vad = VoiceActivityDetector::with_default_config().with_silero(silero);
     cue_core::diagnostics::log_info(
         "stt",
         format!(
-            "initialized voice controller active_stt={} parakeet_backend={} parakeet_available={}",
+            "initialized voice controller active_stt={} parakeet_backend={} parakeet_available={} silero_ready={} silero_neural={}",
             cue_audio::SttProvider::name(&stt),
             stt.parakeet().backend_label(),
-            stt.parakeet().is_available()
+            stt.parakeet().is_available(),
+            silero_ready,
+            silero_neural,
         ),
     );
-    Ok(VoiceController::new(
-        CpalAudioCapture::new(),
-        VoiceActivityDetector::with_default_config(),
-        stt,
-    ))
+    Ok(VoiceController::new(CpalAudioCapture::new(), vad, stt))
+}
+
+/// Pre-warms cached CoreML Parakeet models on a detached background thread so the first voice
+/// utterance transcribes at warm-cache speed (~45 ms). Strictly cache-only: never downloads.
+fn spawn_parakeet_warm_load_if_cached() {
+    let parakeet = ParakeetLocalStt::auto_discover(ParakeetModelChoice::EnglishV2);
+    if !parakeet.is_available() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("cue-parakeet-warm".to_string())
+        .spawn(move || {
+            let started = Instant::now();
+            match parakeet.warm_load() {
+                Ok(()) => cue_core::diagnostics::log_info(
+                    "stt",
+                    format!(
+                        "parakeet warm_load complete backend={} elapsed_ms={}",
+                        parakeet.backend_label(),
+                        started.elapsed().as_millis()
+                    ),
+                ),
+                Err(err) => cue_core::diagnostics::log_info(
+                    "stt",
+                    format!("parakeet warm_load skipped: {err}"),
+                ),
+            }
+        });
 }
 
 /// Serialized owner of the [`VoiceController`]. Lives on a dedicated worker thread so capture
@@ -509,6 +539,7 @@ async fn run_voice_worker(
         mode: None,
         controller: None,
     };
+    spawn_parakeet_warm_load_if_cached();
     worker.ensure_wake();
 
     loop {

@@ -1,9 +1,13 @@
 //! Pure-Rust real-time Voice Activity Detector (VAD) using RMS energy, zero-crossing rate,
 //! pre-speech ring buffering, and turn-end hangover timing.
 
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
 
 use crate::capture::{AudioFrame, PcmRingBuffer, pcm_rms, pcm_zero_crossing_rate};
+use crate::silero_vad::{CappedHysteresisRmsVad, SileroVadController};
 
 /// Configuration parameters for [`VoiceActivityDetector`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,7 +67,7 @@ enum VadState {
     Speaking,
 }
 
-/// Pure-Rust streaming Voice Activity Detector.
+/// Pure-Rust streaming Voice Activity Detector, optionally fused with neural [`SileroVadController`].
 #[derive(Debug)]
 pub struct VoiceActivityDetector {
     config: VadConfig,
@@ -74,6 +78,8 @@ pub struct VoiceActivityDetector {
     utterance_pcm: Vec<i16>,
     hangover_elapsed_ms: u64,
     last_sample_rate: u32,
+    silero: Option<Arc<SileroVadController>>,
+    fused_rms: CappedHysteresisRmsVad,
 }
 
 impl VoiceActivityDetector {
@@ -81,6 +87,7 @@ impl VoiceActivityDetector {
     pub fn new(config: VadConfig) -> Self {
         let pre_roll = PcmRingBuffer::for_duration_ms(config.sample_rate, 1, config.pre_roll_ms);
         let last_sample_rate = config.sample_rate.max(1);
+        let hangover_secs = (config.hangover_ms as f64 / 1000.0).max(0.1);
         Self {
             config,
             pre_roll,
@@ -90,12 +97,34 @@ impl VoiceActivityDetector {
             utterance_pcm: Vec::new(),
             hangover_elapsed_ms: 0,
             last_sample_rate,
+            silero: None,
+            fused_rms: CappedHysteresisRmsVad::new(0.002, hangover_secs),
         }
     }
 
     /// Create a new VAD instance with [`VadConfig::default`].
     pub fn with_default_config() -> Self {
         Self::new(VadConfig::default())
+    }
+
+    /// Attach a [`SileroVadController`] for fused neural + capped-hysteresis RMS speech detection.
+    pub fn with_silero(mut self, silero: Arc<SileroVadController>) -> Self {
+        self.silero = Some(silero);
+        self
+    }
+
+    /// Returns `true` when an attached [`SileroVadController`] is ready for the real-time audio tap.
+    pub fn uses_silero(&self) -> bool {
+        self.silero
+            .as_ref()
+            .is_some_and(|s| s.is_ready_for_audio_tap())
+    }
+
+    /// Returns `true` when the attached [`SileroVadController`] is running the native neural CoreML model.
+    pub fn uses_neural_silero(&self) -> bool {
+        self.silero
+            .as_ref()
+            .is_some_and(|s| s.uses_neural_backend())
     }
 
     /// Borrow the active VAD configuration.
@@ -117,6 +146,10 @@ impl VoiceActivityDetector {
         self.utterance_pcm.clear();
         self.hangover_elapsed_ms = 0;
         self.last_sample_rate = self.config.sample_rate.max(1);
+        self.fused_rms.reset();
+        if let Some(silero) = &self.silero {
+            silero.reset_stream_state();
+        }
     }
 
     /// Flush the in-progress speech turn at the end of a capture stream.
@@ -169,7 +202,22 @@ impl VoiceActivityDetector {
         let frame_ms = frame.duration_ms().max(1);
         let frame_sample_rate = frame.sample_rate.max(1);
         self.last_sample_rate = frame_sample_rate;
-        let is_speech = self.is_speech_samples(&mono);
+        let is_speech =
+            if let Some(silero) = self.silero.as_ref().filter(|s| s.is_ready_for_audio_tap()) {
+                let float_16k = pcm_i16_to_float_16k(&mono, frame_sample_rate);
+                let _ = silero.push_audio_float_16k(&float_16k);
+                let rms = pcm_rms(&mono);
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let verdict =
+                    self.fused_rms
+                        .evaluate_rms(rms, now_secs, Some(silero.latest_snapshot()));
+                verdict.is_speech
+            } else {
+                self.is_speech_samples(&mono)
+            };
         let min_frames = self.config.min_speech_frames.max(1);
 
         match self.state {
@@ -244,6 +292,29 @@ impl VoiceActivityDetector {
         self.state = VadState::Speaking;
         VadEvent::SpeechStart { pre_roll_pcm }
     }
+}
+
+/// Convert mono 16-bit PCM at `sample_rate` to normalized 16 kHz mono Float32 for Silero VAD.
+fn pcm_i16_to_float_16k(mono: &[i16], sample_rate: u32) -> Vec<f32> {
+    if mono.is_empty() {
+        return Vec::new();
+    }
+    if sample_rate == 16_000 || sample_rate == 0 {
+        return mono.iter().map(|&s| f32::from(s) / 32_768.0).collect();
+    }
+    let out_len = (((mono.len() as u64) * 16_000) / u64::from(sample_rate)).max(1) as usize;
+    let ratio = (mono.len() as f64) / (out_len as f64);
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src_pos = i as f64 * ratio;
+        let idx = (src_pos.floor() as usize).min(mono.len() - 1);
+        let next = (idx + 1).min(mono.len() - 1);
+        let frac = (src_pos - idx as f64) as f32;
+        let s0 = f32::from(mono[idx]) / 32_768.0;
+        let s1 = f32::from(mono[next]) / 32_768.0;
+        out.push(s0 + (s1 - s0) * frac);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -448,5 +519,36 @@ mod tests {
             ts += 20;
         }
         assert!(started);
+    }
+
+    #[test]
+    fn silero_fused_vad_reports_silero_active_when_backend_attached() {
+        use crate::silero_vad::SileroVadBackend;
+
+        struct HighProbBackend;
+        impl SileroVadBackend for HighProbBackend {
+            fn score_chunk(&self, _chunk_16k: &[f32]) -> f32 {
+                0.95
+            }
+            fn reset_state(&self) {}
+            fn peek_probability(&self, _recent_16k: &[f32]) -> Option<f32> {
+                Some(0.95)
+            }
+        }
+
+        let silero = Arc::new(SileroVadController::new());
+        silero.attach_backend(Arc::new(HighProbBackend));
+        let mut vad = VoiceActivityDetector::new(test_config()).with_silero(silero);
+        assert!(vad.uses_silero());
+
+        // Feed 256ms+ of frames (16kHz, 20ms = 320 samples; 15 frames = 4800 samples > 4096 chunk).
+        let mut saw_start = false;
+        for i in 0..16 {
+            let f = AudioFrame::sine_wave(16_000, 20, 350.0, 0.25, i * 20);
+            if matches!(vad.process_frame(&f), VadEvent::SpeechStart { .. }) {
+                saw_start = true;
+            }
+        }
+        assert!(saw_start, "fused Silero VAD should trigger SpeechStart");
     }
 }

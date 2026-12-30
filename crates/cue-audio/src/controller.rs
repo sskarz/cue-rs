@@ -58,6 +58,10 @@ impl<C: AudioCaptureSource, S: SttProvider> VoiceController<C, S> {
         self.steerer = StreamingSteerer::new(config);
         self
     }
+    /// Borrow the embedded [`VoiceActivityDetector`].
+    pub fn vad(&self) -> &VoiceActivityDetector {
+        &self.vad
+    }
     /// Borrow the embedded [`StreamingSteerer`].
     pub fn steerer(&self) -> &StreamingSteerer {
         &self.steerer

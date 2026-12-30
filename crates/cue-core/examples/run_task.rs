@@ -105,9 +105,16 @@ fn main() {
         Arc::from(cue_platform::default_backend()),
         cue_audio::cues::CueAudioPlayer::with_cache_dir(state_dir.join("audio")),
     );
+    let mut settings = AppSettings::default();
+    if matches!(
+        std::env::var("CUE_LIVE_DANGEROUSLY").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes")
+    ) {
+        settings.live_dangerously = true;
+    }
     bridge.send(RuntimeCommand::RunTask {
         prompt,
-        settings: AppSettings::default(),
+        settings,
         prefs,
     });
     let started = Instant::now();

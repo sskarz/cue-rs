@@ -269,6 +269,15 @@ impl AccessibilityProvider for MockPlatform {
         self.state.lock().unwrap().accessibility_granted
     }
 
+    fn ensure_frontmost_window_focused(&self) -> PlatformResult<bool> {
+        if !self.state.lock().unwrap().accessibility_granted {
+            return Err(PlatformError::PermissionDenied(
+                "mock accessibility permission denied".into(),
+            ));
+        }
+        Ok(true)
+    }
+
     fn perform_ax_action(&self, node_id: u32, action: AxAction) -> PlatformResult<()> {
         let mut guard = self.state.lock().unwrap();
         if !guard.accessibility_granted {

@@ -858,6 +858,10 @@ impl AccessibilityProvider for LinuxPlatform {
     fn has_accessibility_permission(&self) -> bool {
         std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
     }
+
+    fn ensure_frontmost_window_focused(&self) -> PlatformResult<bool> {
+        ensure_frontmost_window_focused()
+    }
 }
 
 impl InputInjector for LinuxPlatform {
@@ -1186,6 +1190,38 @@ pub fn apply_to_front_app_windows(enabled: bool) -> PlatformResult<()> {
 /// Applies native window titlebar theme styling on Linux.
 ///
 /// Linux window decorations are owned by the compositor / window manager, so this is a safe no-op.
+/// Ensures the active X11 window is raised and holds keyboard focus.
+///
+/// On Wayland, in unit tests, or without a `DISPLAY` server this is a safe no-op returning
+/// `Ok(false)`.
+pub fn ensure_frontmost_window_focused() -> PlatformResult<bool> {
+    if cfg!(test) || LinuxPlatform::is_wayland() || std::env::var_os("DISPLAY").is_none() {
+        return Ok(false);
+    }
+    let Ok(win_id) = LinuxPlatform::run_cmd_with_timeout(
+        "xdotool",
+        &["getactivewindow"],
+        LINUX_QUERY_CMD_TIMEOUT,
+    ) else {
+        return Ok(false);
+    };
+    let win_id = win_id.trim();
+    if win_id.is_empty() {
+        return Ok(false);
+    }
+    let _ = LinuxPlatform::run_cmd_with_timeout(
+        "xdotool",
+        &["windowactivate", "--sync", win_id],
+        LINUX_QUERY_CMD_TIMEOUT,
+    );
+    let _ = LinuxPlatform::run_cmd_with_timeout(
+        "xdotool",
+        &["windowfocus", "--sync", win_id],
+        LINUX_QUERY_CMD_TIMEOUT,
+    );
+    Ok(true)
+}
+
 pub fn apply_window_titlebar_theme(
     title: &str,
     is_dark: bool,

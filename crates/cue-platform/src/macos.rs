@@ -434,6 +434,7 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFBooleanTrue: CFTypeRef;
+    static kCFBooleanFalse: CFTypeRef;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
     static kCFTypeArrayCallBacks: c_void;
@@ -1141,6 +1142,114 @@ fn ax_focused_window_for_pid(
     None
 }
 
+fn ax_set_bool_attr(elem: AXUIElementRef, attr: &'static str, value: bool) -> bool {
+    let Some(attr_cf) = ax_attr_name_cf(attr) else {
+        return false;
+    };
+    let cf_val = unsafe {
+        if value {
+            kCFBooleanTrue
+        } else {
+            kCFBooleanFalse
+        }
+    };
+    unsafe { AXUIElementSetAttributeValue(elem, attr_cf, cf_val) == K_AX_ERROR_SUCCESS }
+}
+
+fn ax_first_window_for_app(app_elem: AXUIElementRef) -> Option<CfRef> {
+    if let Some(win) = ax_copy_attr(app_elem, "AXMainWindow") {
+        return Some(win);
+    }
+    let windows = ax_copy_attr(app_elem, "AXWindows")?;
+    unsafe {
+        if CFGetTypeID(windows.as_ptr()) != CFArrayGetTypeID() {
+            return None;
+        }
+        let count = CFArrayGetCount(windows.as_ptr()).max(0) as usize;
+        let mut fallback: Option<CfRef> = None;
+        for i in 0..count {
+            let item = CFArrayGetValueAtIndex(windows.as_ptr(), i as CFIndex);
+            if let Some(retained) = CfRef::from_borrowed(item) {
+                if ax_attr_bool(retained.as_ptr(), "AXMinimized") != Some(true) {
+                    return Some(retained);
+                }
+                if fallback.is_none() {
+                    fallback = Some(retained);
+                }
+            }
+        }
+        fallback
+    }
+}
+
+/// Verifies that `pid` has a non-minimized, raised, keyboard-focused window.
+///
+/// Returns `(has_focused_window, did_raise_or_focus)` so callers can add a brief settle pause
+/// only when recovery actually had to raise or unminimize a window.
+fn ensure_frontmost_window_focused_for_pid(pid: u32) -> (bool, bool) {
+    let Some(app_elem) = (unsafe { CfRef::from_owned(AXUIElementCreateApplication(pid as i32)) })
+    else {
+        return (false, false);
+    };
+    unsafe {
+        AXUIElementSetMessagingTimeout(app_elem.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
+    }
+
+    if let Some(focused_win) = ax_copy_attr(app_elem.as_ptr(), "AXFocusedWindow") {
+        let minimized = ax_attr_bool(focused_win.as_ptr(), "AXMinimized") == Some(true);
+        let not_main = ax_attr_bool(focused_win.as_ptr(), "AXMain") == Some(false);
+        if !minimized && !not_main {
+            return (true, false);
+        }
+        if minimized {
+            let _ = ax_set_bool_attr(focused_win.as_ptr(), "AXMinimized", false);
+        }
+        let _ = ax_set_bool_attr(app_elem.as_ptr(), "AXFrontmost", true);
+        let _ = ax_set_bool_attr(focused_win.as_ptr(), "AXMain", true);
+        if let Some(raise_cf) = cf_string_from_str("AXRaise") {
+            let _ = unsafe { AXUIElementPerformAction(focused_win.as_ptr(), raise_cf.as_ptr()) };
+        }
+        return (true, true);
+    }
+
+    let Some(win) = ax_first_window_for_app(app_elem.as_ptr()) else {
+        return (false, false);
+    };
+    if ax_attr_bool(win.as_ptr(), "AXMinimized") == Some(true) {
+        let _ = ax_set_bool_attr(win.as_ptr(), "AXMinimized", false);
+    }
+    let _ = ax_set_bool_attr(app_elem.as_ptr(), "AXFrontmost", true);
+    let _ = ax_set_bool_attr(win.as_ptr(), "AXMain", true);
+    if let Some(raise_cf) = cf_string_from_str("AXRaise") {
+        let _ = unsafe { AXUIElementPerformAction(win.as_ptr(), raise_cf.as_ptr()) };
+    }
+    if let Some(attr_cf) = ax_attr_name_cf("AXFocusedWindow") {
+        let _ = unsafe { AXUIElementSetAttributeValue(app_elem.as_ptr(), attr_cf, win.as_ptr()) };
+    }
+    let _ = ax_set_bool_attr(win.as_ptr(), "AXFocused", true);
+    (true, true)
+}
+
+/// Ensures the frontmost macOS application has a raised, non-minimized, keyboard-focused window.
+pub fn ensure_frontmost_window_focused() -> PlatformResult<bool> {
+    if !unsafe { AXIsProcessTrusted() } {
+        return Err(PlatformError::PermissionDenied(
+            "macOS Accessibility permission is required (System Settings > Privacy & Security > Accessibility)".into(),
+        ));
+    }
+    let Some(app) = frontmost_app_via_ax()
+        .or_else(frontmost_app_via_window_list)
+        .or_else(frontmost_app_via_workspace)
+    else {
+        return Ok(false);
+    };
+    let Some(pid) = app.pid else {
+        return Ok(false);
+    };
+    let (focused, _) = ensure_frontmost_window_focused_for_pid(pid);
+    Ok(focused)
+}
+
 fn truncate_chars(s: String, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s
@@ -1346,7 +1455,7 @@ fn walk_ax_element(
     let node_in_popup =
         in_popup || crate::is_popup_container_role(&attrs.role, attrs.subrole.as_deref());
 
-    let candidate = AxNode {
+    let mut candidate = AxNode {
         id: 0,
         role: attrs.role,
         subrole: attrs.subrole,
@@ -1362,6 +1471,41 @@ fn walk_ax_element(
         actions,
         children: Vec::new(),
     };
+
+    if candidate.role == "AXSlider" {
+        let min_val = ax_attr_value_text(elem, "AXMinValue");
+        let max_val = ax_attr_value_text(elem, "AXMaxValue");
+        if let Some(formatted) = crate::format_slider_value(
+            candidate.value.as_deref(),
+            min_val.as_deref(),
+            max_val.as_deref(),
+        ) {
+            candidate.value = Some(formatted);
+        }
+    }
+
+    // Retain unlabeled interactive inputs (AXTextField, AXTextArea, AXSearchField, AXSlider,
+    // AXComboBox, AXPopUpButton, AXCheckBox, AXRadioButton) with valid on-screen bounds by
+    // resolving AXHelp / AXRoleDescription or a clean role fallback when no label is exposed.
+    if crate::should_retain_unlabeled_interactive_node(&candidate) && candidate.title.is_empty() {
+        if let Some(help) = ax_attr_string(elem, "AXHelp")
+            .map(|s| crate::sanitize_ax_label_text(&s))
+            .filter(|s| !s.is_empty())
+        {
+            candidate.title = truncate_chars(help, MAX_AX_VALUE_CHARS);
+        } else if candidate.placeholder.is_none() && candidate.value.is_none() {
+            if let Some(desc) = ax_attr_string(elem, "AXRoleDescription")
+                .map(|s| crate::sanitize_ax_label_text(&s))
+                .filter(|s| !s.is_empty())
+            {
+                candidate.title = truncate_chars(desc, MAX_AX_VALUE_CHARS);
+            } else if let Some(fallback) =
+                crate::unlabeled_interactive_fallback_label(&candidate.role)
+            {
+                candidate.title = fallback.to_string();
+            }
+        }
+    }
 
     // Pass-through prune empty layout containers (AXGroup, AXGenericElement, AXScrollArea, etc.)
     // without consuming the semantic node budget or incrementing semantic depth.
@@ -4991,6 +5135,10 @@ end tell
         unsafe { AXIsProcessTrusted() }
     }
 
+    fn ensure_frontmost_window_focused(&self) -> PlatformResult<bool> {
+        ensure_frontmost_window_focused()
+    }
+
     fn perform_ax_action(&self, node_id: u32, action: AxAction) -> PlatformResult<()> {
         self.ensure_accessibility()?;
 
@@ -5397,9 +5545,15 @@ impl InputInjector for MacOsPlatform {
         if text.is_empty() {
             return Ok(());
         }
-        let is_terminal = self
-            .frontmost_app()
-            .ok()
+        let frontmost = self.frontmost_app().ok();
+        if let Some(pid) = frontmost.as_ref().and_then(|app| app.pid) {
+            let (_, did_raise) = ensure_frontmost_window_focused_for_pid(pid);
+            if did_raise {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let is_terminal = frontmost
+            .as_ref()
             .is_some_and(|app| is_terminal_app(&app.name, app.bundle_id.as_deref()));
         let source_guard = private_event_source();
         let source = source_guard

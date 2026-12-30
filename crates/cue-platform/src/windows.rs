@@ -531,6 +531,10 @@ if ($root -ne $null) {
     fn has_accessibility_permission(&self) -> bool {
         true
     }
+
+    fn ensure_frontmost_window_focused(&self) -> PlatformResult<bool> {
+        ensure_frontmost_window_focused()
+    }
 }
 
 impl InputInjector for WindowsPlatform {
@@ -796,6 +800,18 @@ pub(crate) const fn win32_dwm_titlebar_attributes(is_dark: bool, bg_rgb: u32) ->
 
 /// Applies native Windows 10/11 DWM dark mode, caption color, and title text color to every
 /// top-level window owned by this process whose title matches `title`.
+/// Ensures the foreground Windows application window is restored, raised, and focused.
+pub fn ensure_frontmost_window_focused() -> PlatformResult<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        Ok(win32::ensure_frontmost_window_focused())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(false)
+    }
+}
+
 pub fn apply_window_titlebar_theme(
     title: &str,
     is_dark: bool,
@@ -1402,6 +1418,10 @@ mod win32 {
         fn GetDC(hwnd: Hwnd) -> Hdc;
         fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
         fn GetForegroundWindow() -> Hwnd;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+        fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> i32;
+        fn BringWindowToTop(hwnd: Hwnd) -> i32;
+        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
         fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
         fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
@@ -1538,6 +1558,22 @@ mod win32 {
             let w = (rect.right - rect.left) as f32;
             let h = (rect.bottom - rect.top) as f32;
             (w > 0.0 && h > 0.0).then_some(RectF::new(rect.left as f32, rect.top as f32, w, h))
+        }
+    }
+
+    pub(super) fn ensure_frontmost_window_focused() -> bool {
+        const SW_RESTORE: i32 = 9;
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return false;
+            }
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            true
         }
     }
 

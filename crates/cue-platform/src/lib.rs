@@ -965,6 +965,78 @@ pub fn format_datetime_area_summary(children: &[AxNode]) -> Option<String> {
     }
 }
 
+/// Returns `true` when `role` is an interactive input/value control that should be retained in
+/// accessibility snapshots whenever it has valid on-screen bounds, even if it has no explicit
+/// title or placeholder.
+pub fn is_unlabeled_interactive_input_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextField"
+            | "AXTextArea"
+            | "AXSearchField"
+            | "AXSlider"
+            | "AXComboBox"
+            | "AXPopUpButton"
+            | "AXCheckBox"
+            | "AXRadioButton"
+    )
+}
+
+/// Returns `true` when `node` is an interactive input/value control with valid on-screen bounds
+/// that must be retained in snapshots and semantic web projections even when unlabeled.
+pub fn should_retain_unlabeled_interactive_node(node: &AxNode) -> bool {
+    is_unlabeled_interactive_input_role(&node.role)
+        && !node.bounds.is_empty()
+        && rect_is_valid(node.bounds)
+}
+
+/// Returns a clean, generic fallback title for an unlabeled interactive input role when the OS
+/// provides no `AXTitle`, `AXDescription`, `AXHelp`, `AXPlaceholderValue`, `AXValue`, or
+/// `AXRoleDescription`.
+pub fn unlabeled_interactive_fallback_label(role: &str) -> Option<&'static str> {
+    match role {
+        "AXTextField" => Some("text field"),
+        "AXTextArea" => Some("text area"),
+        "AXSearchField" => Some("search field"),
+        "AXSlider" => Some("slider"),
+        "AXComboBox" => Some("combo box"),
+        "AXPopUpButton" => Some("pop-up button"),
+        "AXCheckBox" => Some("check box"),
+        "AXRadioButton" => Some("radio button"),
+        _ => None,
+    }
+}
+
+/// Formats an `AXSlider` value together with its optional `AXMinValue` / `AXMaxValue` bounds
+/// into a compact string for `AxNode.value`, e.g. `"val=-94 (min=-100, max=100)"`.
+///
+/// When both `min_value` and `max_value` are absent, returns the plain sanitized value so callers
+/// that only expect raw values remain unaffected.
+pub fn format_slider_value(
+    value: Option<&str>,
+    min_value: Option<&str>,
+    max_value: Option<&str>,
+) -> Option<String> {
+    let val = value.map(sanitize_ax_label_text).filter(|s| !s.is_empty());
+    let min = min_value
+        .map(sanitize_ax_label_text)
+        .filter(|s| !s.is_empty());
+    let max = max_value
+        .map(sanitize_ax_label_text)
+        .filter(|s| !s.is_empty());
+
+    match (val, min, max) {
+        (Some(v), Some(lo), Some(hi)) => Some(format!("val={v} (min={lo}, max={hi})")),
+        (Some(v), Some(lo), None) => Some(format!("val={v} (min={lo})")),
+        (Some(v), None, Some(hi)) => Some(format!("val={v} (max={hi})")),
+        (Some(v), None, None) => Some(v),
+        (None, Some(lo), Some(hi)) => Some(format!("min={lo}, max={hi}")),
+        (None, Some(lo), None) => Some(format!("min={lo}")),
+        (None, None, Some(hi)) => Some(format!("max={hi}")),
+        (None, None, None) => None,
+    }
+}
+
 /// Alias for [`AxNode`] used by semantic web DOM & safety grounding consumers.
 pub type AccessibilityNode = AxNode;
 
@@ -1295,6 +1367,10 @@ fn truncated_prefix_matches(truncated_raw: &str, full_raw: &str) -> bool {
     prefix.chars().count() >= 4 && full.len() > prefix.len() && full.starts_with(&prefix)
 }
 
+fn is_single_char_minus_equivalent(s: &str) -> bool {
+    matches!(s, "-" | "\u{2212}" | "\u{2013}")
+}
+
 /// Matches a visible accessibility label against a requested control label.
 ///
 /// Prefers exact case-insensitive matches first, then normalized whitespace/ellipsis/accelerator
@@ -1309,6 +1385,10 @@ pub fn match_ax_control_label(visible: &str, needle: &str) -> Option<AxLabelMatc
     }
     if v_clean.eq_ignore_ascii_case(&n_clean) || v_clean.to_lowercase() == n_clean.to_lowercase() {
         return Some(AxLabelMatch::Exact);
+    }
+
+    if is_single_char_minus_equivalent(&v_clean) && is_single_char_minus_equivalent(&n_clean) {
+        return Some(AxLabelMatch::Normalized);
     }
 
     let v_norm = normalize_ax_label_preserving_glyphs(&v_clean);
@@ -1335,7 +1415,9 @@ pub fn match_ax_control_label(visible: &str, needle: &str) -> Option<AxLabelMatc
     }
 
     // Composite label segment matching (e.g. "Dates: Choose dates" -> "Choose dates").
-    if !n_stripped.is_empty() {
+    // Require at least 2 characters so 1-character popover controls ("T", "+", "-") never
+    // false-match isolated tokens inside unrelated longer composite labels.
+    if n_stripped.chars().count() >= 2 {
         let segments = split_composite_segments(&v_no_shortcut);
         if segments.len() > 1 {
             for seg in segments {
@@ -1397,19 +1479,48 @@ pub fn find_ax_node_by_label<'a>(nodes: &'a [AxNode], label: &str) -> Option<&'a
         }
     }
 
-    fn visit<'a>(nodes: &'a [AxNode], label: &str, best: &mut Option<(i32, &'a AxNode)>) {
+    fn visit<'a>(
+        nodes: &'a [AxNode],
+        label: &str,
+        clean_label: &str,
+        is_single_char: bool,
+        best: &mut Option<(i32, &'a AxNode)>,
+    ) {
         for node in nodes {
             if node.enabled {
-                let title_score =
-                    match_ax_control_label(&node.title, label).map(|m| match_points(m) + 2);
-                let placeholder_score = node
-                    .placeholder
-                    .as_deref()
-                    .and_then(|p| match_ax_control_label(p, label))
-                    .map(|m| match_points(m) + 1);
+                let title_match = match_ax_control_label(&node.title, label);
+                let title_score = title_match.map(|m| {
+                    let case_bonus =
+                        if is_single_char && sanitize_ax_label_text(&node.title) == clean_label {
+                            2
+                        } else {
+                            0
+                        };
+                    match_points(m) + 2 + case_bonus
+                });
+                let placeholder_score = if is_single_char {
+                    None
+                } else {
+                    node.placeholder
+                        .as_deref()
+                        .and_then(|p| match_ax_control_label(p, label))
+                        .map(|m| match_points(m) + 1)
+                };
                 if let Some(label_score) = title_score.max(placeholder_score) {
-                    let popup_bonus = if node.in_popup { 50 } else { 0 };
-                    let total = label_score + ax_node_interactivity_score(node) + popup_bonus;
+                    let popup_bonus = if node.in_popup {
+                        if is_single_char { 60 } else { 50 }
+                    } else {
+                        0
+                    };
+                    let bounds_bonus = if !node.bounds.is_empty() && rect_is_valid(node.bounds) {
+                        5
+                    } else {
+                        0
+                    };
+                    let total = label_score
+                        + ax_node_interactivity_score(node)
+                        + popup_bonus
+                        + bounds_bonus;
                     if best
                         .as_ref()
                         .is_none_or(|(best_score, _)| total > *best_score)
@@ -1418,15 +1529,17 @@ pub fn find_ax_node_by_label<'a>(nodes: &'a [AxNode], label: &str) -> Option<&'a
                     }
                 }
             }
-            visit(&node.children, label, best);
+            visit(&node.children, label, clean_label, is_single_char, best);
         }
     }
 
-    if sanitize_ax_label_text(label).is_empty() {
+    let clean_label = sanitize_ax_label_text(label);
+    if clean_label.is_empty() {
         return None;
     }
+    let is_single_char = clean_label.chars().count() == 1;
     let mut best = None;
-    visit(nodes, label, &mut best);
+    visit(nodes, label, &clean_label, is_single_char, &mut best);
     best.map(|(_, node)| node)
 }
 
@@ -1571,6 +1684,9 @@ fn is_semantic_web_node(node: &AxNode) -> bool {
     if is_transparent_container_node(node) {
         return false;
     }
+    if should_retain_unlabeled_interactive_node(node) {
+        return true;
+    }
     if node.focused
         || node.url.is_some()
         || node.placeholder.is_some()
@@ -1583,11 +1699,10 @@ fn is_semantic_web_node(node: &AxNode) -> bool {
         return true;
     }
     match node.role.as_str() {
-        "AXWebArea" | "AXButton" | "AXLink" | "AXTextField" | "AXTextArea" | "AXCheckBox"
-        | "AXRadioButton" | "AXPopUpButton" | "AXComboBox" | "AXMenuItem" | "AXMenuButton"
-        | "AXTab" | "AXSlider" | "AXIncrementor" | "AXSwitch" | "AXHeading" | "AXDateTimeArea" => {
-            true
-        }
+        "AXWebArea" | "AXButton" | "AXLink" | "AXTextField" | "AXTextArea" | "AXSearchField"
+        | "AXCheckBox" | "AXRadioButton" | "AXPopUpButton" | "AXComboBox" | "AXMenuItem"
+        | "AXMenuButton" | "AXTab" | "AXSlider" | "AXIncrementor" | "AXSwitch" | "AXHeading"
+        | "AXDateTimeArea" => true,
         "AXStaticText" => {
             !node.title.trim().is_empty()
                 || node.value.as_deref().is_some_and(|v| !v.trim().is_empty())
@@ -1731,6 +1846,14 @@ pub trait AccessibilityProvider: Send + Sync {
     /// Sets `AXValue` (with HID click + type fallback) on `node_id`.
     fn set_node_value(&self, node_id: u32, value: &str) -> PlatformResult<()> {
         self.perform_ax_action(node_id, AxAction::SetValue(value.to_string()))
+    }
+
+    /// Ensures the frontmost application has an active, raised, keyboard-focused window.
+    ///
+    /// Returns `Ok(true)` if a window is focused (either already focused or successfully raised
+    /// and focused), or `Ok(false)` if the frontmost application has no focusable window.
+    fn ensure_frontmost_window_focused(&self) -> PlatformResult<bool> {
+        crate::ensure_frontmost_window_focused()
     }
 }
 
@@ -2000,6 +2123,34 @@ pub fn apply_window_titlebar_theme(
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = (is_dark, bg_rgb);
+        Ok(false)
+    }
+}
+
+/// Ensures the frontmost application has an active, raised, keyboard-focused window.
+///
+/// Activating an already-running application can leave its process frontmost with zero focused
+/// key window (for example after another task left its window unfocused or minimized). Calling
+/// this helper verifies that a window is focused and raises/focuses the app's main or first
+/// window when needed.
+///
+/// Returns `Ok(true)` when a window is focused, or `Ok(false)` when no focusable window exists
+/// (or on platforms/sessions that do not expose window focus control).
+pub fn ensure_frontmost_window_focused() -> PlatformResult<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::ensure_frontmost_window_focused()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::ensure_frontmost_window_focused()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::ensure_frontmost_window_focused()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
         Ok(false)
     }
 }
@@ -3265,5 +3416,184 @@ mod tests {
             make_seg(12, "year", "2026"),
         ]);
         assert_eq!(summary.as_deref(), Some("month=12, day=29, year=2026"));
+    }
+
+    #[test]
+    fn single_char_popover_control_matching_is_exact_and_avoids_longer_words() {
+        let make = |id: u32, role: &str, title: &str, in_popup: bool, bounds: RectF| AxNode {
+            id,
+            role: role.to_string(),
+            subrole: None,
+            title: title.to_string(),
+            value: None,
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds,
+            enabled: true,
+            focused: false,
+            in_popup,
+            actions: vec!["AXPress".to_string()],
+            children: Vec::new(),
+        };
+        let valid = RectF::new(100.0, 100.0, 28.0, 28.0);
+        let empty = RectF::new(0.0, 0.0, 0.0, 0.0);
+
+        // Background "T" button, unrelated composite/longer labels, and popover weekday buttons.
+        let tree = vec![
+            make(1, "AXButton", "T", false, valid),
+            make(2, "AXButton", "Thursday", true, valid),
+            make(3, "AXButton", "Plan: T", true, valid),
+            make(4, "AXCheckBox", "T", true, valid),
+            make(5, "AXButton", "+", false, valid),
+            make(6, "AXButton", "+", true, valid),
+            make(7, "AXButton", "\u{2212}", true, valid),
+            make(8, "AXButton", "Item - +", true, valid),
+            make(9, "AXButton", "M", true, empty),
+            make(10, "AXButton", "M", true, valid),
+        ];
+
+        // Popover "T" beats background "T" and never false-matches "Thursday" or "Plan: T".
+        assert_eq!(find_ax_node_by_label(&tree, "T").map(|n| n.id), Some(4));
+        // Popover "+" beats background "+" and "Item - +".
+        assert_eq!(find_ax_node_by_label(&tree, "+").map(|n| n.id), Some(6));
+        // ASCII "-" matches Unicode minus "−" in popover.
+        assert_eq!(find_ax_node_by_label(&tree, "-").map(|n| n.id), Some(7));
+        // Valid on-screen bounds beat zero-size hidden node with identical label.
+        assert_eq!(find_ax_node_by_label(&tree, "M").map(|n| n.id), Some(10));
+
+        // Ensure 1-char queries never match unrelated longer words or composite segments.
+        let longer_only = vec![
+            make(20, "AXButton", "Thursday", true, valid),
+            make(21, "AXButton", "Plan: T", true, valid),
+            make(22, "AXButton", "Scale - S", true, valid),
+            make(23, "AXButton", "Zoom: +", true, valid),
+        ];
+        assert_eq!(find_ax_node_by_label(&longer_only, "T"), None);
+        assert_eq!(find_ax_node_by_label(&longer_only, "S"), None);
+        assert_eq!(find_ax_node_by_label(&longer_only, "+"), None);
+    }
+
+    #[test]
+    fn unlabeled_interactive_inputs_retained_with_valid_bounds() {
+        let valid = RectF::new(40.0, 80.0, 220.0, 28.0);
+        let empty = RectF::new(40.0, 80.0, 0.0, 0.0);
+
+        for role in [
+            "AXTextField",
+            "AXTextArea",
+            "AXSearchField",
+            "AXSlider",
+            "AXComboBox",
+            "AXPopUpButton",
+            "AXCheckBox",
+            "AXRadioButton",
+        ] {
+            assert!(is_unlabeled_interactive_input_role(role));
+            assert!(unlabeled_interactive_fallback_label(role).is_some());
+
+            let visible_node = AxNode {
+                id: 1,
+                role: role.to_string(),
+                subrole: None,
+                title: String::new(),
+                value: None,
+                placeholder: None,
+                url: None,
+                dom_id: None,
+                bounds: valid,
+                enabled: true,
+                focused: false,
+                in_popup: false,
+                actions: Vec::new(),
+                children: Vec::new(),
+            };
+            assert!(should_retain_unlabeled_interactive_node(&visible_node));
+
+            let hidden_node = AxNode {
+                bounds: empty,
+                ..visible_node.clone()
+            };
+            assert!(!should_retain_unlabeled_interactive_node(&hidden_node));
+
+            // Wrapped in a transparent AXGroup: both pruning and semantic web flattening retain it.
+            let wrapper = vec![AxNode {
+                id: 99,
+                role: "AXGroup".to_string(),
+                subrole: None,
+                title: String::new(),
+                value: None,
+                placeholder: None,
+                url: None,
+                dom_id: None,
+                bounds: valid,
+                enabled: true,
+                focused: false,
+                in_popup: false,
+                actions: Vec::new(),
+                children: vec![visible_node],
+            }];
+            let pruned = prune_transparent_ax_nodes(&wrapper);
+            assert_eq!(pruned.len(), 1);
+            assert_eq!(pruned[0].role, role);
+
+            let flat = flatten_semantic_web_nodes(&wrapper, 16);
+            assert_eq!(flat.len(), 1);
+            assert_eq!(flat[0].role, role);
+        }
+
+        assert!(!is_unlabeled_interactive_input_role("AXGroup"));
+        assert!(!is_unlabeled_interactive_input_role("AXStaticText"));
+        assert_eq!(unlabeled_interactive_fallback_label("AXGroup"), None);
+    }
+
+    #[test]
+    fn format_slider_value_handles_all_range_combinations() {
+        assert_eq!(
+            format_slider_value(Some("-94"), Some("-100"), Some("100")).as_deref(),
+            Some("val=-94 (min=-100, max=100)")
+        );
+        assert_eq!(
+            format_slider_value(Some("50"), Some("0"), None).as_deref(),
+            Some("val=50 (min=0)")
+        );
+        assert_eq!(
+            format_slider_value(Some("50"), None, Some("100")).as_deref(),
+            Some("val=50 (max=100)")
+        );
+        assert_eq!(
+            format_slider_value(Some("50"), None, None).as_deref(),
+            Some("50")
+        );
+        assert_eq!(
+            format_slider_value(None, Some("0"), Some("100")).as_deref(),
+            Some("min=0, max=100")
+        );
+        assert_eq!(
+            format_slider_value(None, Some("0"), None).as_deref(),
+            Some("min=0")
+        );
+        assert_eq!(
+            format_slider_value(None, None, Some("100")).as_deref(),
+            Some("max=100")
+        );
+        assert_eq!(format_slider_value(None, None, None), None);
+        assert_eq!(format_slider_value(Some("  "), Some(""), None), None);
+    }
+
+    #[test]
+    fn frontmost_window_focus_helper_compiles_and_works_on_mock_and_non_active_backends() {
+        let mock = MockPlatform::new();
+        assert!(mock.ensure_frontmost_window_focused().unwrap());
+        mock.set_accessibility_permission(false);
+        assert!(matches!(
+            mock.ensure_frontmost_window_focused(),
+            Err(PlatformError::PermissionDenied(_))
+        ));
+
+        // Cross-platform helpers stay safe no-ops in unit tests / non-matching hosts.
+        assert!(!linux::ensure_frontmost_window_focused().unwrap());
+        #[cfg(not(target_os = "windows"))]
+        assert!(!windows::ensure_frontmost_window_focused().unwrap());
     }
 }

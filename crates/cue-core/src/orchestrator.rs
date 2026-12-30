@@ -756,6 +756,7 @@ fn is_input_or_checkbox_click(step: &ActionStep, state_before: &WorldState) -> b
                 || lower.starts_with("[check]")
                 || lower.starts_with("[radio]")
                 || lower.starts_with("[slider]")
+                || lower.starts_with("[slider ")
                 || lower.starts_with("[combo]")
                 || lower.starts_with("[switch]")
                 || lower.starts_with("[search]")

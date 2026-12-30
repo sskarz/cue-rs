@@ -4062,6 +4062,16 @@ impl PlatformStepExecutor {
     }
 
     fn type_step(&self, step: &ActionStep) -> Result<StepOutput, OrchestratorError> {
+        let frontmost_app = self
+            .backend
+            .frontmost_app()
+            .ok()
+            .map(|info| info.name)
+            .unwrap_or_default();
+        if is_implicit_focus_app(&frontmost_app) {
+            return self.type_into_focused_or_auto_focus(step, None);
+        }
+
         if let Some(label) = step
             .label
             .as_deref()
@@ -4696,7 +4706,9 @@ const PLANNER_SYSTEM_PROMPT: &str = concat!(
     "If the goal names or requires an application that is not the current frontmost App (for example Safari when Google Chrome or Finder is active), ALWAYS call open_app for the requested application first; never refuse, give up, or return done on turn 1 just because a different app is currently active. ",
     "Use wait_for only for short visible text you expect to appear (such as a dialog, button, or status label) and wait_gone for transient loading text; prefer a direct action or screen_history when observing dynamic visuals or animations. ",
     "For scrollable containers, use scroll over the container's (x,y) coordinates (or key \"PageDown\"/\"PageUp\"), then read the updated screenshot before answering or clicking revealed content. ",
-    "For segmented date/time or calendar pickers ([date]), click the date/time field, type digits + Tab or click month/day arrows (or use key \"ArrowLeft\"/\"ArrowRight\"/\"ArrowUp\"/\"ArrowDown\" on sliders [slider] and date segments), and verify the displayed value before submitting. ",
+    "For sliders ([slider]), drag strictly along the track axis (horizontal: change X at fixed Y; vertical: change Y at fixed X) or use \"ArrowLeft\"/\"ArrowRight\"/\"ArrowUp\"/\"ArrowDown\", and inspect the updated value before clicking Submit. ",
+    "For date/time pickers ([date]), click the exact segment (hour, minute, AM/PM) or the left side of a time field for hour, type digits, press Tab to move to minute/AM-PM, and verify the displayed value before submitting or finishing. ",
+    "In save dialogs, if the dialog already supplies a file format or extension, enter only the base filename without repeating the extension. ",
     "Every step must use one of those ops. Never add a step with op \"done\"; to finish, return the done shape. ",
     "Prefer a tight 2-to-4-step atomic batch in a single response whenever the next targets are already visible on screen (for example: press input -> type_text -> press Submit/Send, or [{\"op\":\"open_app\",\"target\":\"Discord\"},{\"op\":\"key\",\"target\":\"Cmd+K\"},{\"op\":\"type_text\",\"text\":\"san-tics\"},{\"op\":\"key\",\"target\":\"Return\"}]) instead of separate round-trips. ",
     "Only stop a batch when you genuinely need to inspect the resulting screen before choosing the next action. Each step runs in order and is safety-checked. ",
@@ -5515,7 +5527,8 @@ fn has_canvas_or_webarea(nodes: &[AxNode]) -> bool {
 ///
 /// Triggers when:
 /// - the previous step failed or the loop stalled (e.g. after a missed click), OR
-/// - the active window is a browser, canvas, sheet, or Electron/visual app with thin AX controls
+/// - the active window is a web browser (always `1920px` sharp on Turn 1 for small web widgets), OR
+/// - the active window is a canvas, sheet, or Electron/visual app with thin AX controls
 ///   (`< 15` titled interactive controls) or a webarea/canvas surface.
 fn should_use_sharp_capture(
     frontmost_app: &str,
@@ -5530,9 +5543,12 @@ fn should_use_sharp_capture(
         return true;
     }
     let _ = page_url;
+    let is_browser = is_known_browser(frontmost_app);
+    if is_browser {
+        return true;
+    }
     let has_web_or_canvas = has_canvas_or_webarea(ax_nodes);
-    let is_dense_surface = is_known_browser(frontmost_app)
-        || is_visual_canvas_app(frontmost_app, window_title)
+    let is_dense_surface = is_visual_canvas_app(frontmost_app, window_title)
         || is_spreadsheet_or_sheet_app(frontmost_app, window_title)
         || has_web_or_canvas;
     if !is_dense_surface {
@@ -5574,10 +5590,16 @@ fn count_titled_interactive_controls(visible_controls: &[String]) -> usize {
     visible_controls
         .iter()
         .filter(|line| {
-            let Some(rest) = INTERACTIVE_TAGS
+            let rest = if let Some(after_tag) = INTERACTIVE_TAGS
                 .iter()
                 .find_map(|tag| line.strip_prefix(tag))
-            else {
+            {
+                after_tag
+            } else if line.starts_with("[slider ")
+                && let Some(close_bracket) = line.find("] ")
+            {
+                &line[close_bracket + 2..]
+            } else {
                 return false;
             };
             let Some(after_open) = rest.strip_prefix('"') else {
@@ -7297,45 +7319,194 @@ fn format_compact_control(node: &AxNode) -> String {
     format_compact_control_with_mapping(node, None)
 }
 
+const MAX_UNLABELED_ICON_BUTTONS: usize = 16;
+
+fn format_bounds_range(bounds: &RectF, mapping: Option<ScreenMapping>) -> Option<String> {
+    if !bounds.x.is_finite()
+        || !bounds.y.is_finite()
+        || !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+        || bounds.width <= 0.0
+        || bounds.height <= 0.0
+    {
+        return None;
+    }
+    let lx1 = bounds.x;
+    let ly1 = bounds.y;
+    let lx2 = bounds.x + bounds.width;
+    let ly2 = bounds.y + bounds.height;
+    let ((x1, y1), (x2, y2)) = match mapping {
+        Some(m) => (
+            m.logical_to_norm1000(lx1, ly1)?,
+            m.logical_to_norm1000(lx2, ly2)?,
+        ),
+        None => ((lx1, ly1), (lx2, ly2)),
+    };
+    Some(format!("{x1:.0},{y1:.0}..{x2:.0},{y2:.0}"))
+}
+
+fn is_datetime_separator_text(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| matches!(c, '/' | ':' | ',' | '-' | '.' | '\u{2013}' | '\u{2014}'))
+}
+
+fn format_datetime_area_segments_with_mapping(
+    children: &[AxNode],
+    mapping: Option<ScreenMapping>,
+) -> Option<String> {
+    fn collect_segments(nodes: &[AxNode], mapping: Option<ScreenMapping>, parts: &mut Vec<String>) {
+        for child in nodes {
+            if parts.len() >= 12 {
+                return;
+            }
+            let val = child
+                .value
+                .as_deref()
+                .map(|v| sanitize_compact_text(v, 32))
+                .filter(|v| !v.is_empty());
+            let label = sanitize_compact_text(&child.title, 32);
+            if child.role == "AXStaticText"
+                && label.is_empty()
+                && val.as_deref().is_some_and(is_datetime_separator_text)
+            {
+                continue;
+            }
+            if child.role == "AXStaticText" && val.is_none() && is_datetime_separator_text(&label) {
+                continue;
+            }
+            let subrole = child
+                .subrole
+                .as_deref()
+                .map(|s| sanitize_compact_text(s, 32))
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("AXTextField"));
+            let coord_suffix = anchor_point(&child.bounds).map(|(cx, cy)| {
+                let (fx, fy) = mapping
+                    .and_then(|m| m.logical_to_norm1000(cx, cy))
+                    .unwrap_or((cx, cy));
+                format!("@({fx:.0},{fy:.0})")
+            });
+            match (label.is_empty(), subrole, val, coord_suffix) {
+                (false, _, Some(v), Some(coord)) if label.eq_ignore_ascii_case(&v) => {
+                    parts.push(format!("{v}{coord}"));
+                }
+                (false, _, Some(v), Some(coord)) => {
+                    parts.push(format!("{label}={v}{coord}"));
+                }
+                (true, Some(sr), Some(v), Some(coord)) => {
+                    let short_sr = sr.strip_prefix("AX").unwrap_or(&sr);
+                    parts.push(format!("{short_sr}={v}{coord}"));
+                }
+                (true, None, Some(v), Some(coord)) => {
+                    parts.push(format!("{v}{coord}"));
+                }
+                (false, _, None, Some(coord))
+                    if !matches!(
+                        child.role.as_str(),
+                        "AXIncrementor" | "AXButton" | "AXGroup"
+                    ) =>
+                {
+                    parts.push(format!("{label}{coord}"));
+                }
+                _ => {
+                    if !child.children.is_empty() {
+                        collect_segments(&child.children, mapping, parts);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut parts = Vec::new();
+    collect_segments(children, mapping, &mut parts);
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
 fn format_compact_control_with_mapping(node: &AxNode, mapping: Option<ScreenMapping>) -> String {
     use std::fmt::Write as _;
 
     let tag = compact_role_tag(node);
-    let mut out = String::with_capacity(48);
-    out.push('[');
-    out.push_str(tag);
-    out.push(']');
-
     let title = sanitize_compact_text(&node.title, 120);
-    if !title.is_empty() {
-        out.push_str(" \"");
-        out.push_str(&title);
-        out.push('"');
-    }
+    let mut out = String::with_capacity(64);
 
-    let is_secure = node.role.to_ascii_lowercase().contains("secure")
-        || node
-            .subrole
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .contains("secure");
-    let is_datetime = node.role == "AXDateTimeArea";
-    let is_popup_button = node.role == "AXPopUpButton";
-    if is_secure {
-        out.push_str(" val=\"[redacted]\"");
-    } else if let Some(val) = (is_datetime
-        .then(|| format_datetime_area_summary(&node.children))
-        .flatten()
-        .map(std::borrow::Cow::Owned))
-    .or_else(|| node.value.as_deref().map(std::borrow::Cow::Borrowed))
-    {
-        let max_len = if is_datetime { 100 } else { 80 };
-        let clean_val = sanitize_compact_text(&val, max_len);
-        if !clean_val.is_empty() && (is_popup_button || is_datetime || clean_val != title) {
-            out.push_str(" val=\"");
-            out.push_str(&clean_val);
+    if tag == "slider" {
+        let orientation = if node.bounds.width >= node.bounds.height {
+            "horizontal"
+        } else {
+            "vertical"
+        };
+        out.push_str("[slider ");
+        out.push_str(orientation);
+        if let Some(track) = format_bounds_range(&node.bounds, mapping) {
+            out.push(' ');
+            out.push_str(&track);
+        }
+        if let Some(val) = node.value.as_deref() {
+            let clean_val = sanitize_compact_text(val, 80);
+            if !clean_val.is_empty() {
+                out.push_str(" val=");
+                out.push_str(&clean_val);
+            }
+        }
+        out.push(']');
+        if !title.is_empty() {
+            out.push_str(" \"");
+            out.push_str(&title);
             out.push('"');
+        }
+    } else {
+        out.push('[');
+        out.push_str(tag);
+        out.push(']');
+
+        if !title.is_empty() {
+            out.push_str(" \"");
+            out.push_str(&title);
+            out.push('"');
+        }
+
+        let is_secure = node.role.to_ascii_lowercase().contains("secure")
+            || node
+                .subrole
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("secure");
+        let is_datetime = node.role == "AXDateTimeArea";
+        let is_popup_button = node.role == "AXPopUpButton";
+        if is_secure {
+            out.push_str(" val=\"[redacted]\"");
+        } else if let Some(val) = (is_datetime
+            .then(|| format_datetime_area_summary(&node.children))
+            .flatten()
+            .map(std::borrow::Cow::Owned))
+        .or_else(|| node.value.as_deref().map(std::borrow::Cow::Borrowed))
+        {
+            let max_len = if is_datetime { 100 } else { 80 };
+            let clean_val = sanitize_compact_text(&val, max_len);
+            if !clean_val.is_empty() && (is_popup_button || is_datetime || clean_val != title) {
+                out.push_str(" val=\"");
+                out.push_str(&clean_val);
+                out.push('"');
+            }
+        }
+
+        if is_datetime {
+            if let Some(segments) =
+                format_datetime_area_segments_with_mapping(&node.children, mapping)
+            {
+                out.push_str(" segments=[");
+                out.push_str(&segments);
+                out.push(']');
+            } else if let Some(bounds_str) = format_bounds_range(&node.bounds, mapping) {
+                out.push_str(" [");
+                out.push_str(&bounds_str);
+                out.push(']');
+            }
         }
     }
 
@@ -7364,6 +7535,46 @@ fn format_compact_control_with_mapping(node: &AxNode, mapping: Option<ScreenMapp
     }
 
     out
+}
+
+fn is_unlabeled_icon_button(node: &AxNode) -> bool {
+    if !node.enabled || node.focused {
+        return false;
+    }
+    if !node.title.trim().is_empty()
+        || node.value.as_deref().is_some_and(|v| !v.trim().is_empty())
+        || node
+            .placeholder
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+    {
+        return false;
+    }
+    if anchor_point(&node.bounds).is_none() || node.bounds.width < 4.0 || node.bounds.height < 4.0 {
+        return false;
+    }
+    let role = node.role.to_ascii_lowercase();
+    let role = role.strip_prefix("ax").unwrap_or(role.as_str());
+    let role = role.strip_prefix("controltype.").unwrap_or(role);
+    matches!(
+        role,
+        "button" | "link" | "hyperlink" | "menubutton" | "popupbutton" | "toolbarbutton"
+    )
+}
+
+fn collect_unlabeled_icon_buttons<'a>(
+    nodes: &'a [AxNode],
+    out: &mut Vec<(usize, &'a AxNode)>,
+    counter: &mut usize,
+) {
+    for node in nodes {
+        let idx = *counter;
+        *counter += 1;
+        if is_unlabeled_icon_button(node) {
+            out.push((idx, node));
+        }
+        collect_unlabeled_icon_buttons(&node.children, out, counter);
+    }
 }
 
 #[cfg(test)]
@@ -7417,11 +7628,64 @@ fn collect_control_titles_with_mapping(
     }
 
     // Active popover/sheet/dialog interactive controls come first, then background interactive
-    // controls, then static/context nodes so text-heavy pages never crowd out active controls.
+    // controls, then up to 16 unlabeled icon buttons (popup first, then nearest to focused/active
+    // form areas), then static/context nodes so text-heavy pages never crowd out active controls.
     let mut out = Vec::new();
-    for (want_popup, interactive_pass) in
-        [(true, true), (false, true), (true, false), (false, false)]
-    {
+    for (want_popup, interactive_pass) in [(true, true), (false, true)] {
+        if out.len() >= limit {
+            break;
+        }
+        visit(
+            nodes,
+            &mut out,
+            limit,
+            want_popup,
+            interactive_pass,
+            mapping,
+        );
+    }
+
+    if out.len() < limit {
+        let mut icon_candidates = Vec::new();
+        let mut counter = 0usize;
+        collect_unlabeled_icon_buttons(nodes, &mut icon_candidates, &mut counter);
+        if !icon_candidates.is_empty() {
+            let focus_anchor = find_focused_point(nodes).or_else(|| find_text_input_point(nodes));
+            icon_candidates.sort_by(|(idx_a, a), (idx_b, b)| {
+                b.in_popup.cmp(&a.in_popup).then_with(|| {
+                    match (
+                        focus_anchor,
+                        anchor_point(&a.bounds),
+                        anchor_point(&b.bounds),
+                    ) {
+                        (Some((fx, fy)), Some((ax, ay)), Some((bx, by))) => {
+                            let da = (ax - fx).hypot(ay - fy);
+                            let db = (bx - fx).hypot(by - fy);
+                            da.total_cmp(&db).then_with(|| idx_a.cmp(idx_b))
+                        }
+                        _ => idx_a.cmp(idx_b),
+                    }
+                })
+            });
+            for (_, node) in icon_candidates.into_iter().take(MAX_UNLABELED_ICON_BUTTONS) {
+                if out.len() >= limit {
+                    break;
+                }
+                if let Some((cx, cy)) = anchor_point(&node.bounds) {
+                    let (fx, fy) = mapping
+                        .and_then(|m| m.logical_to_norm1000(cx, cy))
+                        .unwrap_or((cx, cy));
+                    if node.in_popup {
+                        out.push(format!("[icon button] @({fx:.0},{fy:.0}) [popup]"));
+                    } else {
+                        out.push(format!("[icon button] @({fx:.0},{fy:.0})"));
+                    }
+                }
+            }
+        }
+    }
+
+    for (want_popup, interactive_pass) in [(true, false), (false, false)] {
         if out.len() >= limit {
             break;
         }
@@ -7481,6 +7745,7 @@ fn is_unlabeled_actionable_input_or_slider(node: &AxNode) -> bool {
             | "edit"
             | "slider"
             | "incrementor"
+            | "datetimearea"
     )
 }
 
@@ -12430,8 +12695,8 @@ Done explaining."#;
             vec![
                 "[input] (200,215)".to_string(),
                 "[input] (220,300)".to_string(),
-                "[slider] val=\"42\" (200,390)".to_string(),
-                "[slider] (200,430)".to_string(),
+                "[slider horizontal 120,380..280,400 val=42] (200,390)".to_string(),
+                "[slider horizontal 120,420..280,440] (200,430)".to_string(),
             ]
         );
 
@@ -12634,5 +12899,224 @@ Done explaining."#;
             1,
             "batched Click -> TypeText -> Click must not trigger redundant AX tree walks"
         );
+    }
+
+    #[tokio::test]
+    async fn named_type_text_on_implicit_focus_app_bypasses_set_node_value_and_types_keystrokes() {
+        for app_name in ["Terminal", "iTerm2", "Ghostty"] {
+            let mock = Arc::new(MockPlatform::new());
+            mock.set_frontmost_app(cue_platform::AppInfo {
+                name: app_name.into(),
+                bundle_id: None,
+                pid: Some(123),
+            });
+            mock.set_ax_nodes(vec![ax_node(
+                "AXTextArea",
+                "shell",
+                rect(20.0, 40.0, 600.0, 400.0),
+                true,
+                vec![],
+            )]);
+            let backend: Arc<dyn PlatformBackend> = mock.clone();
+            let executor = test_executor(backend, None);
+            let step = ActionStep::new(ActionKind::TypeText, "echo hello").with_label("shell");
+            let out = executor.execute_step(&step).await.unwrap();
+            assert!(out.succeeded);
+            assert_eq!(
+                mock.recorded_inputs(),
+                vec![RecordedInput::TypeText("echo hello".to_string())],
+                "implicit-focus app {app_name} must inject real keystrokes instead of AX SetValue"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_frontmost_app_defaults_to_sharp_1920px_capture_on_turn_one() {
+        let rich_controls: Vec<String> = (0..25)
+            .map(|i| format!("[btn] \"Nav {i}\" (100,100)"))
+            .collect();
+        for browser in ["Google Chrome", "Safari", "Firefox", "Arc", "Aere Browser"] {
+            assert!(
+                should_use_sharp_capture(
+                    browser,
+                    "Web Page",
+                    "https://example.com",
+                    &[],
+                    &rich_controls,
+                    false,
+                    false,
+                ),
+                "{browser} should default to 1920px sharp capture on Turn 1 even with rich controls"
+            );
+        }
+        // Rich native non-browser app without failure still stays on fast 1280px capture.
+        assert!(!should_use_sharp_capture(
+            "Finder",
+            "Documents",
+            "",
+            &[],
+            &rich_controls,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn slider_track_bounds_datetime_segments_and_unlabeled_icon_buttons_format_in_norm1000() {
+        let mapping = ScreenMapping {
+            pixel_width: 1920.0,
+            pixel_height: 1080.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 1000.0,
+            logical_height: 1000.0,
+        };
+
+        // Horizontal and vertical sliders expose orientation and normalized track bounds.
+        let mut h_slider = ax_node(
+            "AXSlider",
+            "Volume",
+            rect(50.0, 180.0, 100.0, 12.0),
+            false,
+            vec![],
+        );
+        h_slider.value = Some("50 (0..100)".into());
+        let mut v_slider = ax_node(
+            "AXSlider",
+            "",
+            rect(200.0, 100.0, 14.0, 120.0),
+            false,
+            vec![],
+        );
+        v_slider.value = Some("75".into());
+
+        // Segmented AXDateTimeArea exposes per-segment norm1000 centers.
+        let mut hr = ax_node(
+            "AXTextField",
+            "hour",
+            rect(100.0, 300.0, 20.0, 20.0),
+            false,
+            vec![],
+        );
+        hr.value = Some("9".into());
+        let mut min = ax_node(
+            "AXTextField",
+            "minute",
+            rect(130.0, 300.0, 20.0, 20.0),
+            false,
+            vec![],
+        );
+        min.value = Some("45".into());
+        let mut seg_dt = ax_node(
+            "AXDateTimeArea",
+            "Meeting Time",
+            rect(100.0, 300.0, 90.0, 20.0),
+            false,
+            vec![],
+        );
+        seg_dt.children = vec![hr, min];
+
+        // Unsegmented AXDateTimeArea exposes full normalized [x1,y1..x2,y2] bounds.
+        let mut unseg_dt = ax_node(
+            "AXDateTimeArea",
+            "Start",
+            rect(300.0, 300.0, 120.0, 24.0),
+            false,
+            vec![],
+        );
+        unseg_dt.value = Some("10:30 AM".into());
+
+        // Focused input plus 20 unlabeled icon buttons (1 in popup, 1 very near input, others far).
+        let focused_input = ax_node(
+            "AXTextField",
+            "Message",
+            rect(400.0, 500.0, 200.0, 30.0),
+            true,
+            vec![],
+        );
+        let mut popup_icon = ax_node(
+            "AXButton",
+            "",
+            rect(900.0, 900.0, 20.0, 20.0),
+            false,
+            vec![],
+        );
+        popup_icon.in_popup = true;
+        let near_icon = ax_node(
+            "AXButton",
+            "",
+            rect(610.0, 505.0, 20.0, 20.0),
+            false,
+            vec![],
+        );
+        let mut nodes = vec![
+            h_slider,
+            v_slider,
+            seg_dt,
+            unseg_dt,
+            focused_input,
+            popup_icon,
+            near_icon,
+        ];
+        for i in 0..18 {
+            nodes.push(ax_node(
+                if i % 2 == 0 { "AXButton" } else { "AXLink" },
+                "",
+                rect(10.0 + (i as f32) * 15.0, 10.0, 12.0, 12.0),
+                false,
+                vec![],
+            ));
+        }
+
+        let controls = collect_control_titles_with_mapping(&nodes, 50, Some(mapping));
+        assert!(
+            controls
+                .iter()
+                .any(|c| c.contains("[slider horizontal 50,180..150,192 val=50 (0..100)]")),
+            "horizontal slider missing track bounds/orientation: {controls:?}"
+        );
+        assert!(
+            controls
+                .iter()
+                .any(|c| c.contains("[slider vertical 200,100..214,220 val=75]")),
+            "vertical slider missing track bounds/orientation: {controls:?}"
+        );
+        assert!(
+            controls
+                .iter()
+                .any(|c| c.contains("segments=[hour=9@(110,310), minute=45@(140,310)]")),
+            "segmented datetime missing per-segment norm1000 coords: {controls:?}"
+        );
+        assert!(
+            controls
+                .iter()
+                .any(|c| c.contains("[date] \"Start\" val=\"10:30 AM\" [300,300..420,324]")),
+            "unsegmented datetime missing full bounds: {controls:?}"
+        );
+
+        let icon_lines: Vec<&String> = controls
+            .iter()
+            .filter(|c| c.starts_with("[icon button] @("))
+            .collect();
+        assert_eq!(
+            icon_lines.len(),
+            MAX_UNLABELED_ICON_BUTTONS,
+            "unlabeled icon buttons should be capped at {MAX_UNLABELED_ICON_BUTTONS}: {icon_lines:?}"
+        );
+        assert_eq!(
+            icon_lines[0], "[icon button] @(910,910) [popup]",
+            "popup icon button should be prioritized first"
+        );
+        assert_eq!(
+            icon_lines[1], "[icon button] @(620,515)",
+            "icon button nearest focused input should be prioritized ahead of distant icons"
+        );
+
+        // Prompt guidance checks (zero em dashes or en dashes).
+        assert!(PLANNER_SYSTEM_PROMPT.contains("drag strictly along the track axis"));
+        assert!(PLANNER_SYSTEM_PROMPT.contains("left side of a time field for hour"));
+        assert!(PLANNER_SYSTEM_PROMPT.contains("base filename without repeating the extension"));
+        assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2014}'));
+        assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2013}'));
     }
 }

@@ -41,6 +41,8 @@ use cue_core::{
 use cue_platform::cursor_overlay::AiCursorOverlay;
 use cue_platform::{
     AxNode, AxSnapshot, DisplayBounds, MouseButton, OverlayHints, PlatformBackend, PngFrame, RectF,
+    ScreenHistoryBuffer, TimestampedFrame, find_ax_node_by_label, format_datetime_area_summary,
+    ocr_find_label, snap_near_miss_click,
 };
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -1276,7 +1278,12 @@ async fn run_command_status(plan: &CommandPlan, timeout: Duration) -> Result<(),
     }
 }
 
-/// Mapping from screenshot pixel coordinates to global logical screen points.
+/// Unified normalized coordinate range (`0..=1000`) used for all vision and AX coordinates
+/// relative to the attached screenshot (`0,0` = top-left, `1000,1000` = bottom-right).
+const NORM_COORD_MAX: f32 = 1000.0;
+
+/// Mapping between unified `0..=1000` normalized screenshot coordinates and global logical
+/// screen points.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ScreenMapping {
     pixel_width: f32,
@@ -1335,26 +1342,43 @@ impl ScreenMapping {
         })
     }
 
-    /// Converts a point in screenshot pixels into clamped global logical screen points.
-    fn pixel_to_logical(&self, px: f32, py: f32) -> Option<(f32, f32)> {
-        if !px.is_finite() || !py.is_finite() {
+    /// Converts normalized `0..=1000` coordinates (`0,0` = top-left, `1000,1000` = bottom-right
+    /// of the captured frame) into clamped global logical screen points.
+    fn norm1000_to_logical(&self, nx: f32, ny: f32) -> Option<(f32, f32)> {
+        if !nx.is_finite() || !ny.is_finite() {
             return None;
         }
-        let cx = px.clamp(0.0, self.pixel_width);
-        let cy = py.clamp(0.0, self.pixel_height);
-        let logical_x = self.origin_x + cx * (self.logical_width / self.pixel_width);
-        let logical_y = self.origin_y + cy * (self.logical_height / self.pixel_height);
+        let cx = nx.clamp(0.0, NORM_COORD_MAX);
+        let cy = ny.clamp(0.0, NORM_COORD_MAX);
+        let logical_x = self.origin_x + (cx * self.logical_width) / NORM_COORD_MAX;
+        let logical_y = self.origin_y + (cy * self.logical_height) / NORM_COORD_MAX;
         Some((
             logical_x.clamp(self.origin_x, self.origin_x + self.logical_width),
             logical_y.clamp(self.origin_y, self.origin_y + self.logical_height),
         ))
     }
+
+    /// Converts a global logical screen point into clamped `0..=1000` normalized coordinates
+    /// relative to the captured frame's logical bounds.
+    fn logical_to_norm1000(&self, lx: f32, ly: f32) -> Option<(f32, f32)> {
+        if !lx.is_finite()
+            || !ly.is_finite()
+            || self.logical_width <= 0.0
+            || self.logical_height <= 0.0
+        {
+            return None;
+        }
+        let nx = ((lx - self.origin_x) * NORM_COORD_MAX) / self.logical_width;
+        let ny = ((ly - self.origin_y) * NORM_COORD_MAX) / self.logical_height;
+        Some((nx.clamp(0.0, NORM_COORD_MAX), ny.clamp(0.0, NORM_COORD_MAX)))
+    }
 }
 
 type ScreenMapSlot = Arc<Mutex<Option<ScreenMapping>>>;
 
-/// Resolves a raw `"x,y"` click target. When a screenshot mapping exists the target is in
-/// screenshot pixels (e.g. Retina 2x pixels); otherwise it is already in logical points.
+/// Resolves a raw `"x,y"` coordinate target. When a screenshot mapping exists the target is in
+/// normalized `0..=1000` coordinates relative to the attached screenshot (`0,0` = top-left,
+/// `1000,1000` = bottom-right); otherwise it is already in logical points.
 fn resolve_click_point(
     raw_x: f32,
     raw_y: f32,
@@ -1364,7 +1388,7 @@ fn resolve_click_point(
         return None;
     }
     match mapping {
-        Some(mapping) => mapping.pixel_to_logical(raw_x, raw_y),
+        Some(mapping) => mapping.norm1000_to_logical(raw_x, raw_y),
         None => Some((raw_x, raw_y)),
     }
 }
@@ -2681,6 +2705,7 @@ async fn execute_live_task(
     }));
     let snapshot_cache = Arc::new(Mutex::new(None));
     let model = effective_task_model(&llm_provider, prefs.provider, &prefs.selected_model);
+    let screen_history = Arc::new(ScreenHistoryBuffer::with_default_capacity());
     let executor = PlatformStepExecutor {
         backend: Arc::clone(&backend),
         audio: audio.clone(),
@@ -2689,6 +2714,7 @@ async fn execute_live_task(
         screen_map: Arc::clone(&screen_map),
         snapshot_cache: Arc::clone(&snapshot_cache),
         screenshot_cache: Arc::clone(&screenshot_cache),
+        screen_history,
         vision_state: Arc::clone(&vision_state),
         capture_screenshots: supports_images(&model),
     };
@@ -3075,6 +3101,195 @@ fn parse_local_scroll_step(step: &ActionStep) -> Option<(f32, f32)> {
     }
 }
 
+/// Internal `ActionStep.target` prefix for `screen_history` filmstrip capture requests.
+const SCREEN_HISTORY_TARGET_PREFIX: &str = "__cue_screen_history__:";
+/// Minimum number of frames returned by a `screen_history` filmstrip request.
+const MIN_FILMSTRIP_FRAMES: usize = 2;
+/// Maximum number of frames returned by a `screen_history` filmstrip request.
+const MAX_FILMSTRIP_FRAMES: usize = 6;
+/// Default number of frames for `screen_history` requests.
+const DEFAULT_FILMSTRIP_FRAMES: usize = 4;
+/// Default lookback window in seconds for buffered `screen_history` requests.
+const DEFAULT_FILMSTRIP_SECONDS: f32 = 2.0;
+const MIN_FILMSTRIP_SECONDS: f32 = 0.5;
+const MAX_FILMSTRIP_SECONDS: f32 = 15.0;
+/// Default inter-frame interval in milliseconds for live burst `screen_history` captures.
+const DEFAULT_FILMSTRIP_INTERVAL_MS: u64 = 450;
+const MIN_FILMSTRIP_INTERVAL_MS: u64 = 50;
+const MAX_FILMSTRIP_INTERVAL_MS: u64 = 2_000;
+/// Maximum logical point radius for live-AX near-miss coordinate click snapping.
+const NEAR_MISS_SNAP_RADIUS_PT: f32 = 10.0;
+/// Interactive control count threshold below which browsers/sheets/canvas apps escalate to
+/// `1920px` sharp screenshots.
+const SHARP_ESCALATION_THIN_AX_THRESHOLD: usize = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ScreenHistorySpec {
+    Buffered { seconds: f32, max_frames: usize },
+    Burst { frames: usize, interval_ms: u64 },
+}
+
+fn encode_screen_history_step(
+    seconds: Option<f32>,
+    frames: Option<u64>,
+    interval_ms: Option<u64>,
+) -> ActionStep {
+    let clamped_frames = frames
+        .map(|n| (n as usize).clamp(MIN_FILMSTRIP_FRAMES, MAX_FILMSTRIP_FRAMES))
+        .unwrap_or(DEFAULT_FILMSTRIP_FRAMES);
+    let (target, label) = if interval_ms.is_some() || (frames.is_some() && seconds.is_none()) {
+        let clamped_interval = interval_ms
+            .unwrap_or(DEFAULT_FILMSTRIP_INTERVAL_MS)
+            .clamp(MIN_FILMSTRIP_INTERVAL_MS, MAX_FILMSTRIP_INTERVAL_MS);
+        (
+            format!("{SCREEN_HISTORY_TARGET_PREFIX}burst:{clamped_frames}:{clamped_interval}"),
+            format!("screen_history {clamped_frames} frames @ {clamped_interval}ms"),
+        )
+    } else {
+        let clamped_seconds = seconds
+            .filter(|s| s.is_finite())
+            .unwrap_or(DEFAULT_FILMSTRIP_SECONDS)
+            .clamp(MIN_FILMSTRIP_SECONDS, MAX_FILMSTRIP_SECONDS);
+        (
+            format!("{SCREEN_HISTORY_TARGET_PREFIX}buf:{clamped_seconds:.2}:{clamped_frames}"),
+            format!("screen_history last {clamped_seconds:.1}s ({clamped_frames} frames)"),
+        )
+    };
+    ActionStep::new(ActionKind::KeyCombo, target).with_label(label)
+}
+
+fn parse_screen_history_target(target: &str) -> Option<ScreenHistorySpec> {
+    let rest = target.trim().strip_prefix(SCREEN_HISTORY_TARGET_PREFIX)?;
+    if let Some(burst) = rest.strip_prefix("burst:") {
+        let (frames_str, interval_str) = burst.split_once(':')?;
+        let frames = frames_str
+            .parse::<usize>()
+            .ok()?
+            .clamp(MIN_FILMSTRIP_FRAMES, MAX_FILMSTRIP_FRAMES);
+        let interval_ms = interval_str
+            .parse::<u64>()
+            .ok()?
+            .clamp(MIN_FILMSTRIP_INTERVAL_MS, MAX_FILMSTRIP_INTERVAL_MS);
+        return Some(ScreenHistorySpec::Burst {
+            frames,
+            interval_ms,
+        });
+    }
+    if let Some(buf) = rest.strip_prefix("buf:") {
+        let (sec_str, max_str) = buf.split_once(':')?;
+        let seconds = sec_str
+            .parse::<f32>()
+            .ok()
+            .filter(|s| s.is_finite())?
+            .clamp(MIN_FILMSTRIP_SECONDS, MAX_FILMSTRIP_SECONDS);
+        let max_frames = max_str
+            .parse::<usize>()
+            .ok()?
+            .clamp(MIN_FILMSTRIP_FRAMES, MAX_FILMSTRIP_FRAMES);
+        return Some(ScreenHistorySpec::Buffered {
+            seconds,
+            max_frames,
+        });
+    }
+    None
+}
+
+/// Last executed pointer coordinate tracked for post-click visual calibration feedback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LastPointerAction {
+    logical_x: f32,
+    logical_y: f32,
+    kind: &'static str,
+}
+
+fn format_last_pointer_note(
+    action: Option<LastPointerAction>,
+    mapping: Option<ScreenMapping>,
+) -> Option<String> {
+    let action = action?;
+    if !action.logical_x.is_finite() || !action.logical_y.is_finite() {
+        return None;
+    }
+    if let Some((nx, ny)) =
+        mapping.and_then(|m| m.logical_to_norm1000(action.logical_x, action.logical_y))
+    {
+        return Some(format!(
+            "Last pointer action ({}) landed at norm1000 ({nx:.0},{ny:.0}) [logical ({:.0},{:.0})].",
+            action.kind, action.logical_x, action.logical_y
+        ));
+    }
+    Some(format!(
+        "Last pointer action ({}) landed at logical ({:.0},{:.0}).",
+        action.kind, action.logical_x, action.logical_y
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ResolvedClickTarget {
+    AxNode { id: u32, center: Option<(f32, f32)> },
+    OcrPoint { x: f32, y: f32 },
+}
+
+fn resolve_click_target_with_ocr<F>(
+    snapshot: &AxSnapshot,
+    label: &str,
+    frame: Option<&PngFrame>,
+    ocr_lookup: F,
+) -> Option<ResolvedClickTarget>
+where
+    F: FnOnce(&PngFrame, &str) -> Option<RectF>,
+{
+    if let Some(node) = find_node(&snapshot.nodes, label) {
+        return Some(ResolvedClickTarget::AxNode {
+            id: node.id,
+            center: anchor_point(&node.bounds),
+        });
+    }
+    let frame = frame?;
+    let rect = ocr_lookup(frame, label)?;
+    let (x, y) = anchor_point(&rect)?;
+    Some(ResolvedClickTarget::OcrPoint { x, y })
+}
+
+fn is_canvas_node_at_point(nodes: &[AxNode], x: f32, y: f32) -> bool {
+    for node in nodes {
+        let role_lower = node.role.to_ascii_lowercase();
+        let subrole_lower = node.subrole.as_deref().unwrap_or("").to_ascii_lowercase();
+        if (role_lower.contains("canvas")
+            || role_lower.contains("drawing")
+            || subrole_lower.contains("canvas")
+            || subrole_lower.contains("drawing"))
+            && node.bounds.contains(x, y)
+        {
+            return true;
+        }
+        if is_canvas_node_at_point(&node.children, x, y) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `(x, y)` targets a canvas or drawing surface where raw pixel coordinates
+/// matter and near-miss snapping must be skipped.
+fn is_canvas_or_drawing_surface(snapshot: &AxSnapshot, x: f32, y: f32) -> bool {
+    is_visual_canvas_app(&snapshot.app.name, &snapshot.window_title)
+        || is_canvas_node_at_point(&snapshot.nodes, x, y)
+}
+
+/// Snaps a near-miss logical coordinate click `(x, y)` within [`NEAR_MISS_SNAP_RADIUS_PT`] to
+/// the center of the nearest enabled interactive AX control, unless the target is a canvas or
+/// drawing surface.
+fn apply_near_miss_snap(snapshot: &AxSnapshot, x: f32, y: f32) -> (f32, f32, bool) {
+    if is_canvas_or_drawing_surface(snapshot, x, y) {
+        return (x, y, false);
+    }
+    match snap_near_miss_click(&snapshot.nodes, x, y, NEAR_MISS_SNAP_RADIUS_PT) {
+        Some((sx, sy)) => (sx, sy, true),
+        None => (x, y, false),
+    }
+}
+
 /// Shared per-task vision state so `PlatformStepExecutor::observe` and
 /// `LlmActionPlanner::next_plan` agree on when screenshots can be skipped.
 #[derive(Debug, Default, Clone)]
@@ -3085,6 +3300,9 @@ struct VisionState {
     last_world_fingerprint: Option<WorldFingerprint>,
     stalled: bool,
     last_rich_app: Option<String>,
+    last_sharp_app: Option<String>,
+    pending_filmstrip: Vec<TimestampedFrame>,
+    last_pointer_action: Option<LastPointerAction>,
     cv_watcher: SettleWatcher,
     last_cv_metrics: Option<FrameDiffMetrics>,
 }
@@ -3100,6 +3318,7 @@ struct PlatformStepExecutor {
     screen_map: ScreenMapSlot,
     snapshot_cache: Arc<Mutex<Option<CachedSnapshot>>>,
     screenshot_cache: ScreenshotCacheSlot,
+    screen_history: Arc<ScreenHistoryBuffer>,
     vision_state: VisionStateSlot,
     capture_screenshots: bool,
 }
@@ -3157,6 +3376,122 @@ impl PlatformStepExecutor {
         self.screen_map.lock().ok().and_then(|guard| *guard)
     }
 
+    fn record_last_pointer(&self, logical_x: f32, logical_y: f32, kind: &'static str) {
+        if !logical_x.is_finite() || !logical_y.is_finite() {
+            return;
+        }
+        if let Ok(mut vs) = self.vision_state.lock() {
+            vs.last_pointer_action = Some(LastPointerAction {
+                logical_x,
+                logical_y,
+                kind,
+            });
+        }
+    }
+
+    fn latest_screenshot_frame_for_ocr(&self) -> Option<PngFrame> {
+        if let Ok(guard) = self.screenshot_cache.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.captured_at.elapsed() <= ACTION_SNAPSHOT_MAX_AGE
+            && !cached.frame.png_bytes.is_empty()
+        {
+            return Some(cached.frame.clone());
+        }
+        if let Some(recent) = self.screen_history.latest()
+            && !recent.frame.png_bytes.is_empty()
+        {
+            return Some(recent.frame);
+        }
+        if self.capture_screenshots
+            && let Ok(frame) = self.backend.capture_sharp_png()
+            && !frame.png_bytes.is_empty()
+            && frame.width > 0
+            && frame.height > 0
+        {
+            self.screen_history.push(frame.clone());
+            return Some(frame);
+        }
+        None
+    }
+
+    fn resolve_click_target(
+        &self,
+        snapshot: &AxSnapshot,
+        label: &str,
+    ) -> Option<ResolvedClickTarget> {
+        let frame = if find_node(&snapshot.nodes, label).is_some() {
+            None
+        } else {
+            self.latest_screenshot_frame_for_ocr()
+        };
+        resolve_click_target_with_ocr(snapshot, label, frame.as_ref(), ocr_find_label)
+    }
+
+    async fn screen_history_step(
+        &self,
+        spec: ScreenHistorySpec,
+    ) -> Result<StepOutput, OrchestratorError> {
+        let mut frames = match spec {
+            ScreenHistorySpec::Buffered {
+                seconds,
+                max_frames,
+            } => {
+                let buffered = self.screen_history.recent_frames(seconds, max_frames);
+                if buffered.len() >= MIN_FILMSTRIP_FRAMES {
+                    buffered
+                } else {
+                    let interval_ms = ((f64::from(seconds) * 1000.0) / max_frames.max(1) as f64)
+                        .round()
+                        .clamp(150.0, 500.0) as u64;
+                    let history = Arc::clone(&self.screen_history);
+                    let backend = Arc::clone(&self.backend);
+                    tokio::task::spawn_blocking(move || {
+                        history.capture_filmstrip(&*backend, max_frames, interval_ms)
+                    })
+                    .await
+                    .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?
+                    .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?
+                }
+            }
+            ScreenHistorySpec::Burst {
+                frames: count,
+                interval_ms,
+            } => {
+                let history = Arc::clone(&self.screen_history);
+                let backend = Arc::clone(&self.backend);
+                tokio::task::spawn_blocking(move || {
+                    history.capture_filmstrip(&*backend, count, interval_ms)
+                })
+                .await
+                .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?
+                .map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?
+            }
+        };
+
+        frames.retain(|f| !f.frame.png_bytes.is_empty() && f.frame.width > 0 && f.frame.height > 0);
+        if frames.len() > MAX_FILMSTRIP_FRAMES {
+            let drain_count = frames.len() - MAX_FILMSTRIP_FRAMES;
+            frames.drain(..drain_count);
+        }
+        if frames.is_empty() {
+            return Ok(StepOutput::failed(
+                "screen_history could not capture any visual frames",
+            ));
+        }
+
+        let count = frames.len();
+        let span_ms = match (frames.first(), frames.last()) {
+            (Some(first), Some(last)) => last.timestamp_ms.saturating_sub(first.timestamp_ms),
+            _ => 0,
+        };
+        if let Ok(mut vs) = self.vision_state.lock() {
+            vs.pending_filmstrip = frames;
+        }
+        Ok(StepOutput::ok(format!(
+            "Captured {count} screen_history frames spanning {span_ms} ms for next vision turn"
+        )))
+    }
+
     async fn execute_step_inner(&self, step: &ActionStep) -> Result<StepOutput, OrchestratorError> {
         let _ = self.audio.play(TactileCue::Action);
         let _ = self.backend.set_pose(CuePose::Acting);
@@ -3181,6 +3516,9 @@ impl PlatformStepExecutor {
                 open_app_step(&step.target).await
             }
             ActionKind::KeyCombo => {
+                if let Some(spec) = parse_screen_history_target(&step.target) {
+                    return self.screen_history_step(spec).await;
+                }
                 if let Some(spec) = parse_semantic_wait_target(&step.target) {
                     return self.semantic_wait_step(&spec).await;
                 }
@@ -3252,6 +3590,7 @@ impl PlatformStepExecutor {
                     "Double click at ({x:.0}, {y:.0}) failed: {err}"
                 ))
             })?;
+        self.record_last_pointer(x, y, "double_click");
         Ok(StepOutput::ok(format!("Double-clicked ({x:.0}, {y:.0})")))
     }
 
@@ -3266,6 +3605,7 @@ impl PlatformStepExecutor {
                     "Right click at ({x:.0}, {y:.0}) failed: {err}"
                 ))
             })?;
+        self.record_last_pointer(x, y, "right_click");
         Ok(StepOutput::ok(format!("Right-clicked ({x:.0}, {y:.0})")))
     }
 
@@ -3410,6 +3750,7 @@ impl PlatformStepExecutor {
                     "Drag ({from_x:.0}, {from_y:.0}) to ({to_x:.0}, {to_y:.0}) failed: {err}"
                 ))
             })?;
+        self.record_last_pointer(to_x, to_y, "drag_end");
         Ok(StepOutput::ok(format!(
             "Dragged ({from_x:.0}, {from_y:.0}) to ({to_x:.0}, {to_y:.0})"
         )))
@@ -3473,39 +3814,65 @@ impl PlatformStepExecutor {
                 "Could not read the accessibility tree to find \"{label}\": {err}"
             ))
         })?;
-        let Some(node) = find_node(&snapshot.nodes, label) else {
+        let Some(resolved) = self.resolve_click_target(&snapshot, label) else {
             return Ok(StepOutput::failed(format!(
                 "Could not locate UI control \"{label}\" on screen. Inspect the attached screenshot and retry with concrete numeric coordinates like \"420,310\" (never literal \"x,y\") or an exact title from Controls."
             )));
         };
-        let center = anchor_point(&node.bounds);
-        if let Some((cx, cy)) = center {
-            self.cursor.show_click(cx, cy);
-        }
-        match self.backend.perform_press(node.id) {
-            Ok(()) => Ok(StepOutput::ok(match center {
-                Some((cx, cy)) => format!("Clicked \"{label}\" at ({cx:.0}, {cy:.0})"),
-                None => format!("Clicked \"{label}\""),
-            })),
-            Err(ax_err) => {
-                // Windows/Linux do not implement native AXPress, and some AX nodes reject
-                // AXPress even on macOS. Fall back to a real pointer click at the control's
-                // on-screen center instead of failing the whole task.
-                let Some((cx, cy)) = center else {
-                    return Err(OrchestratorError::ExecutorError(format!(
-                        "Could not press \"{label}\": {ax_err}; control has no on-screen bounds for a pointer fallback"
-                    )));
-                };
+        match resolved {
+            ResolvedClickTarget::OcrPoint { x, y } => {
+                self.cursor.show_click(x, y);
                 self.backend
-                    .click(cx, cy, MouseButton::Left)
+                    .click(x, y, MouseButton::Left)
                     .map_err(|click_err| {
                         OrchestratorError::ExecutorError(format!(
-                            "Could not press \"{label}\" ({ax_err}) and pointer click at ({cx:.0}, {cy:.0}) failed: {click_err}"
+                            "OCR fallback click for \"{label}\" at ({x:.0}, {y:.0}) failed: {click_err}"
                         ))
                     })?;
+                self.record_last_pointer(x, y, "click");
+                let _ = self.event_tx.send(RuntimeEvent::Log {
+                    message: format!("OCR fallback matched \"{label}\" at ({x:.0}, {y:.0})"),
+                });
                 Ok(StepOutput::ok(format!(
-                    "Clicked \"{label}\" at ({cx:.0}, {cy:.0}) via pointer fallback"
+                    "Clicked \"{label}\" at ({x:.0}, {y:.0}) via OCR fallback"
                 )))
+            }
+            ResolvedClickTarget::AxNode { id, center } => {
+                if let Some((cx, cy)) = center {
+                    self.cursor.show_click(cx, cy);
+                }
+                match self.backend.perform_press(id) {
+                    Ok(()) => {
+                        if let Some((cx, cy)) = center {
+                            self.record_last_pointer(cx, cy, "click");
+                        }
+                        Ok(StepOutput::ok(match center {
+                            Some((cx, cy)) => format!("Clicked \"{label}\" at ({cx:.0}, {cy:.0})"),
+                            None => format!("Clicked \"{label}\""),
+                        }))
+                    }
+                    Err(ax_err) => {
+                        // Windows/Linux do not implement native AXPress, and some AX nodes reject
+                        // AXPress even on macOS. Fall back to a real pointer click at the control's
+                        // on-screen center instead of failing the whole task.
+                        let Some((cx, cy)) = center else {
+                            return Err(OrchestratorError::ExecutorError(format!(
+                                "Could not press \"{label}\": {ax_err}; control has no on-screen bounds for a pointer fallback"
+                            )));
+                        };
+                        self.backend
+                            .click(cx, cy, MouseButton::Left)
+                            .map_err(|click_err| {
+                                OrchestratorError::ExecutorError(format!(
+                                    "Could not press \"{label}\" ({ax_err}) and pointer click at ({cx:.0}, {cy:.0}) failed: {click_err}"
+                                ))
+                            })?;
+                        self.record_last_pointer(cx, cy, "click");
+                        Ok(StepOutput::ok(format!(
+                            "Clicked \"{label}\" at ({cx:.0}, {cy:.0}) via pointer fallback"
+                        )))
+                    }
+                }
             }
         }
     }
@@ -3516,11 +3883,16 @@ impl PlatformStepExecutor {
         raw_x: f32,
         raw_y: f32,
     ) -> Result<StepOutput, OrchestratorError> {
-        let Some((x, y)) = resolve_click_point(raw_x, raw_y, self.current_mapping()) else {
+        let Some((base_x, base_y)) = resolve_click_point(raw_x, raw_y, self.current_mapping())
+        else {
             return Err(OrchestratorError::ExecutorError(format!(
                 "Invalid click coordinates \"{}\"",
                 step.target
             )));
+        };
+        let (x, y, snapped) = match self.snapshot_for_action().ok() {
+            Some(snapshot) => apply_near_miss_snap(&snapshot, base_x, base_y),
+            None => (base_x, base_y, false),
         };
         self.cursor.show_click(x, y);
         self.backend.click(x, y, MouseButton::Left).map_err(|err| {
@@ -3528,14 +3900,20 @@ impl PlatformStepExecutor {
                 "Pointer click at ({x:.0}, {y:.0}) failed: {err}"
             ))
         })?;
+        self.record_last_pointer(x, y, "click");
         let description = step
             .label
             .as_deref()
             .map(str::trim)
             .filter(|label| !label.is_empty())
             .unwrap_or_else(|| step.target.trim());
+        let snap_note = if snapped {
+            " (snapped to nearby AX control)"
+        } else {
+            ""
+        };
         Ok(StepOutput::ok(format!(
-            "Clicked \"{description}\" at ({x:.0}, {y:.0})"
+            "Clicked \"{description}\" at ({x:.0}, {y:.0}){snap_note}"
         )))
     }
 
@@ -3651,27 +4029,29 @@ impl StepExecutor for PlatformStepExecutor {
                 ));
             }
             // Peek per-task vision state so we can skip `capture_primary_png` entirely on
-            // zero-image turns (e.g. Turn 0 app/URL launch or consecutive rich-AX turns).
-            let (goal, observe_count, last_step_failed, stalled, last_rich_app) = this
-                .vision_state
-                .lock()
-                .map(|vs| {
-                    (
-                        vs.goal.clone(),
-                        vs.observe_count,
-                        vs.last_step_failed,
-                        vs.stalled,
-                        vs.last_rich_app.clone(),
-                    )
-                })
-                .unwrap_or_default();
+            // zero-image turns (e.g. Turn 0 app/URL launch or consecutive rich-AX turns),
+            // and immediately escalate to `1920px` sharp capture when warranted.
+            let (goal, observe_count, last_step_failed, stalled, last_rich_app, last_sharp_app) =
+                this.vision_state
+                    .lock()
+                    .map(|vs| {
+                        (
+                            vs.goal.clone(),
+                            vs.observe_count,
+                            vs.last_step_failed,
+                            vs.stalled,
+                            vs.last_rich_app.clone(),
+                            vs.last_sharp_app.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
 
             // Run AX tree walk, optional screenshot + display geometry capture, and focused
             // browser URL lookup concurrently inside a blocking worker so wall-clock
             // observation time is max(...) instead of the sequential sum.
             let backend = Arc::clone(&this.backend);
             let capture_screenshots = this.capture_screenshots;
-            let (snapshot_res, screenshot_pair, frontmost_res, browser_url_res) =
+            let (snapshot_res, screenshot_pair, used_sharp, frontmost_res, browser_url_res) =
                 tokio::task::spawn_blocking(move || {
                     let frontmost_res = backend.frontmost_app().ok();
                     let current_app = frontmost_res
@@ -3687,6 +4067,15 @@ impl StepExecutor for PlatformStepExecutor {
                             stalled,
                             last_rich_app.as_deref(),
                         );
+                    let use_sharp = should_capture
+                        && (last_step_failed
+                            || stalled
+                            || is_known_browser(current_app)
+                            || is_visual_canvas_app(current_app, "")
+                            || is_spreadsheet_or_sheet_app(current_app, "")
+                            || last_sharp_app.as_deref().is_some_and(|prev| {
+                                !current_app.is_empty() && prev.eq_ignore_ascii_case(current_app)
+                            }));
 
                     std::thread::scope(|s| {
                         let snap_handle = s.spawn(|| backend.snapshot_tree(SNAPSHOT_DEPTH));
@@ -3694,13 +4083,15 @@ impl StepExecutor for PlatformStepExecutor {
                             if !should_capture {
                                 return None;
                             }
-                            let frame = backend.capture_active_window_or_primary().ok().filter(
-                                |frame| {
-                                    !frame.png_bytes.is_empty()
-                                        && frame.width > 0
-                                        && frame.height > 0
-                                },
-                            )?;
+                            let frame = if use_sharp {
+                                backend.capture_sharp_png()
+                            } else {
+                                backend.capture_active_window_or_primary()
+                            }
+                            .ok()
+                            .filter(|frame| {
+                                !frame.png_bytes.is_empty() && frame.width > 0 && frame.height > 0
+                            })?;
                             let mapping = backend
                                 .display_bounds()
                                 .ok()
@@ -3716,6 +4107,7 @@ impl StepExecutor for PlatformStepExecutor {
                                 ))
                             }),
                             screen_handle.join().ok().flatten(),
+                            use_sharp,
                             frontmost_res,
                             url_handle.join().ok().flatten(),
                         )
@@ -3727,16 +4119,6 @@ impl StepExecutor for PlatformStepExecutor {
             let snapshot =
                 snapshot_res.map_err(|err| OrchestratorError::ExecutorError(err.to_string()))?;
             this.store_snapshot(snapshot.clone());
-            let observed_cv_luma = if let Some((frame, mapping)) = screenshot_pair {
-                let luma = LumaFrame::from_image_bytes(&frame.png_bytes);
-                this.store_screenshot(frame, mapping);
-                luma
-            } else {
-                if let Ok(mut guard) = this.screenshot_cache.lock() {
-                    *guard = None;
-                }
-                None
-            };
 
             let app_name = if !snapshot.app.name.trim().is_empty() {
                 snapshot.app.name.clone()
@@ -3754,10 +4136,61 @@ impl StepExecutor for PlatformStepExecutor {
                 .ok()
                 .and_then(|url| url.host_str().map(str::to_string))
                 .unwrap_or_default();
-            let visible_controls = collect_control_titles(&snapshot.nodes, 100);
+            let initial_mapping = screenshot_pair.as_ref().and_then(|(_, m)| *m);
+            let mut visible_controls =
+                collect_control_titles_with_mapping(&snapshot.nodes, 100, initial_mapping);
             let focused = find_focused_node(&snapshot.nodes);
             let focused_role = focused.map(|node| node.role.clone());
             let focused_value = focused.and_then(|node| node.value.clone());
+
+            // Post-AX sharp escalation: if the freshly read AX tree reveals a canvas/webarea
+            // or thin-AX browser/sheet/Electron window and we initially captured at 1280px,
+            // upgrade once to `capture_sharp_png()` (1920px).
+            let need_sharp = should_use_sharp_capture(
+                &app_name,
+                &window_title,
+                &page_url,
+                &snapshot.nodes,
+                &visible_controls,
+                last_step_failed,
+                stalled,
+            );
+            let screenshot_pair = if need_sharp && !used_sharp && screenshot_pair.is_some() {
+                let backend = Arc::clone(&this.backend);
+                let upgraded = tokio::task::spawn_blocking(move || {
+                    let frame = backend.capture_sharp_png().ok().filter(|frame| {
+                        !frame.png_bytes.is_empty() && frame.width > 0 && frame.height > 0
+                    })?;
+                    let mapping = backend
+                        .display_bounds()
+                        .ok()
+                        .and_then(|display| ScreenMapping::from_frame(&frame, &display));
+                    Some((frame, mapping))
+                })
+                .await
+                .ok()
+                .flatten();
+                upgraded.or(screenshot_pair)
+            } else {
+                screenshot_pair
+            };
+            let final_mapping = screenshot_pair.as_ref().and_then(|(_, m)| *m);
+            if final_mapping != initial_mapping {
+                visible_controls =
+                    collect_control_titles_with_mapping(&snapshot.nodes, 100, final_mapping);
+            }
+
+            let observed_cv_luma = if let Some((frame, mapping)) = screenshot_pair {
+                let luma = LumaFrame::from_image_bytes(&frame.png_bytes);
+                this.screen_history.push(frame.clone());
+                this.store_screenshot(frame, mapping);
+                luma
+            } else {
+                if let Ok(mut guard) = this.screenshot_cache.lock() {
+                    *guard = None;
+                }
+                None
+            };
 
             if let Ok(mut vs) = this.vision_state.lock() {
                 if let Some(luma) = observed_cv_luma {
@@ -3779,6 +4212,11 @@ impl StepExecutor for PlatformStepExecutor {
                     && count_titled_interactive_controls(&visible_controls)
                         >= RICH_AX_MIN_INTERACTIVE_CONTROLS;
                 vs.last_rich_app = if is_rich && !app_name.is_empty() {
+                    Some(app_name.clone())
+                } else {
+                    None
+                };
+                vs.last_sharp_app = if need_sharp && !app_name.is_empty() {
                     Some(app_name.clone())
                 } else {
                     None
@@ -4024,14 +4462,15 @@ const PLANNER_SYSTEM_PROMPT: &str = concat!(
     "Shapes:\n",
     "1) {\"status\":\"done\",\"summary\":\"concise result for the user\"}\n",
     "2) {\"status\":\"steps\",\"steps\":[{\"op\":\"press\",\"target\":\"exact visible control title\"}]}\n",
-    "Allowed ops: press (click a visible control by its exact accessibility title; prefer titles; only when no listed control matches, output concrete numeric coordinates like \"420,310\" as described in the screenshot note, never literal placeholders like \"x,y\"), ",
-    "drag (drag the pointer from start to end: {\"op\":\"drag\",\"from\":\"120,240\",\"to\":\"420,360\"} using concrete numeric coordinates from the screenshot or Controls; use drag to draw on canvases, move sliders, or reorder items), ",
+    "Allowed ops: press (click a visible control by its exact accessibility title; prefer titles; only when no listed control matches, output concrete normalized 0..1000 integer coordinates like \"420,310\" where 0,0 is top-left and 1000,1000 is bottom-right of the attached screenshot, never literal placeholders like \"x,y\"), ",
+    "drag (drag the pointer from start to end: {\"op\":\"drag\",\"from\":\"120,240\",\"to\":\"420,360\"} using normalized 0..1000 integer coordinates relative to the attached screenshot or Controls; use drag to draw on canvases, move sliders, or reorder items), ",
     "type_text (put the words to type in \"text\"; include \"target\" only when the current screen state lists a field with that exact visible title; does not submit), ",
     "In a browser, focus the address bar with key \"Cmd+L\", then type_text the URL or search query with no target, then key \"Return\". ",
     "key (only keyboard chords such as Return, Tab, Escape, Cmd+K, Cmd+N; never an app or button name; Cmd maps to the platform modifier on Windows/Linux), ",
     "open_app (target is the application name), open_url (url is the address), ",
     "wait_for (target is pipe-separated text like \"Save|Done\" to wait for locally; optional timeout_ms), ",
-    "wait_gone (target is pipe-separated text like \"Uploading|Loading\" to wait until it disappears locally; optional timeout_ms). ",
+    "wait_gone (target is pipe-separated text like \"Uploading|Loading\" to wait until it disappears locally; optional timeout_ms), ",
+    "screen_history (inspect recent motion, animations, or changing UI over time: {\"op\":\"screen_history\",\"seconds\":2} to review buffered frames or {\"op\":\"screen_history\",\"frames\":4,\"interval_ms\":450} to capture a 2-6 frame burst for the next turn). ",
     "If the goal names or requires an application that is not the current frontmost App (for example Safari when Google Chrome or Finder is active), ALWAYS call open_app for the requested application first; never refuse, give up, or return done on turn 1 just because a different app is currently active. ",
     "Use wait_for or wait_gone inside a batch whenever waiting for a dialog, download, or page load instead of burning another turn. ",
     "To scroll, use key \"PageDown\"/\"PageUp\"/\"Down\"/\"Up\". ",
@@ -4073,22 +4512,30 @@ impl PlannerConversation {
         }
     }
 
-    fn build_messages(
+    fn build_messages_with_filmstrip(
         &self,
         current_user_text: String,
         current_image: Option<ImageAttachment>,
+        filmstrip_images: Vec<ImageAttachment>,
     ) -> Vec<LlmMessage> {
         let max_prior_turns = PLANNER_HISTORY_MAX_TURNS.saturating_sub(1);
         let prior_start = self.turns.len().saturating_sub(max_prior_turns);
         let prior_slice: Vec<&PlannerTurn> = self.turns.iter().skip(prior_start).collect();
 
-        // Collect up to PLANNER_HISTORY_MAX_IMAGES screenshots in chronological order
-        // (older retained screenshots -> current screenshot) and attach them to the
-        // current user message so all providers (including those that only forward
-        // images from the latest user turn) deliver visual history while prior turns
-        // stay byte-identical for prompt-caching stability.
+        // When a `screen_history` filmstrip was captured, attach its 2..=6 chronological frames
+        // directly (plus the current screenshot if space remains up to MAX_FILMSTRIP_FRAMES).
+        // Otherwise collect up to PLANNER_HISTORY_MAX_IMAGES screenshots in chronological order
+        // (older retained screenshots -> current screenshot) and attach them to the current user
+        // message so prior turns stay byte-identical for prompt-caching stability.
         let mut recent_images: Vec<ImageAttachment> = Vec::new();
-        if let Some(current_img) = current_image {
+        if !filmstrip_images.is_empty() {
+            recent_images.extend(filmstrip_images.into_iter().take(MAX_FILMSTRIP_FRAMES));
+            if recent_images.len() < MAX_FILMSTRIP_FRAMES
+                && let Some(current_img) = current_image
+            {
+                recent_images.push(current_img);
+            }
+        } else if let Some(current_img) = current_image {
             let max_prior_images = PLANNER_HISTORY_MAX_IMAGES.saturating_sub(1);
             let mut prior_imgs: Vec<ImageAttachment> = prior_slice
                 .iter()
@@ -4236,13 +4683,33 @@ impl ActionPlanner for LlmActionPlanner {
                 ("History", summary)
             };
 
-            let stalled = self
+            let (stalled, last_step_failed, pending_filmstrip, last_pointer_action) = self
                 .vision_state
                 .lock()
-                .map(|vs| vs.stalled)
-                .unwrap_or(false);
-            let attach_screenshot = supports_images(&self.model)
-                && should_attach_screenshot(goal, state, history, stalled);
+                .map(|mut vs| {
+                    let filmstrip = std::mem::take(&mut vs.pending_filmstrip);
+                    (
+                        vs.stalled,
+                        vs.last_step_failed,
+                        filmstrip,
+                        vs.last_pointer_action,
+                    )
+                })
+                .unwrap_or((false, false, Vec::new(), None));
+            let model_supports_images = supports_images(&self.model);
+            let attach_screenshot = model_supports_images
+                && (!pending_filmstrip.is_empty()
+                    || should_attach_screenshot(goal, state, history, stalled));
+
+            let fallback_use_sharp = should_use_sharp_capture(
+                &state.frontmost_app,
+                &state.window_title,
+                &state.page_url,
+                &[],
+                &state.visible_controls,
+                last_step_failed || last_step_failed_or_repeated(history),
+                stalled,
+            );
 
             // Reuse the screenshot already captured in parallel during `observe()` when fresh,
             // falling back to an off-thread capture only when needed and not already cached.
@@ -4255,13 +4722,16 @@ impl ActionPlanner for LlmActionPlanner {
                         tokio::task::spawn_blocking(move || {
                             std::thread::scope(|s| {
                                 let frame_handle = s.spawn(|| {
-                                    backend.capture_active_window_or_primary().ok().filter(
-                                        |frame| {
-                                            !frame.png_bytes.is_empty()
-                                                && frame.width > 0
-                                                && frame.height > 0
-                                        },
-                                    )
+                                    let captured = if fallback_use_sharp {
+                                        backend.capture_sharp_png()
+                                    } else {
+                                        backend.capture_active_window_or_primary()
+                                    };
+                                    captured.ok().filter(|frame| {
+                                        !frame.png_bytes.is_empty()
+                                            && frame.width > 0
+                                            && frame.height > 0
+                                    })
                                 });
                                 let bounds_handle = s.spawn(|| backend.display_bounds().ok());
                                 let frame = frame_handle.join().ok().flatten();
@@ -4284,9 +4754,35 @@ impl ActionPlanner for LlmActionPlanner {
                 *slot = mapping;
             }
 
+            let filmstrip_images: Vec<ImageAttachment> = if model_supports_images {
+                pending_filmstrip
+                    .iter()
+                    .filter(|f| !f.frame.png_bytes.is_empty())
+                    .take(MAX_FILMSTRIP_FRAMES)
+                    .map(|f| ImageAttachment::from_bytes_auto(&f.frame.png_bytes))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let filmstrip_note = if !filmstrip_images.is_empty() {
+                let t0 = pending_filmstrip.first().map_or(0, |f| f.timestamp_ms);
+                let offsets: Vec<String> = pending_filmstrip
+                    .iter()
+                    .take(filmstrip_images.len())
+                    .map(|f| format!("+{}ms", f.timestamp_ms.saturating_sub(t0)))
+                    .collect();
+                Some(format!(
+                    "Filmstrip: {} chronological frames attached ({}, oldest to newest).",
+                    filmstrip_images.len(),
+                    offsets.join(", ")
+                ))
+            } else {
+                None
+            };
+
             let screenshot_note = match (&screenshot, mapping) {
                 (Some(frame), Some(_)) => format!(
-                    "Screenshot: {}x{}px (use numeric coords like \"420,310\" in screenshot pixels for press/drag; never literal \"x,y\").",
+                    "Screenshot: {}x{}px (ALL \"x,y\" coords in Controls and press/drag are normalized 0..1000 integers: 0,0=top-left, 1000,1000=bottom-right; never literal \"x,y\").",
                     frame.width, frame.height
                 ),
                 (Some(frame), None) => format!(
@@ -4295,6 +4791,7 @@ impl ActionPlanner for LlmActionPlanner {
                 ),
                 (None, _) => "No screenshot (AX-only turn; use exact control titles or numeric coords from Controls).".to_string(),
             };
+            let last_pointer_note = format_last_pointer_note(last_pointer_action, mapping);
             let focused_note = match (&state.focused_role, &state.focused_value) {
                 (Some(role), Some(value)) if !value.is_empty() => {
                     format!(
@@ -4321,9 +4818,16 @@ impl ActionPlanner for LlmActionPlanner {
             if !focused_note.is_empty() {
                 user_text.push_str(&focused_note);
             }
-            user_text.push_str(&format!(
-                "\nControls:\n{controls_block}\n{screenshot_note}\n{history_header}:\n{history_summary}"
-            ));
+            user_text.push_str(&format!("\nControls:\n{controls_block}\n{screenshot_note}"));
+            if let Some(note) = &last_pointer_note {
+                user_text.push('\n');
+                user_text.push_str(note);
+            }
+            if let Some(note) = &filmstrip_note {
+                user_text.push('\n');
+                user_text.push_str(note);
+            }
+            user_text.push_str(&format!("\n{history_header}:\n{history_summary}"));
 
             let current_image = screenshot
                 .as_ref()
@@ -4331,11 +4835,19 @@ impl ActionPlanner for LlmActionPlanner {
             let mut messages = self
                 .conversation
                 .lock()
-                .map(|conv| conv.build_messages(user_text.clone(), current_image.clone()))
+                .map(|conv| {
+                    conv.build_messages_with_filmstrip(
+                        user_text.clone(),
+                        current_image.clone(),
+                        filmstrip_images.clone(),
+                    )
+                })
                 .unwrap_or_else(|_| {
                     let mut fallback = vec![LlmMessage::system(PLANNER_SYSTEM_PROMPT)];
                     let mut msg = LlmMessage::user(user_text.clone());
-                    if let Some(img) = current_image.clone() {
+                    if !filmstrip_images.is_empty() {
+                        msg = msg.with_images(filmstrip_images.clone());
+                    } else if let Some(img) = current_image.clone() {
                         msg = msg.with_image(img);
                     }
                     fallback.push(msg);
@@ -4733,6 +5245,79 @@ fn is_visual_canvas_app(frontmost_app: &str, window_title: &str) -> bool {
     VISUAL_APPS.iter().any(|name| app.contains(name))
 }
 
+/// Returns `true` for spreadsheet and dense tabular sheet applications where `1920px` sharp
+/// screenshots help distinguish small cell grids and toolbar buttons.
+fn is_spreadsheet_or_sheet_app(frontmost_app: &str, window_title: &str) -> bool {
+    let app = frontmost_app.trim().to_ascii_lowercase();
+    let title = window_title.trim().to_ascii_lowercase();
+    const SHEET_APPS: &[&str] = &[
+        "numbers",
+        "microsoft excel",
+        "excel",
+        "libreoffice calc",
+        "openoffice calc",
+        "sheets",
+    ];
+    if SHEET_APPS.iter().any(|name| app.contains(name)) {
+        return true;
+    }
+    const SHEET_EXTS: &[&str] = &[".xlsx", ".xls", ".csv", ".ods", ".numbers"];
+    SHEET_EXTS.iter().any(|ext| title.contains(ext))
+}
+
+/// Returns `true` when the AX tree contains a web area or canvas/drawing surface node.
+fn has_canvas_or_webarea(nodes: &[AxNode]) -> bool {
+    for node in nodes {
+        let role = node.role.to_ascii_lowercase();
+        let subrole = node.subrole.as_deref().unwrap_or("").to_ascii_lowercase();
+        if role == "axwebarea"
+            || role.contains("canvas")
+            || role.contains("webarea")
+            || subrole.contains("canvas")
+            || subrole.contains("webarea")
+        {
+            return true;
+        }
+        if has_canvas_or_webarea(&node.children) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Decides whether to automatically upgrade screenshot capture from `1280px` fast JPEG to
+/// `capture_sharp_png()` (`1920px` sharp JPEG).
+///
+/// Triggers when:
+/// - the previous step failed or the loop stalled (e.g. after a missed click), OR
+/// - the active window is a browser, canvas, sheet, or Electron/visual app with thin AX controls
+///   (`< 15` titled interactive controls) or a webarea/canvas surface.
+fn should_use_sharp_capture(
+    frontmost_app: &str,
+    window_title: &str,
+    page_url: &str,
+    ax_nodes: &[AxNode],
+    visible_controls: &[String],
+    last_step_failed: bool,
+    stalled: bool,
+) -> bool {
+    if last_step_failed || stalled {
+        return true;
+    }
+    let _ = page_url;
+    let has_web_or_canvas = has_canvas_or_webarea(ax_nodes);
+    let is_dense_surface = is_known_browser(frontmost_app)
+        || is_visual_canvas_app(frontmost_app, window_title)
+        || is_spreadsheet_or_sheet_app(frontmost_app, window_title)
+        || has_web_or_canvas;
+    if !is_dense_surface {
+        return false;
+    }
+    has_web_or_canvas
+        || is_visual_canvas_app(frontmost_app, window_title)
+        || count_titled_interactive_controls(visible_controls) < SHARP_ESCALATION_THIN_AX_THRESHOLD
+}
+
 /// Counts high-signal titled interactive controls in `visible_controls` (excluding generic
 /// macOS traffic-light window chrome buttons).
 fn count_titled_interactive_controls(visible_controls: &[String]) -> usize {
@@ -4748,6 +5333,7 @@ fn count_titled_interactive_controls(visible_controls: &[String]) -> usize {
         "[search] ",
         "[combo] ",
         "[slider] ",
+        "[date] ",
         "[item] ",
     ];
     const WINDOW_CHROME: &[&str] = &[
@@ -5046,6 +5632,12 @@ struct RawStepJson {
     #[serde(default, deserialize_with = "de_opt_u64")]
     timeout_ms: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_f32")]
+    seconds: Option<f32>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    frames: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    interval_ms: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
     x: Option<f32>,
     #[serde(default, deserialize_with = "de_opt_f32")]
     y: Option<f32>,
@@ -5246,6 +5838,7 @@ const SAFE_FUZZY_REPAIR_OPS: &[&str] = &[
     "drag",
     "wait_for",
     "wait_gone",
+    "screen_history",
 ];
 
 /// High-risk op tokens that must NEVER be produced or matched via fuzzy repair.
@@ -5324,13 +5917,19 @@ fn normalize_and_repair_op_name(raw: &str) -> String {
         "open_application" | "launch_app" | "launch_application" => "open_app",
         "wait_until" => "wait_for",
         "wait_until_gone" | "wait_disappear" => "wait_gone",
+        "filmstrip" | "screen_filmstrip" | "capture_filmstrip" | "history_frames" => {
+            "screen_history"
+        }
         other => other,
     };
     // Already a known exact op, kind, ignored token, or high-risk token: do not fuzzy-rewrite.
     if action_kind_from_op_name(canonical).is_some()
         || action_kind_from_kind_name(canonical).is_some()
         || is_ignored_action_token(canonical)
-        || matches!(canonical, "drag" | "wait_for" | "wait_gone")
+        || matches!(
+            canonical,
+            "drag" | "wait_for" | "wait_gone" | "screen_history"
+        )
         || HIGH_RISK_OP_TOKENS.contains(&canonical)
     {
         return canonical.to_string();
@@ -5362,8 +5961,10 @@ fn normalize_and_repair_op_name(raw: &str) -> String {
 
 fn is_recognized_action_op(raw: &str) -> bool {
     let repaired = normalize_and_repair_op_name(raw);
-    matches!(repaired.as_str(), "drag" | "wait_for" | "wait_gone")
-        || action_kind_from_op_name(&repaired).is_some()
+    matches!(
+        repaired.as_str(),
+        "drag" | "wait_for" | "wait_gone" | "screen_history"
+    ) || action_kind_from_op_name(&repaired).is_some()
         || action_kind_from_kind_name(&repaired).is_some()
 }
 
@@ -5382,6 +5983,9 @@ fn coerce_stringified_scalar(key: &str, value: &mut serde_json::Value) {
         "timeout_ms",
         "delay_ms",
         "duration_ms",
+        "seconds",
+        "frames",
+        "interval_ms",
         "width",
         "height",
     ];
@@ -5422,6 +6026,7 @@ fn repair_step_object(obj: &mut serde_json::Map<String, serde_json::Value>) {
     // Normalize camelCase step keys into snake_case equivalents.
     const KEY_ALIASES: &[(&str, &str)] = &[
         ("timeoutMs", "timeout_ms"),
+        ("intervalMs", "interval_ms"),
         ("fromX", "from_x"),
         ("fromY", "from_y"),
         ("toX", "to_x"),
@@ -5627,6 +6232,14 @@ fn parse_plan_strict(
                     )?);
                     continue;
                 }
+                if is_screen_history_action_raw(raw_step.kind.as_deref(), raw_step.op.as_deref()) {
+                    parsed_steps.push(encode_screen_history_step(
+                        raw_step.seconds,
+                        raw_step.frames,
+                        raw_step.interval_ms,
+                    ));
+                    continue;
+                }
                 if is_drag_action_raw(raw_step.kind.as_deref(), raw_step.op.as_deref()) {
                     parsed_steps.push(parse_drag_step(raw_step)?);
                     continue;
@@ -5649,6 +6262,22 @@ fn parse_plan_strict(
             })
         }
     }
+}
+
+fn is_screen_history_action_raw(kind: Option<&str>, op: Option<&str>) -> bool {
+    for raw in [kind, op].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(
+            canonical_action_token(trimmed).as_str(),
+            "screen_history" | "filmstrip" | "screen_filmstrip" | "capture_filmstrip"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_drag_action_raw(kind: Option<&str>, op: Option<&str>) -> bool {
@@ -5899,6 +6528,7 @@ fn compact_role_tag(node: &AxNode) -> &'static str {
         "textfield" | "textarea" | "securetextfield" | "edit" => "input",
         "combobox" => "combo",
         "slider" | "incrementor" => "slider",
+        "datetimearea" => "date",
         "statictext" | "heading" => "text",
         "image" => "img",
         _ if control_press_priority(node) > 0 => "item",
@@ -5934,7 +6564,12 @@ fn sanitize_compact_text(raw: &str, max_chars: usize) -> String {
     out
 }
 
+#[cfg(test)]
 fn format_compact_control(node: &AxNode) -> String {
+    format_compact_control_with_mapping(node, None)
+}
+
+fn format_compact_control_with_mapping(node: &AxNode, mapping: Option<ScreenMapping>) -> String {
     use std::fmt::Write as _;
 
     let tag = compact_role_tag(node);
@@ -5959,8 +6594,18 @@ fn format_compact_control(node: &AxNode) -> String {
             .contains("secure");
     if is_secure {
         out.push_str(" val=\"[redacted]\"");
-    } else if let Some(val) = node.value.as_deref() {
-        let clean_val = sanitize_compact_text(val, 80);
+    } else if let Some(val) = node
+        .value
+        .as_deref()
+        .map(std::borrow::Cow::Borrowed)
+        .or_else(|| {
+            (node.role == "AXDateTimeArea")
+                .then(|| format_datetime_area_summary(&node.children))
+                .flatten()
+                .map(std::borrow::Cow::Owned)
+        })
+    {
+        let clean_val = sanitize_compact_text(&val, 80);
         if !clean_val.is_empty() && clean_val != title {
             out.push_str(" val=\"");
             out.push_str(&clean_val);
@@ -5982,14 +6627,33 @@ fn format_compact_control(node: &AxNode) -> String {
     }
 
     if let Some((cx, cy)) = anchor_point(&node.bounds) {
-        let _ = write!(out, " ({cx:.0},{cy:.0})");
+        let (fx, fy) = match mapping.and_then(|m| m.logical_to_norm1000(cx, cy)) {
+            Some((nx, ny)) => (nx, ny),
+            None => (cx, cy),
+        };
+        let _ = write!(out, " ({fx:.0},{fy:.0})");
     }
 
     out
 }
 
+#[cfg(test)]
 fn collect_control_titles(nodes: &[AxNode], limit: usize) -> Vec<String> {
-    fn visit(nodes: &[AxNode], out: &mut Vec<String>, limit: usize, interactive_pass: bool) {
+    collect_control_titles_with_mapping(nodes, limit, None)
+}
+
+fn collect_control_titles_with_mapping(
+    nodes: &[AxNode],
+    limit: usize,
+    mapping: Option<ScreenMapping>,
+) -> Vec<String> {
+    fn visit(
+        nodes: &[AxNode],
+        out: &mut Vec<String>,
+        limit: usize,
+        interactive_pass: bool,
+        mapping: Option<ScreenMapping>,
+    ) {
         for node in nodes {
             if out.len() >= limit {
                 return;
@@ -6007,18 +6671,18 @@ fn collect_control_titles(nodes: &[AxNode], limit: usize) -> Vec<String> {
                     !is_interactive
                 })
             {
-                out.push(format_compact_control(node));
+                out.push(format_compact_control_with_mapping(node, mapping));
             }
-            visit(&node.children, out, limit, interactive_pass);
+            visit(&node.children, out, limit, interactive_pass, mapping);
         }
     }
 
     // Interactive controls come first so text-heavy pages never crowd them out of the
     // model's 100-entry visible-controls budget; static/context nodes fill any remainder.
     let mut out = Vec::new();
-    visit(nodes, &mut out, limit, true);
+    visit(nodes, &mut out, limit, true, mapping);
     if out.len() < limit {
-        visit(nodes, &mut out, limit, false);
+        visit(nodes, &mut out, limit, false, mapping);
     }
     out
 }
@@ -6039,7 +6703,7 @@ fn control_press_priority(node: &AxNode) -> i32 {
         "button" | "link" | "menuitem" | "menubutton" | "checkbox" | "radiobutton" | "tab"
         | "popupbutton" | "switch" | "toolbarbutton" | "disclosuretriangle" | "hyperlink" => 20,
         "textfield" | "textarea" | "searchfield" | "combobox" | "slider" | "incrementor"
-        | "edit" => 10,
+        | "edit" | "datetimearea" => 10,
         _ => 0,
     }
 }
@@ -6106,10 +6770,13 @@ fn find_node_with_bonus<'a, F: Fn(&AxNode) -> i32>(
     best.map(|(_, node)| node)
 }
 
-/// Best visible control matching `target`: prefers pressable controls over same-titled
-/// static text so clicking "Search" on a page with a "Search" heading hits the button.
+/// Best visible control matching `target`: uses `HC-1B`'s `find_ax_node_by_label` (which gives
+/// `in_popup` priority and Unicode fuzzy matching) and falls back to alias-aware matching
+/// (e.g. `"smart search field"` <-> `"address bar"`), preferring interactive controls over
+/// same-titled static text.
 fn find_node<'a>(nodes: &'a [AxNode], target: &str) -> Option<&'a AxNode> {
-    find_node_with_bonus(nodes, target, &|_| 0)
+    find_ax_node_by_label(nodes, target)
+        .or_else(|| find_node_with_bonus(nodes, target, &|n| if n.in_popup { 50 } else { 0 }))
 }
 
 /// Best match for typing: strongly prefers editable text fields over buttons that happen
@@ -7459,7 +8126,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // Screenshot-pixel -> logical-point coordinate scaling
+    // Unified 0..1000 normalized -> logical-point coordinate scaling
     // ---------------------------------------------------------------------
 
     #[test]
@@ -7467,19 +8134,19 @@ mod tests {
         let frame = PngFrame::new(3024, 1964, 2.0, Vec::new());
         let display = DisplayBounds::new(RectF::new(0.0, 0.0, 1512.0, 982.0), 2.0);
         let mapping = ScreenMapping::from_frame(&frame, &display).unwrap();
-        let (x, y) = resolve_click_point(1512.0, 982.0, Some(mapping)).unwrap();
+        let (x, y) = resolve_click_point(500.0, 500.0, Some(mapping)).unwrap();
         assert!(
             (x - 756.0).abs() < 0.01 && (y - 491.0).abs() < 0.01,
             "got {x},{y}"
         );
 
-        // Offset primary display origin + fractional pixel scale.
-        let frame2 = PngFrame::new(2000, 1000, 1.0, Vec::new());
+        // Offset primary display origin + normalized 0..1000 mapping.
+        let frame2 = PngFrame::new(1920, 1080, 1.0, Vec::new());
         let display2 = DisplayBounds::new(RectF::new(100.0, 50.0, 1000.0, 500.0), 1.0);
         let mapping2 = ScreenMapping::from_frame(&frame2, &display2).unwrap();
-        let (x, y) = resolve_click_point(1000.0, 500.0, Some(mapping2)).unwrap();
+        let (x, y) = resolve_click_point(500.0, 500.0, Some(mapping2)).unwrap();
         assert!((x - 600.0).abs() < 0.01 && (y - 300.0).abs() < 0.01);
-        // Out-of-image coordinates are clamped into the screen.
+        // Out-of-range coordinates above 1000 are clamped into the screen.
         let (x, y) = resolve_click_point(99999.0, 99999.0, Some(mapping2)).unwrap();
         assert_eq!((x, y), (1100.0, 550.0));
 
@@ -7506,8 +8173,8 @@ mod tests {
         let mock = Arc::new(MockPlatform::new());
         let backend: Arc<dyn PlatformBackend> = mock.clone();
         let mapping = ScreenMapping {
-            pixel_width: 2.0,
-            pixel_height: 2.0,
+            pixel_width: 1920.0,
+            pixel_height: 1200.0,
             origin_x: 0.0,
             origin_y: 0.0,
             logical_width: 1440.0,
@@ -7515,7 +8182,7 @@ mod tests {
         };
         let executor = test_executor(backend, Some(mapping));
         let out = executor
-            .execute_step(&ActionStep::new(ActionKind::Click, "1,1"))
+            .execute_step(&ActionStep::new(ActionKind::Click, "500,500"))
             .await
             .unwrap();
         assert!(out.succeeded);
@@ -7714,6 +8381,7 @@ mod tests {
             screen_map: Arc::new(Mutex::new(screen_map)),
             snapshot_cache: Arc::new(Mutex::new(None)),
             screenshot_cache: Arc::new(Mutex::new(None)),
+            screen_history: Arc::new(ScreenHistoryBuffer::with_default_capacity()),
             vision_state: Arc::new(Mutex::new(VisionState::default())),
             capture_screenshots: false,
         }
@@ -9799,13 +10467,13 @@ mod tests {
             Some((10.0, 20.0, 30.0, 40.0))
         );
 
-        // Execute drag step through PlatformStepExecutor with 2x Retina ScreenMapping.
+        // Execute drag step through PlatformStepExecutor with unified 0..1000 ScreenMapping.
         let platform = Arc::new(MockPlatform::new());
         let executor = test_executor(
             platform.clone(),
             Some(ScreenMapping {
-                pixel_width: 2880.0,
-                pixel_height: 1800.0,
+                pixel_width: 1920.0,
+                pixel_height: 1200.0,
                 origin_x: 0.0,
                 origin_y: 0.0,
                 logical_width: 1440.0,
@@ -9817,10 +10485,10 @@ mod tests {
         assert_eq!(
             platform.recorded_inputs(),
             vec![RecordedInput::Drag {
-                from_x: 50.0,
-                from_y: 100.0,
-                to_x: 150.0,
-                to_y: 200.0,
+                from_x: 144.0,
+                from_y: 180.0,
+                to_x: 432.0,
+                to_y: 360.0,
                 duration_ms: 0,
             }]
         );
@@ -10143,5 +10811,484 @@ Done explaining."#;
         }
 
         server.join();
+    }
+
+    #[tokio::test]
+    async fn screen_history_op_parses_executes_and_attaches_multi_frame_filmstrip() {
+        assert!(PLANNER_SYSTEM_PROMPT.contains("\"op\":\"screen_history\""));
+
+        // 1. Buffered form: {"op":"screen_history","seconds":2}
+        let buffered_plan = parse_plan_strict(
+            r#"{"status":"steps","steps":[{"op":"screen_history","seconds":2}]}"#,
+            None,
+        )
+        .expect("buffered screen_history must parse");
+        let buffered_step = match buffered_plan {
+            PlannerOutput::Steps { steps, .. } => {
+                assert_eq!(steps.len(), 1);
+                steps.into_iter().next().unwrap()
+            }
+            other => panic!("expected steps, got {other:?}"),
+        };
+        assert_eq!(
+            parse_screen_history_target(&buffered_step.target),
+            Some(ScreenHistorySpec::Buffered {
+                seconds: 2.0,
+                max_frames: DEFAULT_FILMSTRIP_FRAMES,
+            })
+        );
+
+        // 2. Burst form: {"op":"screen_history","frames":4,"interval_ms":450}
+        let burst_plan = parse_plan_strict(
+            r#"{"status":"steps","steps":[{"op":"screen_history","frames":4,"interval_ms":450}]}"#,
+            None,
+        )
+        .expect("burst screen_history must parse");
+        let burst_step = match burst_plan {
+            PlannerOutput::Steps { steps, .. } => {
+                assert_eq!(steps.len(), 1);
+                steps.into_iter().next().unwrap()
+            }
+            other => panic!("expected steps, got {other:?}"),
+        };
+        assert_eq!(
+            parse_screen_history_target(&burst_step.target),
+            Some(ScreenHistorySpec::Burst {
+                frames: 4,
+                interval_ms: 450,
+            })
+        );
+
+        // 3. Execute burst (with short 50ms interval) and verify next planner turn attaches 4+ frames.
+        let fast_burst_plan = parse_plan_strict(
+            r#"{"status":"steps","steps":[{"op":"screen_history","frames":4,"interval_ms":50}]}"#,
+            None,
+        )
+        .unwrap();
+        let fast_step = match fast_burst_plan {
+            PlannerOutput::Steps { steps, .. } => steps.into_iter().next().unwrap(),
+            other => panic!("expected steps, got {other:?}"),
+        };
+
+        let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatform::new());
+        let executor = test_executor(Arc::clone(&backend), None);
+        let out = executor.execute_step(&fast_step).await.unwrap();
+        assert!(out.succeeded, "screen_history step should succeed: {out:?}");
+        assert!(out.summary.contains("4 screen_history frames"));
+
+        let pending_count = executor
+            .vision_state
+            .lock()
+            .unwrap()
+            .pending_filmstrip
+            .len();
+        assert_eq!(pending_count, 4);
+
+        // Wire the same VisionState into LlmActionPlanner and verify multi-image attachment.
+        let server = MockLlmServer::start(vec![MockSseResponse::Sse {
+            body: r#"{"status":"done","summary":"Observed animation across 4 frames."}"#.into(),
+            input_tokens: 200,
+            output_tokens: 18,
+        }]);
+        let client = LlmClient::new(
+            LlmProvider::Custom {
+                base_url: server.base_url.clone(),
+            },
+            "",
+        )
+        .unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let planner = LlmActionPlanner {
+            client,
+            model: "deepseek/deepseek-v4.1-flash-1214".into(),
+            backend: Arc::clone(&backend),
+            event_tx: TaskEventSink {
+                tx,
+                wake: None,
+                generation: Arc::new(AtomicU64::new(1)),
+                task_generation: 1,
+            },
+            screen_map: Arc::new(Mutex::new(None)),
+            screenshot_cache: Arc::new(Mutex::new(None)),
+            vision_state: Arc::clone(&executor.vision_state),
+            conversation: Mutex::new(PlannerConversation::default()),
+        };
+        let state = WorldState {
+            frontmost_app: "Safari".into(),
+            window_title: "Animation".into(),
+            ..Default::default()
+        };
+        let _ = planner
+            .next_plan("watch the progress bar", &state, &[])
+            .await
+            .unwrap();
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let user_parts = requests[0]["messages"][1]["content"].as_array().unwrap();
+        let image_parts = user_parts
+            .iter()
+            .filter(|p| p["type"] == "image_url")
+            .count();
+        assert!(
+            (4..=MAX_FILMSTRIP_FRAMES).contains(&image_parts),
+            "expected 4..=6 filmstrip images attached, got {image_parts}"
+        );
+        let user_text = user_parts.iter().find(|p| p["type"] == "text").unwrap()["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            user_text.contains("Filmstrip: 4 chronological frames attached"),
+            "expected filmstrip timestamp header in user text, got: {user_text}"
+        );
+        assert!(
+            executor
+                .vision_state
+                .lock()
+                .unwrap()
+                .pending_filmstrip
+                .is_empty(),
+            "pending_filmstrip should be drained after planner turn"
+        );
+        server.join();
+    }
+
+    #[test]
+    fn sharp_1920px_escalation_triggers_for_thin_ax_browsers_sheets_canvas_and_failures() {
+        let rich_controls: Vec<String> = (0..20)
+            .map(|i| format!("[btn] \"Action {i}\" (100,100)"))
+            .collect();
+        let thin_controls: Vec<String> = (0..5)
+            .map(|i| format!("[btn] \"Btn {i}\" (100,100)"))
+            .collect();
+
+        // Rich native app with >= 15 controls and no failure stays on fast 1280px capture.
+        assert!(!should_use_sharp_capture(
+            "Finder",
+            "Documents",
+            "",
+            &[],
+            &rich_controls,
+            false,
+            false,
+        ));
+
+        // Right after a failed step or stall -> always escalates to 1920px sharp capture.
+        assert!(should_use_sharp_capture(
+            "Finder",
+            "Documents",
+            "",
+            &[],
+            &rich_controls,
+            true,
+            false,
+        ));
+        assert!(should_use_sharp_capture(
+            "Finder",
+            "Documents",
+            "",
+            &[],
+            &rich_controls,
+            false,
+            true,
+        ));
+
+        // Browser with thin AX controls (< 15) -> escalates to 1920px.
+        assert!(should_use_sharp_capture(
+            "Google Chrome",
+            "Dashboard",
+            "https://example.com",
+            &[],
+            &thin_controls,
+            false,
+            false,
+        ));
+
+        // Spreadsheet app with thin AX controls -> escalates to 1920px.
+        assert!(should_use_sharp_capture(
+            "Numbers",
+            "Budget.numbers",
+            "",
+            &[],
+            &thin_controls,
+            false,
+            false,
+        ));
+
+        // Canvas/Electron app -> escalates to 1920px even with >= 15 chrome controls.
+        assert!(should_use_sharp_capture(
+            "Figma",
+            "Design",
+            "",
+            &[],
+            &rich_controls,
+            false,
+            false,
+        ));
+
+        // Any app exposing an AXCanvas / AXWebArea node -> escalates to 1920px.
+        let webarea = ax_node(
+            "AXWebArea",
+            "",
+            rect(0.0, 0.0, 1200.0, 800.0),
+            false,
+            vec![],
+        );
+        assert!(should_use_sharp_capture(
+            "CustomApp",
+            "Workspace",
+            "",
+            &[webarea],
+            &rich_controls,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn ocr_click_fallback_resolves_when_ax_lookup_misses_and_prefers_in_popup_ax_first() {
+        let mut bg_submit = ax_node(
+            "AXButton",
+            "Submit ↗",
+            rect(50.0, 50.0, 80.0, 30.0),
+            false,
+            vec![],
+        );
+        bg_submit.id = 10;
+        bg_submit.actions = vec!["AXPress".into()];
+        let mut popup_submit = ax_node(
+            "AXButton",
+            "Submit ↗",
+            rect(300.0, 200.0, 80.0, 30.0),
+            false,
+            vec![],
+        );
+        popup_submit.id = 20;
+        popup_submit.in_popup = true;
+        popup_submit.actions = vec!["AXPress".into()];
+
+        let snapshot = AxSnapshot {
+            app: cue_platform::AppInfo {
+                name: "Safari".into(),
+                bundle_id: Some("com.apple.Safari".into()),
+                pid: Some(42),
+            },
+            window_title: "Form".into(),
+            browser_url: None,
+            nodes: vec![bg_submit, popup_submit],
+        };
+        let frame = PngFrame {
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            png_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        };
+
+        // 1. AX lookup succeeds with Unicode fuzzy match ("Submit" -> "Submit ↗") and prefers in_popup.
+        let hit = resolve_click_target_with_ocr(&snapshot, "Submit", Some(&frame), |_, _| {
+            panic!("OCR should not be called when AX matches")
+        });
+        assert_eq!(
+            hit,
+            Some(ResolvedClickTarget::AxNode {
+                id: 20,
+                center: Some((340.0, 215.0)),
+            })
+        );
+
+        // 2. When AX misses ("Erase E"), falls back to Vision OCR bounding-box center.
+        let ocr_hit =
+            resolve_click_target_with_ocr(&snapshot, "Erase E", Some(&frame), |_, query| {
+                assert_eq!(query, "Erase E");
+                Some(rect(600.0, 400.0, 80.0, 24.0))
+            });
+        assert_eq!(
+            ocr_hit,
+            Some(ResolvedClickTarget::OcrPoint { x: 640.0, y: 412.0 })
+        );
+    }
+
+    #[test]
+    fn near_miss_10pt_snap_hits_nearby_ax_control_but_skips_canvas_surfaces() {
+        let mut btn = ax_node(
+            "AXButton",
+            "Save",
+            rect(200.0, 100.0, 80.0, 30.0),
+            false,
+            vec![],
+        );
+        btn.id = 1;
+        btn.actions = vec!["AXPress".into()];
+
+        let browser_snap = AxSnapshot {
+            app: cue_platform::AppInfo {
+                name: "Safari".into(),
+                bundle_id: Some("com.apple.Safari".into()),
+                pid: Some(1),
+            },
+            window_title: "Editor".into(),
+            browser_url: None,
+            nodes: vec![btn.clone()],
+        };
+
+        // 6pt left of button edge (x=194, y=115) -> snaps to button center (240, 115).
+        let (sx, sy, snapped) = apply_near_miss_snap(&browser_snap, 194.0, 115.0);
+        assert!(snapped, "click within 10pt of button should snap");
+        assert!((sx - 240.0).abs() < 0.01 && (sy - 115.0).abs() < 0.01);
+
+        // 25pt away -> does NOT snap.
+        let (rx, ry, snapped_far) = apply_near_miss_snap(&browser_snap, 175.0, 115.0);
+        assert!(!snapped_far);
+        assert!((rx - 175.0).abs() < 0.01 && (ry - 115.0).abs() < 0.01);
+
+        // Canvas app (Figma) -> MUST skip snap even when within 10pt.
+        let canvas_app_snap = AxSnapshot {
+            app: cue_platform::AppInfo {
+                name: "Figma".into(),
+                bundle_id: Some("com.figma.Desktop".into()),
+                pid: Some(2),
+            },
+            window_title: "Canvas".into(),
+            browser_url: None,
+            nodes: vec![btn.clone()],
+        };
+        let (cx, cy, snapped_canvas_app) = apply_near_miss_snap(&canvas_app_snap, 194.0, 115.0);
+        assert!(
+            !snapped_canvas_app,
+            "near-miss snap must be skipped on canvas apps"
+        );
+        assert!((cx - 194.0).abs() < 0.01 && (cy - 115.0).abs() < 0.01);
+
+        // Explicit AXCanvas node covering the click point in a browser -> MUST skip snap.
+        let canvas_node = ax_node("AXCanvas", "", rect(0.0, 0.0, 800.0, 600.0), false, vec![]);
+        let web_canvas_snap = AxSnapshot {
+            app: cue_platform::AppInfo {
+                name: "Google Chrome".into(),
+                bundle_id: Some("com.google.Chrome".into()),
+                pid: Some(3),
+            },
+            window_title: "Drawing".into(),
+            browser_url: None,
+            nodes: vec![canvas_node, btn],
+        };
+        let (wx, wy, snapped_web_canvas) = apply_near_miss_snap(&web_canvas_snap, 194.0, 115.0);
+        assert!(
+            !snapped_web_canvas,
+            "near-miss snap must be skipped when point is on an AXCanvas node"
+        );
+        assert!((wx - 194.0).abs() < 0.01 && (wy - 115.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn last_pointer_calibration_echo_and_datetime_area_segments_format_cleanly() {
+        let mapping = ScreenMapping {
+            pixel_width: 1920.0,
+            pixel_height: 1080.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 1440.0,
+            logical_height: 810.0,
+        };
+        let note = format_last_pointer_note(
+            Some(LastPointerAction {
+                logical_x: 720.0,
+                logical_y: 405.0,
+                kind: "click",
+            }),
+            Some(mapping),
+        )
+        .expect("pointer calibration note");
+        assert_eq!(
+            note,
+            "Last pointer action (click) landed at norm1000 (500,500) [logical (720,405)]."
+        );
+
+        let mut month = ax_node(
+            "AXTextField",
+            "month",
+            rect(10.0, 10.0, 24.0, 20.0),
+            false,
+            vec![],
+        );
+        month.value = Some("12".into());
+        let mut day = ax_node(
+            "AXTextField",
+            "day",
+            rect(36.0, 10.0, 24.0, 20.0),
+            false,
+            vec![],
+        );
+        day.value = Some("29".into());
+        let mut dt = ax_node(
+            "AXDateTimeArea",
+            "Due Date",
+            rect(10.0, 10.0, 100.0, 20.0),
+            false,
+            vec![],
+        );
+        dt.children = vec![month, day];
+
+        let formatted = format_compact_control(&dt);
+        assert!(
+            formatted.starts_with("[date] \"Due Date\""),
+            "got: {formatted}"
+        );
+        assert!(
+            formatted.contains("12") && formatted.contains("29"),
+            "got: {formatted}"
+        );
+        assert_eq!(count_titled_interactive_controls(&[formatted]), 1);
+    }
+
+    #[test]
+    fn norm1000_round_trip_and_ax_control_formatting_stay_consistent() {
+        assert!(PLANNER_SYSTEM_PROMPT.contains("0..1000"));
+
+        // Full-display 1920x1080 frame over an offset 1440x900 logical display.
+        let full = ScreenMapping {
+            pixel_width: 1920.0,
+            pixel_height: 1080.0,
+            origin_x: 200.0,
+            origin_y: 100.0,
+            logical_width: 1440.0,
+            logical_height: 900.0,
+        };
+        for &(lx, ly) in &[
+            (200.0_f32, 100.0_f32),
+            (560.0, 325.0),
+            (920.0, 550.0),
+            (1640.0, 1000.0),
+        ] {
+            let (nx, ny) = full.logical_to_norm1000(lx, ly).unwrap();
+            let (rlx, rly) = full.norm1000_to_logical(nx, ny).unwrap();
+            assert!(
+                (rlx - lx).abs() < 0.01 && (rly - ly).abs() < 0.01,
+                "round-trip mismatch for ({lx},{ly}) -> norm ({nx},{ny}) -> ({rlx},{rly})"
+            );
+        }
+
+        // Cropped active-window frame: AX control center formatted in 0..1000 maps back to exact
+        // logical center of the control.
+        let cropped = ScreenMapping {
+            pixel_width: 800.0,
+            pixel_height: 600.0,
+            origin_x: 100.0,
+            origin_y: 50.0,
+            logical_width: 800.0,
+            logical_height: 600.0,
+        };
+        let btn = ax_node(
+            "AXButton",
+            "Submit",
+            rect(260.0, 170.0, 80.0, 60.0),
+            false,
+            vec![],
+        );
+        let formatted = format_compact_control_with_mapping(&btn, Some(cropped));
+        assert_eq!(formatted, "[btn] \"Submit\" (250,250)");
+        let (rx, ry) = resolve_click_point(250.0, 250.0, Some(cropped)).unwrap();
+        assert!((rx - 300.0).abs() < 0.01 && (ry - 200.0).abs() < 0.01);
     }
 }

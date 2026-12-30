@@ -3427,9 +3427,14 @@ where
     F: FnOnce(&PngFrame, &str, Option<RectF>) -> Option<RectF>,
 {
     if let Some(node) = find_node(&snapshot.nodes, label) {
+        let center = if node.role == "AXDateTimeArea" {
+            date_time_first_segment_point(&node.bounds)
+        } else {
+            anchor_point(&node.bounds)
+        };
         return Some(ResolvedClickTarget::AxNode {
             id: node.id,
-            center: anchor_point(&node.bounds),
+            center,
         });
     }
     let frame = frame?;
@@ -4198,7 +4203,11 @@ impl PlatformStepExecutor {
                         reason: format!("Blocked typing into secure password field \"{label}\"."),
                     });
                 }
-                let anchor = anchor_point(&node.bounds);
+                let anchor = if node.role == "AXDateTimeArea" {
+                    date_time_first_segment_point(&node.bounds)
+                } else {
+                    anchor_point(&node.bounds)
+                };
                 if let Some((tx, ty)) = anchor {
                     self.cursor.show_type_text(tx, ty, &step.target);
                 }
@@ -4870,7 +4879,8 @@ const PLANNER_SYSTEM_PROMPT: &str = concat!(
     "screen_history (inspect recent motion, animations, or changing UI over time: {\"op\":\"screen_history\",\"seconds\":2} to review buffered frames or {\"op\":\"screen_history\",\"frames\":4,\"interval_ms\":450} to capture a 2-6 frame burst for the next turn). ",
     "If the goal names or requires an application that is not the current frontmost App (for example Safari when Google Chrome or Finder is active), ALWAYS call open_app for the requested application first; never refuse, give up, or return done on turn 1 just because a different app is currently active. ",
     "Use wait_for only for short visible text you expect to appear (such as a dialog, button, or status label) and wait_gone for transient loading text; prefer a direct action or screen_history when observing dynamic visuals or animations. ",
-    "For scrollable containers, use scroll over the container's (x,y) coordinates (or key \"PageDown\"/\"PageUp\"), then read the updated screenshot before answering or clicking revealed content. ",
+    "For scrollable containers, use scroll over the container's (x,y) coordinates (or key \"PageDown\"/\"PageUp\"), scrolling repeatedly until the visible content stops changing when reading the very bottom or top text, then read the updated screenshot before answering, clicking revealed content, or submitting. ",
+    "For multi-select toggle groups where at least one option must stay active, enable the desired option(s) before disabling the currently active default option. ",
     "For sliders ([slider]), drag strictly along the track axis (horizontal: change X at fixed Y; vertical: change Y at fixed X) or use \"ArrowLeft\"/\"ArrowRight\"/\"ArrowUp\"/\"ArrowDown\", and inspect the updated value before clicking Submit. ",
     "For date/time pickers ([date]), click the exact segment (hour, minute, AM/PM) or the left side of a time field for hour, type digits, press Tab to move to minute/AM-PM, and verify the displayed value before submitting or finishing. ",
     "For calendar or datepicker popups, click a visible day number in the calendar grid rather than only typing into a read-only date box, and commit inline list or reminder edits with Return before finishing. ",
@@ -7774,7 +7784,12 @@ fn format_compact_control_with_mapping(node: &AxNode, mapping: Option<ScreenMapp
         out.push_str(" [popup]");
     }
 
-    if let Some((cx, cy)) = anchor_point(&node.bounds) {
+    let point = if node.role == "AXDateTimeArea" {
+        date_time_first_segment_point(&node.bounds)
+    } else {
+        anchor_point(&node.bounds)
+    };
+    if let Some((cx, cy)) = point {
         let (fx, fy) = match mapping.and_then(|m| m.logical_to_norm1000(cx, cy)) {
             Some((nx, ny)) => (nx, ny),
             None => (cx, cy),
@@ -8225,6 +8240,24 @@ fn anchor_point(bounds: &cue_platform::RectF) -> Option<(f32, f32)> {
     } else {
         None
     }
+}
+
+/// Targets the first (leftmost) segment of a native `AXDateTimeArea` (`NSDatePicker`) container
+/// instead of its 50% horizontal center, which otherwise lands on the middle day/minute segment.
+/// Falls back to the standard geometric center for narrow bounds (`width < 24.0`).
+fn date_time_first_segment_point(bounds: &RectF) -> Option<(f32, f32)> {
+    if bounds.is_empty() || !bounds.width.is_finite() || !bounds.height.is_finite() {
+        return None;
+    }
+    let (x, y) = if bounds.width >= 24.0 {
+        (
+            bounds.x + bounds.width * 0.18,
+            bounds.y + bounds.height * 0.5,
+        )
+    } else {
+        bounds.center()
+    };
+    (x.is_finite() && y.is_finite()).then_some((x, y))
 }
 
 /// Returns `true` when an accessibility node represents a secure/password text field.
@@ -13985,5 +14018,128 @@ Done explaining."#;
             ocr_search_bounds_for_snapshot(&plain_snap),
             Some(rect(0.0, 0.0, 1200.0, 800.0))
         );
+    }
+
+    #[test]
+    fn datetime_area_first_segment_point_targets_left_segment_and_falls_back_for_narrow() {
+        // Wide AXDateTimeArea container targets ~18% from the left edge at vertical center.
+        let wide = rect(100.0, 200.0, 120.0, 24.0);
+        let (wx, wy) = date_time_first_segment_point(&wide).expect("wide bounds must resolve");
+        assert!((wx - 121.6).abs() < 0.01, "expected x ~= 121.6, got {wx}");
+        assert!((wy - 212.0).abs() < 0.01, "expected y ~= 212.0, got {wy}");
+
+        // Narrow bounds (< 24pt) fall back to standard geometric center.
+        let narrow = rect(100.0, 200.0, 20.0, 24.0);
+        let (nx, ny) = date_time_first_segment_point(&narrow).expect("narrow bounds must resolve");
+        assert!((nx - 110.0).abs() < 0.01, "expected x ~= 110.0, got {nx}");
+        assert!((ny - 212.0).abs() < 0.01, "expected y ~= 212.0, got {ny}");
+
+        // Empty or non-finite bounds return None.
+        assert_eq!(
+            date_time_first_segment_point(&rect(0.0, 0.0, 0.0, 24.0)),
+            None
+        );
+        assert_eq!(
+            date_time_first_segment_point(&rect(10.0, 10.0, f32::NAN, 24.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn datetime_area_container_emits_first_segment_coords_and_click_target_while_segments_keep_center()
+     {
+        let mapping = ScreenMapping {
+            pixel_width: 1000.0,
+            pixel_height: 1000.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 1000.0,
+            logical_height: 1000.0,
+        };
+
+        let mut hour = ax_node(
+            "AXTextField",
+            "hour",
+            rect(300.0, 300.0, 24.0, 24.0),
+            false,
+            vec![],
+        );
+        hour.value = Some("1".into());
+        let mut minute = ax_node(
+            "AXTextField",
+            "minute",
+            rect(340.0, 300.0, 24.0, 24.0),
+            false,
+            vec![],
+        );
+        minute.value = Some("00".into());
+
+        let mut dt = ax_node(
+            "AXDateTimeArea",
+            "Start Time",
+            rect(300.0, 300.0, 100.0, 24.0),
+            false,
+            vec![hour, minute],
+        );
+        dt.value = Some("1:00 AM".into());
+
+        // collect_control_titles_with_mapping emits (318,312) for the AXDateTimeArea container
+        // (300 + 100 * 0.18 = 318, 300 + 24 * 0.5 = 312), not the 50% center (350,312).
+        let controls = collect_control_titles_with_mapping(&[dt.clone()], 20, Some(mapping));
+        let dt_line = controls
+            .iter()
+            .find(|line| line.starts_with("[date] \"Start Time\""))
+            .expect("AXDateTimeArea line must be emitted");
+        assert!(
+            dt_line.ends_with(" (318,312)"),
+            "expected left-aligned first-segment coord (318,312), got: {dt_line}"
+        );
+        assert!(
+            dt_line.contains("hour=1@(312,312)") && dt_line.contains("minute=00@(352,312)"),
+            "child segments must retain their own exact centers: {dt_line}"
+        );
+
+        // resolve_click_target_with_ocr targets the first segment for the AXDateTimeArea container
+        // and the exact center for a directly matched child segment.
+        let snapshot = AxSnapshot {
+            app: cue_platform::AppInfo {
+                name: "Calendar".into(),
+                bundle_id: None,
+                pid: None,
+            },
+            window_title: "New Event".into(),
+            browser_url: None,
+            nodes: vec![dt],
+        };
+        match resolve_click_target_with_ocr(&snapshot, "Start Time", None, |_, _, _| None) {
+            Some(ResolvedClickTarget::AxNode {
+                center: Some((cx, cy)),
+                ..
+            }) => {
+                assert!((cx - 318.0).abs() < 0.01, "expected x ~= 318.0, got {cx}");
+                assert!((cy - 312.0).abs() < 0.01, "expected y ~= 312.0, got {cy}");
+            }
+            other => panic!("expected AxNode with first-segment point, got {other:?}"),
+        }
+        match resolve_click_target_with_ocr(&snapshot, "minute", None, |_, _, _| None) {
+            Some(ResolvedClickTarget::AxNode {
+                center: Some((cx, cy)),
+                ..
+            }) => {
+                assert!((cx - 352.0).abs() < 0.01, "expected x ~= 352.0, got {cx}");
+                assert!((cy - 312.0).abs() < 0.01, "expected y ~= 312.0, got {cy}");
+            }
+            other => panic!("expected AxNode with segment center, got {other:?}"),
+        }
+
+        // Verify concise toggle-group and full-scroll guidance in PLANNER_SYSTEM_PROMPT.
+        assert!(PLANNER_SYSTEM_PROMPT.contains("multi-select toggle groups"));
+        assert!(PLANNER_SYSTEM_PROMPT.contains("enable the desired option(s) before disabling"));
+        assert!(
+            PLANNER_SYSTEM_PROMPT
+                .contains("scrolling repeatedly until the visible content stops changing")
+        );
+        assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2014}'));
+        assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2013}'));
     }
 }

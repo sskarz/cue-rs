@@ -1267,6 +1267,21 @@ fn parse_coordinate_pair(raw: &str) -> bool {
     })
 }
 
+/// Returns `true` when `raw` is an opaque snapshot control ID (`c1`, `c2`, ...).
+fn parse_snapshot_control_id(raw: &str) -> bool {
+    let stripped = strip_format_characters(raw);
+    let trimmed = stripped.trim();
+    let Some(digits) = trimmed
+        .strip_prefix('c')
+        .or_else(|| trimmed.strip_prefix('C'))
+    else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<usize>().ok().is_some_and(|n| n >= 1)
+}
+
 fn matches_policy_token(candidate: &str, token: &str) -> bool {
     let candidate = candidate.trim().to_ascii_lowercase();
     let token = token.trim().to_ascii_lowercase();
@@ -1643,7 +1658,20 @@ impl SafetyGate {
         if let Some(label) = step.label.as_deref() {
             let trimmed = label.trim();
             if !trimmed.is_empty() {
-                out.push(trimmed);
+                if trimmed.contains(" | ") {
+                    for part in trimmed.split(" | ") {
+                        let part = part.trim();
+                        if !part.is_empty()
+                            && !parse_snapshot_control_id(part)
+                            && !out.contains(&part)
+                        {
+                            out.push(part);
+                        }
+                    }
+                }
+                if !parse_snapshot_control_id(trimmed) && !out.contains(&trimmed) {
+                    out.push(trimmed);
+                }
             }
         }
         let include_target = !matches!(
@@ -1662,6 +1690,8 @@ impl SafetyGate {
             if !target.is_empty()
                 && !target.starts_with("__cue_drag__:")
                 && !parse_coordinate_pair(target)
+                && !parse_snapshot_control_id(target)
+                && !out.contains(&target)
             {
                 out.push(target);
             }
@@ -1839,13 +1869,18 @@ impl SafetyGate {
                     }
                 }
                 let raw_target = Self::strip_pointer_action_prefix(&step.target);
+                let has_verified_label =
+                    step.label.as_deref().map(str::trim).is_some_and(|label| {
+                        !label.is_empty() && !parse_snapshot_control_id(label)
+                    });
                 if checkout_context
                     && (parse_coordinate_pair(raw_target)
-                        || raw_target.starts_with("__cue_drag__:"))
+                        || raw_target.starts_with("__cue_drag__:")
+                        || (parse_snapshot_control_id(raw_target) && !has_verified_label))
                 {
                     let target = step.target.trim();
                     return Some(SafetyRisk::absolute_checkout(
-                        "Coordinates clicked inside a checkout, payment, or financial page require explicit confirmation.",
+                        "Coordinates or unverified snapshot controls clicked inside a checkout, payment, or financial page require explicit confirmation.",
                         format!("Checkout action \"{target}\""),
                         target,
                         Some(target.to_string()),
@@ -3016,5 +3051,68 @@ mod tests {
             SafetyGate::evaluate_decision(&secret_double_click, &benign_ctx, &dangerous),
             SafetyDecision::HardBlock(_)
         ));
+    }
+
+    #[test]
+    fn opaque_snapshot_control_ids_in_checkout_context_require_absolute_confirmation() {
+        let checkout_ctx = SafetyOutboundContext {
+            frontmost_app: "Safari".into(),
+            window_title: "Checkout".into(),
+            page_host: "checkout.stripe.com".into(),
+            page_url: "https://checkout.stripe.com/c/pay/cs_live_123".into(),
+            dialog_text: None,
+        };
+        let dangerous = live_dangerously_settings();
+
+        for target in [
+            "c4",
+            "__cue_double_click__:c4",
+            "__cue_right_click__:c4",
+            "__cue_hover__:c4",
+        ] {
+            let unlabeled = ActionStep::new(ActionKind::Click, target);
+            match SafetyGate::evaluate_decision(&unlabeled, &checkout_ctx, &dangerous) {
+                SafetyDecision::RequireConfirmation(risk) => {
+                    assert!(
+                        risk.is_absolute_checkout_safeguard,
+                        "expected absolute checkout safeguard for unlabeled {target}"
+                    );
+                }
+                other => panic!("expected checkout confirmation for {target}, got {other:?}"),
+            }
+
+            let opaque_label = ActionStep::new(ActionKind::Click, target).with_label("c4");
+            match SafetyGate::evaluate_decision(&opaque_label, &checkout_ctx, &dangerous) {
+                SafetyDecision::RequireConfirmation(risk) => {
+                    assert!(
+                        risk.is_absolute_checkout_safeguard,
+                        "expected absolute checkout safeguard for opaque-labeled {target}"
+                    );
+                }
+                other => {
+                    panic!(
+                        "expected checkout confirmation for opaque-labeled {target}, got {other:?}"
+                    )
+                }
+            }
+        }
+
+        // Combined trusted + spoofed model label still triggers absolute checkout safeguard.
+        let spoofed = ActionStep::new(ActionKind::Click, "c4").with_label(
+            "Place Order | Totally benign very long description exceeding thirty-six chars",
+        );
+        match SafetyGate::evaluate_decision(&spoofed, &checkout_ctx, &dangerous) {
+            SafetyDecision::RequireConfirmation(risk) => {
+                assert!(risk.is_absolute_checkout_safeguard);
+            }
+            other => panic!("expected absolute checkout confirmation, got {other:?}"),
+        }
+
+        // Verified safe navigation label on cN in checkout context is allowed.
+        let safe_nav = ActionStep::new(ActionKind::Click, "c2").with_label("Back to cart");
+        assert_eq!(
+            SafetyGate::evaluate_decision(&safe_nav, &checkout_ctx, &dangerous),
+            SafetyDecision::Allow
+        );
     }
 }

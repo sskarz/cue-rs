@@ -1091,7 +1091,8 @@ fn is_input_or_checkbox_click(step: &ActionStep, state_before: &WorldState) -> b
     if step.kind != ActionKind::Click {
         return false;
     }
-    let target_lower = step.target.to_ascii_lowercase();
+    let raw_target = strip_pointer_action_prefix(&step.target);
+    let target_lower = raw_target.to_ascii_lowercase();
     let label_lower = step.label.as_deref().unwrap_or("").to_ascii_lowercase();
     const INPUT_KEYWORDS: &[&str] = &[
         "input",
@@ -1109,28 +1110,33 @@ fn is_input_or_checkbox_click(step: &ActionStep, state_before: &WorldState) -> b
         "combobox",
         "select",
     ];
+    const INPUT_ROLE_TAGS: &[&str] = &[
+        "input", "check", "radio", "slider", "combo", "switch", "search", "select",
+    ];
     if INPUT_KEYWORDS
         .iter()
         .any(|kw| contains_ascii_word(&target_lower, kw) || contains_ascii_word(&label_lower, kw))
     {
         return true;
     }
-    if let Some((cx, cy)) = parse_xy_pair(&step.target) {
+    if let Some(control_id) = parse_snapshot_control_id(raw_target) {
+        return find_visible_control_by_id(&state_before.visible_controls, control_id).is_some_and(
+            |control| {
+                let lower = control.to_ascii_lowercase();
+                let is_input_tag = extract_control_role_tag(&lower)
+                    .is_some_and(|tag| INPUT_ROLE_TAGS.contains(&tag));
+                is_input_tag
+                    || INPUT_KEYWORDS
+                        .iter()
+                        .any(|kw| contains_ascii_word(&lower, kw))
+            },
+        );
+    }
+    if let Some((cx, cy)) = parse_xy_pair(raw_target) {
         return state_before.visible_controls.iter().any(|control| {
             let lower = control.to_ascii_lowercase();
-            let is_input_tag = matches!(
-                extract_control_role_tag(&lower),
-                Some(
-                    "input"
-                        | "check"
-                        | "radio"
-                        | "slider"
-                        | "combo"
-                        | "switch"
-                        | "search"
-                        | "select"
-                )
-            );
+            let is_input_tag =
+                extract_control_role_tag(&lower).is_some_and(|tag| INPUT_ROLE_TAGS.contains(&tag));
             is_input_tag
                 && parse_trailing_control_xy(control)
                     .is_some_and(|(x, y)| (cx - x).abs() <= 40.0 && (cy - y).abs() <= 40.0)
@@ -1196,10 +1202,28 @@ fn is_entry_verb_phrase(raw: &str) -> bool {
         .any(|kw| contains_ascii_word(&cleaned, kw))
 }
 
+/// Strips internal encoded pointer action prefixes (`__cue_double_click__:`,
+/// `__cue_right_click__:`, `__cue_hover__:`) to expose the underlying target.
+fn strip_pointer_action_prefix(target: &str) -> &str {
+    let trimmed = target.trim();
+    for prefix in [
+        "__cue_double_click__:",
+        "__cue_right_click__:",
+        "__cue_hover__:",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
 /// Parses an opaque snapshot-scoped AX control ID (`c1`, `c2`, ...).
 fn parse_snapshot_control_id(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    let digits = trimmed.strip_prefix('c')?;
+    let digits = trimmed
+        .strip_prefix('c')
+        .or_else(|| trimmed.strip_prefix('C'))?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -1221,20 +1245,93 @@ fn find_visible_control_by_id<'a>(
     })
 }
 
+/// Resolves any opaque snapshot control ID (`c1..cN`, including inside encoded pointer prefixes)
+/// against `state.visible_controls` before `SafetyGate` evaluation.
+///
+/// When found, returns a safety-checked clone of `step` whose `label` combines the trusted
+/// control title/sensitive-role and any non-ID model-supplied label so `SafetyGate` always
+/// evaluates the true target. When missing or stale, returns an `Err` so execution fails closed.
+fn resolve_snapshot_control_for_safety(
+    step: &ActionStep,
+    state: &WorldState,
+) -> Result<ActionStep, String> {
+    let control_id = match step.kind {
+        ActionKind::Click | ActionKind::MenuAction | ActionKind::DialogResponse => {
+            parse_snapshot_control_id(strip_pointer_action_prefix(&step.target))
+        }
+        ActionKind::TypeText => step
+            .label
+            .as_deref()
+            .and_then(|label| parse_snapshot_control_id(strip_pointer_action_prefix(label))),
+        _ => None,
+    };
+
+    let Some(control_id) = control_id else {
+        return Ok(step.clone());
+    };
+
+    let Some(control) = find_visible_control_by_id(&state.visible_controls, control_id) else {
+        return Err(format!(
+            "Snapshot control '{}' was not found in the current visible controls (stale or missing ID). Re-observe the screen and select a valid visible control.",
+            control_id
+        ));
+    };
+
+    let trusted_title = extract_control_label(control).trim();
+    let lower_control = control.to_ascii_lowercase();
+    let sensitive_role = extract_control_role_tag(&lower_control).and_then(|role| {
+        if role == "secure" {
+            Some("secure text field")
+        } else if SafetyGate::is_sensitive_field_label(role) {
+            Some(role)
+        } else {
+            None
+        }
+    });
+
+    let mut label_parts: Vec<&str> = Vec::new();
+    if !trusted_title.is_empty() {
+        label_parts.push(trusted_title);
+    }
+    if let Some(role) = sensitive_role
+        && !label_parts.iter().any(|p| p.eq_ignore_ascii_case(role))
+    {
+        label_parts.push(role);
+    }
+    if let Some(model_label) = step.label.as_deref().map(str::trim)
+        && !model_label.is_empty()
+        && parse_snapshot_control_id(strip_pointer_action_prefix(model_label)).is_none()
+        && !label_parts
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(model_label))
+    {
+        label_parts.push(model_label);
+    }
+
+    let mut checked = step.clone();
+    checked.label = if label_parts.is_empty() {
+        None
+    } else {
+        Some(label_parts.join(" | "))
+    };
+    Ok(checked)
+}
+
 /// Returns `true` when `step` is an entry or navigation action (`OpenApp`, `OpenUrl`, or
 /// clicking an entry verb control) rather than substantive task work.
 fn is_entry_or_navigation_step(step: &ActionStep, state_before: &WorldState) -> bool {
     match step.kind {
         ActionKind::OpenApp | ActionKind::OpenUrl => true,
         ActionKind::Click if !is_drag_step(step) => {
-            if let Some(control_id) = parse_snapshot_control_id(&step.target) {
+            let raw_target = strip_pointer_action_prefix(&step.target);
+            if let Some(control_id) = parse_snapshot_control_id(raw_target) {
                 if step.label.as_deref().is_some_and(is_entry_verb_phrase) {
                     return true;
                 }
                 return find_visible_control_by_id(&state_before.visible_controls, control_id)
                     .is_some_and(is_entry_verb_phrase);
             }
-            if let Some((cx, cy)) = parse_xy_pair(&step.target) {
+            if let Some((cx, cy)) = parse_xy_pair(raw_target) {
                 if step.label.as_deref().is_some_and(is_entry_verb_phrase) {
                     return true;
                 }
@@ -1244,7 +1341,7 @@ fn is_entry_or_navigation_step(step: &ActionStep, state_before: &WorldState) -> 
                             .is_some_and(|(x, y)| (cx - x).abs() <= 40.0 && (cy - y).abs() <= 40.0)
                 });
             }
-            is_entry_verb_phrase(&step.target)
+            is_entry_verb_phrase(raw_target)
                 || step.label.as_deref().is_some_and(is_entry_verb_phrase)
         }
         _ => false,
@@ -1294,12 +1391,13 @@ fn is_terminal_commit_step(
     {
         return false;
     }
-    let target_lower = step.target.to_ascii_lowercase();
+    let raw_target = strip_pointer_action_prefix(&step.target);
+    let target_lower = raw_target.to_ascii_lowercase();
     let label_lower = step.label.as_deref().unwrap_or("").to_ascii_lowercase();
     if matches_terminal_commit_label(&target_lower) || matches_terminal_commit_label(&label_lower) {
         return true;
     }
-    if let Some(control_id) = parse_snapshot_control_id(&step.target) {
+    if let Some(control_id) = parse_snapshot_control_id(raw_target) {
         return find_visible_control_by_id(&state_before.visible_controls, control_id).is_some_and(
             |control| {
                 let lower = control.to_ascii_lowercase();
@@ -1307,7 +1405,7 @@ fn is_terminal_commit_step(
             },
         );
     }
-    if let Some((cx, cy)) = parse_xy_pair(&step.target) {
+    if let Some((cx, cy)) = parse_xy_pair(raw_target) {
         return state_before.visible_controls.iter().any(|control| {
             let lower = control.to_ascii_lowercase();
             matches_terminal_commit_label(&lower)
@@ -1360,7 +1458,8 @@ fn is_commit_action_step(
     ) {
         return false;
     }
-    let target_lower = step.target.to_ascii_lowercase();
+    let raw_target = strip_pointer_action_prefix(&step.target);
+    let target_lower = raw_target.to_ascii_lowercase();
     let label_lower = step.label.as_deref().unwrap_or("").to_ascii_lowercase();
     if COMMIT_ACTION_KEYWORDS
         .iter()
@@ -1368,7 +1467,7 @@ fn is_commit_action_step(
     {
         return true;
     }
-    if let Some(control_id) = parse_snapshot_control_id(&step.target) {
+    if let Some(control_id) = parse_snapshot_control_id(raw_target) {
         return find_visible_control_by_id(&state_before.visible_controls, control_id).is_some_and(
             |control| {
                 let lower = control.to_ascii_lowercase();
@@ -1379,7 +1478,7 @@ fn is_commit_action_step(
             },
         );
     }
-    if let Some((cx, cy)) = parse_xy_pair(&step.target) {
+    if let Some((cx, cy)) = parse_xy_pair(raw_target) {
         return state_before.visible_controls.iter().any(|control| {
             let lower = control.to_ascii_lowercase();
             let matches_commit = COMMIT_ACTION_KEYWORDS
@@ -1430,7 +1529,7 @@ fn commit_button_already_clicked(
     control: &str,
 ) -> bool {
     let control_xy = parse_trailing_control_xy(control);
-    executed_trace.iter().any(|(step, _)| {
+    executed_trace.iter().any(|(step, state_before)| {
         if matches!(step.kind, ActionKind::SubmitForm | ActionKind::SendMessage) {
             return true;
         }
@@ -1440,14 +1539,35 @@ fn commit_button_already_clicked(
         ) {
             return false;
         }
-        let target_lower = step.target.to_ascii_lowercase();
+        let raw_target = strip_pointer_action_prefix(&step.target);
+        let target_lower = raw_target.to_ascii_lowercase();
         let label_lower = step.label.as_deref().unwrap_or("").to_ascii_lowercase();
         if FORM_COMMIT_BUTTON_LABELS.iter().any(|kw| {
             contains_ascii_word(&target_lower, kw) || contains_ascii_word(&label_lower, kw)
         }) {
             return true;
         }
-        if let (Some((bx, by)), Some((cx, cy))) = (control_xy, parse_xy_pair(&step.target))
+        if let Some(control_id) = parse_snapshot_control_id(raw_target)
+            && let Some(resolved) =
+                find_visible_control_by_id(&state_before.visible_controls, control_id)
+        {
+            let lower = resolved.to_ascii_lowercase();
+            if FORM_COMMIT_BUTTON_LABELS
+                .iter()
+                .any(|kw| contains_ascii_word(&lower, kw))
+                && !contains_ascii_word(&lower, "disabled")
+            {
+                return true;
+            }
+            if let (Some((bx, by)), Some((cx, cy))) =
+                (control_xy, parse_trailing_control_xy(resolved))
+                && (cx - bx).abs() <= 40.0
+                && (cy - by).abs() <= 40.0
+            {
+                return true;
+            }
+        }
+        if let (Some((bx, by)), Some((cx, cy))) = (control_xy, parse_xy_pair(raw_target))
             && (cx - bx).abs() <= 40.0
             && (cy - by).abs() <= 40.0
         {
@@ -3175,26 +3295,37 @@ where
             });
             return Err(OrchestratorError::HardBlocked { reason });
         }
+        let checked_step = match resolve_snapshot_control_for_safety(step, state) {
+            Ok(resolved) => resolved,
+            Err(missing_err) => {
+                let output = StepOutput::failed(missing_err);
+                history.push(StepRecord {
+                    step: step.clone(),
+                    outcome: StepOutcome::Executed(output.clone()),
+                });
+                return Ok(output);
+            }
+        };
         let ctx = state.to_safety_context();
-        match SafetyGate::evaluate(step, &ctx, &self.settings) {
+        match SafetyGate::evaluate(&checked_step, &ctx, &self.settings) {
             SafetyDecision::Allow => {}
             SafetyDecision::HardBlock(risk) => {
-                if step.kind == ActionKind::OpenUrl
-                    && is_recoverable_local_path_open_url(&step.target)
+                if checked_step.kind == ActionKind::OpenUrl
+                    && is_recoverable_local_path_open_url(&checked_step.target)
                 {
                     let output = StepOutput::failed(format!(
                         "Blocked non-http(s) local path '{}' in open_url. Only http/https URLs are allowed in open_url; use Finder or keyboard shortcuts instead.",
-                        step.target.trim()
+                        checked_step.target.trim()
                     ));
                     history.push(StepRecord {
-                        step: step.clone(),
+                        step: checked_step,
                         outcome: StepOutcome::Executed(output.clone()),
                     });
                     return Ok(output);
                 }
                 let reason = risk.refusal();
                 history.push(StepRecord {
-                    step: step.clone(),
+                    step: checked_step,
                     outcome: StepOutcome::HardBlocked {
                         reason: reason.clone(),
                     },
@@ -3203,12 +3334,12 @@ where
             }
             SafetyDecision::RequireConfirmation(risk) => {
                 self.set_pose(CuePose::Confirming, pose_transitions);
-                match self.confirmer.confirm(step, &risk).await {
+                match self.confirmer.confirm(&checked_step, &risk).await {
                     ConfirmationResponse::Approved => {}
                     ConfirmationResponse::Denied { reason } => {
                         let reason = reason.unwrap_or_else(|| risk.reason.clone());
                         history.push(StepRecord {
-                            step: step.clone(),
+                            step: checked_step,
                             outcome: StepOutcome::Denied {
                                 reason: reason.clone(),
                             },
@@ -9074,6 +9205,277 @@ mod tests {
                 drag_exec.light_observes.load(Ordering::SeqCst),
                 0,
                 "expected zero light poll observes after {target}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_step_guarded_resolves_cn_controls_for_safety_and_fails_closed_when_stale() {
+        struct CountingExecutor {
+            executed: AtomicUsize,
+        }
+        impl StepExecutor for CountingExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                Box::pin(async { Ok(WorldState::default()) })
+            }
+            fn execute_step(
+                &self,
+                _step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.executed.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(StepOutput::ok("executed")) })
+            }
+        }
+
+        struct RecordingDenyConfirmer {
+            seen_labels: std::sync::Mutex<Vec<(Option<String>, bool)>>,
+        }
+        impl ConfirmationHandler for RecordingDenyConfirmer {
+            fn confirm(
+                &self,
+                step: &ActionStep,
+                risk: &crate::safety::SafetyRisk,
+            ) -> BoxFuture<'_, ConfirmationResponse> {
+                self.seen_labels
+                    .lock()
+                    .unwrap()
+                    .push((step.label.clone(), risk.is_absolute_checkout_safeguard));
+                Box::pin(async {
+                    ConfirmationResponse::Denied {
+                        reason: Some("denied in test".into()),
+                    }
+                })
+            }
+        }
+
+        struct DummyPlanner;
+        impl ActionPlanner for DummyPlanner {
+            fn next_plan<'a>(
+                &'a self,
+                _goal: &'a str,
+                _state: &'a WorldState,
+                _history: &'a [StepRecord],
+            ) -> BoxFuture<'a, Result<PlannerOutput, OrchestratorError>> {
+                Box::pin(async {
+                    Ok(PlannerOutput::Done {
+                        summary: "done".into(),
+                        usage: None,
+                    })
+                })
+            }
+        }
+
+        let state = WorldState {
+            frontmost_app: "Safari".into(),
+            window_title: "Store".into(),
+            page_url: "https://example.com/cart".into(),
+            visible_controls: vec![
+                "[c1 btn \"Place Order\" (500,720)]".into(),
+                "[c2 btn \"Pay Now\" (500,760)]".into(),
+                "[c3 input \"Password\" (300,240)]".into(),
+                "[c4 input \"CVV\" (300,280)]".into(),
+                "[c5 btn \"Delete\" (400,500)]".into(),
+                "[c6 secure (300,320)]".into(),
+            ],
+            ..Default::default()
+        };
+
+        // 1. Absolute checkout buttons via cN (even with live_dangerously and spoofed/missing label).
+        for (target, spoof_label, expected_sub) in [
+            ("c1", None, "Place Order"),
+            ("__cue_double_click__:c2", Some("Cancel"), "Pay Now"),
+        ] {
+            let exec = CountingExecutor {
+                executed: AtomicUsize::new(0),
+            };
+            let confirmer = RecordingDenyConfirmer {
+                seen_labels: std::sync::Mutex::new(Vec::new()),
+            };
+            let settings = AppSettings {
+                confirm_risky_actions: false,
+                live_dangerously: true,
+                ..AppSettings::default()
+            };
+            let mut orch = Orchestrator::new(
+                settings,
+                SpendingGuard::default(),
+                WorldModel::default(),
+                exec,
+                confirmer,
+                DummyPlanner,
+            );
+            let mut step = ActionStep::new(ActionKind::Click, target);
+            if let Some(lbl) = spoof_label {
+                step = step.with_label(lbl);
+            }
+            let mut history = Vec::new();
+            let mut poses = Vec::new();
+            let res = orch
+                .execute_step_guarded(&step, &state, &mut history, &mut poses)
+                .await;
+            assert!(
+                matches!(res, Err(OrchestratorError::UserDenied { .. })),
+                "expected checkout confirmation denial for {target}, got {res:?}"
+            );
+            assert_eq!(orch.executor.executed.load(Ordering::SeqCst), 0);
+            let seen = orch.confirmer.seen_labels.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert!(
+                seen[0].1,
+                "expected is_absolute_checkout_safeguard for {target}"
+            );
+            assert!(
+                seen[0]
+                    .0
+                    .as_deref()
+                    .is_some_and(|l| l.contains(expected_sub)),
+                "expected resolved label containing {expected_sub}, got {:?}",
+                seen[0].0
+            );
+        }
+
+        // 2. Sensitive fields via cN ("Password", "CVV", unlabeled secure role) MUST HardBlock.
+        for target in ["c3", "__cue_right_click__:c4", "c6"] {
+            let exec = CountingExecutor {
+                executed: AtomicUsize::new(0),
+            };
+            let confirmer = RecordingDenyConfirmer {
+                seen_labels: std::sync::Mutex::new(Vec::new()),
+            };
+            let settings = AppSettings {
+                confirm_risky_actions: false,
+                live_dangerously: true,
+                ..AppSettings::default()
+            };
+            let mut orch = Orchestrator::new(
+                settings,
+                SpendingGuard::default(),
+                WorldModel::default(),
+                exec,
+                confirmer,
+                DummyPlanner,
+            );
+            let step = ActionStep::new(ActionKind::Click, target);
+            let mut history = Vec::new();
+            let mut poses = Vec::new();
+            let res = orch
+                .execute_step_guarded(&step, &state, &mut history, &mut poses)
+                .await;
+            assert!(
+                matches!(res, Err(OrchestratorError::HardBlocked { .. })),
+                "expected HardBlock for sensitive control {target}, got {res:?}"
+            );
+            assert_eq!(orch.executor.executed.load(Ordering::SeqCst), 0);
+        }
+
+        // 3. Routine risky click ("Delete") via cN requires confirmation under default settings.
+        {
+            let exec = CountingExecutor {
+                executed: AtomicUsize::new(0),
+            };
+            let confirmer = RecordingDenyConfirmer {
+                seen_labels: std::sync::Mutex::new(Vec::new()),
+            };
+            let mut orch = Orchestrator::new(
+                AppSettings::default(),
+                SpendingGuard::default(),
+                WorldModel::default(),
+                exec,
+                confirmer,
+                DummyPlanner,
+            );
+            let step = ActionStep::new(ActionKind::Click, "__cue_hover__:c5");
+            let mut history = Vec::new();
+            let mut poses = Vec::new();
+            let res = orch
+                .execute_step_guarded(&step, &state, &mut history, &mut poses)
+                .await;
+            assert!(matches!(res, Err(OrchestratorError::UserDenied { .. })));
+            assert_eq!(orch.executor.executed.load(Ordering::SeqCst), 0);
+        }
+
+        // 4. Stale / missing c999 MUST fail closed with a recoverable error and zero execution.
+        {
+            let exec = CountingExecutor {
+                executed: AtomicUsize::new(0),
+            };
+            let confirmer = RecordingDenyConfirmer {
+                seen_labels: std::sync::Mutex::new(Vec::new()),
+            };
+            let mut orch = Orchestrator::new(
+                AppSettings::default(),
+                SpendingGuard::default(),
+                WorldModel::default(),
+                exec,
+                confirmer,
+                DummyPlanner,
+            );
+            let step = ActionStep::new(ActionKind::Click, "c999");
+            let mut history = Vec::new();
+            let mut poses = Vec::new();
+            let out = orch
+                .execute_step_guarded(&step, &state, &mut history, &mut poses)
+                .await
+                .expect("stale c999 should return recoverable failed StepOutput");
+            assert!(!out.succeeded);
+            assert!(out.summary.contains("c999"));
+            assert_eq!(orch.executor.executed.load(Ordering::SeqCst), 0);
+            assert_eq!(history.len(), 1);
+        }
+    }
+
+    #[test]
+    fn completion_gate_helpers_resolve_cn_and_pointer_prefixes() {
+        let state = WorldState {
+            visible_controls: vec![
+                "[c1 check \"Agree to terms\" (120,200)]".into(),
+                "[c2 radio \"Express\" (120,240)]".into(),
+                "[c3 slider \"Volume\" (120,280)]".into(),
+                "[c4 input \"Email\" (120,320)]".into(),
+                "[c5 btn \"Submit\" (500,720)]".into(),
+            ],
+            ..Default::default()
+        };
+
+        // is_input_or_checkbox_click resolves cN role tags & pointer prefixes.
+        for target in [
+            "c1",
+            "__cue_double_click__:c2",
+            "__cue_right_click__:c3",
+            "__cue_hover__:c4",
+        ] {
+            let step = ActionStep::new(ActionKind::Click, target);
+            assert!(
+                is_input_or_checkbox_click(&step, &state),
+                "expected input/checkbox click for {target}"
+            );
+        }
+        assert!(!is_input_or_checkbox_click(
+            &ActionStep::new(ActionKind::Click, "c5"),
+            &state
+        ));
+
+        // is_terminal_commit_step, is_commit_action_step, and commit_button_already_clicked
+        // resolve cN and strip pointer prefixes.
+        for target in [
+            "c5",
+            "__cue_double_click__:c5",
+            "__cue_right_click__:c5",
+            "__cue_hover__:c5",
+        ] {
+            let step = ActionStep::new(ActionKind::Click, target);
+            assert!(
+                is_terminal_commit_step(&step, &state, false),
+                "expected terminal commit for {target}"
+            );
+            assert!(
+                is_commit_action_step(&step, &state, false),
+                "expected commit action for {target}"
+            );
+            let trace = vec![(step, state.clone())];
+            assert!(
+                commit_button_already_clicked(&trace, "[c5 btn \"Submit\" (500,720)]"),
+                "expected commit_button_already_clicked for {target}"
             );
         }
     }

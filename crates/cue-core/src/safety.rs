@@ -838,6 +838,7 @@ const ROUTINE_RISKY_CLICK_PHRASES: &[&str] = &[
     "delete",
     "remove",
     "empty trash",
+    "move to trash",
     "erase",
     "reset",
     "sign out",
@@ -2843,6 +2844,41 @@ mod tests {
             SafetyGate::evaluate_decision(&step, &SafetyOutboundContext::default(), &settings),
             SafetyDecision::RequireConfirmation(risk) if !risk.hard_blocked
         ));
+    }
+
+    #[test]
+    fn move_to_trash_click_requires_confirmation_in_default_mode_only() {
+        let click = ActionStep::new(ActionKind::Click, "Move to Trash");
+        assert!(matches!(
+            SafetyGate::evaluate_decision(
+                &click,
+                &SafetyOutboundContext::default(),
+                &default_settings()
+            ),
+            SafetyDecision::RequireConfirmation(risk)
+                if !risk.is_absolute_checkout_safeguard && !risk.hard_blocked
+        ));
+        assert_eq!(
+            SafetyGate::evaluate_decision(
+                &click,
+                &SafetyOutboundContext::default(),
+                &live_dangerously_settings()
+            ),
+            SafetyDecision::Allow
+        );
+        // Benign Finder menu labels stay allowed in default mode.
+        for label in ["New Folder", "Get Info", "Rename", "Quick Look", "Copy"] {
+            let benign = ActionStep::new(ActionKind::Click, label);
+            assert_eq!(
+                SafetyGate::evaluate_decision(
+                    &benign,
+                    &SafetyOutboundContext::default(),
+                    &default_settings()
+                ),
+                SafetyDecision::Allow,
+                "benign click {label:?} should not require confirmation"
+            );
+        }
     }
 
     #[test]

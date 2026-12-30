@@ -42,6 +42,8 @@ const EVALUATE_SAFETY_ARGUMENTS: &[&str] = &[
     "page_host",
     "page_url",
     "web_tainted",
+    "frontmost_app",
+    "dialog_text",
 ];
 
 #[derive(Debug, Serialize)]
@@ -441,7 +443,9 @@ impl McpServer {
                         "window_title": { "type": "string" },
                         "page_host": { "type": "string" },
                         "page_url": { "type": "string" },
-                        "web_tainted": { "type": "boolean" }
+                        "web_tainted": { "type": "boolean" },
+                        "frontmost_app": { "type": "string" },
+                        "dialog_text": { "type": "string" }
                     },
                     "required": ["kind", "target"],
                     "additionalProperties": false
@@ -572,6 +576,14 @@ impl McpServer {
             Ok(value) => value.unwrap_or_default().to_string(),
             Err(msg) => return Self::error_response(id, INVALID_PARAMS, msg),
         };
+        let frontmost_app = match Self::optional_string_arg(args, "frontmost_app") {
+            Ok(value) => value.unwrap_or_default().to_string(),
+            Err(msg) => return Self::error_response(id, INVALID_PARAMS, msg),
+        };
+        let dialog_text = match Self::optional_string_arg(args, "dialog_text") {
+            Ok(value) => value.map(str::to_string),
+            Err(msg) => return Self::error_response(id, INVALID_PARAMS, msg),
+        };
         let web_tainted = match args.get("web_tainted") {
             None => false,
             Some(Value::Bool(value)) => *value,
@@ -591,10 +603,11 @@ impl McpServer {
         step = step.with_web_tainted(web_tainted);
 
         let ctx = SafetyOutboundContext {
+            frontmost_app,
             window_title,
             page_host,
             page_url,
-            ..Default::default()
+            dialog_text,
         };
 
         let decision = SafetyGate::evaluate_decision(&step, &ctx, &self.settings);
@@ -1387,5 +1400,71 @@ mod tests {
                 .unwrap()
                 .contains("batch size")
         );
+    }
+
+    #[test]
+    fn mcp_evaluate_safety_enforces_frontmost_app_and_dialog_context() {
+        let mut server = McpServer::new(AppSettings {
+            live_dangerously: true,
+            confirm_risky_actions: false,
+            ..Default::default()
+        });
+        let evaluate = |server: &mut McpServer, arguments: Value| -> (Value, bool) {
+            let resp = call(
+                server,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "cue_evaluate_safety", "arguments": arguments}
+                }),
+            );
+            let is_error = resp["result"]["isError"].as_bool().unwrap_or(false);
+            let decision: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            (decision, is_error)
+        };
+
+        // Hidden/password-manager app UI is hard-blocked even in live-dangerously mode.
+        let (decision, is_error) = evaluate(
+            &mut server,
+            json!({"kind": "click", "target": "Reveal", "frontmost_app": "1Password"}),
+        );
+        assert_eq!(decision["decision"], "hard_block");
+        assert!(is_error);
+
+        // A password prompt hard-blocks typing into it.
+        let (decision, is_error) = evaluate(
+            &mut server,
+            json!({"kind": "type_text", "target": "hunter2", "dialog_text": "Enter your password to continue"}),
+        );
+        assert_eq!(decision["decision"], "hard_block");
+        assert!(is_error);
+
+        // An ordinary app with no sensitive dialog remains allowed for routine clicks.
+        let (decision, is_error) = evaluate(
+            &mut server,
+            json!({"kind": "click", "target": "Save", "frontmost_app": "TextEdit"}),
+        );
+        assert_eq!(decision["decision"], "allow");
+        assert!(!is_error);
+
+        // Optional context fields are still type-checked.
+        for bad in [
+            json!({"kind": "click", "target": "Save", "frontmost_app": 7}),
+            json!({"kind": "click", "target": "Save", "dialog_text": ["nope"]}),
+        ] {
+            let resp = call(
+                &mut server,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "cue_evaluate_safety", "arguments": bad}
+                }),
+            );
+            assert_eq!(resp["error"]["code"], INVALID_PARAMS, "args {bad}");
+        }
     }
 }

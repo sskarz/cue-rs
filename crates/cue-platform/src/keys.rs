@@ -12,6 +12,47 @@ pub enum Modifier {
     Shift,
 }
 
+/// Maps punctuation characters to X11 keysym names accepted by `xdotool key` so characters such
+/// as `+` are never confused with the chord separator (`super++` would otherwise be malformed).
+fn xdotool_keysym_name(c: char) -> String {
+    let name = match c {
+        '+' => "plus",
+        '-' => "minus",
+        '=' => "equal",
+        ',' => "comma",
+        '.' => "period",
+        '/' => "slash",
+        '\\' => "backslash",
+        ';' => "semicolon",
+        '\'' => "apostrophe",
+        '`' => "grave",
+        '[' => "bracketleft",
+        ']' => "bracketright",
+        '!' => "exclam",
+        '@' => "at",
+        '#' => "numbersign",
+        '$' => "dollar",
+        '%' => "percent",
+        '^' => "asciicircum",
+        '&' => "ampersand",
+        '*' => "asterisk",
+        '(' => "parenleft",
+        ')' => "parenright",
+        '_' => "underscore",
+        '{' => "braceleft",
+        '}' => "braceright",
+        '|' => "bar",
+        ':' => "colon",
+        '"' => "quotedbl",
+        '<' => "less",
+        '>' => "greater",
+        '?' => "question",
+        '~' => "asciitilde",
+        other => return other.to_string(),
+    };
+    name.to_string()
+}
+
 /// Canonical non-modifier key codes supported across OS backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum KeyCode {
@@ -40,8 +81,67 @@ pub struct KeyChord {
     pub key: KeyCode,
 }
 
+/// Maps friendly punctuation key names (as used in automation plans like `Cmd+Plus`) to the
+/// US-layout base key and whether Shift is required to produce the symbol.
+pub fn named_key_token(token_lower: &str) -> Option<(&'static str, bool)> {
+    Some(match token_lower {
+        "plus" => ("=", true),
+        "minus" => ("-", false),
+        "equals" | "equal" => ("=", false),
+        "comma" => (",", false),
+        "period" | "dot" => (".", false),
+        "slash" => ("/", false),
+        "backslash" => ("\\", false),
+        "semicolon" => (";", false),
+        "quote" | "apostrophe" => ("'", false),
+        "grave" | "backtick" => ("`", false),
+        _ => return None,
+    })
+}
+
+/// Rewrites a chord whose final token is a friendly punctuation name (e.g. `Cmd+Plus` becomes
+/// `Cmd+Shift+=`, `Alt+Period` becomes `Alt+.`) so every backend resolves it identically.
+fn rewrite_named_key_chord(chord: &str) -> Option<String> {
+    let parts: Vec<&str> = chord.split('+').map(str::trim).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let (last, rest) = parts.split_last()?;
+    if last.is_empty() {
+        return None;
+    }
+    let lower = last.to_ascii_lowercase();
+    let (symbol, needs_shift) = named_key_token(&lower)?;
+    let mut rebuilt: Vec<String> = rest
+        .iter()
+        .filter(|part| !part.is_empty())
+        .map(|part| (*part).to_string())
+        .collect();
+    if rebuilt.is_empty() {
+        return None;
+    }
+    if needs_shift && !rebuilt.iter().any(|m| m.eq_ignore_ascii_case("shift")) {
+        rebuilt.push("Shift".to_string());
+    }
+    rebuilt.push(symbol.to_string());
+    Some(rebuilt.join("+"))
+}
+
 /// Parses a human-readable key chord such as `"Cmd+Shift+K"`, `"Ctrl+Alt+Delete"`, or `"Return"`.
+///
+/// Friendly punctuation names in the final position (`"Cmd+Plus"`, `"Alt+Period"`, ...) are
+/// normalized on every platform, so Windows, Linux, and macOS resolve them the same way.
 pub fn parse_key_chord(input: &str) -> PlatformResult<KeyChord> {
+    match parse_key_chord_inner(input) {
+        Ok(chord) => Ok(chord),
+        Err(first_err) => match rewrite_named_key_chord(input) {
+            Some(rewritten) => parse_key_chord_inner(&rewritten).map_err(|_| first_err),
+            None => Err(first_err),
+        },
+    }
+}
+
+fn parse_key_chord_inner(input: &str) -> PlatformResult<KeyChord> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(PlatformError::InvalidInput("empty key chord".into()));
@@ -287,7 +387,7 @@ impl KeyChord {
             );
         }
         let key_str = match self.key {
-            KeyCode::Char(c) => c.to_string(),
+            KeyCode::Char(c) => xdotool_keysym_name(c),
             KeyCode::Enter => "Return".to_string(),
             KeyCode::Tab => "Tab".to_string(),
             KeyCode::Escape => "Escape".to_string(),
@@ -306,5 +406,88 @@ impl KeyChord {
         };
         parts.push(key_str);
         parts.join("+")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_punctuation_keys_normalize_identically_across_platforms() {
+        let plus = parse_key_chord("Cmd+Plus").unwrap();
+        assert_eq!(plus.key, KeyCode::Char('='));
+        assert!(plus.modifiers.contains(&Modifier::Command));
+        assert!(plus.modifiers.contains(&Modifier::Shift));
+        assert_eq!(plus.to_xdotool_chord(), "super+shift+equal");
+        assert_eq!(plus.to_windows_sendkeys(), "^+=");
+        assert_eq!(plus.macos_virtual_keycode(), Some(0x18));
+
+        // Explicit Shift is never duplicated.
+        let explicit = parse_key_chord("Cmd+Shift+Plus").unwrap();
+        assert_eq!(
+            explicit
+                .modifiers
+                .iter()
+                .filter(|m| **m == Modifier::Shift)
+                .count(),
+            1
+        );
+
+        let period = parse_key_chord("Alt+Period").unwrap();
+        assert_eq!(period.key, KeyCode::Char('.'));
+        assert_eq!(period.modifiers, vec![Modifier::Alt]);
+        assert_eq!(period.to_xdotool_chord(), "alt+period");
+        assert_eq!(period.to_windows_sendkeys(), "%.");
+
+        for (name, expected) in [
+            ("Minus", "-"),
+            ("Comma", ","),
+            ("Slash", "/"),
+            ("Backslash", "\\"),
+            ("Semicolon", ";"),
+            ("Quote", "'"),
+            ("Grave", "`"),
+        ] {
+            let chord = parse_key_chord(&format!("Ctrl+{name}")).unwrap();
+            assert_eq!(chord.key, KeyCode::Char(expected.chars().next().unwrap()));
+            assert_eq!(chord.modifiers, vec![Modifier::Control]);
+        }
+
+        // Malformed named chords still fail cleanly.
+        assert!(parse_key_chord("Plus").is_err());
+        assert!(parse_key_chord("Cmd++").is_err());
+        assert!(parse_key_chord("Cmd+NotAKey").is_err());
+    }
+
+    #[test]
+    fn xdotool_chords_use_keysym_names_for_punctuation_and_never_emit_bare_plus() {
+        let chord = |key: KeyCode| KeyChord {
+            modifiers: vec![Modifier::Command],
+            key,
+        };
+        assert_eq!(chord(KeyCode::Char('+')).to_xdotool_chord(), "super+plus");
+        assert_eq!(chord(KeyCode::Char('-')).to_xdotool_chord(), "super+minus");
+        assert_eq!(chord(KeyCode::Char('=')).to_xdotool_chord(), "super+equal");
+        assert_eq!(
+            chord(KeyCode::Char('?')).to_xdotool_chord(),
+            "super+question"
+        );
+        assert_eq!(chord(KeyCode::Char('/')).to_xdotool_chord(), "super+slash");
+        assert_eq!(chord(KeyCode::Char('k')).to_xdotool_chord(), "super+k");
+        assert_eq!(chord(KeyCode::Char('7')).to_xdotool_chord(), "super+7");
+        assert_eq!(chord(KeyCode::Enter).to_xdotool_chord(), "super+Return");
+        assert_eq!(chord(KeyCode::Space).to_xdotool_chord(), "super+space");
+        assert_eq!(chord(KeyCode::Delete).to_xdotool_chord(), "super+Delete");
+        assert_eq!(chord(KeyCode::PageDown).to_xdotool_chord(), "super+Next");
+        assert_eq!(chord(KeyCode::F(11)).to_xdotool_chord(), "super+F11");
+        for key in [
+            '+', '-', '=', ',', '.', '/', '\\', ';', '\'', '`', '[', ']', '!', '@', '#', '$', '%',
+            '^', '&', '*', '(', ')', '_', '{', '}', '|', ':', '"', '<', '>', '?', '~',
+        ] {
+            let rendered = chord(KeyCode::Char(key)).to_xdotool_chord();
+            assert_eq!(rendered.matches('+').count(), 1, "{key:?} -> {rendered}");
+            assert!(!rendered.ends_with('+'), "{key:?} -> {rendered}");
+        }
     }
 }

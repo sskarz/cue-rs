@@ -4924,52 +4924,6 @@ fn shifted_symbol_base(c: char) -> Option<char> {
     })
 }
 
-/// Maps friendly key names (as used in automation plans like `Cmd+Plus`) to a US-layout key and
-/// whether Shift is required.
-fn named_key_token(token_lower: &str) -> Option<(&'static str, bool)> {
-    Some(match token_lower {
-        "plus" => ("=", true),
-        "minus" => ("-", false),
-        "equals" | "equal" => ("=", false),
-        "comma" => (",", false),
-        "period" | "dot" => (".", false),
-        "slash" => ("/", false),
-        "backslash" => ("\\", false),
-        "semicolon" => (";", false),
-        "quote" | "apostrophe" => ("'", false),
-        "grave" | "backtick" => ("`", false),
-        _ => return None,
-    })
-}
-
-/// Rewrites a chord whose final token is a named punctuation key (e.g. `Cmd+Plus` →
-/// `Cmd+Shift+=`) so it can be parsed by [`parse_key_chord`].
-fn rewrite_named_key_chord(chord: &str) -> Option<String> {
-    let parts: Vec<&str> = chord.split('+').map(str::trim).collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    let (last, rest) = parts.split_last()?;
-    if last.is_empty() {
-        return None;
-    }
-    let lower = last.to_ascii_lowercase();
-    let (symbol, needs_shift) = named_key_token(&lower)?;
-    let mut rebuilt: Vec<String> = rest
-        .iter()
-        .filter(|part| !part.is_empty())
-        .map(|part| (*part).to_string())
-        .collect();
-    if rebuilt.is_empty() {
-        return None;
-    }
-    if needs_shift && !rebuilt.iter().any(|m| m.eq_ignore_ascii_case("shift")) {
-        rebuilt.push("Shift".to_string());
-    }
-    rebuilt.push(symbol.to_string());
-    Some(rebuilt.join("+"))
-}
-
 fn parse_macos_chord(chord: &str) -> PlatformResult<(u16, u64)> {
     let parsed = parse_key_chord(chord)?;
     let flags = parsed.macos_event_flags();
@@ -4993,18 +4947,11 @@ fn parse_macos_chord(chord: &str) -> PlatformResult<(u16, u64)> {
 }
 
 /// Resolves a human-readable chord into a macOS virtual keycode and `CGEventFlags`.
+///
+/// Friendly punctuation names (`Cmd+Plus`, `Alt+Period`, ...) are normalized by the shared
+/// [`parse_key_chord`] parser so every OS backend resolves them identically.
 fn resolve_macos_key_chord(chord: &str) -> PlatformResult<(u16, u64)> {
-    match parse_macos_chord(chord) {
-        Ok(resolved) => Ok(resolved),
-        Err(first_err) => {
-            if let Some(rewritten) = rewrite_named_key_chord(chord)
-                && let Ok(resolved) = parse_macos_chord(&rewritten)
-            {
-                return Ok(resolved);
-            }
-            Err(first_err)
-        }
-    }
+    parse_macos_chord(chord)
 }
 
 impl InputInjector for MacOsPlatform {

@@ -3293,7 +3293,9 @@ impl PlatformStepExecutor {
         }
     }
 
-    /// Non-blocking drag helper wired to `CursorDriver::show_drag`.
+    /// Native drag helper wired to `CursorDriver::show_drag` and the platform
+    /// `InputInjector::drag` (button-down at the origin, interpolated movement, button-up).
+    /// Passing `0` ms lets each platform use its own default drag duration.
     #[allow(dead_code)]
     fn drag_between(
         &self,
@@ -3303,11 +3305,13 @@ impl PlatformStepExecutor {
         to_y: f32,
     ) -> Result<StepOutput, OrchestratorError> {
         self.cursor.show_drag(from_x, from_y, to_x, to_y);
-        self.backend.move_mouse(to_x, to_y).map_err(|err| {
-            OrchestratorError::ExecutorError(format!(
-                "Drag to ({to_x:.0}, {to_y:.0}) failed: {err}"
-            ))
-        })?;
+        self.backend
+            .drag(from_x, from_y, to_x, to_y, 0)
+            .map_err(|err| {
+                OrchestratorError::ExecutorError(format!(
+                    "Drag ({from_x:.0}, {from_y:.0}) to ({to_x:.0}, {to_y:.0}) failed: {err}"
+                ))
+            })?;
         Ok(StepOutput::ok(format!(
             "Dragged ({from_x:.0}, {from_y:.0}) to ({to_x:.0}, {to_y:.0})"
         )))
@@ -4518,7 +4522,7 @@ fn supports_images(model: &str) -> bool {
     if model.starts_with("acp/") {
         return matches!(
             model.as_str(),
-            "acp/opencode" | "acp/antigravity" | "acp/claude-code"
+            "acp/opencode" | "acp/antigravity" | "acp/claude-code" | "acp/codex"
         );
     }
     [
@@ -5466,6 +5470,30 @@ mod tests {
             std::thread::sleep(Duration::from_millis(15));
         }
         panic!("timed out waiting for RuntimeEvent");
+    }
+
+    #[tokio::test]
+    async fn drag_between_uses_native_drag_with_button_down_and_release() {
+        let mock = Arc::new(MockPlatform::new());
+        let backend: Arc<dyn PlatformBackend> = mock.clone();
+        let executor = test_executor(backend, None);
+        let output = executor
+            .drag_between(120.0, 240.0, 420.0, 560.0)
+            .expect("native drag should succeed");
+        assert!(output.succeeded, "{}", output.summary);
+        assert!(output.summary.contains("(120, 240)"));
+        assert!(output.summary.contains("(420, 560)"));
+        assert_eq!(
+            mock.recorded_inputs(),
+            vec![RecordedInput::Drag {
+                from_x: 120.0,
+                from_y: 240.0,
+                to_x: 420.0,
+                to_y: 560.0,
+                duration_ms: 0,
+            }],
+            "drag_between must press at the origin and release at the destination via InputInjector::drag, not only move the pointer"
+        );
     }
 
     #[test]

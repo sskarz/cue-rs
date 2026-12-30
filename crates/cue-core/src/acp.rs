@@ -373,6 +373,24 @@ impl AcpLaunchSpec {
                 .windows(2)
                 .any(|w| w[0] == "--enable" && w[1] == "fast_mode")
     }
+
+    /// Returns `true` when this launch spec can run on the same already-warm agent process as
+    /// `other`: either the specs are identical, or they differ only in the requested model on
+    /// a transport that can switch models on a live session (`AcpStdio` via
+    /// `session/set_model` / `session/set_config_option`, `CodexAppServer` via `turn/start`).
+    pub fn session_compatible(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        self.agent == other.agent
+            && self.transport == other.transport
+            && self.executable == other.executable
+            && self.arguments == other.arguments
+            && matches!(
+                self.transport,
+                AcpTransportKind::AcpStdio | AcpTransportKind::CodexAppServer
+            )
+    }
 }
 
 /// Discovery result for a single [`AcpAgentKind`].
@@ -510,6 +528,32 @@ fn candidates_for(agent: AcpAgentKind) -> &'static [CandidateBinary] {
     }
 }
 
+/// Default reasoning effort for Claude Code CLI planner turns. `low` keeps JSON action
+/// planning crisp and fast; override with `CUE_CLAUDE_EFFORT` (e.g. `medium`, `high`, or
+/// `default` to defer to Claude Code's own setting).
+const DEFAULT_CLAUDE_EFFORT: &str = "low";
+
+/// Resolves the Claude Code `--effort` value from `CUE_CLAUDE_EFFORT` (default `low`).
+fn claude_effort_for(raw_override: Option<&str>) -> Option<String> {
+    let raw = raw_override.unwrap_or(DEFAULT_CLAUDE_EFFORT);
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || matches!(trimmed.as_str(), "default" | "inherit" | "off" | "none") {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn resolve_claude_effort() -> Option<String> {
+    let raw = std::env::var("CUE_CLAUDE_EFFORT").ok();
+    claude_effort_for(raw.as_deref())
+}
+
+fn claude_effort_arguments() -> Vec<String> {
+    resolve_claude_effort()
+        .map(|effort| vec!["--effort".to_string(), effort])
+        .unwrap_or_default()
+}
+
 fn launch_arguments_for(agent: AcpAgentKind, transport: AcpTransportKind) -> Vec<String> {
     match (agent, transport) {
         (AcpAgentKind::OpenCode, AcpTransportKind::AcpStdio) => vec!["acp".to_string()],
@@ -517,31 +561,71 @@ fn launch_arguments_for(agent: AcpAgentKind, transport: AcpTransportKind) -> Vec
         (AcpAgentKind::ClaudeCode, AcpTransportKind::AcpStdio) => Vec::new(),
         (AcpAgentKind::Codex, AcpTransportKind::AcpStdio) => Vec::new(),
         (AcpAgentKind::Codex, AcpTransportKind::CodexAppServer) => vec!["app-server".to_string()],
-        (AcpAgentKind::ClaudeCode, AcpTransportKind::ClaudeStreamJson) => vec![
-            "-p".to_string(),
-            "--input-format".to_string(),
-            "stream-json".to_string(),
-            "--output-format".to_string(),
-            "stream-json".to_string(),
-            "--verbose".to_string(),
-            "--no-session-persistence".to_string(),
-            "--tools".to_string(),
-            String::new(),
-            "--strict-mcp-config".to_string(),
-            "--disable-slash-commands".to_string(),
-        ],
-        (AcpAgentKind::ClaudeCode, AcpTransportKind::ClaudeCliPrint) => vec![
-            "-p".to_string(),
-            "--output-format".to_string(),
-            "json".to_string(),
-            "--no-session-persistence".to_string(),
-            "--tools".to_string(),
-            String::new(),
-            "--strict-mcp-config".to_string(),
-            "--disable-slash-commands".to_string(),
-        ],
+        (AcpAgentKind::ClaudeCode, AcpTransportKind::ClaudeStreamJson) => {
+            let mut args = vec![
+                "-p".to_string(),
+                "--input-format".to_string(),
+                "stream-json".to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+                "--no-session-persistence".to_string(),
+                "--tools".to_string(),
+                String::new(),
+                "--strict-mcp-config".to_string(),
+                "--disable-slash-commands".to_string(),
+            ];
+            args.extend(claude_effort_arguments());
+            args
+        }
+        (AcpAgentKind::ClaudeCode, AcpTransportKind::ClaudeCliPrint) => {
+            let mut args = vec![
+                "-p".to_string(),
+                "--output-format".to_string(),
+                "json".to_string(),
+                "--no-session-persistence".to_string(),
+                "--tools".to_string(),
+                String::new(),
+                "--strict-mcp-config".to_string(),
+                "--disable-slash-commands".to_string(),
+            ];
+            args.extend(claude_effort_arguments());
+            args
+        }
         _ => Vec::new(),
     }
+}
+
+/// Removes `--effort <level>` from a Claude launch spec (used when an older CLI rejects the
+/// flag). Returns `true` when at least one flag pair was removed.
+fn strip_claude_effort_arguments(spec: &mut AcpLaunchSpec) -> bool {
+    let mut removed = false;
+    let mut cleaned = Vec::with_capacity(spec.arguments.len());
+    let old = std::mem::take(&mut spec.arguments);
+    let mut iter = old.into_iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--effort" {
+            let _ = iter.next();
+            removed = true;
+            continue;
+        }
+        cleaned.push(arg);
+    }
+    spec.arguments = cleaned;
+    removed
+}
+
+/// Returns `true` when stderr indicates the installed Claude CLI does not understand `--effort`.
+fn claude_effort_unsupported(stderr_tail: &str) -> bool {
+    let lower = stderr_tail.to_ascii_lowercase();
+    lower.contains("effort")
+        && (lower.contains("unknown option")
+            || lower.contains("unrecognized option")
+            || lower.contains("invalid option")
+            || lower.contains("unknown flag")
+            || lower.contains("unknown argument")
+            || lower.contains("unexpected argument")
+            || lower.contains("not allowed"))
 }
 
 /// Collects cross-platform binary search directories (process `PATH`, Unix shell startup
@@ -1049,6 +1133,16 @@ pub struct AcpSession {
     capabilities: AcpCapabilities,
     session_id: String,
     model_catalog: AcpModelCatalog,
+    /// Concrete agent-side default model used when a request has no explicit model override
+    /// (`spec.model == None`). Kept so a warm session switched to another model can be
+    /// switched back to the agent default later.
+    default_model_id: Option<String>,
+    /// Whether `session/new` returned a standard ACP `models` block (switchable via
+    /// `session/set_model`).
+    has_models_block: bool,
+    /// Whether `session/new` returned a `configOptions` entry with `category == "model"`
+    /// (switchable via `session/set_config_option`, used by `opencode acp`).
+    has_config_model: bool,
     process: Option<LiveProcess>,
     request_timeout: Duration,
 }
@@ -1086,6 +1180,9 @@ impl AcpSession {
                 },
                 session_id: "claude-cli-print".to_string(),
                 model_catalog: AcpModelCatalog::default(),
+                default_model_id: None,
+                has_models_block: false,
+                has_config_model: false,
                 spec,
                 cwd,
                 process: None,
@@ -1172,6 +1269,91 @@ impl AcpSession {
                 "params": { "sessionId": self.session_id }
             });
             let _ = proc.write_json(&msg).await;
+        }
+    }
+
+    /// Switches this already-warm session to `model` (or back to the session's
+    /// agent-side default when `None`) without re-spawning the process.
+    ///
+    /// - `AcpStdio`: calls `session/set_model` (or `session/set_config_option` for
+    ///   `configOptions`-style agents such as OpenCode) on the live session.
+    /// - `CodexAppServer`: records the override; every `turn/start` carries the concrete
+    ///   model explicitly (including restoring the thread's original default), because
+    ///   Codex model overrides persist for subsequent turns on a thread.
+    ///
+    /// Returns an error (leaving the session untouched) when the agent does not advertise a
+    /// switchable model catalog or rejects the model id.
+    pub async fn switch_model(&mut self, model: Option<&str>) -> Result<(), AcpError> {
+        let agent_name = self.spec.agent.display_name();
+        let target = model.map(str::to_string);
+        let concrete_current = self
+            .spec
+            .model
+            .clone()
+            .or_else(|| self.default_model_id.clone());
+        let concrete_target = target.clone().or_else(|| self.default_model_id.clone());
+        if concrete_current.is_some() && concrete_current == concrete_target {
+            // Already running the requested model; just remember the new override shape.
+            self.spec.model = match model {
+                Some(_) => target,
+                None => None,
+            };
+            return Ok(());
+        }
+
+        match self.spec.transport {
+            AcpTransportKind::CodexAppServer => {
+                let Some(concrete) = concrete_target else {
+                    return Err(AcpError::ProtocolError {
+                        agent: agent_name,
+                        detail: "codex session has no known default model to restore".to_string(),
+                    });
+                };
+                // Codex model overrides persist on the thread; make sure the next turn sends
+                // the concrete target model explicitly.
+                if self.default_model_id.is_none() {
+                    self.default_model_id = Some(concrete.clone());
+                }
+                self.spec.model = Some(concrete);
+                Ok(())
+            }
+            AcpTransportKind::AcpStdio => {
+                if self.model_catalog.models.is_empty() {
+                    return Err(AcpError::ProtocolError {
+                        agent: agent_name,
+                        detail: "agent did not advertise a switchable model catalog".to_string(),
+                    });
+                }
+                let Some(concrete) = concrete_target else {
+                    return Err(AcpError::ProtocolError {
+                        agent: agent_name,
+                        detail: "agent session has no known default model to restore".to_string(),
+                    });
+                };
+                let proc = self.process.as_mut().ok_or_else(|| AcpError::Closed {
+                    agent: agent_name,
+                    detail: " (session closed)".to_string(),
+                })?;
+                let result = Self::apply_acp_stdio_model(
+                    proc,
+                    agent_name,
+                    &self.session_id,
+                    &concrete,
+                    self.has_models_block,
+                    self.has_config_model,
+                    self.request_timeout,
+                )
+                .await?;
+                apply_model_result_to_catalog(&mut self.model_catalog, &result, &concrete);
+                self.spec.model = target;
+                Ok(())
+            }
+            AcpTransportKind::ClaudeStreamJson | AcpTransportKind::ClaudeCliPrint => {
+                Err(AcpError::ProtocolError {
+                    agent: agent_name,
+                    detail: "Claude CLI transports bind the model at spawn time".to_string(),
+                })
+            }
         }
     }
 
@@ -1288,17 +1470,24 @@ impl AcpSession {
             })?
             .to_string();
 
-        let (model_catalog, has_models_block, has_config_model) =
+        let (mut model_catalog, has_models_block, has_config_model) =
             parse_acp_models_from_session_new(&session_result);
+        let initial_current = model_catalog.current_model_id.clone();
+        // Cue's fast default for this agent (e.g. hosted OpenCode Go instead of an offline
+        // local model, faster Antigravity effort) applies only when the caller did not pick
+        // an explicit model.
+        let preferred_default = apply_preferred_default_model(spec.agent, &mut model_catalog);
         if !model_catalog.models.is_empty() {
             cache_agent_models(spec.agent, model_catalog.clone());
         }
 
-        // 3. Apply explicit model override when requested.
-        if let Some(requested_model) = spec.model.as_deref()
-            && model_catalog.current_model_id.as_deref() != Some(requested_model)
+        // 3. Apply the effective model (explicit override, or Cue's preferred default) when
+        // it differs from the model the agent activated during `session/new`.
+        let effective_model = spec.model.clone().or(preferred_default);
+        if let Some(requested_model) = effective_model.as_deref()
+            && initial_current.as_deref() != Some(requested_model)
         {
-            Self::apply_acp_stdio_model(
+            let result = Self::apply_acp_stdio_model(
                 &mut proc,
                 agent_name,
                 &session_id,
@@ -1308,6 +1497,15 @@ impl AcpSession {
                 request_timeout,
             )
             .await?;
+            apply_model_result_to_catalog(&mut model_catalog, &result, requested_model);
+        }
+
+        let default_model_id = effective_model.clone().or(initial_current);
+        let mut spec = spec;
+        if let Some(model) = &effective_model {
+            // Remember the concrete model this session is running so pool matching and
+            // later `switch_model(None)` work from the real active model.
+            spec.model = Some(model.clone());
         }
 
         Ok(Self {
@@ -1316,6 +1514,9 @@ impl AcpSession {
             capabilities,
             session_id,
             model_catalog,
+            default_model_id,
+            has_models_block,
+            has_config_model,
             process: Some(proc),
             request_timeout,
         })
@@ -1329,7 +1530,7 @@ impl AcpSession {
         has_models_block: bool,
         has_config_model: bool,
         request_timeout: Duration,
-    ) -> Result<(), AcpError> {
+    ) -> Result<Value, AcpError> {
         let prefer_config_option = !has_models_block && has_config_model;
         if prefer_config_option {
             let req_id = proc.alloc_id();
@@ -1355,7 +1556,7 @@ impl AcpSession {
             )
             .await
             {
-                Ok(_) => return Ok(()),
+                Ok(result) => return Ok(result),
                 Err(AcpError::RpcError { code: -32601, .. }) => {}
                 Err(err) => return Err(err),
             }
@@ -1383,7 +1584,7 @@ impl AcpSession {
         )
         .await
         {
-            Ok(_) => Ok(()),
+            Ok(result) => Ok(result),
             Err(AcpError::RpcError { code: -32601, .. }) if !prefer_config_option => {
                 let fallback_id = proc.alloc_id();
                 proc.write_json(&json!({
@@ -1406,8 +1607,7 @@ impl AcpSession {
                     "session/set_config_option",
                     |_| {},
                 )
-                .await?;
-                Ok(())
+                .await
             }
             Err(err) => Err(err),
         }
@@ -1680,6 +1880,35 @@ impl AcpSession {
             .and_then(|first| first.split('/').nth(1))
             .map(ToString::to_string);
 
+        // 2b. Best-effort model catalog (model/list answers in ~1-5ms on the live app-server).
+        // Failure (older Codex builds) is non-fatal; the session simply has no catalog.
+        let mut model_catalog = AcpModelCatalog::default();
+        let list_id = proc.alloc_id();
+        if proc
+            .write_json(&json!({
+                "id": list_id,
+                "method": "model/list",
+                "params": {}
+            }))
+            .await
+            .is_ok()
+            && let Ok(list_result) = Self::wait_for_response(
+                &mut proc,
+                agent_name,
+                list_id,
+                false,
+                request_timeout.min(Duration::from_millis(800)),
+                "model/list",
+                |_| {},
+            )
+            .await
+        {
+            model_catalog = with_configured_codex_default(
+                parse_codex_models_from_list(&list_result),
+                codex_config_default_model().as_deref(),
+            );
+        }
+
         // 3. account/read check (no account → NotSignedIn)
         let acct_id = proc.alloc_id();
         proc.write_json(&json!({
@@ -1748,6 +1977,44 @@ impl AcpSession {
             })?
             .to_string();
 
+        // The thread's actual model (reported by `thread/start`) is authoritative: it
+        // reflects the user's Codex config/account routing rather than `model/list`'s
+        // generic `isDefault` flag.
+        let thread_model = thread_result
+            .get("model")
+            .or_else(|| thread_result.get("thread").and_then(|t| t.get("model")))
+            .and_then(Value::as_str)
+            .filter(|m| is_valid_model_id(m))
+            .map(ToString::to_string);
+        if let Some(actual) = thread_model.as_deref() {
+            if model_catalog.models.is_empty() {
+                model_catalog.models.push(AcpModelInfo {
+                    id: actual.to_string(),
+                    name: actual.to_string(),
+                    is_default: true,
+                });
+            } else if model_catalog.models.iter().any(|m| m.id == actual) {
+                for m in &mut model_catalog.models {
+                    m.is_default = m.id == actual;
+                }
+            }
+            model_catalog.current_model_id = Some(actual.to_string());
+        }
+        if !model_catalog.models.is_empty() {
+            cache_agent_models(AcpAgentKind::Codex, model_catalog.clone());
+        }
+        let default_model_id = if spec.model.is_none() {
+            // Only trust what the thread itself reported; otherwise leave turns model-less
+            // so Codex keeps using its own account-routed default.
+            thread_model.clone()
+        } else {
+            model_catalog
+                .current_model_id
+                .clone()
+                .or(thread_model.clone())
+                .or_else(|| spec.model.clone())
+        };
+
         Ok(Self {
             spec,
             cwd,
@@ -1758,7 +2025,10 @@ impl AcpSession {
                 accepts_embedded_context: false,
             },
             session_id: thread_id,
-            model_catalog: AcpModelCatalog::default(),
+            model_catalog,
+            default_model_id,
+            has_models_block: false,
+            has_config_model: false,
             process: Some(proc),
             request_timeout,
         })
@@ -1776,6 +2046,14 @@ impl AcpSession {
         let agent_name = self.spec.agent.display_name();
         let thread_id = self.session_id.clone();
         let req_timeout = self.request_timeout;
+        // Codex model overrides persist for later turns on a thread, so every turn sends the
+        // concrete target model explicitly: the requested override, or the thread's original
+        // default when the caller wants the agent default back.
+        let effective_model = self
+            .spec
+            .model
+            .clone()
+            .or_else(|| self.default_model_id.clone());
 
         let proc = self.process.as_mut().ok_or_else(|| AcpError::Closed {
             agent: agent_name,
@@ -1800,7 +2078,7 @@ impl AcpSession {
             "input": input_items
         });
         if let Some(obj) = turn_params.as_object_mut() {
-            if let Some(model) = self.spec.model.as_deref() {
+            if let Some(model) = effective_model.as_deref() {
                 obj.insert("model".to_string(), json!(model));
             }
             if let Some(effort) = resolve_codex_turn_effort() {
@@ -1899,6 +2177,9 @@ impl AcpSession {
             },
             session_id: "claude-stream-json".to_string(),
             model_catalog: AcpModelCatalog::default(),
+            default_model_id: None,
+            has_models_block: false,
+            has_config_model: false,
             spec,
             cwd,
             process: Some(proc),
@@ -1945,140 +2226,205 @@ impl AcpSession {
             }
         });
 
-        let proc = self.process.as_mut().ok_or_else(|| AcpError::Closed {
-            agent: agent_name,
-            detail: " (session closed)".to_string(),
-        })?;
-
-        if let Err(err) = proc.write_json(&user_msg).await {
-            let stderr_tail = read_stderr_tail(&proc.stderr_tail);
-            if claude_stream_json_unsupported(&stderr_tail) {
-                warn!(
-                    agent = agent_name,
-                    "Claude CLI does not support stream-json; falling back to single-shot claude -p"
-                );
-                self.downgrade_to_claude_cli_print().await;
-                return self
-                    .prompt_claude_cli_print(input, turn_timeout, on_chunk)
-                    .await;
-            }
-            return Err(err);
+        enum ClaudeReadOutcome {
+            Done(AcpPromptOutput),
+            /// The process exited because the installed CLI rejects `--effort`.
+            EffortUnsupported,
+            /// The process exited because the installed CLI rejects stream-json flags.
+            StreamUnsupported,
         }
 
-        let mut streamed_text = String::new();
-        let mut assistant_text = String::new();
-        let mut new_session_id: Option<String> = None;
+        // Older Claude Code CLIs may not know `--effort`; retry once without it (while the
+        // process still has to be spawned fresh on each attempt).
+        let mut effort_retry_available = self.spec.arguments.iter().any(|a| a == "--effort");
+        loop {
+            if self.process.is_none() {
+                let proc = LiveProcess::spawn(&self.spec, &self.cwd)?;
+                self.process = Some(proc);
+            }
+            let proc = self.process.as_mut().ok_or_else(|| AcpError::Closed {
+                agent: agent_name,
+                detail: " (session closed)".to_string(),
+            })?;
 
-        let read_fut = async {
-            loop {
-                let Some(msg) = proc.read_json_line(agent_name).await? else {
-                    let stderr_tail = read_stderr_tail(&proc.stderr_tail);
-                    if claude_stream_json_unsupported(&stderr_tail) {
-                        return Ok(None);
-                    }
-                    return Err(proc.closed_error(agent_name));
-                };
-
-                let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("");
-                if let Some(sid) = msg
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    new_session_id = Some(sid.to_string());
+            if let Err(err) = proc.write_json(&user_msg).await {
+                let stderr_tail = read_stderr_tail(&proc.stderr_tail);
+                if effort_retry_available && claude_effort_unsupported(&stderr_tail) {
+                    effort_retry_available = false;
+                    strip_claude_effort_arguments(&mut self.spec);
+                    warn!(
+                        agent = agent_name,
+                        "Claude CLI rejected --effort; respawning without it"
+                    );
+                    self.close().await;
+                    continue;
                 }
+                if claude_stream_json_unsupported(&stderr_tail) {
+                    warn!(
+                        agent = agent_name,
+                        "Claude CLI does not support stream-json; falling back to single-shot claude -p"
+                    );
+                    self.downgrade_to_claude_cli_print().await;
+                    return self
+                        .prompt_claude_cli_print(input, turn_timeout, on_chunk)
+                        .await;
+                }
+                return Err(err);
+            }
 
-                match msg_type {
-                    "stream_event" => {
-                        if let Some(delta) = extract_claude_stream_delta(&msg) {
-                            streamed_text.push_str(&delta);
-                            on_chunk(&delta);
+            let mut streamed_text = String::new();
+            let mut assistant_text = String::new();
+            let mut new_session_id: Option<String> = None;
+
+            let read_fut = async {
+                loop {
+                    let Some(msg) = proc.read_json_line(agent_name).await? else {
+                        let stderr_tail = read_stderr_tail(&proc.stderr_tail);
+                        if claude_effort_unsupported(&stderr_tail) {
+                            return Ok(ClaudeReadOutcome::EffortUnsupported);
                         }
-                    }
-                    "assistant" => {
-                        if streamed_text.is_empty()
-                            && let Some(text) = extract_claude_assistant_text(&msg)
-                        {
-                            assistant_text.push_str(&text);
-                            on_chunk(&text);
+                        if claude_stream_json_unsupported(&stderr_tail) {
+                            return Ok(ClaudeReadOutcome::StreamUnsupported);
                         }
+                        return Err(proc.closed_error(agent_name));
+                    };
+
+                    let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("");
+                    if let Some(sid) = msg
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        new_session_id = Some(sid.to_string());
                     }
-                    "result" => {
-                        if msg.get("is_error").and_then(Value::as_bool) == Some(true) {
-                            let err_msg = msg
-                                .get("result")
-                                .or_else(|| msg.get("error"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("Claude Code returned an error")
-                                .to_string();
-                            if looks_signed_out(&err_msg) {
-                                return Err(AcpError::NotSignedIn {
+
+                    match msg_type {
+                        "stream_event" => {
+                            if let Some(delta) = extract_claude_stream_delta(&msg) {
+                                streamed_text.push_str(&delta);
+                                on_chunk(&delta);
+                            }
+                        }
+                        "assistant" => {
+                            if streamed_text.is_empty()
+                                && let Some(text) = extract_claude_assistant_text(&msg)
+                            {
+                                assistant_text.push_str(&text);
+                                on_chunk(&text);
+                            }
+                        }
+                        "result" => {
+                            if msg.get("is_error").and_then(Value::as_bool) == Some(true) {
+                                let err_msg = msg
+                                    .get("result")
+                                    .or_else(|| msg.get("error"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Claude Code returned an error")
+                                    .to_string();
+                                if looks_signed_out(&err_msg) {
+                                    return Err(AcpError::NotSignedIn {
+                                        agent: agent_name,
+                                        detail: err_msg,
+                                    });
+                                }
+                                return Err(AcpError::ProtocolError {
                                     agent: agent_name,
                                     detail: err_msg,
                                 });
                             }
-                            return Err(AcpError::ProtocolError {
-                                agent: agent_name,
-                                detail: err_msg,
-                            });
-                        }
 
-                        let final_text = if !streamed_text.is_empty() {
-                            streamed_text.clone()
-                        } else if !assistant_text.is_empty() {
-                            assistant_text.clone()
-                        } else {
-                            let res_text = msg
-                                .get("result")
+                            let final_text = if !streamed_text.is_empty() {
+                                streamed_text.clone()
+                            } else if !assistant_text.is_empty() {
+                                assistant_text.clone()
+                            } else {
+                                let res_text = msg
+                                    .get("result")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                if !res_text.is_empty() {
+                                    on_chunk(&res_text);
+                                }
+                                res_text
+                            };
+
+                            let stop_reason = msg
+                                .get("stop_reason")
                                 .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            if !res_text.is_empty() {
-                                on_chunk(&res_text);
-                            }
-                            res_text
-                        };
+                                .map(ToString::to_string)
+                                .or_else(|| Some("end_turn".to_string()));
 
-                        let stop_reason = msg
-                            .get("stop_reason")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                            .or_else(|| Some("end_turn".to_string()));
-
-                        return Ok(Some(AcpPromptOutput {
-                            text: final_text,
-                            stop_reason,
-                        }));
+                            return Ok(ClaudeReadOutcome::Done(AcpPromptOutput {
+                                text: final_text,
+                                stop_reason,
+                            }));
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-        };
+            };
 
-        let result = timeout(turn_timeout, read_fut).await;
-        if let Some(sid) = new_session_id {
-            self.session_id = sid;
-        }
-
-        match result {
-            Ok(Ok(Some(out))) => Ok(out),
-            Ok(Ok(None)) => {
-                warn!(
-                    agent = agent_name,
-                    "Claude CLI exited with unsupported stream-json flags; falling back to single-shot claude -p"
-                );
-                self.downgrade_to_claude_cli_print().await;
-                self.prompt_claude_cli_print(input, turn_timeout, on_chunk)
-                    .await
+            let result = timeout(turn_timeout, read_fut).await;
+            if let Some(sid) = new_session_id {
+                self.session_id = sid;
             }
-            Ok(Err(err)) => Err(err),
-            Err(_) => {
-                self.close().await;
-                Err(AcpError::Timeout {
-                    agent: agent_name,
-                    stage: "claude stream-json",
-                    timeout_ms: turn_timeout.as_millis(),
-                })
+
+            match result {
+                Ok(Ok(ClaudeReadOutcome::Done(out))) => return Ok(out),
+                Ok(Ok(ClaudeReadOutcome::EffortUnsupported)) => {
+                    if effort_retry_available {
+                        effort_retry_available = false;
+                        strip_claude_effort_arguments(&mut self.spec);
+                        warn!(
+                            agent = agent_name,
+                            "Claude CLI exited with unsupported --effort; retrying without it"
+                        );
+                        self.close().await;
+                        continue;
+                    }
+                    warn!(
+                        agent = agent_name,
+                        "Claude CLI exited with unsupported stream-json flags; falling back to single-shot claude -p"
+                    );
+                    self.downgrade_to_claude_cli_print().await;
+                    return self
+                        .prompt_claude_cli_print(input, turn_timeout, on_chunk)
+                        .await;
+                }
+                Ok(Ok(ClaudeReadOutcome::StreamUnsupported)) => {
+                    warn!(
+                        agent = agent_name,
+                        "Claude CLI exited with unsupported stream-json flags; falling back to single-shot claude -p"
+                    );
+                    self.downgrade_to_claude_cli_print().await;
+                    return self
+                        .prompt_claude_cli_print(input, turn_timeout, on_chunk)
+                        .await;
+                }
+                Ok(Err(err)) => {
+                    let effort_rejected = effort_retry_available
+                        && matches!(&err, AcpError::ProtocolError { detail, .. } if claude_effort_unsupported(detail));
+                    if effort_rejected {
+                        effort_retry_available = false;
+                        strip_claude_effort_arguments(&mut self.spec);
+                        warn!(
+                            agent = agent_name,
+                            "Claude CLI reported unsupported --effort; retrying without it"
+                        );
+                        self.close().await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(_) => {
+                    self.close().await;
+                    return Err(AcpError::Timeout {
+                        agent: agent_name,
+                        stage: "claude stream-json",
+                        timeout_ms: turn_timeout.as_millis(),
+                    });
+                }
             }
         }
     }
@@ -2088,10 +2434,14 @@ impl AcpSession {
             proc.kill_now();
             let _ = timeout(Duration::from_secs(1), proc.child.wait()).await;
         }
+        let effort_supported = self.spec.arguments.iter().any(|a| a == "--effort");
         let model = self.spec.model.clone();
         self.spec.transport = AcpTransportKind::ClaudeCliPrint;
         self.spec.arguments =
             launch_arguments_for(AcpAgentKind::ClaudeCode, AcpTransportKind::ClaudeCliPrint);
+        if !effort_supported {
+            strip_claude_effort_arguments(&mut self.spec);
+        }
         self.spec = self.spec.clone().with_model(model.as_deref());
         self.session_id = "claude-cli-print".to_string();
     }
@@ -2109,116 +2459,130 @@ impl AcpSession {
     where
         F: FnMut(&str),
     {
-        validate_launch_spec(&self.spec)?;
         let agent_name = self.spec.agent.display_name();
-        let mut cmd = Command::new(&self.spec.executable);
-        cmd.args(&self.spec.arguments)
-            .current_dir(&self.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(path) = merged_path_env() {
-            cmd.env("PATH", path);
-        }
-
-        let mut child = cmd.spawn().map_err(|err| AcpError::LaunchFailed {
-            agent: agent_name,
-            detail: err.to_string(),
-        })?;
-        let stdout_pipe = child.stdout.take().ok_or_else(|| AcpError::LaunchFailed {
-            agent: agent_name,
-            detail: "failed to capture stdout".to_string(),
-        })?;
-        let stderr_pipe = child.stderr.take().ok_or_else(|| AcpError::LaunchFailed {
-            agent: agent_name,
-            detail: "failed to capture stderr".to_string(),
-        })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(input.text.as_bytes()).await?;
-            stdin.shutdown().await?;
-        }
-
-        let wait_fut = async {
-            let (status, stdout_bytes, stderr_bytes) = tokio::try_join!(
-                child.wait(),
-                read_bounded_bytes_async(stdout_pipe, MAX_RPC_LINE_BYTES),
-                read_bounded_bytes_async(stderr_pipe, MAX_STDERR_TAIL_BYTES),
-            )?;
-            Ok::<_, std::io::Error>((status, stdout_bytes, stderr_bytes))
-        };
-
-        let (status, stdout_bytes, stderr_bytes) = match timeout(turn_timeout, wait_fut).await {
-            Ok(res) => res?,
-            Err(_) => {
-                let _ = child.start_kill();
-                let _ = timeout(Duration::from_secs(1), child.wait()).await;
-                return Err(AcpError::Timeout {
-                    agent: agent_name,
-                    stage: "claude -p",
-                    timeout_ms: turn_timeout.as_millis(),
-                });
+        let mut retried_without_effort = false;
+        loop {
+            validate_launch_spec(&self.spec)?;
+            let mut cmd = Command::new(&self.spec.executable);
+            cmd.args(&self.spec.arguments)
+                .current_dir(&self.cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            if let Some(path) = merged_path_env() {
+                cmd.env("PATH", path);
             }
-        };
 
-        let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-
-        if !status.success() {
-            let detail = if !stderr.is_empty() {
-                last_non_empty_line(&stderr)
-            } else {
-                last_non_empty_line(&stdout)
-            };
-            if looks_signed_out(&stderr) || looks_signed_out(&stdout) {
-                return Err(AcpError::NotSignedIn {
-                    agent: agent_name,
-                    detail,
-                });
-            }
-            return Err(AcpError::ProtocolError {
+            let mut child = cmd.spawn().map_err(|err| AcpError::LaunchFailed {
                 agent: agent_name,
-                detail: if detail.is_empty() {
-                    format!("exited with status {status}")
-                } else {
-                    detail
-                },
-            });
-        }
+                detail: err.to_string(),
+            })?;
+            let stdout_pipe = child.stdout.take().ok_or_else(|| AcpError::LaunchFailed {
+                agent: agent_name,
+                detail: "failed to capture stdout".to_string(),
+            })?;
+            let stderr_pipe = child.stderr.take().ok_or_else(|| AcpError::LaunchFailed {
+                agent: agent_name,
+                detail: "failed to capture stderr".to_string(),
+            })?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(input.text.as_bytes()).await?;
+                stdin.shutdown().await?;
+            }
 
-        let text = if let Ok(val) = serde_json::from_str::<Value>(&stdout) {
-            if val.get("is_error").and_then(Value::as_bool) == Some(true) {
-                let err_msg = val
-                    .get("result")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Claude Code returned an error")
-                    .to_string();
-                if looks_signed_out(&err_msg) {
+            let wait_fut = async {
+                let (status, stdout_bytes, stderr_bytes) = tokio::try_join!(
+                    child.wait(),
+                    read_bounded_bytes_async(stdout_pipe, MAX_RPC_LINE_BYTES),
+                    read_bounded_bytes_async(stderr_pipe, MAX_STDERR_TAIL_BYTES),
+                )?;
+                Ok::<_, std::io::Error>((status, stdout_bytes, stderr_bytes))
+            };
+
+            let (status, stdout_bytes, stderr_bytes) = match timeout(turn_timeout, wait_fut).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    let _ = child.start_kill();
+                    let _ = timeout(Duration::from_secs(1), child.wait()).await;
+                    return Err(AcpError::Timeout {
+                        agent: agent_name,
+                        stage: "claude -p",
+                        timeout_ms: turn_timeout.as_millis(),
+                    });
+                }
+            };
+
+            let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+            let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+
+            if !status.success() {
+                if !retried_without_effort
+                    && claude_effort_unsupported(&format!("{stderr}\n{stdout}"))
+                {
+                    retried_without_effort = true;
+                    strip_claude_effort_arguments(&mut self.spec);
+                    warn!(
+                        agent = agent_name,
+                        "Claude CLI rejected --effort; retrying without it"
+                    );
+                    continue;
+                }
+                let detail = if !stderr.is_empty() {
+                    last_non_empty_line(&stderr)
+                } else {
+                    last_non_empty_line(&stdout)
+                };
+                if looks_signed_out(&stderr) || looks_signed_out(&stdout) {
                     return Err(AcpError::NotSignedIn {
                         agent: agent_name,
-                        detail: err_msg,
+                        detail,
                     });
                 }
                 return Err(AcpError::ProtocolError {
                     agent: agent_name,
-                    detail: err_msg,
+                    detail: if detail.is_empty() {
+                        format!("exited with status {status}")
+                    } else {
+                        detail
+                    },
                 });
             }
-            val.get("result")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or(stdout)
-        } else {
-            stdout
-        };
 
-        if !text.is_empty() {
-            on_chunk(&text);
+            let text = if let Ok(val) = serde_json::from_str::<Value>(&stdout) {
+                if val.get("is_error").and_then(Value::as_bool) == Some(true) {
+                    let err_msg = val
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Claude Code returned an error")
+                        .to_string();
+                    if looks_signed_out(&err_msg) {
+                        return Err(AcpError::NotSignedIn {
+                            agent: agent_name,
+                            detail: err_msg,
+                        });
+                    }
+                    return Err(AcpError::ProtocolError {
+                        agent: agent_name,
+                        detail: err_msg,
+                    });
+                }
+                val.get("result")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or(stdout)
+            } else {
+                stdout
+            };
+
+            if !text.is_empty() {
+                on_chunk(&text);
+            }
+            return Ok(AcpPromptOutput {
+                text,
+                stop_reason: Some("end_turn".to_string()),
+            });
         }
-        Ok(AcpPromptOutput {
-            text,
-            stop_reason: Some("end_turn".to_string()),
-        })
     }
 }
 
@@ -2418,16 +2782,20 @@ pub async fn discover_models_for_spec(
                 DEFAULT_REQUEST_TIMEOUT,
             )
             .await?;
-            let catalog = session.model_catalog().clone();
+            let mut catalog = session.model_catalog().clone();
             session.close().await;
+            // The probe session already applied (and echoed) Cue's preferred default when
+            // one exists; re-assert it for catalogs obtained from any CLI fallback below.
+            apply_preferred_default_model(spec.agent, &mut catalog);
             if !catalog.models.is_empty() {
                 return Ok(catalog);
             }
             if spec.agent == AcpAgentKind::OpenCode
-                && let Ok(cli_catalog) =
+                && let Ok(mut cli_catalog) =
                     discover_opencode_models_cli(&spec.executable, &resolved_cwd).await
                 && !cli_catalog.models.is_empty()
             {
+                apply_preferred_default_model(spec.agent, &mut cli_catalog);
                 return Ok(cli_catalog);
             }
             Ok(catalog)
@@ -2562,6 +2930,161 @@ pub(crate) fn parse_acp_models_from_session_new(
     )
 }
 
+/// Updates `catalog` after an accepted `session/set_model` / `session/set_config_option`
+/// response, trusting the agent's echoed active model when present.
+fn apply_model_result_to_catalog(catalog: &mut AcpModelCatalog, result: &Value, requested: &str) {
+    let mut active = requested.to_string();
+    if let Some(options) = result.get("configOptions").and_then(Value::as_array)
+        && let Some(model_opt) = options.iter().find(|opt| {
+            opt.get("category").and_then(Value::as_str) == Some("model")
+                || opt.get("id").and_then(Value::as_str) == Some("model")
+        })
+        && let Some(current) = model_opt
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_model_id(s))
+    {
+        active = current.to_string();
+    }
+    if let Some(current) = result
+        .get("models")
+        .and_then(|m| m.get("currentModelId"))
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_model_id(s))
+    {
+        active = current.to_string();
+    }
+    for model in &mut catalog.models {
+        model.is_default = model.id == active;
+    }
+    catalog.current_model_id = Some(active);
+}
+
+/// Fast, reliable default models Cue prefers for latency-sensitive computer-use planning
+/// when an ACP agent's own built-in default is slow or likely unreachable.
+fn preferred_default_candidates(agent: AcpAgentKind) -> &'static [&'static str] {
+    match agent {
+        // Antigravity's built-in default is `gemini-4-neon-high` (~5s per planner turn on
+        // this Mac). A low-effort Sonnet or Hydrogen model is ~2x faster with equal accuracy.
+        AcpAgentKind::Antigravity => &[
+            "claude-sonnet-5-5-low",
+            "gemini-4-hydrogen-low",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+        ],
+        // OpenCode commonly defaults to a `local/*` self-hosted model that is unreachable
+        // whenever that host is offline (60-90s hangs). Prefer a hosted OpenCode Go model.
+        AcpAgentKind::OpenCode => &[
+            "opencode-go/deepseek-v4.1-flash-fast",
+            "opencode-go/claude-haiku-5-5",
+            "opencode-go/gpt-6-luna",
+        ],
+        AcpAgentKind::ClaudeCode | AcpAgentKind::Codex => &[],
+    }
+}
+
+/// Returns the fast default model Cue should use for `agent` given its live catalog, or
+/// `None` when the agent's own default is already suitable. Advisory only: callers apply it
+/// solely when the user did not explicitly select a model.
+pub fn preferred_default_model(agent: AcpAgentKind, catalog: &AcpModelCatalog) -> Option<String> {
+    let current = catalog.current_model_id.as_deref();
+    let needs_override = match agent {
+        AcpAgentKind::Antigravity => {
+            current.is_none()
+                || matches!(current, Some("gemini-4-neon-high" | "gemini-4-neon-xhigh"))
+        }
+        AcpAgentKind::OpenCode => {
+            current.is_none() || current.is_some_and(|id| id.starts_with("local/"))
+        }
+        AcpAgentKind::ClaudeCode | AcpAgentKind::Codex => false,
+    };
+    if !needs_override {
+        return None;
+    }
+    for candidate in preferred_default_candidates(agent) {
+        if catalog.models.iter().any(|model| model.id == *candidate) {
+            return Some((*candidate).to_string());
+        }
+    }
+    if agent == AcpAgentKind::OpenCode {
+        for prefix in ["opencode-go/", "opencode/"] {
+            if let Some(found) = catalog.models.iter().find(|m| m.id.starts_with(prefix)) {
+                return Some(found.id.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Rewrites `catalog.current_model_id` and `is_default` flags to Cue's preferred default for
+/// `agent`, returning the chosen model when an override applies.
+pub fn apply_preferred_default_model(
+    agent: AcpAgentKind,
+    catalog: &mut AcpModelCatalog,
+) -> Option<String> {
+    let preferred = preferred_default_model(agent, catalog)?;
+    for model in &mut catalog.models {
+        model.is_default = model.id == preferred;
+    }
+    catalog.current_model_id = Some(preferred.clone());
+    Some(preferred)
+}
+
+/// Reads the top-level `model = "..."` key from the user's Codex `config.toml`
+/// (`$CODEX_HOME/config.toml` or `~/.codex/config.toml`). Profile tables are ignored.
+fn codex_config_default_model_in(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            break;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "model" {
+            continue;
+        }
+        let value = value.split('#').next().unwrap_or("").trim();
+        let value = value.trim_matches('"').trim_matches('\'').trim();
+        if is_valid_model_id(value) {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn codex_config_default_model() -> Option<String> {
+    let home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".codex"))
+        })?;
+    let raw = std::fs::read_to_string(home.join("config.toml")).ok()?;
+    codex_config_default_model_in(&raw)
+}
+
+/// Marks the user's configured Codex default model as current when it is present in the
+/// live `model/list` catalog (`model/list`'s own `isDefault` flag often points at a newer
+/// model than the one Codex actually runs).
+fn with_configured_codex_default(
+    mut catalog: AcpModelCatalog,
+    configured: Option<&str>,
+) -> AcpModelCatalog {
+    if let Some(configured) = configured
+        && catalog.models.iter().any(|m| m.id == configured)
+    {
+        for model in &mut catalog.models {
+            model.is_default = model.id == configured;
+        }
+        catalog.current_model_id = Some(configured.to_string());
+    }
+    catalog
+}
+
 async fn discover_codex_app_server_models(
     spec: &AcpLaunchSpec,
     cwd: &Path,
@@ -2618,7 +3141,10 @@ async fn discover_codex_app_server_models(
     proc.kill_now();
     let _ = timeout(Duration::from_secs(1), proc.child.wait()).await;
 
-    Ok(parse_codex_models_from_list(&list_result))
+    Ok(with_configured_codex_default(
+        parse_codex_models_from_list(&list_result),
+        codex_config_default_model().as_deref(),
+    ))
 }
 
 pub(crate) fn parse_codex_models_from_list(result: &Value) -> AcpModelCatalog {
@@ -2870,42 +3396,98 @@ impl AcpSessionPool {
     ) -> Result<(AcpSession, bool), AcpError> {
         let resolved_cwd = cwd.unwrap_or_else(std::env::temp_dir);
 
-        // 1. Check pool for a compatible live warm session.
-        let mut stale_sessions = Vec::new();
-        let warm_candidate = {
-            let mut map = self.sessions.lock().await;
-            let mut found = None;
-            if let Some(queue) = map.get_mut(&spec.agent) {
-                let mut kept = VecDeque::with_capacity(queue.len());
-                while let Some(mut sess) = queue.pop_front() {
-                    if found.is_none()
-                        && sess.spec() == spec
-                        && sess.cwd == resolved_cwd
-                        && sess.is_alive()
-                    {
-                        found = Some(sess);
-                    } else if sess.is_alive() {
-                        kept.push_back(sess);
-                    } else {
-                        stale_sessions.push(sess);
+        // 1. Check the pool for a live warm session. Prefer an exact launch-spec match;
+        // otherwise take a session whose transport can switch models in place (one ~2-10ms
+        // RPC instead of a ~0.8-1.3s cold spawn + handshake).
+        loop {
+            let mut stale_sessions = Vec::new();
+            let mut exact_match: Option<AcpSession> = None;
+            let mut switch_match: Option<AcpSession> = None;
+            {
+                let mut map = self.sessions.lock().await;
+                if let Some(queue) = map.get_mut(&spec.agent) {
+                    let mut idx = 0;
+                    while idx < queue.len() {
+                        if !queue[idx].is_alive() {
+                            if let Some(dead) = queue.remove(idx) {
+                                stale_sessions.push(dead);
+                            }
+                            continue;
+                        }
+                        idx += 1;
+                    }
+                    let mut exact_idx = None;
+                    let mut compatible_idx = None;
+                    for (idx, sess) in queue.iter().enumerate() {
+                        if sess.cwd != resolved_cwd {
+                            continue;
+                        }
+                        if sess.spec() == spec {
+                            exact_idx = Some(idx);
+                            break;
+                        }
+                        if compatible_idx.is_none() && sess.spec().session_compatible(spec) {
+                            compatible_idx = Some(idx);
+                        }
+                    }
+                    if let Some(idx) = exact_idx {
+                        exact_match = queue.remove(idx);
+                    } else if let Some(idx) = compatible_idx {
+                        switch_match = queue.remove(idx);
                     }
                 }
-                *queue = kept;
             }
-            found
-        };
 
-        for mut dead in stale_sessions {
-            dead.close().await;
-        }
+            for mut dead in stale_sessions {
+                dead.close().await;
+            }
 
-        if let Some(sess) = warm_candidate {
-            debug!(
-                agent = spec.agent.display_name(),
-                session_id = %sess.session_id(),
-                "Reusing warm ACP session from pool (0 ms spawn)"
-            );
-            return Ok((sess, true));
+            if let Some(sess) = exact_match {
+                debug!(
+                    agent = spec.agent.display_name(),
+                    session_id = %sess.session_id(),
+                    "Reusing warm ACP session from pool (0 ms spawn)"
+                );
+                return Ok((sess, true));
+            }
+
+            let Some(mut sess) = switch_match else {
+                break;
+            };
+            let switch_started = Instant::now();
+            match sess.switch_model(spec.model.as_deref()).await {
+                Ok(()) => {
+                    debug!(
+                        agent = spec.agent.display_name(),
+                        session_id = %sess.session_id(),
+                        switch_ms = switch_started.elapsed().as_secs_f64() * 1000.0,
+                        model = ?spec.model,
+                        "Reusing warm ACP session from pool with in-place model switch"
+                    );
+                    return Ok((sess, true));
+                }
+                Err(err @ AcpError::RpcError { .. }) => {
+                    // The live session is still healthy; put it back and cold-connect with
+                    // the requested spec so the caller gets a precise error or success.
+                    debug!(
+                        agent = spec.agent.display_name(),
+                        error = %err,
+                        "In-place model switch rejected; falling back to cold connect"
+                    );
+                    self.release(sess).await;
+                    break;
+                }
+                Err(err) => {
+                    // Process died or protocol broke mid-switch: discard it and try another
+                    // warm candidate (then cold connect).
+                    debug!(
+                        agent = spec.agent.display_name(),
+                        error = %err,
+                        "In-place model switch failed; discarding session"
+                    );
+                    sess.close().await;
+                }
+            }
         }
 
         // 2. Cold connect when no warm session is available.
@@ -2968,9 +3550,11 @@ impl AcpSessionPool {
         let already_warm = {
             let mut map = self.sessions.lock().await;
             if let Some(queue) = map.get_mut(&spec.agent) {
-                queue
-                    .iter_mut()
-                    .any(|s| s.spec() == &spec && s.cwd == resolved_cwd && s.is_alive())
+                queue.iter_mut().any(|s| {
+                    (s.spec() == &spec || s.spec().session_compatible(&spec))
+                        && s.cwd == resolved_cwd
+                        && s.is_alive()
+                })
             } else {
                 false
             }
@@ -3195,70 +3779,97 @@ impl AcpClient {
             Some(m) => self.spec.clone().with_model(Some(m)),
             None => self.spec.clone(),
         };
-        let (mut sess, was_warm) = match self.pool.acquire(&effective_spec, self.cwd.clone()).await
-        {
-            Ok(acquired) => acquired,
-            Err(err) => {
-                diagnostics::log_error(
-                    "acp",
-                    format!(
-                        "acquire_failed agent={} transport={:?} model={:?} elapsed_ms={} error={err}",
-                        effective_spec.agent.id(),
-                        effective_spec.transport,
-                        effective_spec.model,
-                        started.elapsed().as_millis()
-                    ),
-                );
-                return Err(err);
-            }
-        };
-        let acquire_ms = started.elapsed().as_secs_f64() * 1000.0;
+        // If a *warm pooled* process died between turns (idle reaping, CLI update, crash),
+        // transparently retry once on a fresh session instead of surfacing a spurious error.
+        let mut retried_dead_warm_session = false;
 
-        match sess.prompt(input, turn_timeout).await {
-            Ok(out) => {
-                let accepts_images = sess.capabilities().accepts_images;
-                self.pool.release(sess).await;
-                let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-                diagnostics::log_info(
-                    "acp",
-                    format!(
-                        "turn_ok agent={} transport={:?} model={:?} warm={was_warm} images={image_count} accepts_images={accepts_images} acquire_ms={acquire_ms:.1} total_ms={total_ms:.1} out_chars={}",
-                        effective_spec.agent.id(),
-                        effective_spec.transport,
-                        effective_spec.model,
-                        out.text.len()
-                    ),
-                );
-                Ok((
-                    out,
-                    AcpTurnMetrics {
-                        was_warm,
-                        acquire_ms,
-                        total_ms,
-                    },
-                ))
-            }
-            Err(err) => {
-                let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-                diagnostics::log_error(
-                    "acp",
-                    format!(
-                        "turn_err agent={} transport={:?} model={:?} warm={was_warm} images={image_count} acquire_ms={acquire_ms:.1} total_ms={total_ms:.1} error={err}",
-                        effective_spec.agent.id(),
-                        effective_spec.transport,
-                        effective_spec.model
-                    ),
-                );
-                if matches!(
-                    err,
-                    AcpError::Closed { .. } | AcpError::Timeout { .. } | AcpError::Io(_)
-                ) {
-                    sess.close().await;
-                } else {
-                    // Protocol/RPC errors don't necessarily kill the process; return if alive.
-                    self.pool.release(sess).await;
+        loop {
+            let (mut sess, was_warm) = match self
+                .pool
+                .acquire(&effective_spec, self.cwd.clone())
+                .await
+            {
+                Ok(acquired) => acquired,
+                Err(err) => {
+                    diagnostics::log_error(
+                        "acp",
+                        format!(
+                            "acquire_failed agent={} transport={:?} model={:?} elapsed_ms={} error={err}",
+                            effective_spec.agent.id(),
+                            effective_spec.transport,
+                            effective_spec.model,
+                            started.elapsed().as_millis()
+                        ),
+                    );
+                    return Err(err);
                 }
-                Err(err)
+            };
+            let acquire_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+            match sess.prompt(input.clone(), turn_timeout).await {
+                Ok(out) => {
+                    let accepts_images = sess.capabilities().accepts_images;
+                    self.pool.release(sess).await;
+                    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    diagnostics::log_info(
+                        "acp",
+                        format!(
+                            "turn_ok agent={} transport={:?} model={:?} warm={was_warm} images={image_count} accepts_images={accepts_images} acquire_ms={acquire_ms:.1} total_ms={total_ms:.1} out_chars={}",
+                            effective_spec.agent.id(),
+                            effective_spec.transport,
+                            effective_spec.model,
+                            out.text.len()
+                        ),
+                    );
+                    return Ok((
+                        out,
+                        AcpTurnMetrics {
+                            was_warm,
+                            acquire_ms,
+                            total_ms,
+                        },
+                    ));
+                }
+                Err(err) => {
+                    let stale_warm_exit = was_warm
+                        && !retried_dead_warm_session
+                        && matches!(err, AcpError::Closed { .. } | AcpError::Io(_));
+                    if stale_warm_exit {
+                        retried_dead_warm_session = true;
+                        diagnostics::log_warn(
+                            "acp",
+                            format!(
+                                "warm_session_died agent={} transport={:?} model={:?} elapsed_ms={} retrying_on_fresh_session error={err}",
+                                effective_spec.agent.id(),
+                                effective_spec.transport,
+                                effective_spec.model,
+                                started.elapsed().as_millis()
+                            ),
+                        );
+                        sess.close().await;
+                        continue;
+                    }
+                    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    diagnostics::log_error(
+                        "acp",
+                        format!(
+                            "turn_err agent={} transport={:?} model={:?} warm={was_warm} images={image_count} acquire_ms={acquire_ms:.1} total_ms={total_ms:.1} error={err}",
+                            effective_spec.agent.id(),
+                            effective_spec.transport,
+                            effective_spec.model
+                        ),
+                    );
+                    if matches!(
+                        err,
+                        AcpError::Closed { .. } | AcpError::Timeout { .. } | AcpError::Io(_)
+                    ) {
+                        sess.close().await;
+                    } else {
+                        // Protocol/RPC errors don't necessarily kill the process; return if alive.
+                        self.pool.release(sess).await;
+                    }
+                    return Err(err);
+                }
             }
         }
     }
@@ -3513,19 +4124,68 @@ for line in sys.stdin:
                         "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}
                     }})
                 send({"id": rid, "result": {"stopReason": "end_turn"}})
+    elif mode in ("acp-models", "acp-config"):
+        models_list = [
+            {"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+            {"modelId": "claude-sonnet-5-5-low", "name": "Claude Sonnet 5.5 (Low)"},
+            {"modelId": "gemini-4-neon-low", "name": "Gemini Neon (Low)"},
+        ]
+        model_options = [
+            {"value": "local/Qwen3.6-27B-Q4_K_M.gguf", "name": "Local Model / Qwen 3.6 27B"},
+            {"value": "opencode-go/deepseek-v4.1-flash-fast", "name": "OpenCode Go / DeepSeek V4.1 Flash Fast"},
+            {"value": "opencode-go/claude-haiku-5-5", "name": "OpenCode Go / Claude Haiku 5.5"},
+        ]
+        if "active_model" not in globals():
+            active_model = "local/Qwen3.6-27B-Q4_K_M.gguf" if mode == "acp-config" else "gemini-4-neon-high"
+        if method == "initialize":
+            send({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {"image": True}}, "agentInfo": {"name": "mock-models", "version": "1.0"}}})
+        elif method == "session/new":
+            if mode == "acp-config":
+                result = {"sessionId": "sess-models-1", "configOptions": [{"id": "model", "category": "model", "currentValue": active_model, "options": model_options}]}
+            else:
+                result = {"sessionId": "sess-models-1", "models": {"currentModelId": active_model, "availableModels": models_list}}
+            send({"id": rid, "result": result})
+        elif method == "session/set_model":
+            requested = params.get("modelId")
+            if requested not in [m["modelId"] for m in models_list]:
+                send({"id": rid, "error": {"code": -32602, "message": f"Unknown model ID: {requested}"}})
+            else:
+                active_model = requested
+                send({"id": rid, "result": {}})
+        elif method == "session/set_config_option":
+            requested = params.get("value")
+            if params.get("configId") != "model" or requested not in [o["value"] for o in model_options]:
+                send({"id": rid, "error": {"code": -32602, "message": f"model not found: {requested}"}})
+            else:
+                active_model = requested
+                send({"id": rid, "result": {"configOptions": [{"id": "model", "category": "model", "currentValue": active_model, "options": model_options}]}})
+        elif method == "session/prompt":
+            turn_count += 1
+            blocks = params.get("prompt") or []
+            text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+            send({"method": "session/update", "params": {"sessionId": "sess-models-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"model={active_model} turn={turn_count} echo={text}"}}}})
+            send({"id": rid, "result": {"stopReason": "end_turn"}})
     elif mode == "codex":
+        thread_model = None
         if method == "initialize":
             send({"id": rid, "result": {"userAgent": "aere-cue/0.180.0"}})
+        elif method == "model/list":
+            send({"id": rid, "result": {"data": [
+                {"id": "gpt-6.2-sol", "displayName": "GPT-6.2 Sol", "hidden": False, "isDefault": False},
+                {"id": "gpt-6.3-astra", "displayName": "GPT-6.3 Astra", "hidden": False, "isDefault": True},
+                {"id": "secret-hidden", "displayName": "Hidden", "hidden": True, "isDefault": False},
+            ]}})
         elif method == "account/read":
             send({"id": rid, "result": {"account": {"type": "chatgpt", "email": "u@example.com"}}})
         elif method == "thread/start":
-            send({"id": rid, "result": {"thread": {"id": "thr-mock-1"}}})
+            thread_model = params.get("model") or "gpt-6.2-sol"
+            send({"id": rid, "result": {"model": thread_model, "reasoningEffort": "medium", "thread": {"id": "thr-mock-1", "model": thread_model}}})
         elif method == "turn/start":
             turn_count += 1
             text = " ".join(i.get("text", "") for i in params.get("input", []) if i.get("type") == "text")
+            used_model = params.get("model") or thread_model
             send({"id": rid, "result": {"turn": {"id": f"t-{turn_count}", "status": "inProgress"}}})
-            send({"method": "item/agentMessage/delta", "params": {"delta": f"codex-turn={turn_count}:"}})
-            send({"method": "item/agentMessage/delta", "params": {"delta": text}})
+            send({"method": "item/agentMessage/delta", "params": {"delta": f"codex-turn={turn_count}:model={used_model}:{text}"}})
             send({"method": "turn/completed", "params": {"turn": {"id": f"t-{turn_count}", "status": "completed"}}})
 "#;
         write_executable(dir, "mock_acp.py", script)
@@ -3639,19 +4299,543 @@ for line in sys.stdin:
         })
         .with_cwd(dir.path.clone());
 
-        let r1 = client
-            .prompt_messages(&[LlmMessage::user("first")], Duration::from_secs(5))
+        let (r1, m1) = client
+            .prompt_messages_with_metrics(&[LlmMessage::user("first")], Duration::from_secs(5))
             .await
             .unwrap();
-        assert_eq!(r1.text, "codex-turn=1:first");
+        assert_eq!(r1.text, "codex-turn=1:model=gpt-6.2-sol:first");
+        assert!(!m1.was_warm);
 
-        let r2 = client
-            .prompt_messages(&[LlmMessage::user("second")], Duration::from_secs(5))
+        let (r2, m2) = client
+            .prompt_messages_with_metrics(&[LlmMessage::user("second")], Duration::from_secs(5))
             .await
             .unwrap();
-        assert_eq!(r2.text, "codex-turn=2:second");
+        assert_eq!(r2.text, "codex-turn=2:model=gpt-6.2-sol:second");
+        assert!(m2.was_warm, "second turn must reuse the warm Codex thread");
 
         client.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_warm_thread_switches_model_in_place_and_restores_thread_default() {
+        if !python3_available() {
+            return;
+        }
+        let dir = TempDirGuard::new("mock-codex-switch");
+        let script = write_mock_acp_script(&dir.path);
+
+        let client = AcpClient::from_launch_spec(AcpLaunchSpec {
+            agent: AcpAgentKind::Codex,
+            transport: AcpTransportKind::CodexAppServer,
+            executable: script,
+            arguments: vec!["codex".to_string()],
+            model: None,
+        })
+        .with_cwd(dir.path.clone());
+
+        // Turn 1 (cold): thread default reported by `thread/start` is used.
+        let (r1, m1) = client
+            .prompt_messages_with_metrics(&[LlmMessage::user("one")], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!m1.was_warm);
+        assert_eq!(r1.text, "codex-turn=1:model=gpt-6.2-sol:one");
+
+        // Turn 2: explicit model override rides the SAME warm thread (no respawn).
+        let (r2, m2) = client
+            .prompt_messages_with_model_and_metrics(
+                &[LlmMessage::user("two")],
+                Some("gpt-6.3-astra"),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(
+            m2.was_warm,
+            "explicit model switch should reuse warm thread"
+        );
+        assert!(
+            m2.acquire_ms < m1.acquire_ms.max(50.0),
+            "in-place switch acquire ({:.2}ms) should not pay cold connect",
+            m2.acquire_ms
+        );
+        assert_eq!(r2.text, "codex-turn=2:model=gpt-6.3-astra:two");
+
+        // Turn 3: back to agent default -> same warm thread, original thread default restored.
+        let (r3, m3) = client
+            .prompt_messages_with_metrics(&[LlmMessage::user("three")], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(
+            m3.was_warm,
+            "switching back to default should reuse warm thread"
+        );
+        assert_eq!(r3.text, "codex-turn=3:model=gpt-6.2-sol:three");
+
+        // Model reported by the session catalog matches what `thread/start` actually used.
+        let sess = client
+            .pool()
+            .acquire(client.spec(), Some(dir.path.clone()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            sess.model_catalog().current_model_id.as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        drop(sess);
+
+        client.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_acp_session_applies_preferred_default_and_switches_models_in_place() {
+        if !python3_available() {
+            return;
+        }
+        let dir = TempDirGuard::new("mock-acp-switch");
+        let script = write_mock_acp_script(&dir.path);
+
+        // Antigravity-style `models` block whose built-in default is the slow neon-high.
+        let pool = Arc::new(AcpSessionPool::new());
+        let spec = AcpLaunchSpec {
+            agent: AcpAgentKind::Antigravity,
+            transport: AcpTransportKind::AcpStdio,
+            executable: script.clone(),
+            arguments: vec!["acp-models".to_string()],
+            model: None,
+        };
+        let client = AcpClient::from_launch_spec(spec.clone()).with_pool(Arc::clone(&pool));
+
+        let (r1, m1) = client
+            .prompt_messages_with_metrics(&[LlmMessage::user("one")], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!m1.was_warm);
+        assert!(
+            r1.text.contains("model=claude-sonnet-5-5-low"),
+            "preferred fast default should be applied on connect: {}",
+            r1.text
+        );
+        assert!(r1.text.contains("turn=1"));
+
+        // Explicit switch to another model reuses the same live process (turn=2).
+        let (r2, m2) = client
+            .prompt_messages_with_model_and_metrics(
+                &[LlmMessage::user("two")],
+                Some("gemini-4-neon-low"),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(m2.was_warm, "model switch should reuse warm session");
+        assert!(r2.text.contains("model=gemini-4-neon-low"));
+        assert!(r2.text.contains("turn=2"));
+
+        // Back to "Agent default" restores the preferred fast default on the same process.
+        let (r3, m3) = client
+            .prompt_messages_with_metrics(&[LlmMessage::user("three")], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(m3.was_warm);
+        assert!(r3.text.contains("model=claude-sonnet-5-5-low"));
+        assert!(r3.text.contains("turn=3"));
+
+        // Legacy synthetic acp/* id resolves to the agent default as well.
+        use crate::llm::{LlmClient, LlmRequest, StreamAccumulator};
+        use futures::StreamExt;
+        let llm = LlmClient::from_acp_client(client.clone()).unwrap();
+        let req = LlmRequest::new("acp/antigravity", vec![LlmMessage::user("four")]);
+        let mut stream = llm.stream_chat(&req).await.unwrap();
+        let mut acc = StreamAccumulator::new();
+        while let Some(ev) = stream.next().await {
+            acc.push(ev.unwrap());
+        }
+        assert!(acc.text.contains("model=claude-sonnet-5-5-low"));
+        assert!(acc.text.contains("turn=4"));
+
+        pool.close_all().await;
+
+        // OpenCode-style `configOptions` block pointing at an offline local model.
+        let pool = Arc::new(AcpSessionPool::new());
+        let spec = AcpLaunchSpec {
+            agent: AcpAgentKind::OpenCode,
+            transport: AcpTransportKind::AcpStdio,
+            executable: script,
+            arguments: vec!["acp-config".to_string()],
+            model: None,
+        };
+        let client = AcpClient::from_launch_spec(spec).with_pool(Arc::clone(&pool));
+        let (o1, om1) = client
+            .prompt_messages_with_metrics(&[LlmMessage::user("one")], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!om1.was_warm);
+        assert!(
+            o1.text
+                .contains("model=opencode-go/deepseek-v4.1-flash-fast"),
+            "local/* OpenCode default should be replaced by hosted fast default: {}",
+            o1.text
+        );
+
+        let (o2, om2) = client
+            .prompt_messages_with_model_and_metrics(
+                &[LlmMessage::user("two")],
+                Some("opencode-go/claude-haiku-5-5"),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(
+            om2.was_warm,
+            "OpenCode model switch should reuse warm session"
+        );
+        assert!(o2.text.contains("model=opencode-go/claude-haiku-5-5"));
+        assert!(o2.text.contains("turn=2"));
+
+        let (o3, om3) = client
+            .prompt_messages_with_metrics(&[LlmMessage::user("three")], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(om3.was_warm);
+        assert!(
+            o3.text
+                .contains("model=opencode-go/deepseek-v4.1-flash-fast")
+        );
+        assert!(o3.text.contains("turn=3"));
+
+        // Unknown explicit model: the live session rejects the switch, stays healthy in the
+        // pool, and the cold path surfaces the agent's RPC error to the caller.
+        let bad = client
+            .prompt_messages_with_model(
+                &[LlmMessage::user("bad")],
+                Some("opencode-go/does-not-exist"),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(bad, AcpError::RpcError { code: -32602, .. }),
+            "expected RpcError(-32602), got: {bad}"
+        );
+        // The healthy warm session survived and is still reused (turn=4 on the same process).
+        let (o4, om4) = client
+            .prompt_messages_with_metrics(&[LlmMessage::user("four")], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(om4.was_warm);
+        assert!(
+            o4.text
+                .contains("model=opencode-go/deepseek-v4.1-flash-fast")
+        );
+        assert!(o4.text.contains("turn=4"));
+
+        pool.close_all().await;
+    }
+
+    #[test]
+    fn preferred_defaults_only_override_slow_or_local_defaults() {
+        let agy = AcpModelCatalog {
+            models: vec![
+                AcpModelInfo {
+                    id: "gemini-4-neon-high".into(),
+                    name: "Neon High".into(),
+                    is_default: true,
+                },
+                AcpModelInfo {
+                    id: "claude-sonnet-5-5-low".into(),
+                    name: "Sonnet Low".into(),
+                    is_default: false,
+                },
+                AcpModelInfo {
+                    id: "gemini-4-hydrogen-low".into(),
+                    name: "Hydrogen Low".into(),
+                    is_default: false,
+                },
+            ],
+            current_model_id: Some("gemini-4-neon-high".into()),
+        };
+        assert_eq!(
+            preferred_default_model(AcpAgentKind::Antigravity, &agy).as_deref(),
+            Some("claude-sonnet-5-5-low")
+        );
+        // When the preferred candidate is missing, fall back down the ordered list.
+        let agy_no_sonnet = AcpModelCatalog {
+            models: vec![
+                AcpModelInfo {
+                    id: "gemini-4-neon-high".into(),
+                    name: "Neon High".into(),
+                    is_default: true,
+                },
+                AcpModelInfo {
+                    id: "gemini-4-hydrogen-low".into(),
+                    name: "Hydrogen Low".into(),
+                    is_default: false,
+                },
+            ],
+            current_model_id: Some("gemini-4-neon-high".into()),
+        };
+        assert_eq!(
+            preferred_default_model(AcpAgentKind::Antigravity, &agy_no_sonnet).as_deref(),
+            Some("gemini-4-hydrogen-low")
+        );
+        // A non-builtin current model (explicitly chosen upstream) is left alone.
+        let agy_explicit = AcpModelCatalog {
+            current_model_id: Some("claude-opus-5-5-high".into()),
+            ..agy.clone()
+        };
+        assert_eq!(
+            preferred_default_model(AcpAgentKind::Antigravity, &agy_explicit),
+            None
+        );
+
+        let opencode = AcpModelCatalog {
+            models: vec![
+                AcpModelInfo {
+                    id: "local/Qwen3.6-27B-Q4_K_M.gguf".into(),
+                    name: "Local".into(),
+                    is_default: true,
+                },
+                AcpModelInfo {
+                    id: "opencode/big-pickle".into(),
+                    name: "Big Pickle".into(),
+                    is_default: false,
+                },
+                AcpModelInfo {
+                    id: "opencode-go/claude-haiku-5-5".into(),
+                    name: "Haiku".into(),
+                    is_default: false,
+                },
+                AcpModelInfo {
+                    id: "opencode-go/deepseek-v4.1-flash-fast".into(),
+                    name: "Flash Fast".into(),
+                    is_default: false,
+                },
+            ],
+            current_model_id: Some("local/Qwen3.6-27B-Q4_K_M.gguf".into()),
+        };
+        assert_eq!(
+            preferred_default_model(AcpAgentKind::OpenCode, &opencode).as_deref(),
+            Some("opencode-go/deepseek-v4.1-flash-fast")
+        );
+        // Generic hosted fallback when none of the named candidates exist.
+        let opencode_generic = AcpModelCatalog {
+            models: vec![
+                AcpModelInfo {
+                    id: "local/foo".into(),
+                    name: "Local".into(),
+                    is_default: true,
+                },
+                AcpModelInfo {
+                    id: "opencode-go/other-model".into(),
+                    name: "Other".into(),
+                    is_default: false,
+                },
+            ],
+            current_model_id: Some("local/foo".into()),
+        };
+        assert_eq!(
+            preferred_default_model(AcpAgentKind::OpenCode, &opencode_generic).as_deref(),
+            Some("opencode-go/other-model")
+        );
+        // Hosted OpenCode default is already fine.
+        let opencode_hosted = AcpModelCatalog {
+            current_model_id: Some("opencode-go/claude-haiku-5-5".into()),
+            ..opencode.clone()
+        };
+        assert_eq!(
+            preferred_default_model(AcpAgentKind::OpenCode, &opencode_hosted),
+            None
+        );
+        // Only-local catalog: nothing better to switch to.
+        let opencode_only_local = AcpModelCatalog {
+            models: vec![AcpModelInfo {
+                id: "local/foo".into(),
+                name: "Local".into(),
+                is_default: true,
+            }],
+            current_model_id: Some("local/foo".into()),
+        };
+        assert_eq!(
+            preferred_default_model(AcpAgentKind::OpenCode, &opencode_only_local),
+            None
+        );
+        // Claude and Codex keep their own defaults.
+        assert_eq!(
+            preferred_default_model(AcpAgentKind::ClaudeCode, &agy),
+            None
+        );
+        assert_eq!(preferred_default_model(AcpAgentKind::Codex, &agy), None);
+
+        let mut rewritten = agy.clone();
+        assert_eq!(
+            apply_preferred_default_model(AcpAgentKind::Antigravity, &mut rewritten).as_deref(),
+            Some("claude-sonnet-5-5-low")
+        );
+        assert_eq!(
+            rewritten.current_model_id.as_deref(),
+            Some("claude-sonnet-5-5-low")
+        );
+        assert!(rewritten.models[1].is_default);
+        assert!(!rewritten.models[0].is_default);
+    }
+
+    #[test]
+    fn codex_config_default_model_reads_only_top_level_model_key() {
+        let raw = r#"
+# user config
+model = "gpt-6.2-sol" # inline comment
+model_reasoning_effort = "medium"
+
+[profiles.other]
+model = "gpt-6.3-astra"
+"#;
+        assert_eq!(
+            codex_config_default_model_in(raw).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        assert_eq!(
+            codex_config_default_model_in("[profiles.x]\nmodel = \"gpt-6.3-astra\"\n"),
+            None
+        );
+        assert_eq!(codex_config_default_model_in("model = \"--evil\"\n"), None);
+
+        let catalog = parse_codex_models_from_list(&json!({
+            "data": [
+                {"id": "gpt-6.3-astra", "displayName": "GPT-6.3-Astra", "hidden": false, "isDefault": true},
+                {"id": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol", "hidden": false, "isDefault": false}
+            ]
+        }));
+        let adjusted = with_configured_codex_default(catalog.clone(), Some("gpt-6.2-sol"));
+        assert_eq!(adjusted.current_model_id.as_deref(), Some("gpt-6.2-sol"));
+        assert!(
+            adjusted
+                .models
+                .iter()
+                .any(|m| m.id == "gpt-6.2-sol" && m.is_default)
+        );
+        assert!(
+            adjusted
+                .models
+                .iter()
+                .any(|m| m.id == "gpt-6.3-astra" && !m.is_default)
+        );
+        // Unknown configured model falls back to model/list's own default.
+        let untouched = with_configured_codex_default(catalog.clone(), Some("not-listed"));
+        assert_eq!(untouched.current_model_id.as_deref(), Some("gpt-6.3-astra"));
+        let untouched_none = with_configured_codex_default(catalog, None);
+        assert_eq!(
+            untouched_none.current_model_id.as_deref(),
+            Some("gpt-6.3-astra")
+        );
+    }
+
+    #[test]
+    fn claude_effort_defaults_low_and_can_be_overridden_or_stripped() {
+        assert_eq!(claude_effort_for(None).as_deref(), Some("low"));
+        assert_eq!(claude_effort_for(Some(" HIGH ")).as_deref(), Some("high"));
+        assert_eq!(claude_effort_for(Some("default")), None);
+        assert_eq!(claude_effort_for(Some("inherit")), None);
+        assert_eq!(claude_effort_for(Some("")), None);
+
+        let mut spec = AcpLaunchSpec {
+            agent: AcpAgentKind::ClaudeCode,
+            transport: AcpTransportKind::ClaudeStreamJson,
+            executable: PathBuf::from("/usr/bin/claude"),
+            arguments: vec![
+                "-p".into(),
+                "--effort".into(),
+                "low".into(),
+                "--model".into(),
+                "claude-sonnet-5-6".into(),
+            ],
+            model: None,
+        };
+        assert!(claude_effort_unsupported(
+            "error: unknown option '--effort'"
+        ));
+        assert!(claude_effort_unsupported(
+            "unexpected argument '--effort' found"
+        ));
+        assert!(!claude_effort_unsupported(
+            "error: unknown option '--input-format'"
+        ));
+        assert!(strip_claude_effort_arguments(&mut spec));
+        assert_eq!(spec.arguments, vec!["-p", "--model", "claude-sonnet-5-6"]);
+        assert!(!strip_claude_effort_arguments(&mut spec));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_warm_pooled_process_is_retried_once_on_a_fresh_session() {
+        if !python3_available() {
+            return;
+        }
+        let dir = TempDirGuard::new("stale-warm-retry");
+        let script = write_executable(
+            &dir.path,
+            "mock_marker_acp.py",
+            r#"#!/usr/bin/env python3
+import json, os, sys
+pid = os.getpid()
+def send(obj):
+    sys.stdout.write(json.dumps(dict(obj, jsonrpc="2.0")) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        send({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {"image": False}}}})
+    elif method == "session/new":
+        send({"id": rid, "result": {"sessionId": f"sess-{pid}"}})
+    elif method == "session/prompt":
+        send({"method": "session/update", "params": {"sessionId": f"sess-{pid}", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"pid={pid}"}}}})
+        send({"id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+        let pool = Arc::new(AcpSessionPool::new());
+        let client = AcpClient::from_launch_spec(AcpLaunchSpec {
+            agent: AcpAgentKind::OpenCode,
+            transport: AcpTransportKind::AcpStdio,
+            executable: script,
+            arguments: Vec::new(),
+            model: None,
+        })
+        .with_cwd(dir.path.clone())
+        .with_pool(Arc::clone(&pool));
+
+        let (out1, m1) = client
+            .prompt_messages_with_metrics(&[LlmMessage::user("hi")], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!m1.was_warm);
+        let pid1 = out1.text.trim_start_matches("pid=").to_string();
+        assert!(!pid1.is_empty());
+
+        // Simulate the pooled CLI process being reaped/killed between turns.
+        let killed = std::process::Command::new("kill")
+            .args(["-9", &pid1])
+            .status()
+            .expect("kill");
+        assert!(killed.success());
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Warm pooled session is dead: client transparently retries once on a fresh process.
+        let (out2, m2) = client
+            .prompt_messages_with_metrics(&[LlmMessage::user("again")], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(out2.text.starts_with("pid="));
+        assert_ne!(out2.text, out1.text, "retry must run on a new process");
+        assert!(!m2.was_warm, "retry used a fresh cold session");
+
+        pool.close_all().await;
     }
 
     #[test]
@@ -4516,6 +5700,190 @@ sys.stdout.write(json.dumps({"is_error": False, "result": f"fallback-print:{prom
                 agent.resolve_model_override("gpt-5.3-codex"),
                 Some("gpt-5.3-codex")
             );
+        }
+    }
+
+    /// Live verification across every installed ACP harness: warm reuse, in-place model
+    /// switching and restoring the default, real image delivery (1x1 PNG the model must
+    /// count as 1), and timeout cleanup. Run with:
+    /// `cargo test -p cue-core --lib live_acp_warm_switch_vision_and_timeout -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "live test against locally installed ACP CLI agents"]
+    async fn live_acp_warm_switch_vision_and_timeout() {
+        use crate::llm::extract_json_object;
+        // 1x1 red PNG: if the image block is dropped, models answer 0 images instead of 1.
+        const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let png = base64::engine::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            TINY_PNG_B64,
+        )
+        .expect("valid tiny png");
+
+        for status in discover_all_agents() {
+            if !status.installed {
+                println!("[SKIP] {} not installed", status.agent.display_name());
+                continue;
+            }
+            let agent = status.agent;
+            let spec = status.launch_spec().expect("launch spec");
+            let pool = Arc::new(AcpSessionPool::new());
+            let client = AcpClient::from_launch_spec(spec).with_pool(Arc::clone(&pool));
+            let qa = |q: &str| vec![LlmMessage::user(q.to_string())];
+
+            // 1. Cold turn.
+            let (out1, m1) = client
+                .prompt_messages_with_metrics(
+                    &qa("Reply with only the number: what is 2 + 2?"),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{} cold turn failed: {e}", agent.display_name()));
+            assert!(
+                out1.text.contains('4'),
+                "{} cold reply: {:?}",
+                agent.id(),
+                out1.text
+            );
+            assert!(!m1.was_warm, "{} first turn must be cold", agent.id());
+
+            // 2. Warm reuse of the same live process.
+            let (out2, m2) = client
+                .prompt_messages_with_metrics(
+                    &qa("Reply with only the number: what is 2 + 2?"),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
+            assert!(m2.was_warm, "{} second turn should be warm", agent.id());
+            assert!(
+                m2.acquire_ms < 50.0,
+                "{} warm acquire too slow: {:.1}ms",
+                agent.id(),
+                m2.acquire_ms
+            );
+            assert!(
+                out2.text.contains('4'),
+                "{} warm reply: {:?}",
+                agent.id(),
+                out2.text
+            );
+
+            // 3. Explicit model switch (should stay warm on dynamic-switch transports).
+            let alt_model = match agent {
+                AcpAgentKind::ClaudeCode => "claude-sonnet-5-6",
+                AcpAgentKind::Codex => "gpt-6.3-astra",
+                AcpAgentKind::Antigravity => "gemini-4-neon-low",
+                AcpAgentKind::OpenCode => "opencode-go/claude-haiku-5-5",
+            };
+            let (out3, m3) = client
+                .prompt_messages_with_model_and_metrics(
+                    &qa("Reply with only the number: what is 3 + 3?"),
+                    Some(alt_model),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{} model switch failed: {e}", agent.display_name()));
+            assert!(
+                out3.text.contains('6'),
+                "{} switched reply: {:?}",
+                agent.id(),
+                out3.text
+            );
+            if agent != AcpAgentKind::ClaudeCode {
+                assert!(
+                    m3.was_warm,
+                    "{} model switch should reuse the warm session",
+                    agent.id()
+                );
+                assert!(
+                    m3.acquire_ms < 100.0,
+                    "{} in-place switch acquire too slow: {:.1}ms",
+                    agent.id(),
+                    m3.acquire_ms
+                );
+            }
+
+            // 4. Back to the agent default without respawning.
+            let (out4, m4) = client
+                .prompt_messages_with_metrics(
+                    &qa("Reply with only the number: what is 4 + 4?"),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
+            assert!(
+                out4.text.contains('8'),
+                "{} restored reply: {:?}",
+                agent.id(),
+                out4.text
+            );
+            assert!(
+                m4.was_warm,
+                "{} default after switch should be warm",
+                agent.id()
+            );
+
+            // 5. Image delivery: the model must report exactly 1 attached image.
+            let image_msgs = vec![
+                LlmMessage::system(
+                    "Reply with ONE raw JSON object only: {\"status\":\"done\",\"summary\":\"<count>\"}.",
+                ),
+                LlmMessage::user(
+                    "How many images are attached to this message? Put just the count in summary.",
+                )
+                .with_image(ImageAttachment::from_bytes("image/png", &png)),
+            ];
+            let (vis, mv) = client
+                .prompt_messages_with_metrics(&image_msgs, Duration::from_secs(60))
+                .await
+                .unwrap_or_else(|e| panic!("{} vision turn failed: {e}", agent.display_name()));
+            let parsed = extract_json_object(&vis.text);
+            let summary = parsed
+                .ok()
+                .and_then(|v| {
+                    v.get("summary")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| vis.text.clone());
+            assert!(
+                summary.contains('1'),
+                "{} did not see the attached image: {:?}",
+                agent.id(),
+                vis.text
+            );
+            println!(
+                "[LIVE] {} cold={:.0}ms warm={:.0}ms switch={:.0}ms (warm={} acquire={:.1}ms) vision={:.0}ms",
+                agent.display_name(),
+                m1.total_ms,
+                m2.total_ms,
+                m3.total_ms,
+                m3.was_warm,
+                m3.acquire_ms,
+                mv.total_ms
+            );
+
+            // 6. Turn timeout cancels, kills, and leaves no warm/corrupt session behind.
+            let warm_before_timeout = pool.warm_session_count(agent).await;
+            let err = client
+                .prompt_messages(
+                    &qa("Count slowly from 1 to 900, one number per line, no other text."),
+                    Duration::from_millis(250),
+                )
+                .await
+                .expect_err("short timeout must fail");
+            assert!(
+                matches!(err, AcpError::Timeout { .. }),
+                "{} expected Timeout, got: {err}",
+                agent.id()
+            );
+            assert_eq!(
+                pool.warm_session_count(agent).await,
+                warm_before_timeout.saturating_sub(1),
+                "{} timed-out session must be closed and evicted from the pool",
+                agent.id()
+            );
+            pool.close_all().await;
         }
     }
 

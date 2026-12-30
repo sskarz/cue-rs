@@ -18,8 +18,8 @@ use crate::{
     NotchGeometry, OverlayHints, OverlayPlacement, PlatformBackend, PlatformError, PlatformResult,
     PngFrame, RectF, ScreenCapture, SecretStore, SystemTray, TrayCommand, TrayState,
     WindowCandidate, WindowOverlay, appkit_point_to_top_left, browser_ax_unlock_attribute,
-    compute_capture_scale_factor, compute_downscaled_dimensions, compute_notch_geometry,
-    compute_overlay_placement, compute_rect_scale_factor, format_tray_title, format_tray_tooltip,
+    compute_capture_scale_factor, compute_notch_geometry, compute_overlay_placement,
+    compute_rect_scale_factor, format_tray_title, format_tray_tooltip,
     is_transparent_container_node, normalize_browser_url, parse_key_chord, parse_png_dimensions,
     select_active_window_crop_rect, tray_pose_label,
 };
@@ -246,6 +246,10 @@ unsafe extern "C" {
     fn objc_msgSend();
     #[cfg(target_arch = "x86_64")]
     fn objc_msgSend_stret();
+}
+
+unsafe extern "C" {
+    fn dlopen(path: *const c_char, mode: std::ffi::c_int) -> *mut c_void;
 }
 
 #[link(name = "AppKit", kind = "framework")]
@@ -1272,6 +1276,7 @@ fn ax_walk_children(
     parent_role: &str,
     child_semantic_depth: usize,
     raw_depth: usize,
+    in_popup: bool,
     ctx: &mut AxWalkContext<'_>,
 ) -> Vec<AxNode> {
     let children = ax_children(elem, ax_child_limit_for_role(parent_role));
@@ -1284,7 +1289,13 @@ fn ax_walk_children(
         let later_siblings = total - index - 1;
         let saved_reserve = ctx.budget.reserved_nodes;
         ctx.budget.reserved_nodes = saved_reserve.saturating_add(later_siblings);
-        let walked = walk_ax_element(child.as_ptr(), child_semantic_depth, raw_depth + 1, ctx);
+        let walked = walk_ax_element(
+            child.as_ptr(),
+            child_semantic_depth,
+            raw_depth + 1,
+            in_popup,
+            ctx,
+        );
         ctx.budget.reserved_nodes = saved_reserve;
         out.extend(walked);
     }
@@ -1295,6 +1306,7 @@ fn walk_ax_element(
     elem: AXUIElementRef,
     semantic_depth: usize,
     raw_depth: usize,
+    in_popup: bool,
     ctx: &mut AxWalkContext<'_>,
 ) -> Vec<AxNode> {
     if raw_depth > MAX_RAW_AX_DEPTH || !ctx.budget.try_consume_raw() {
@@ -1315,6 +1327,8 @@ fn walk_ax_element(
     // extend far past the window; clamp them to the visible window region.
     let bounds = clamp_bounds_to_window(bounds, ctx.window_bounds);
     let actions = ax_action_names(elem);
+    let node_in_popup =
+        in_popup || crate::is_popup_container_role(&attrs.role, attrs.subrole.as_deref());
 
     let candidate = AxNode {
         id: 0,
@@ -1328,6 +1342,7 @@ fn walk_ax_element(
         bounds,
         enabled: attrs.enabled,
         focused: attrs.focused,
+        in_popup: node_in_popup,
         actions,
         children: Vec::new(),
     };
@@ -1342,7 +1357,14 @@ fn walk_ax_element(
             return Vec::new();
         }
         let parent_role = candidate.role.clone();
-        return ax_walk_children(elem, &parent_role, semantic_depth, raw_depth, ctx);
+        return ax_walk_children(
+            elem,
+            &parent_role,
+            semantic_depth,
+            raw_depth,
+            node_in_popup,
+            ctx,
+        );
     }
 
     ctx.budget.consume_node();
@@ -1361,11 +1383,35 @@ fn walk_ax_element(
     let mut children = Vec::new();
     if semantic_depth < ctx.max_depth && !ctx.budget.is_exhausted() {
         let parent_role = candidate.role.clone();
-        children = ax_walk_children(elem, &parent_role, semantic_depth + 1, raw_depth, ctx);
+        children = ax_walk_children(
+            elem,
+            &parent_role,
+            semantic_depth + 1,
+            raw_depth,
+            node_in_popup,
+            ctx,
+        );
     }
 
     let mut node = candidate;
     node.id = id;
+    if node.role == "AXDateTimeArea" && !children.is_empty() {
+        // Enrich any unlabeled date/time segment children with their AXRoleDescription so
+        // callers can distinguish month/day/year/hour/minute segments cleanly.
+        let raw_children = ax_children(elem, ax_child_limit_for_role("AXDateTimeArea"));
+        for (child_node, raw_child) in children.iter_mut().zip(raw_children.iter()) {
+            if child_node.title.is_empty()
+                && let Some(desc) = ax_attr_string(raw_child.as_ptr(), "AXRoleDescription")
+                    .map(|s| crate::sanitize_ax_label_text(&s))
+                    .filter(|s| !s.is_empty())
+            {
+                child_node.title = desc;
+            }
+        }
+        if node.value.is_none() {
+            node.value = crate::format_datetime_area_summary(&children);
+        }
+    }
     node.children = children;
     vec![node]
 }
@@ -4384,13 +4430,17 @@ fn active_window_crop_rect_for_pid(frontmost_pid: u32, display: &DisplayBounds) 
     select_active_window_crop_rect(&candidates, display.bounds)
 }
 
-/// Captures either the primary macOS display (`crop_rect == None`, `max_width = 1280`) or a
-/// display-local active-window crop (`crop_rect == Some(rect)`, `max_width = 1024`) directly in
-/// memory via CoreGraphics + ImageIO JPEG at quality `0.65` with zero disk I/O and zero
-/// subprocess spawns.
-fn capture_rect_cg_jpeg(display: &DisplayBounds, crop_rect: Option<RectF>) -> Option<PngFrame> {
+/// Captures either the primary macOS display (`crop_rect == None`) or a display-local
+/// active-window crop (`crop_rect == Some(rect)`) directly in memory via CoreGraphics + ImageIO
+/// JPEG with zero disk I/O and zero subprocess spawns.
+fn capture_rect_cg_jpeg_with_options(
+    display: &DisplayBounds,
+    crop_rect: Option<RectF>,
+    max_dim: u32,
+    jpeg_quality: f64,
+) -> Option<PngFrame> {
     let display_id = unsafe { CGMainDisplayID() };
-    let (raw_image, logical_rect, max_width) = match crop_rect {
+    let (raw_image, logical_rect) = match crop_rect {
         Some(crop) => {
             let local_rect = CGRect {
                 origin: CGPoint {
@@ -4404,11 +4454,11 @@ fn capture_rect_cg_jpeg(display: &DisplayBounds, crop_rect: Option<RectF>) -> Op
             };
             let img =
                 unsafe { CfRef::from_owned(CGDisplayCreateImageForRect(display_id, local_rect)) }?;
-            (img, crop, ACTIVE_WINDOW_CAPTURE_MAX_WIDTH)
+            (img, crop)
         }
         None => {
             let img = unsafe { CfRef::from_owned(CGDisplayCreateImage(display_id)) }?;
-            (img, display.bounds, DEFAULT_CAPTURE_MAX_WIDTH)
+            (img, display.bounds)
         }
     };
 
@@ -4418,7 +4468,7 @@ fn capture_rect_cg_jpeg(display: &DisplayBounds, crop_rect: Option<RectF>) -> Op
         return None;
     }
 
-    let (dst_w, dst_h) = compute_downscaled_dimensions(src_w, src_h, max_width);
+    let (dst_w, dst_h) = crate::compute_downscaled_dimensions_max_dim(src_w, src_h, max_dim);
     let scaled_image = if dst_w < src_w || dst_h < src_h {
         Some(downscale_cg_image(raw_image.as_ptr(), dst_w, dst_h)?)
     } else {
@@ -4428,7 +4478,12 @@ fn capture_rect_cg_jpeg(display: &DisplayBounds, crop_rect: Option<RectF>) -> Op
         .as_ref()
         .map_or(raw_image.as_ptr(), CfRef::as_ptr);
 
-    let jpeg_bytes = encode_cg_image_to_jpeg(image_to_encode, MACOS_CAPTURE_JPEG_QUALITY)?;
+    let clamped_quality = if jpeg_quality.is_finite() {
+        jpeg_quality.clamp(0.1, 1.0)
+    } else {
+        MACOS_CAPTURE_JPEG_QUALITY
+    };
+    let jpeg_bytes = encode_cg_image_to_jpeg(image_to_encode, clamped_quality)?;
     if jpeg_bytes.is_empty() {
         return None;
     }
@@ -4442,7 +4497,214 @@ fn capture_rect_cg_jpeg(display: &DisplayBounds, crop_rect: Option<RectF>) -> Op
     )
 }
 
+fn capture_rect_cg_jpeg(display: &DisplayBounds, crop_rect: Option<RectF>) -> Option<PngFrame> {
+    let max_dim = if crop_rect.is_some() {
+        ACTIVE_WINDOW_CAPTURE_MAX_WIDTH
+    } else {
+        DEFAULT_CAPTURE_MAX_WIDTH
+    };
+    capture_rect_cg_jpeg_with_options(display, crop_rect, max_dim, MACOS_CAPTURE_JPEG_QUALITY)
+}
+
+static VISION_FRAMEWORK_ONCE: std::sync::Once = std::sync::Once::new();
+
+fn ensure_vision_framework_loaded() {
+    VISION_FRAMEWORK_ONCE.call_once(|| {
+        const RTLD_LAZY: std::ffi::c_int = 0x1;
+        unsafe {
+            let _ = dlopen(
+                c"/System/Library/Frameworks/Vision.framework/Vision".as_ptr(),
+                RTLD_LAZY,
+            );
+        }
+    });
+}
+
+unsafe fn objc_bounding_box(observation: ObjcId) -> CGRect {
+    let sel = unsafe { objc_sel(c"boundingBox") };
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f: unsafe extern "C" fn(*mut CGRect, ObjcId, ObjcSel) =
+            unsafe { std::mem::transmute(objc_msgSend_stret as *const c_void) };
+        let mut out = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 0.0,
+                height: 0.0,
+            },
+        };
+        unsafe { f(&mut out, observation, sel) };
+        out
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> CGRect =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(observation, sel) }
+    }
+}
+
+unsafe fn msg_send_f320(receiver: ObjcId, sel: ObjcSel) -> f32 {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> f32 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(receiver, sel) }
+}
+
+/// Runs native macOS `Vision.framework` (`VNRecognizeTextRequest`) directly on `frame.png_bytes`
+/// (JPEG or PNG) and returns all recognized text labels with exact top-left logical screen bounds.
+pub fn ocr_all_labels(frame: &PngFrame) -> Vec<crate::OcrLabel> {
+    if frame.png_bytes.is_empty() || frame.width == 0 || frame.height == 0 {
+        return Vec::new();
+    }
+    ensure_vision_framework_loaded();
+
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let mut out = Vec::new();
+
+        let ns_data_cls = objc_getClass(c"NSData".as_ptr());
+        let ns_dict_cls = objc_getClass(c"NSDictionary".as_ptr());
+        let ns_array_cls = objc_getClass(c"NSArray".as_ptr());
+        let handler_cls = objc_getClass(c"VNImageRequestHandler".as_ptr());
+        let request_cls = objc_getClass(c"VNRecognizeTextRequest".as_ptr());
+
+        if ns_data_cls.is_null()
+            || ns_dict_cls.is_null()
+            || ns_array_cls.is_null()
+            || handler_cls.is_null()
+            || request_cls.is_null()
+        {
+            objc_autoreleasePoolPop(pool);
+            return out;
+        }
+
+        let data_with_bytes: unsafe extern "C" fn(ObjcId, ObjcSel, *const c_void, usize) -> ObjcId =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let ns_data = data_with_bytes(
+            ns_data_cls,
+            objc_sel(c"dataWithBytes:length:"),
+            frame.png_bytes.as_ptr().cast::<c_void>(),
+            frame.png_bytes.len(),
+        );
+        if ns_data.is_null() {
+            objc_autoreleasePoolPop(pool);
+            return out;
+        }
+
+        let empty_dict = msg_send_id0(ns_dict_cls, objc_sel(c"dictionary"));
+        let handler_alloc = msg_send_id0(handler_cls, objc_sel(c"alloc"));
+        let handler = msg_send_id_id_id(
+            handler_alloc,
+            objc_sel(c"initWithData:options:"),
+            ns_data,
+            empty_dict,
+        );
+        if handler.is_null() {
+            objc_autoreleasePoolPop(pool);
+            return out;
+        }
+
+        let req_alloc = msg_send_id0(request_cls, objc_sel(c"alloc"));
+        let req = msg_send_id0(req_alloc, objc_sel(c"init"));
+        if req.is_null() {
+            msg_send_void0(handler, objc_sel(c"release"));
+            objc_autoreleasePoolPop(pool);
+            return out;
+        }
+
+        // VNRequestTextRecognitionLevelAccurate = 0; disable language correction so UI labels,
+        // numbers, acronyms, and button names are never rewritten.
+        msg_send_void_isize(req, objc_sel(c"setRecognitionLevel:"), 0);
+        msg_send_void_bool(req, objc_sel(c"setUsesLanguageCorrection:"), false);
+
+        let requests = msg_send_id_id(ns_array_cls, objc_sel(c"arrayWithObject:"), req);
+        let perform_fn: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, *mut ObjcId) -> i8 =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let mut error: ObjcId = std::ptr::null_mut();
+        let ok = perform_fn(
+            handler,
+            objc_sel(c"performRequests:error:"),
+            requests,
+            &mut error,
+        );
+
+        if ok != 0 {
+            let results = msg_send_id0(req, objc_sel(c"results"));
+            if !results.is_null() {
+                let count = msg_send_usize0(results, objc_sel(c"count"));
+                out.reserve(count);
+                for i in 0..count {
+                    let obs = msg_send_id_usize(results, objc_sel(c"objectAtIndex:"), i);
+                    if obs.is_null() {
+                        continue;
+                    }
+                    let top = msg_send_id_usize(obs, objc_sel(c"topCandidates:"), 1);
+                    if top.is_null() || msg_send_usize0(top, objc_sel(c"count")) == 0 {
+                        continue;
+                    }
+                    let cand = msg_send_id_usize(top, objc_sel(c"objectAtIndex:"), 0);
+                    if cand.is_null() {
+                        continue;
+                    }
+                    let ns_str = msg_send_id0(cand, objc_sel(c"string"));
+                    if ns_str.is_null() {
+                        continue;
+                    }
+                    let utf8 = msg_send_id0(ns_str, objc_sel(c"UTF8String"));
+                    if utf8.is_null() {
+                        continue;
+                    }
+                    let text = CStr::from_ptr(utf8.cast::<c_char>())
+                        .to_string_lossy()
+                        .into_owned();
+                    let cleaned = crate::sanitize_ax_label_text(&text);
+                    if cleaned.is_empty() {
+                        continue;
+                    }
+                    let confidence = msg_send_f320(cand, objc_sel(c"confidence")).clamp(0.0, 1.0);
+                    let bbox = objc_bounding_box(obs);
+                    let bounds = crate::vision_normalized_bbox_to_logical(
+                        bbox.origin.x,
+                        bbox.origin.y,
+                        bbox.size.width,
+                        bbox.size.height,
+                        frame,
+                    );
+                    if !bounds.is_empty() {
+                        out.push(crate::OcrLabel {
+                            text: cleaned,
+                            bounds,
+                            confidence,
+                        });
+                    }
+                }
+            }
+        }
+
+        msg_send_void0(req, objc_sel(c"release"));
+        msg_send_void0(handler, objc_sel(c"release"));
+        objc_autoreleasePoolPop(pool);
+        out
+    }
+}
+
 impl ScreenCapture for MacOsPlatform {
+    fn capture_primary_with_max_dim(&self, max_dim: u32, quality: f32) -> PlatformResult<PngFrame> {
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            return Err(PlatformError::PermissionDenied(
+                "macOS Screen Recording permission is required (System Settings > Privacy & Security > Screen & System Audio Recording)".into(),
+            ));
+        }
+
+        let display = self.display_bounds()?;
+        if let Some(frame) =
+            capture_rect_cg_jpeg_with_options(&display, None, max_dim, f64::from(quality))
+        {
+            return Ok(frame);
+        }
+
+        self.capture_primary_png()
+    }
     fn capture_primary_png(&self) -> PlatformResult<PngFrame> {
         // Without Screen Recording permission `screencapture` still exits 0 but silently
         // produces a wallpaper-only/blank image. Surface the real problem instead.
@@ -4686,7 +4948,7 @@ end tell
                 window_bounds,
                 cache: &mut new_cache,
             };
-            nodes = walk_ax_element(root.as_ptr(), 0, 0, &mut ctx);
+            nodes = walk_ax_element(root.as_ptr(), 0, 0, false, &mut ctx);
         }
 
         let browser_url = if is_known_browser(&app.name, app.bundle_id.as_deref()) {
@@ -6897,6 +7159,198 @@ mod popover_anchor_tests {
             commands.len(),
             "only {passed}/{} commands succeeded",
             commands.len()
+        );
+    }
+
+    #[test]
+    fn live_vision_ocr_detects_rendered_labels_and_logical_bounds() {
+        #[link(name = "CoreText", kind = "framework")]
+        unsafe extern "C" {
+            static kCTFontAttributeName: CFTypeRef;
+            static kCTForegroundColorFromContextAttributeName: CFTypeRef;
+            fn CTFontCreateWithName(name: CFTypeRef, size: f64, matrix: *const c_void)
+            -> CFTypeRef;
+            fn CTLineCreateWithAttributedString(attr_string: CFTypeRef) -> CFTypeRef;
+            fn CTLineDraw(line: CFTypeRef, context: *mut c_void);
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFAttributedStringCreate(
+                alloc: CFTypeRef,
+                str_ref: CFTypeRef,
+                attributes: CFTypeRef,
+            ) -> CFTypeRef;
+            static kCFBooleanTrue: CFTypeRef;
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGContextSetRGBFillColor(
+                ctx: *mut c_void,
+                red: f64,
+                green: f64,
+                blue: f64,
+                alpha: f64,
+            );
+            fn CGContextFillRect(ctx: *mut c_void, rect: CGRect);
+            fn CGContextSetTextPosition(ctx: *mut c_void, x: f64, y: f64);
+        }
+
+        const W: usize = 800;
+        const H: usize = 400;
+
+        let jpeg_bytes = unsafe {
+            let cs = CfRef::from_owned(CGColorSpaceCreateDeviceRGB()).expect("colorspace");
+            let ctx = CfRef::from_owned(CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                W,
+                H,
+                8,
+                W * 4,
+                cs.as_ptr(),
+                K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_BITMAP_BYTE_ORDER_32_LITTLE,
+            ))
+            .expect("bitmap context");
+            let ctx_ptr = ctx.as_ptr().cast_mut();
+
+            // White background
+            CGContextSetRGBFillColor(ctx_ptr, 1.0, 1.0, 1.0, 1.0);
+            CGContextFillRect(
+                ctx_ptr,
+                CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: W as f64,
+                        height: H as f64,
+                    },
+                },
+            );
+
+            // Black text
+            CGContextSetRGBFillColor(ctx_ptr, 0.0, 0.0, 0.0, 1.0);
+            let font_name = cf_string_from_str("Helvetica").expect("font name");
+            let font = CfRef::from_owned(CTFontCreateWithName(
+                font_name.as_ptr(),
+                36.0,
+                std::ptr::null(),
+            ))
+            .expect("CTFont");
+
+            let keys = [
+                kCTFontAttributeName,
+                kCTForegroundColorFromContextAttributeName,
+            ];
+            let vals = [font.as_ptr(), kCFBooleanTrue];
+            let attrs = CfRef::from_owned(CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                vals.as_ptr(),
+                2,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            ))
+            .expect("attrs dict");
+
+            let draw_text = |text: &str, x: f64, y_bottom_up: f64| {
+                let s = cf_string_from_str(text).expect("cf_string");
+                let attr_s = CfRef::from_owned(CFAttributedStringCreate(
+                    std::ptr::null(),
+                    s.as_ptr(),
+                    attrs.as_ptr(),
+                ))
+                .expect("CFAttributedString");
+                let line = CfRef::from_owned(CTLineCreateWithAttributedString(attr_s.as_ptr()))
+                    .expect("CTLine");
+                CGContextSetTextPosition(ctx_ptr, x, y_bottom_up);
+                CTLineDraw(line.as_ptr(), ctx_ptr);
+            };
+
+            // CoreGraphics origin is bottom-left: y=300 is near top (top-left py ~ 70..105).
+            draw_text("Continue", 80.0, 300.0);
+            // y=120 is near bottom (top-left py ~ 250..285).
+            draw_text("Choose dates", 360.0, 120.0);
+
+            let cg_img = CfRef::from_owned(CGBitmapContextCreateImage(ctx_ptr)).expect("CGImage");
+            encode_cg_image_to_jpeg(cg_img.as_ptr(), 0.85).expect("JPEG encode")
+        };
+
+        // Map 800x400 image at scale_factor = 2.0 (logical 400x200) with origin (100, 50).
+        let frame = PngFrame::new(W as u32, H as u32, 2.0, jpeg_bytes).with_origin(100.0, 50.0);
+        let t0 = Instant::now();
+        let all = crate::ocr_all_labels(&frame);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "live Vision OCR: {} labels in {:.1}ms -> {:?}",
+            all.len(),
+            elapsed_ms,
+            all
+        );
+
+        assert!(
+            all.len() >= 2,
+            "expected at least 2 OCR labels, got: {all:?}"
+        );
+
+        let continue_box =
+            crate::ocr_find_label(&frame, "Continue").expect("Vision OCR should find 'Continue'");
+        // Drawn at px x=80 => logical x = 100 + 80/2 = 140; py ~ 70..105 => logical y ~ 85..102.
+        assert!(
+            (continue_box.x - 140.0).abs() < 15.0,
+            "Continue x mismatch: {continue_box:?}"
+        );
+        assert!(
+            (continue_box.y - 87.0).abs() < 20.0,
+            "Continue y mismatch: {continue_box:?}"
+        );
+
+        let dates_box = crate::ocr_find_label(&frame, "Choose dates")
+            .expect("Vision OCR should find 'Choose dates'");
+        // Drawn at px x=360 => logical x = 100 + 360/2 = 280; py ~ 250..285 => logical y ~ 175..192.
+        assert!(
+            (dates_box.x - 280.0).abs() < 15.0,
+            "Choose dates x mismatch: {dates_box:?}"
+        );
+        assert!(
+            (dates_box.y - 177.0).abs() < 20.0,
+            "Choose dates y mismatch: {dates_box:?}"
+        );
+    }
+
+    #[test]
+    fn live_sharp_and_filmstrip_capture_benchmark() {
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            eprintln!("skipping live capture benchmark: Screen Recording permission not granted");
+            return;
+        }
+        let platform = MacOsPlatform::new();
+
+        let t0 = Instant::now();
+        let sharp = platform.capture_sharp_png().expect("capture_sharp_png");
+        let sharp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(sharp.width > 0 && sharp.height > 0);
+        assert!(sharp.width.max(sharp.height) <= crate::SHARP_CAPTURE_MAX_DIM);
+        assert_eq!(sharp.mime_type(), "image/jpeg");
+
+        let history = crate::ScreenHistoryBuffer::new(6);
+        let t1 = Instant::now();
+        let strip = history
+            .capture_filmstrip(&platform, 3, 50)
+            .expect("capture_filmstrip");
+        let strip_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(strip.len(), 3);
+        assert_eq!(history.len(), 3);
+        assert!(strip[0].frame.width.max(strip[0].frame.height) <= DEFAULT_CAPTURE_MAX_WIDTH);
+        assert!(strip[2].timestamp_ms >= strip[0].timestamp_ms);
+
+        eprintln!(
+            "live capture bench: sharp {}x{} ({} KB) in {:.1}ms; 3-frame filmstrip (50ms interval, {}x{}, {} KB/frame) in {:.1}ms",
+            sharp.width,
+            sharp.height,
+            sharp.png_bytes.len() / 1024,
+            sharp_ms,
+            strip[0].frame.width,
+            strip[0].frame.height,
+            strip[0].frame.png_bytes.len() / 1024,
+            strip_ms
         );
     }
 }

@@ -85,6 +85,24 @@ pub type PlatformResult<T> = Result<T, PlatformError>;
 /// Default maximum pixel width for downscaled full-screen captures (preserves aspect ratio).
 pub const DEFAULT_CAPTURE_MAX_WIDTH: u32 = 1280;
 
+/// Default JPEG quality for fast standard full-screen and filmstrip captures.
+pub const DEFAULT_CAPTURE_JPEG_QUALITY: f32 = 0.65;
+
+/// Sharp capture maximum longest-edge pixel dimension (`1920px`) for dense UIs and OCR.
+pub const SHARP_CAPTURE_MAX_DIM: u32 = 1920;
+
+/// Sharp capture JPEG quality (`0.78`) balancing crisp small text against payload size.
+pub const SHARP_CAPTURE_JPEG_QUALITY: f32 = 0.78;
+
+/// Default ring-buffer capacity for [`ScreenHistoryBuffer`].
+pub const DEFAULT_SCREEN_HISTORY_CAPACITY: usize = 12;
+
+/// Default maximum frame count returned by filmstrip helpers.
+pub const DEFAULT_FILMSTRIP_MAX_FRAMES: usize = 6;
+
+/// Default live-AX near-miss click snap radius in logical points.
+pub const DEFAULT_NEAR_MISS_SNAP_RADIUS_PT: f32 = 10.0;
+
 /// Default maximum pixel width for downscaled active-window cropped captures (preserves aspect
 /// ratio while keeping dense Electron/browser UI text sharp at sub-100 KB JPEG sizes).
 pub const ACTIVE_WINDOW_CAPTURE_MAX_WIDTH: u32 = 1024;
@@ -144,15 +162,45 @@ impl PngFrame {
         self
     }
 
-    /// Maps an image pixel `(px, py)` to global logical screen coordinates
-    /// `(origin_x + px / scale_factor, origin_y + py / scale_factor)`.
-    pub fn pixel_to_logical(&self, px: f32, py: f32) -> (f32, f32) {
-        let scale = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+    /// Returns the horizontal image-pixels-per-logical-point scale factor for this frame.
+    pub fn scale_x(&self) -> f32 {
+        if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
             self.scale_factor
         } else {
             1.0
-        };
-        (self.origin_x + px / scale, self.origin_y + py / scale)
+        }
+    }
+
+    /// Returns the vertical image-pixels-per-logical-point scale factor for this frame.
+    pub fn scale_y(&self) -> f32 {
+        self.scale_x()
+    }
+
+    /// Maps an image pixel `(px, py)` to global logical screen coordinates
+    /// `(origin_x + px / scale_x(), origin_y + py / scale_y())`.
+    pub fn pixel_to_logical(&self, px: f32, py: f32) -> (f32, f32) {
+        (
+            self.origin_x + px / self.scale_x(),
+            self.origin_y + py / self.scale_y(),
+        )
+    }
+
+    /// Maps an image pixel `(px, py)` to global logical screen coordinates using explicit logical
+    /// frame dimensions `(logical_width, logical_height)` for exact per-axis scaling.
+    pub fn pixel_to_logical_with_size(
+        &self,
+        px: f32,
+        py: f32,
+        logical_width: f32,
+        logical_height: f32,
+    ) -> (f32, f32) {
+        let (sx, sy) = compute_rect_scale_xy(
+            RectF::new(self.origin_x, self.origin_y, logical_width, logical_height),
+            self.width,
+            self.height,
+            self.scale_x(),
+        );
+        (self.origin_x + px / sx, self.origin_y + py / sy)
     }
 
     /// Returns the MIME type of the encoded image payload by inspecting magic bytes
@@ -338,6 +386,38 @@ pub fn compute_rect_scale_factor(
     fallback_scale.max(1.0)
 }
 
+/// Computes exact `(scale_x, scale_y)` image-pixels-per-logical-point factors for a captured
+/// frame relative to `logical_rect`.
+pub fn compute_rect_scale_xy(
+    logical_rect: RectF,
+    encoded_width: u32,
+    encoded_height: u32,
+    fallback_scale: f32,
+) -> (f32, f32) {
+    let fallback = if fallback_scale.is_finite() && fallback_scale > 0.0 {
+        fallback_scale
+    } else {
+        1.0
+    };
+    let sx = if encoded_width > 0 && logical_rect.width.is_finite() && logical_rect.width > 0.0 {
+        let s = encoded_width as f32 / logical_rect.width;
+        if s.is_finite() && s > 0.0 {
+            s
+        } else {
+            fallback
+        }
+    } else {
+        fallback
+    };
+    let sy = if encoded_height > 0 && logical_rect.height.is_finite() && logical_rect.height > 0.0 {
+        let s = encoded_height as f32 / logical_rect.height;
+        if s.is_finite() && s > 0.0 { s } else { sx }
+    } else {
+        sx
+    };
+    (sx, sy)
+}
+
 /// Computes aspect-preserving target dimensions capped at `max_width` pixels.
 ///
 /// Images already at or below `max_width` are returned unchanged.
@@ -356,6 +436,345 @@ pub fn compute_downscaled_dimensions(
         .round()
         .max(1.0) as u32;
     (max_width, dst_h)
+}
+
+/// Computes aspect-preserving target dimensions capping the longest edge (`max(width, height)`)
+/// at `max_dim` pixels.
+///
+/// Handles both landscape and portrait displays without distortion.
+pub fn compute_downscaled_dimensions_max_dim(
+    src_width: u32,
+    src_height: u32,
+    max_dim: u32,
+) -> (u32, u32) {
+    if src_width == 0 || src_height == 0 {
+        return (0, 0);
+    }
+    let longest = src_width.max(src_height);
+    if max_dim == 0 || longest <= max_dim {
+        return (src_width, src_height);
+    }
+    let ratio = f64::from(max_dim) / f64::from(longest);
+    let dst_w = (f64::from(src_width) * ratio).round().max(1.0) as u32;
+    let dst_h = (f64::from(src_height) * ratio).round().max(1.0) as u32;
+    (dst_w, dst_h)
+}
+
+/// A captured [`PngFrame`] paired with its capture timestamp in Unix epoch milliseconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimestampedFrame {
+    pub timestamp_ms: u64,
+    pub frame: PngFrame,
+}
+
+fn current_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Lightweight, thread-safe ring buffer storing recent timestamped desktop frames for temporal
+/// visual context (filmstrips of dynamic UIs, animations, progress, or motion).
+#[derive(Debug)]
+pub struct ScreenHistoryBuffer {
+    capacity: usize,
+    frames: std::sync::Mutex<std::collections::VecDeque<TimestampedFrame>>,
+}
+
+impl Default for ScreenHistoryBuffer {
+    fn default() -> Self {
+        Self::with_default_capacity()
+    }
+}
+
+impl ScreenHistoryBuffer {
+    /// Creates a ring buffer holding at most `capacity` frames (clamped to `>= 1`).
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            frames: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(cap)),
+        }
+    }
+
+    /// Creates a ring buffer with [`DEFAULT_SCREEN_HISTORY_CAPACITY`] slots.
+    pub fn with_default_capacity() -> Self {
+        Self::new(DEFAULT_SCREEN_HISTORY_CAPACITY)
+    }
+
+    /// Maximum number of frames retained in the ring buffer.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Number of frames currently buffered.
+    pub fn len(&self) -> usize {
+        self.frames.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    /// Returns `true` when no frames are buffered.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Removes all buffered frames.
+    pub fn clear(&self) {
+        self.frames
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    /// Appends a frame stamped with the current Unix epoch millisecond timestamp, evicting the
+    /// oldest frame if at capacity.
+    pub fn push(&self, frame: PngFrame) -> TimestampedFrame {
+        self.push_timestamped(current_epoch_ms(), frame)
+    }
+
+    /// Appends a frame with an explicit millisecond timestamp, evicting the oldest frame if at
+    /// capacity.
+    pub fn push_timestamped(&self, timestamp_ms: u64, frame: PngFrame) -> TimestampedFrame {
+        let entry = TimestampedFrame {
+            timestamp_ms,
+            frame,
+        };
+        let mut guard = self.frames.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.len() >= self.capacity {
+            guard.pop_front();
+        }
+        guard.push_back(entry.clone());
+        entry
+    }
+
+    /// Returns the most recently pushed frame, if any.
+    pub fn latest(&self) -> Option<TimestampedFrame> {
+        self.frames
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .back()
+            .cloned()
+    }
+
+    /// Returns up to `max_frames` chronological frames captured within the last `seconds` window
+    /// relative to the newest frame in the buffer. When more frames fall inside the window than
+    /// `max_frames`, evenly subsamples across the window while preserving the oldest and newest
+    /// matching frames.
+    pub fn recent_frames(&self, seconds: f32, max_frames: usize) -> Vec<TimestampedFrame> {
+        if max_frames == 0 {
+            return Vec::new();
+        }
+        let guard = self.frames.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_empty() {
+            return Vec::new();
+        }
+        let newest_ts = guard.back().map_or(0, |f| f.timestamp_ms);
+        let window_ms = if seconds.is_finite() && seconds > 0.0 {
+            (f64::from(seconds) * 1000.0).round() as u64
+        } else {
+            0
+        };
+        let cutoff_ts = newest_ts.saturating_sub(window_ms);
+        let eligible: Vec<&TimestampedFrame> = guard
+            .iter()
+            .filter(|f| f.timestamp_ms >= cutoff_ts)
+            .collect();
+
+        if eligible.len() <= max_frames {
+            return eligible.into_iter().cloned().collect();
+        }
+        if max_frames == 1 {
+            return eligible
+                .last()
+                .map(|f| vec![(*f).clone()])
+                .unwrap_or_default();
+        }
+
+        let mut out = Vec::with_capacity(max_frames);
+        let last_idx = eligible.len() - 1;
+        for i in 0..max_frames {
+            let idx = (i * last_idx) / (max_frames - 1);
+            out.push(eligible[idx].clone());
+        }
+        out
+    }
+
+    /// Captures a single fast (`1280px` / q65) frame via `capture` and stores it in the ring buffer.
+    pub fn capture_into(&self, capture: &dyn ScreenCapture) -> PlatformResult<TimestampedFrame> {
+        let frame = capture.capture_primary_with_max_dim(
+            DEFAULT_CAPTURE_MAX_WIDTH,
+            DEFAULT_CAPTURE_JPEG_QUALITY,
+        )?;
+        Ok(self.push(frame))
+    }
+
+    /// Captures a chronological filmstrip of `count` frames spaced by `interval_ms` milliseconds
+    /// at standard fast resolution (`1280px` / q65), storing each frame into the ring buffer.
+    pub fn capture_filmstrip(
+        &self,
+        capture: &dyn ScreenCapture,
+        count: usize,
+        interval_ms: u64,
+    ) -> PlatformResult<Vec<TimestampedFrame>> {
+        let n = count.clamp(1, self.capacity.max(1));
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            if i > 0 && interval_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+            }
+            out.push(self.capture_into(capture)?);
+        }
+        Ok(out)
+    }
+}
+
+/// Text recognized on screen by on-device OCR, mapped into global logical display coordinates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OcrLabel {
+    pub text: String,
+    /// Bounding box in top-left global logical screen points.
+    pub bounds: RectF,
+    /// Recognition confidence in `0.0..=1.0`.
+    pub confidence: f32,
+}
+
+/// Converts a Vision-style normalized bounding box (`origin` at bottom-left, values in `0.0..=1.0`)
+/// into a top-left global logical screen [`RectF`] for `frame`.
+pub fn vision_normalized_bbox_to_logical(
+    norm_x: f64,
+    norm_y: f64,
+    norm_w: f64,
+    norm_h: f64,
+    frame: &PngFrame,
+) -> RectF {
+    let fw = f64::from(frame.width);
+    let fh = f64::from(frame.height);
+    let px_x = (norm_x.clamp(0.0, 1.0) * fw) as f32;
+    let px_y = ((1.0 - (norm_y + norm_h).clamp(0.0, 1.0)) * fh) as f32;
+    let px_w = (norm_w.clamp(0.0, 1.0) * fw) as f32;
+    let px_h = (norm_h.clamp(0.0, 1.0) * fh) as f32;
+    let (lx1, ly1) = frame.pixel_to_logical(px_x, px_y);
+    let (lx2, ly2) = frame.pixel_to_logical(px_x + px_w, px_y + px_h);
+    RectF::new(lx1, ly1, (lx2 - lx1).max(0.0), (ly2 - ly1).max(0.0))
+}
+
+fn is_ocr_word_boundary(text: &str, byte_idx: usize) -> bool {
+    let before = text[..byte_idx].chars().next_back();
+    let after = text[byte_idx..].chars().next();
+    match (before, after) {
+        (Some(b), Some(a)) => !(b.is_alphanumeric() && a.is_alphanumeric()),
+        _ => true,
+    }
+}
+
+/// Finds the best matching [`OcrLabel`] for `query` from a pre-extracted list of OCR labels.
+///
+/// Prefers standalone label matches over substrings embedded in longer sentences, then higher
+/// confidence and tighter bounding boxes.
+pub fn find_ocr_label_in_list<'a>(labels: &'a [OcrLabel], query: &str) -> Option<&'a OcrLabel> {
+    let clean_query = sanitize_ax_label_text(query);
+    if clean_query.is_empty() {
+        return None;
+    }
+    let query_lower = clean_query.to_lowercase();
+    let query_words = query_lower.split_whitespace().count();
+
+    let mut best: Option<(i32, i32, f32, &'a OcrLabel)> = None;
+    for label in labels {
+        if label.bounds.is_empty() {
+            continue;
+        }
+        let clean_text = sanitize_ax_label_text(&label.text);
+        if clean_text.is_empty() {
+            continue;
+        }
+
+        let rank = if let Some(m) = match_ax_control_label(&clean_text, &clean_query) {
+            match m {
+                AxLabelMatch::Exact => 100,
+                AxLabelMatch::Normalized => 85,
+                AxLabelMatch::StrippedGlyph => 75,
+                AxLabelMatch::CompositeSegment => 70,
+                AxLabelMatch::TruncatedPrefix => 65,
+            }
+        } else {
+            let text_lower = clean_text.to_lowercase();
+            let mut found_boundary_sub = false;
+            let mut search_from = 0usize;
+            while let Some(rel) = text_lower[search_from..].find(&query_lower) {
+                let start = search_from + rel;
+                let end = start + query_lower.len();
+                if is_ocr_word_boundary(&text_lower, start)
+                    && is_ocr_word_boundary(&text_lower, end)
+                {
+                    found_boundary_sub = true;
+                    break;
+                }
+                search_from = start + text_lower[start..].chars().next().map_or(1, char::len_utf8);
+            }
+            if !found_boundary_sub {
+                continue;
+            }
+            let label_words = text_lower.split_whitespace().count();
+            if label_words <= query_words + 3 {
+                50
+            } else {
+                25
+            }
+        };
+
+        let conf_bucket = (label.confidence.clamp(0.0, 1.0) * 100.0).round() as i32;
+        let area = label.bounds.width * label.bounds.height;
+        let better = match best {
+            None => true,
+            Some((best_rank, best_conf, best_area, _)) => {
+                (rank, conf_bucket) > (best_rank, best_conf)
+                    || ((rank, conf_bucket) == (best_rank, best_conf) && area < best_area)
+            }
+        };
+        if better {
+            best = Some((rank, conf_bucket, area, label));
+        }
+    }
+
+    best.map(|(_, _, _, label)| label)
+}
+
+/// Runs on-device OCR over `frame` and returns all recognized text labels with logical screen
+/// bounding boxes.
+///
+/// - **macOS**: uses native `Vision.framework` (`VNRecognizeTextRequest`) in-process.
+/// - **Windows / Linux**: returns an empty list (stub for cross-platform parity).
+pub fn ocr_all_labels(frame: &PngFrame) -> Vec<OcrLabel> {
+    if frame.png_bytes.is_empty() || frame.width == 0 || frame.height == 0 {
+        return Vec::new();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::ocr_all_labels(frame)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::ocr_all_labels(frame)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::ocr_all_labels(frame)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Runs on-device OCR over `frame` and returns the logical screen bounding box of the best
+/// matching text label for `query`, if found.
+pub fn ocr_find_label(frame: &PngFrame, query: &str) -> Option<RectF> {
+    if sanitize_ax_label_text(query).is_empty() {
+        return None;
+    }
+    let labels = ocr_all_labels(frame);
+    find_ocr_label_in_list(&labels, query).map(|l| l.bounds)
 }
 
 /// Computes the exact image-pixels-per-logical-point scale factor (`encoded_width / logical_width`)
@@ -472,10 +891,61 @@ pub struct AxNode {
     pub bounds: RectF,
     pub enabled: bool,
     pub focused: bool,
+    /// `true` when this element belongs to a popup, sheet, dialog, or menu overlay so label
+    /// matching and click snapping prioritize active overlays over background window rows.
+    #[serde(default)]
+    pub in_popup: bool,
     /// Cached native AX action names supported by this element (e.g. `AXPress`, `AXScrollToVisible`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<String>,
     pub children: Vec<AxNode>,
+}
+
+/// Returns `true` when an accessibility role or subrole represents a transient overlay container
+/// (popover, sheet, dialog, or menu) whose descendants should be tagged with `in_popup = true`.
+pub fn is_popup_container_role(role: &str, subrole: Option<&str>) -> bool {
+    if matches!(role, "AXPopover" | "AXSheet" | "AXDialog" | "AXMenu") {
+        return true;
+    }
+    subrole.is_some_and(|sr| {
+        matches!(
+            sr,
+            "AXDialog" | "AXSystemDialog" | "AXSheet" | "AXPopover" | "AXFloatingWindow"
+        )
+    })
+}
+
+/// Formats a compact, structured summary of an `AXDateTimeArea`'s child segments (such as month,
+/// day, year, hour, minute, AM/PM) so planners can inspect and target structured date/time inputs.
+pub fn format_datetime_area_summary(children: &[AxNode]) -> Option<String> {
+    let mut parts = Vec::new();
+    for child in children {
+        let val = child
+            .value
+            .as_deref()
+            .map(sanitize_ax_label_text)
+            .filter(|v| !v.is_empty());
+        let label = sanitize_ax_label_text(&child.title);
+        let subrole = child
+            .subrole
+            .as_deref()
+            .map(sanitize_ax_label_text)
+            .filter(|s| !s.is_empty());
+        match (label.is_empty(), subrole, val) {
+            (false, _, Some(v)) => parts.push(format!("{label}={v}")),
+            (true, Some(sr), Some(v)) => parts.push(format!("{sr}={v}")),
+            (true, None, Some(v)) => parts.push(v),
+            (false, _, None) if !matches!(child.role.as_str(), "AXIncrementor" | "AXButton") => {
+                parts.push(label);
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
 }
 
 /// Alias for [`AxNode`] used by semantic web DOM & safety grounding consumers.
@@ -705,10 +1175,69 @@ pub fn normalize_ax_control_label(raw: &str) -> String {
     normalize_ax_label_preserving_glyphs(&stripped)
 }
 
+fn is_macos_shortcut_symbol(ch: char) -> bool {
+    matches!(
+        ch,
+        '⌘' | '⇧' | '⌥' | '⌃' | '⌫' | '⌦' | '↩' | '⏎' | '⎋' | '⇥' | '␣'
+    )
+}
+
+fn is_text_shortcut_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if let Some((prefix, rest)) = lower.split_once('+') {
+        if rest.is_empty() {
+            return false;
+        }
+        return matches!(
+            prefix,
+            "ctrl"
+                | "control"
+                | "cmd"
+                | "command"
+                | "alt"
+                | "opt"
+                | "option"
+                | "shift"
+                | "super"
+                | "meta"
+                | "win"
+        );
+    }
+    false
+}
+
+/// Strips trailing keyboard shortcut suffixes from menu or button labels, such as
+/// `"Settings ⌘,"`, `"Paste ⇧⌘V"`, `"Save Ctrl+S"`, or `"Find (Cmd+F)"`.
+pub fn strip_trailing_shortcut_suffix(raw: &str) -> String {
+    let cleaned = sanitize_ax_label_text(raw);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+
+    let mut tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    while tokens.len() > 1 {
+        let last = tokens[tokens.len() - 1];
+        let unwrapped = last.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'));
+        let has_mac_glyph = unwrapped.chars().any(is_macos_shortcut_symbol);
+        let is_text_chord = is_text_shortcut_token(unwrapped);
+        if has_mac_glyph || is_text_chord {
+            tokens.pop();
+        } else {
+            break;
+        }
+    }
+    tokens.join(" ")
+}
+
 /// Match quality returned by [`match_ax_control_label`], ordered from weakest to strongest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AxLabelMatch {
-    /// Matched after stripping decorative Unicode arrow/chevron glyphs (or known address-bar alias).
+    /// Matched an ellipsis-truncated label prefix (e.g. `"Fix the men..."` vs `"Fix the menu bar"`).
+    TruncatedPrefix,
+    /// Matched a segment inside a composite label (e.g. `"Dates: Choose dates"` vs `"Choose dates"`).
+    CompositeSegment,
+    /// Matched after stripping decorative Unicode arrow/chevron glyphs, shortcut suffixes, or
+    /// known address-bar aliases.
     StrippedGlyph,
     /// Matched after collapsing whitespace, trailing ellipsis, and `&` accelerator.
     Normalized,
@@ -716,12 +1245,45 @@ pub enum AxLabelMatch {
     Exact,
 }
 
+fn split_composite_segments(label: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    for part in label.split([':', '|', '—', '–']) {
+        let t = part.trim();
+        if !t.is_empty() {
+            segments.push(t);
+        }
+    }
+    if label.contains(" - ") {
+        for part in label.split(" - ") {
+            let t = part.trim();
+            if !t.is_empty() {
+                segments.push(t);
+            }
+        }
+    }
+    segments
+}
+
+fn has_trailing_ellipsis(raw: &str) -> bool {
+    let trimmed = raw.trim_end();
+    trimmed.ends_with('…') || trimmed.ends_with("...")
+}
+
+fn truncated_prefix_matches(truncated_raw: &str, full_raw: &str) -> bool {
+    if !has_trailing_ellipsis(truncated_raw) {
+        return false;
+    }
+    let prefix = normalize_ax_control_label(truncated_raw);
+    let full = normalize_ax_control_label(full_raw);
+    prefix.chars().count() >= 4 && full.len() > prefix.len() && full.starts_with(&prefix)
+}
+
 /// Matches a visible accessibility label against a requested control label.
 ///
 /// Prefers exact case-insensitive matches first, then normalized whitespace/ellipsis/accelerator
-/// matches, and finally stripped decorative Unicode glyph matches (so `"Submit ↗"` matches
-/// `"Submit"` and vice versa) without matching unrelated controls or collapsing pure-glyph
-/// labels like `"→"` and `"←"` into a false positive.
+/// matches, then stripped decorative Unicode glyphs and trailing shortcut suffixes (`Settings ⌘,`,
+/// `Save Ctrl+S`), then composite segments (`"Dates: Choose dates"` -> `"Choose dates"`), and
+/// finally ellipsis-truncated prefixes (`"Fix the men..."`).
 pub fn match_ax_control_label(visible: &str, needle: &str) -> Option<AxLabelMatch> {
     let v_clean = sanitize_ax_label_text(visible);
     let n_clean = sanitize_ax_label_text(needle);
@@ -738,8 +1300,11 @@ pub fn match_ax_control_label(visible: &str, needle: &str) -> Option<AxLabelMatc
         return Some(AxLabelMatch::Normalized);
     }
 
-    let v_stripped = normalize_ax_control_label(&v_clean);
-    let n_stripped = normalize_ax_control_label(&n_clean);
+    let v_no_shortcut = strip_trailing_shortcut_suffix(&v_clean);
+    let n_no_shortcut = strip_trailing_shortcut_suffix(&n_clean);
+
+    let v_stripped = normalize_ax_control_label(&v_no_shortcut);
+    let n_stripped = normalize_ax_control_label(&n_no_shortcut);
     if !v_stripped.is_empty() && v_stripped == n_stripped {
         return Some(AxLabelMatch::StrippedGlyph);
     }
@@ -750,6 +1315,26 @@ pub fn match_ax_control_label(visible: &str, needle: &str) -> Option<AxLabelMatc
             || n_stripped == "search field")
     {
         return Some(AxLabelMatch::StrippedGlyph);
+    }
+
+    // Composite label segment matching (e.g. "Dates: Choose dates" -> "Choose dates").
+    if !n_stripped.is_empty() {
+        let segments = split_composite_segments(&v_no_shortcut);
+        if segments.len() > 1 {
+            for seg in segments {
+                let seg_norm = normalize_ax_control_label(seg);
+                if !seg_norm.is_empty() && seg_norm == n_stripped {
+                    return Some(AxLabelMatch::CompositeSegment);
+                }
+            }
+        }
+    }
+
+    // Ellipsis-truncated prefix matching (either visible label or query ends with "..." / "…").
+    if truncated_prefix_matches(&v_no_shortcut, &n_no_shortcut)
+        || truncated_prefix_matches(&n_no_shortcut, &v_no_shortcut)
+    {
+        return Some(AxLabelMatch::TruncatedPrefix);
     }
 
     None
@@ -776,20 +1361,22 @@ fn ax_node_interactivity_score(node: &AxNode) -> i32 {
         "button" | "link" | "menuitem" | "menubutton" | "checkbox" | "radiobutton" | "tab"
         | "popupbutton" | "switch" | "toolbarbutton" | "disclosuretriangle" | "hyperlink" => 20,
         "textfield" | "textarea" | "searchfield" | "combobox" | "slider" | "incrementor"
-        | "edit" => 10,
+        | "edit" | "datetimearea" => 10,
         _ => 0,
     }
 }
 
 /// Finds the best enabled [`AxNode`] matching `label` across `title` and `placeholder`, using
-/// [`match_ax_control_label`] and preferring exact matches and interactive controls over static
-/// text or stripped-glyph fallbacks.
+/// [`match_ax_control_label`] and preferring active popup/sheet/dialog/menu controls (`in_popup`),
+/// exact matches, and interactive controls over background rows or static text.
 pub fn find_ax_node_by_label<'a>(nodes: &'a [AxNode], label: &str) -> Option<&'a AxNode> {
     fn match_points(kind: AxLabelMatch) -> i32 {
         match kind {
             AxLabelMatch::Exact => 100,
             AxLabelMatch::Normalized => 60,
-            AxLabelMatch::StrippedGlyph => 30,
+            AxLabelMatch::StrippedGlyph => 40,
+            AxLabelMatch::CompositeSegment => 35,
+            AxLabelMatch::TruncatedPrefix => 30,
         }
     }
 
@@ -804,7 +1391,8 @@ pub fn find_ax_node_by_label<'a>(nodes: &'a [AxNode], label: &str) -> Option<&'a
                     .and_then(|p| match_ax_control_label(p, label))
                     .map(|m| match_points(m) + 1);
                 if let Some(label_score) = title_score.max(placeholder_score) {
-                    let total = label_score + ax_node_interactivity_score(node);
+                    let popup_bonus = if node.in_popup { 50 } else { 0 };
+                    let total = label_score + ax_node_interactivity_score(node) + popup_bonus;
                     if best
                         .as_ref()
                         .is_none_or(|(best_score, _)| total > *best_score)
@@ -823,6 +1411,87 @@ pub fn find_ax_node_by_label<'a>(nodes: &'a [AxNode], label: &str) -> Option<&'a
     let mut best = None;
     visit(nodes, label, &mut best);
     best.map(|(_, node)| node)
+}
+
+fn distance_to_rect(x: f32, y: f32, rect: RectF) -> f32 {
+    let (cx, cy) = rect.clamp_point(x, y);
+    let dx = x - cx;
+    let dy = y - cy;
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Snaps a near-miss coordinate click `(x, y)` to the center of the nearest enabled interactive
+/// [`AxNode`] whose bounds lie within `max_radius_pt` logical points.
+///
+/// Returns `None` if `(x, y)` already falls inside an interactive control's bounds (so on-target
+/// clicks are never deflected) or if no interactive control is within `max_radius_pt`.
+/// Prioritizes `in_popup` controls over background controls, then closest edge distance, then
+/// smallest control area.
+pub fn snap_near_miss_click(
+    nodes: &[AxNode],
+    x: f32,
+    y: f32,
+    max_radius_pt: f32,
+) -> Option<(f32, f32)> {
+    if !x.is_finite() || !y.is_finite() || !max_radius_pt.is_finite() || max_radius_pt <= 0.0 {
+        return None;
+    }
+
+    struct SnapCandidate<'a> {
+        node: &'a AxNode,
+        dist: f32,
+        area: f32,
+    }
+
+    fn visit<'a>(
+        nodes: &'a [AxNode],
+        x: f32,
+        y: f32,
+        max_radius_pt: f32,
+        already_inside: &mut bool,
+        best: &mut Option<SnapCandidate<'a>>,
+    ) {
+        for node in nodes {
+            if node.enabled
+                && !node.bounds.is_empty()
+                && rect_is_valid(node.bounds)
+                && ax_node_interactivity_score(node) > 0
+            {
+                if node.bounds.contains(x, y) {
+                    *already_inside = true;
+                } else {
+                    let dist = distance_to_rect(x, y, node.bounds);
+                    if dist <= max_radius_pt {
+                        let area = node.bounds.width * node.bounds.height;
+                        let better = match best {
+                            None => true,
+                            Some(cur) => {
+                                if node.in_popup != cur.node.in_popup {
+                                    node.in_popup
+                                } else if (dist - cur.dist).abs() > 0.25 {
+                                    dist < cur.dist
+                                } else {
+                                    area < cur.area
+                                }
+                            }
+                        };
+                        if better {
+                            *best = Some(SnapCandidate { node, dist, area });
+                        }
+                    }
+                }
+            }
+            visit(&node.children, x, y, max_radius_pt, already_inside, best);
+        }
+    }
+
+    let mut already_inside = false;
+    let mut best = None;
+    visit(nodes, x, y, max_radius_pt, &mut already_inside, &mut best);
+    if already_inside {
+        return None;
+    }
+    best.map(|c| c.node.bounds.center())
 }
 
 /// Returns `true` if `role` is a generic layout/grouping container that carries no semantic
@@ -899,7 +1568,9 @@ fn is_semantic_web_node(node: &AxNode) -> bool {
     match node.role.as_str() {
         "AXWebArea" | "AXButton" | "AXLink" | "AXTextField" | "AXTextArea" | "AXCheckBox"
         | "AXRadioButton" | "AXPopUpButton" | "AXComboBox" | "AXMenuItem" | "AXMenuButton"
-        | "AXTab" | "AXSlider" | "AXIncrementor" | "AXSwitch" | "AXHeading" => true,
+        | "AXTab" | "AXSlider" | "AXIncrementor" | "AXSwitch" | "AXHeading" | "AXDateTimeArea" => {
+            true
+        }
         "AXStaticText" => {
             !node.title.trim().is_empty()
                 || node.value.as_deref().is_some_and(|v| !v.trim().is_empty())
@@ -970,6 +1641,45 @@ pub enum MouseButton {
 pub trait ScreenCapture: Send + Sync {
     fn capture_primary_png(&self) -> PlatformResult<PngFrame>;
     fn display_bounds(&self) -> PlatformResult<DisplayBounds>;
+
+    /// Captures the primary display downscaled so its longest edge is at most `max_dim` pixels,
+    /// encoded at JPEG `quality` (`0.1..=1.0`, clamped). Backends that do not override this fall
+    /// back to [`Self::capture_primary_png`].
+    fn capture_primary_with_max_dim(&self, max_dim: u32, quality: f32) -> PlatformResult<PngFrame> {
+        let _ = (max_dim, quality);
+        self.capture_primary_png()
+    }
+
+    /// Captures a sharp `1920px` JPEG frame (quality `0.78`) of the primary display for dense UIs,
+    /// small targets, and on-device OCR.
+    fn capture_sharp_png(&self) -> PlatformResult<PngFrame> {
+        self.capture_primary_with_max_dim(SHARP_CAPTURE_MAX_DIM, SHARP_CAPTURE_JPEG_QUALITY)
+    }
+
+    /// Captures `count` chronological fast frames (`1280px` / q65) spaced by `interval_ms`
+    /// milliseconds for temporal visual context.
+    fn capture_filmstrip(
+        &self,
+        count: usize,
+        interval_ms: u64,
+    ) -> PlatformResult<Vec<TimestampedFrame>> {
+        let n = count.clamp(1, DEFAULT_SCREEN_HISTORY_CAPACITY);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            if i > 0 && interval_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+            }
+            let frame = self.capture_primary_with_max_dim(
+                DEFAULT_CAPTURE_MAX_WIDTH,
+                DEFAULT_CAPTURE_JPEG_QUALITY,
+            )?;
+            out.push(TimestampedFrame {
+                timestamp_ms: current_epoch_ms(),
+                frame,
+            });
+        }
+        Ok(out)
+    }
 
     /// Captures the active frontmost window (including overlapping popovers/sheets) when it forms
     /// a meaningful sub-region of the primary display, falling back to [`Self::capture_primary_png`].
@@ -1669,6 +2379,7 @@ mod tests {
             bounds: RectF::new(0.0, 0.0, 1200.0, 800.0),
             enabled: true,
             focused: false,
+            in_popup: false,
             actions: Vec::new(),
             children,
         };
@@ -1685,6 +2396,7 @@ mod tests {
             bounds: RectF::new(100.0, 200.0, 300.0, 40.0),
             enabled: true,
             focused: false,
+            in_popup: false,
             actions: Vec::new(),
             children: Vec::new(),
         };
@@ -1701,6 +2413,7 @@ mod tests {
             bounds: RectF::new(100.0, 260.0, 200.0, 44.0),
             enabled: true,
             focused: false,
+            in_popup: false,
             actions: vec!["AXPress".to_string()],
             children: Vec::new(),
         };
@@ -1717,6 +2430,7 @@ mod tests {
             bounds: RectF::new(100.0, 320.0, 60.0, 20.0),
             enabled: true,
             focused: false,
+            in_popup: false,
             actions: vec!["AXPress".to_string()],
             children: Vec::new(),
         };
@@ -1733,6 +2447,7 @@ mod tests {
             bounds: RectF::new(0.0, 0.0, 0.0, 0.0),
             enabled: true,
             focused: false,
+            in_popup: false,
             actions: Vec::new(),
             children: Vec::new(),
         };
@@ -1749,6 +2464,7 @@ mod tests {
             bounds: RectF::new(0.0, 80.0, 1200.0, 720.0),
             enabled: true,
             focused: false,
+            in_popup: false,
             actions: Vec::new(),
             children: vec![make_wrapper(
                 3,
@@ -2258,6 +2974,7 @@ mod tests {
             bounds: RectF::new(10.0, 10.0, 80.0, 30.0),
             enabled: true,
             focused: false,
+            in_popup: false,
             actions: actions.iter().map(|a| (*a).to_string()).collect(),
             children: Vec::new(),
         };
@@ -2287,5 +3004,249 @@ mod tests {
             Some(2)
         );
         assert_eq!(find_ax_node_by_label(&button_only, "Delete"), None);
+    }
+
+    #[test]
+    fn screen_history_buffer_ring_eviction_and_filmstrip_subsampling() {
+        let buf = ScreenHistoryBuffer::new(6);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), 6);
+
+        let dummy = |tag: u8| PngFrame::new(1280, 720, 1.0, vec![tag]);
+        for i in 0..8u64 {
+            buf.push_timestamped(1_000 + i * 500, dummy(i as u8));
+        }
+        // Capacity 6 retains timestamps 2000..=4500 (tags 2..=7).
+        assert_eq!(buf.len(), 6);
+        assert_eq!(buf.latest().unwrap().timestamp_ms, 4_500);
+
+        // Last 2.0s from 4500 => cutoff 2500 => 5 frames (2500, 3000, 3500, 4000, 4500).
+        let recent_all = buf.recent_frames(2.0, 10);
+        let ts_all: Vec<u64> = recent_all.iter().map(|f| f.timestamp_ms).collect();
+        assert_eq!(ts_all, vec![2_500, 3_000, 3_500, 4_000, 4_500]);
+
+        // Subsampling 5 eligible frames down to 3 keeps oldest, middle, and newest.
+        let sub = buf.recent_frames(2.0, 3);
+        let ts_sub: Vec<u64> = sub.iter().map(|f| f.timestamp_ms).collect();
+        assert_eq!(ts_sub, vec![2_500, 3_500, 4_500]);
+
+        // max_frames = 1 returns only the newest frame.
+        let single = buf.recent_frames(5.0, 1);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].timestamp_ms, 4_500);
+
+        // Filmstrip capture via MockPlatform populates the ring buffer.
+        let mock = MockPlatform::new();
+        let filmstrip = buf.capture_filmstrip(&mock, 3, 0).unwrap();
+        assert_eq!(filmstrip.len(), 3);
+        assert_eq!(buf.len(), 6);
+
+        // Trait-level capture_filmstrip works directly on any ScreenCapture backend.
+        let direct = mock.capture_filmstrip(2, 0).unwrap();
+        assert_eq!(direct.len(), 2);
+    }
+
+    #[test]
+    fn sharp_capture_dimensions_and_coordinate_mapping() {
+        // Landscape 4K -> 1920x1080
+        assert_eq!(
+            compute_downscaled_dimensions_max_dim(3840, 2160, SHARP_CAPTURE_MAX_DIM),
+            (1920, 1080)
+        );
+        // Portrait 1440x2560 -> 1080x1920
+        assert_eq!(
+            compute_downscaled_dimensions_max_dim(1440, 2560, SHARP_CAPTURE_MAX_DIM),
+            (1080, 1920)
+        );
+        // Already smaller than max_dim stays unchanged
+        assert_eq!(
+            compute_downscaled_dimensions_max_dim(1440, 900, SHARP_CAPTURE_MAX_DIM),
+            (1440, 900)
+        );
+
+        let logical = RectF::new(100.0, 50.0, 1512.0, 982.0);
+        let scale = compute_rect_scale_factor(logical, 1920, 1247, 2.0);
+        let frame = PngFrame::new(1920, 1247, scale, Vec::new()).with_origin(100.0, 50.0);
+        assert!((frame.scale_x() - (1920.0 / 1512.0)).abs() < 1e-4);
+        assert!((frame.scale_y() - frame.scale_x()).abs() < 1e-6);
+        let (lx, ly) = frame.pixel_to_logical(960.0, 623.5);
+        assert!((lx - 856.0).abs() < 0.2);
+        assert!((ly - 541.0).abs() < 0.2);
+
+        let (lx2, ly2) = frame.pixel_to_logical_with_size(1920.0, 1247.0, 1512.0, 982.0);
+        assert!((lx2 - 1612.0).abs() < 1e-3);
+        assert!((ly2 - 1032.0).abs() < 1e-3);
+
+        let mock = MockPlatform::new();
+        let sharp = mock.capture_sharp_png().unwrap();
+        assert_eq!((sharp.width, sharp.height), (1, 1));
+    }
+
+    #[test]
+    fn vision_bbox_mapping_and_ocr_label_matching() {
+        // Frame: 1920x1080 at scale 2.0 (logical 960x540), anchored at origin (10, 20).
+        let frame = PngFrame::new(1920, 1080, 2.0, Vec::new()).with_origin(10.0, 20.0);
+        // Vision bottom-left normalized box: x=0.25, y=0.75 (top quarter), w=0.5, h=0.1.
+        // Top in normalized top-left = 1.0 - (0.75 + 0.1) = 0.15 => py = 162px => ly = 20 + 81 = 101.
+        let rect = vision_normalized_bbox_to_logical(0.25, 0.75, 0.5, 0.1, &frame);
+        assert!((rect.x - 250.0).abs() < 0.1);
+        assert!((rect.y - 101.0).abs() < 0.1);
+        assert!((rect.width - 480.0).abs() < 0.1);
+        assert!((rect.height - 54.0).abs() < 0.1);
+
+        let labels = vec![
+            OcrLabel {
+                text: "Click Continue to proceed with your booking".to_string(),
+                bounds: RectF::new(100.0, 100.0, 400.0, 20.0),
+                confidence: 0.99,
+            },
+            OcrLabel {
+                text: "Continue".to_string(),
+                bounds: RectF::new(300.0, 400.0, 90.0, 28.0),
+                confidence: 0.92,
+            },
+            OcrLabel {
+                text: "Discontinued".to_string(),
+                bounds: RectF::new(50.0, 50.0, 110.0, 20.0),
+                confidence: 0.99,
+            },
+        ];
+
+        // Standalone button label beats sentence mention and never matches substring inside another word.
+        let hit = find_ocr_label_in_list(&labels, "Continue").unwrap();
+        assert_eq!(hit.bounds, RectF::new(300.0, 400.0, 90.0, 28.0));
+        assert!(find_ocr_label_in_list(&labels, "tinue").is_none());
+    }
+
+    #[test]
+    fn popup_priority_shortcuts_composite_segments_and_truncated_prefixes() {
+        assert_eq!(strip_trailing_shortcut_suffix("Settings ⌘,"), "Settings");
+        assert_eq!(strip_trailing_shortcut_suffix("Paste ⇧⌘V"), "Paste");
+        assert_eq!(strip_trailing_shortcut_suffix("Save Ctrl+S"), "Save");
+        assert_eq!(strip_trailing_shortcut_suffix("Find (Cmd+F)"), "Find");
+        assert_eq!(
+            strip_trailing_shortcut_suffix("Plain Button"),
+            "Plain Button"
+        );
+
+        assert_eq!(
+            match_ax_control_label("Settings ⌘,", "Settings"),
+            Some(AxLabelMatch::StrippedGlyph)
+        );
+        assert_eq!(
+            match_ax_control_label("Save Ctrl+S", "save"),
+            Some(AxLabelMatch::StrippedGlyph)
+        );
+        assert_eq!(
+            match_ax_control_label("Dates: Choose dates", "Choose dates"),
+            Some(AxLabelMatch::CompositeSegment)
+        );
+        assert_eq!(
+            match_ax_control_label("Fix the men...", "Fix the menu bar layout"),
+            Some(AxLabelMatch::TruncatedPrefix)
+        );
+        assert_eq!(
+            match_ax_control_label("Fix the menu bar layout", "Fix the men…"),
+            Some(AxLabelMatch::TruncatedPrefix)
+        );
+        // Very short ellipsis prefix must not false-match.
+        assert_eq!(match_ax_control_label("Fi...", "Fix the menu"), None);
+
+        assert!(is_popup_container_role("AXPopover", None));
+        assert!(is_popup_container_role("AXSheet", None));
+        assert!(is_popup_container_role("AXDialog", None));
+        assert!(is_popup_container_role("AXMenu", None));
+        assert!(is_popup_container_role("AXWindow", Some("AXDialog")));
+        assert!(!is_popup_container_role(
+            "AXWindow",
+            Some("AXStandardWindow")
+        ));
+
+        let bg_btn = AxNode {
+            id: 1,
+            role: "AXButton".to_string(),
+            subrole: None,
+            title: "Save".to_string(),
+            value: None,
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(20.0, 20.0, 80.0, 30.0),
+            enabled: true,
+            focused: false,
+            in_popup: false,
+            actions: vec!["AXPress".to_string()],
+            children: Vec::new(),
+        };
+        let popup_btn = AxNode {
+            id: 2,
+            in_popup: true,
+            bounds: RectF::new(400.0, 300.0, 80.0, 30.0),
+            ..bg_btn.clone()
+        };
+        let tree = vec![bg_btn, popup_btn];
+        // Active popup/sheet control wins over identical background window button.
+        assert_eq!(find_ax_node_by_label(&tree, "Save").map(|n| n.id), Some(2));
+    }
+
+    #[test]
+    fn snap_near_miss_click_and_datetime_area_summary() {
+        let btn = AxNode {
+            id: 1,
+            role: "AXButton".to_string(),
+            subrole: None,
+            title: "Apply".to_string(),
+            value: None,
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(100.0, 100.0, 80.0, 30.0),
+            enabled: true,
+            focused: false,
+            in_popup: false,
+            actions: vec!["AXPress".to_string()],
+            children: Vec::new(),
+        };
+        let tree = vec![btn];
+
+        // 5pt above the button snaps to center (140, 115).
+        assert_eq!(
+            snap_near_miss_click(&tree, 140.0, 95.0, DEFAULT_NEAR_MISS_SNAP_RADIUS_PT),
+            Some((140.0, 115.0))
+        );
+        // Already inside the button -> no deflection.
+        assert_eq!(
+            snap_near_miss_click(&tree, 120.0, 110.0, DEFAULT_NEAR_MISS_SNAP_RADIUS_PT),
+            None
+        );
+        // 15pt away (outside 10pt radius) -> None.
+        assert_eq!(
+            snap_near_miss_click(&tree, 140.0, 84.0, DEFAULT_NEAR_MISS_SNAP_RADIUS_PT),
+            None
+        );
+
+        // AXDateTimeArea structured summary from child segments.
+        let make_seg = |id: u32, title: &str, val: &str| AxNode {
+            id,
+            role: "AXTextField".to_string(),
+            subrole: None,
+            title: title.to_string(),
+            value: Some(val.to_string()),
+            placeholder: None,
+            url: None,
+            dom_id: None,
+            bounds: RectF::new(0.0, 0.0, 24.0, 20.0),
+            enabled: true,
+            focused: false,
+            in_popup: false,
+            actions: Vec::new(),
+            children: Vec::new(),
+        };
+        let summary = format_datetime_area_summary(&[
+            make_seg(10, "month", "12"),
+            make_seg(11, "day", "29"),
+            make_seg(12, "year", "2026"),
+        ]);
+        assert_eq!(summary.as_deref(), Some("month=12, day=29, year=2026"));
     }
 }

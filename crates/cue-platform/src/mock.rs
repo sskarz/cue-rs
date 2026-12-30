@@ -110,6 +110,7 @@ impl Default for MockPlatform {
                 bounds: RectF::new(640.0, 12.0, 160.0, 36.0),
                 enabled: true,
                 focused: true,
+                in_popup: false,
                 actions: vec!["AXPress".to_string()],
                 children: Vec::new(),
             }],
@@ -195,6 +196,7 @@ fn trim_ax_depth(nodes: &[AxNode], max_depth: usize) -> Vec<AxNode> {
             bounds: n.bounds,
             enabled: n.enabled,
             focused: n.focused,
+            in_popup: n.in_popup,
             actions: n.actions.clone(),
             children: trim_ax_depth(&n.children, max_depth - 1),
         })

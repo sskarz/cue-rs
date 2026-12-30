@@ -6556,6 +6556,7 @@ mod tests {
             bounds,
             enabled: true,
             focused,
+            in_popup: false,
             actions: Vec::new(),
             children,
         }

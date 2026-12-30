@@ -623,30 +623,23 @@ impl Drop for PrivateCaptureFile {
     }
 }
 
-impl ScreenCapture for LinuxPlatform {
-    fn capture_primary_png(&self) -> PlatformResult<PngFrame> {
+impl LinuxPlatform {
+    fn capture_primary_with_options(&self, max_dim: u32, quality: u8) -> PlatformResult<PngFrame> {
         let display = self.display_bounds()?;
         let temp = PrivateCaptureFile::new("capture")?;
         let path_str = temp.path.to_string_lossy().to_string();
-        let quality_str = LINUX_CAPTURE_JPEG_QUALITY.to_string();
+        let clamped_quality = quality.clamp(10, 100);
+        let quality_str = clamped_quality.to_string();
 
         let capture_res = if Self::is_wayland() {
-            let grim_args = Self::build_wayland_grim_args(
-                &display,
-                DEFAULT_CAPTURE_MAX_WIDTH,
-                LINUX_CAPTURE_JPEG_QUALITY,
-                &path_str,
-            );
+            let grim_args =
+                Self::build_wayland_grim_args(&display, max_dim, clamped_quality, &path_str);
             let grim_refs: Vec<&str> = grim_args.iter().map(String::as_str).collect();
             Self::run_cmd("grim", &grim_refs)
                 .or_else(|_| Self::run_cmd("grim", &["-t", "jpeg", "-q", &quality_str, &path_str]))
                 .map_err(|err| Self::format_wayland_tool_error("grim", "screen capture", err))
         } else {
-            let import_args = Self::build_x11_import_args(
-                DEFAULT_CAPTURE_MAX_WIDTH,
-                LINUX_CAPTURE_JPEG_QUALITY,
-                &path_str,
-            );
+            let import_args = Self::build_x11_import_args(max_dim, clamped_quality, &path_str);
             let import_refs: Vec<&str> = import_args.iter().map(String::as_str).collect();
             Self::run_cmd("scrot", &["-o", "-q", &quality_str, &path_str])
                 .or_else(|_| Self::run_cmd("import", &import_refs))
@@ -663,6 +656,26 @@ impl ScreenCapture for LinuxPlatform {
 
         Ok(PngFrame::new(width, height, scale_factor, image_bytes)
             .with_origin(display.bounds.x, display.bounds.y))
+    }
+}
+
+/// On-device OCR stub for Linux (returns empty list until native OCR backend is wired).
+pub fn ocr_all_labels(_frame: &PngFrame) -> Vec<crate::OcrLabel> {
+    Vec::new()
+}
+
+impl ScreenCapture for LinuxPlatform {
+    fn capture_primary_with_max_dim(&self, max_dim: u32, quality: f32) -> PlatformResult<PngFrame> {
+        let quality_u8 = if quality.is_finite() {
+            (quality.clamp(0.1, 1.0) * 100.0).round() as u8
+        } else {
+            LINUX_CAPTURE_JPEG_QUALITY
+        };
+        self.capture_primary_with_options(max_dim, quality_u8)
+    }
+
+    fn capture_primary_png(&self) -> PlatformResult<PngFrame> {
+        self.capture_primary_with_options(DEFAULT_CAPTURE_MAX_WIDTH, LINUX_CAPTURE_JPEG_QUALITY)
     }
 
     fn capture_active_window_or_primary(&self) -> PlatformResult<PngFrame> {
@@ -827,6 +840,7 @@ impl AccessibilityProvider for LinuxPlatform {
                     bounds,
                     enabled: true,
                     focused: true,
+                    in_popup: false,
                     actions: Vec::new(),
                     children: Vec::new(),
                 });

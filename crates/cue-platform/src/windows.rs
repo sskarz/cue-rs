@@ -303,6 +303,7 @@ $outBmp.Dispose()
         display: &DisplayBounds,
         crop_rect: Option<RectF>,
         max_width: u32,
+        quality: u8,
     ) -> PlatformResult<PngFrame> {
         #[cfg(target_os = "windows")]
         {
@@ -310,7 +311,7 @@ $outBmp.Dispose()
                 return Ok(frame);
             }
         }
-        self.capture_jpeg_region_powershell(display, crop_rect, max_width)
+        self.capture_jpeg_region_powershell(display, crop_rect, max_width, quality)
     }
 
     fn capture_jpeg_region_powershell(
@@ -318,6 +319,7 @@ $outBmp.Dispose()
         display: &DisplayBounds,
         crop_rect: Option<RectF>,
         max_width: u32,
+        quality: u8,
     ) -> PlatformResult<PngFrame> {
         let seq = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp_path =
@@ -326,7 +328,7 @@ $outBmp.Dispose()
             &temp_path.to_string_lossy(),
             crop_rect,
             max_width,
-            WINDOWS_CAPTURE_JPEG_QUALITY,
+            quality.clamp(10, 100),
         );
         let run_res = Self::run_powershell(&script);
         if let Err(err) = run_res {
@@ -370,9 +372,24 @@ $outBmp.Dispose()
 }
 
 impl ScreenCapture for WindowsPlatform {
+    fn capture_primary_with_max_dim(&self, max_dim: u32, quality: f32) -> PlatformResult<PngFrame> {
+        let display = self.display_bounds()?;
+        let quality_u8 = if quality.is_finite() {
+            (quality.clamp(0.1, 1.0) * 100.0).round() as u8
+        } else {
+            WINDOWS_CAPTURE_JPEG_QUALITY
+        };
+        self.capture_region_with_fallback(&display, None, max_dim, quality_u8)
+    }
+
     fn capture_primary_png(&self) -> PlatformResult<PngFrame> {
         let display = self.display_bounds()?;
-        self.capture_region_with_fallback(&display, None, DEFAULT_CAPTURE_MAX_WIDTH)
+        self.capture_region_with_fallback(
+            &display,
+            None,
+            DEFAULT_CAPTURE_MAX_WIDTH,
+            WINDOWS_CAPTURE_JPEG_QUALITY,
+        )
     }
 
     fn capture_active_window_or_primary(&self) -> PlatformResult<PngFrame> {
@@ -383,11 +400,17 @@ impl ScreenCapture for WindowsPlatform {
                 &display,
                 Some(crop),
                 ACTIVE_WINDOW_CAPTURE_MAX_WIDTH,
+                WINDOWS_CAPTURE_JPEG_QUALITY,
             )
         {
             return Ok(frame);
         }
-        self.capture_region_with_fallback(&display, None, DEFAULT_CAPTURE_MAX_WIDTH)
+        self.capture_region_with_fallback(
+            &display,
+            None,
+            DEFAULT_CAPTURE_MAX_WIDTH,
+            WINDOWS_CAPTURE_JPEG_QUALITY,
+        )
     }
 
     fn display_bounds(&self) -> PlatformResult<DisplayBounds> {
@@ -1110,11 +1133,17 @@ fn parse_uia_snapshot_lines(raw: &str, max_nodes: usize) -> Vec<AxNode> {
             bounds,
             enabled,
             focused,
+            in_popup: false,
             actions: Vec::new(),
             children: Vec::new(),
         });
     }
     out_nodes
+}
+
+/// On-device OCR stub for Windows (returns empty list until native WinRT OCR is wired).
+pub fn ocr_all_labels(_frame: &PngFrame) -> Vec<crate::OcrLabel> {
+    Vec::new()
 }
 
 /// Encodes a top-down 32-bit BGRA pixel buffer (`width * height * 4` bytes) into a valid 24-bit

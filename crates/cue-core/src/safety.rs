@@ -1819,7 +1819,10 @@ impl SafetyGate {
                         ));
                     }
                 }
-                if checkout_context && parse_coordinate_pair(&step.target) {
+                if checkout_context
+                    && (parse_coordinate_pair(&step.target)
+                        || step.target.trim().starts_with("__cue_drag__:"))
+                {
                     let target = step.target.trim();
                     return Some(SafetyRisk::absolute_checkout(
                         "Coordinates clicked inside a checkout, payment, or financial page require explicit confirmation.",
@@ -2090,6 +2093,7 @@ mod tests {
         for step in [
             ActionStep::new(ActionKind::TypeText, "example"),
             ActionStep::new(ActionKind::Click, "20, 30"),
+            ActionStep::new(ActionKind::Click, "__cue_drag__:20,30->40,50"),
         ] {
             assert!(
                 matches!(SafetyGate::evaluate(&step, &ctx, &live_dangerously_settings()), SafetyDecision::RequireConfirmation(risk) if risk.is_absolute_checkout_safeguard)

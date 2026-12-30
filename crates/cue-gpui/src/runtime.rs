@@ -3451,6 +3451,46 @@ fn ocr_search_bounds_for_snapshot(snapshot: &AxSnapshot) -> Option<RectF> {
         .or_else(|| compute_active_window_bounds(&snapshot.nodes))
 }
 
+/// Returns the child slice of the largest visible web document (`AXWebArea` / `Document`) in
+/// `nodes`, used to prefer webpage controls over browser sidebar/toolbar chrome when resolving
+/// AX click labels inside a web browser.
+fn find_primary_web_area_children(nodes: &[AxNode]) -> Option<&[AxNode]> {
+    fn walk<'a>(nodes: &'a [AxNode], best: &mut Option<(f32, &'a [AxNode])>) {
+        for node in nodes {
+            let is_web_area = matches!(
+                node.role.as_str(),
+                "AXWebArea" | "Document" | "WebArea" | "document"
+            );
+            if is_web_area
+                && !node.bounds.is_empty()
+                && node.bounds.width >= 100.0
+                && node.bounds.height >= 100.0
+            {
+                let area = node.bounds.width * node.bounds.height;
+                if best.is_none_or(|(best_area, _)| area > best_area) {
+                    *best = Some((area, node.children.as_slice()));
+                }
+            }
+            walk(&node.children, best);
+        }
+    }
+
+    let mut best = None;
+    walk(nodes, &mut best);
+    best.map(|(_, children)| children)
+}
+
+fn find_preferred_click_node<'a>(snapshot: &'a AxSnapshot, label: &str) -> Option<&'a AxNode> {
+    if is_known_browser(&snapshot.app.name)
+        && compute_popup_union_bounds(&snapshot.nodes).is_none()
+        && let Some(web_children) = find_primary_web_area_children(&snapshot.nodes)
+        && let Some(web_hit) = find_node(web_children, label)
+    {
+        return Some(web_hit);
+    }
+    find_node(&snapshot.nodes, label)
+}
+
 fn resolve_click_target_with_ocr<F>(
     snapshot: &AxSnapshot,
     label: &str,
@@ -3460,7 +3500,7 @@ fn resolve_click_target_with_ocr<F>(
 where
     F: FnOnce(&PngFrame, &str, Option<RectF>) -> Option<RectF>,
 {
-    if let Some(node) = find_node(&snapshot.nodes, label) {
+    if let Some(node) = find_preferred_click_node(snapshot, label) {
         let center = if node.role == "AXDateTimeArea" {
             date_time_first_segment_point(&node.bounds)
         } else {

@@ -556,22 +556,56 @@ impl CompletionGate {
         last_step_succeeded: bool,
         preceding_turn_was_observation_only: bool,
     ) -> Option<(CompletionGateReason, String)> {
+        self.evaluate_with_run_context(
+            pre_state,
+            post_state,
+            last_step,
+            last_step_succeeded,
+            preceding_turn_was_observation_only,
+            &[],
+        )
+    }
+
+    /// Evaluates whether the preceding turn and accumulated run trace warrant one verification
+    /// turn before accepting `PlannerOutput::Done`.
+    pub fn evaluate_with_run_context(
+        &mut self,
+        pre_state: &WorldState,
+        post_state: &WorldState,
+        last_step: &ActionStep,
+        last_step_succeeded: bool,
+        preceding_turn_was_observation_only: bool,
+        executed_trace: &[(ActionStep, WorldState)],
+    ) -> Option<(CompletionGateReason, String)> {
         if !self.config.enabled {
             return None;
         }
 
-        if self.config.check_unpressed_confirmation
-            && let Some(unpressed) = detect_new_confirmation_surface(pre_state, post_state)
-            && self
-                .triggered
-                .insert(CompletionGateReason::UnpressedConfirmationDialog)
-        {
-            return Some((
-                CompletionGateReason::UnpressedConfirmationDialog,
-                format!(
-                    "Verification check before completing: a new confirmation/commit control or dialog appeared after the last step ({unpressed}) and has not been pressed. Inspect the current screen and press it if needed to finish the goal, or return done again if the goal is already complete."
-                ),
-            ));
+        if self.config.check_unpressed_confirmation {
+            if let Some(unpressed) = detect_new_confirmation_surface(pre_state, post_state)
+                && self
+                    .triggered
+                    .insert(CompletionGateReason::UnpressedConfirmationDialog)
+            {
+                return Some((
+                    CompletionGateReason::UnpressedConfirmationDialog,
+                    format!(
+                        "Verification check before completing: a new confirmation/commit control or dialog appeared after the last step ({unpressed}) and has not been pressed. Inspect the current screen and press it if needed to finish the goal, or return done again if the goal is already complete."
+                    ),
+                ));
+            }
+            if let Some(unclicked) = detect_unclicked_commit_button(post_state, executed_trace)
+                && self
+                    .triggered
+                    .insert(CompletionGateReason::UnpressedConfirmationDialog)
+            {
+                return Some((
+                    CompletionGateReason::UnpressedConfirmationDialog,
+                    format!(
+                        "Verification check before completing: form or pointer edits were executed and a visible enabled commit button ({unclicked}) is still on screen and has not been clicked. Verify whether that button needs to be clicked to finish the goal, or return done again if the goal is already complete."
+                    ),
+                ));
+            }
         }
 
         if self.config.check_last_step_failed
@@ -622,6 +656,10 @@ impl CompletionGate {
 const COMMIT_CONFIRM_BUTTON_LABELS: &[&str] =
     &["confirm", "save", "send", "submit", "ok", "delete"];
 
+/// Explicit commit button keywords checked when pointer/text edits were performed and a
+/// visible enabled commit button remained unclicked in the post-action AX tree.
+const FORM_COMMIT_BUTTON_LABELS: &[&str] = &["submit", "save", "confirm", "send"];
+
 fn contains_ascii_word(haystack_lower: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return false;
@@ -644,6 +682,172 @@ fn contains_ascii_word(haystack_lower: &str, needle_lower: &str) -> bool {
         offset = start + needle_lower.len();
     }
     false
+}
+
+/// Parses a trailing `(x,y)` coordinate pair from a formatted AX control entry such as
+/// `[btn] "Submit" (500,720)`.
+fn parse_trailing_control_xy(control: &str) -> Option<(f32, f32)> {
+    let trimmed = control.trim_end();
+    let without_close = trimmed.strip_suffix(')')?;
+    let open = without_close.rfind('(')?;
+    parse_xy_pair(&without_close[open + 1..])
+}
+
+/// Parses a plain `"x,y"` coordinate target.
+fn parse_xy_pair(raw: &str) -> Option<(f32, f32)> {
+    let (xs, ys) = raw.trim().split_once(',')?;
+    let x = xs.trim().parse::<f32>().ok()?;
+    let y = ys.trim().parse::<f32>().ok()?;
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
+fn control_is_enabled_commit_button(control: &str) -> bool {
+    let lower = control.to_ascii_lowercase();
+    if contains_ascii_word(&lower, "disabled") {
+        return false;
+    }
+    // When compact AX role tags (`[btn]`, `[text]`, `[input]`, ...) are present, only match
+    // clickable button-like controls so static instructions or text fields never false-trigger.
+    if let Some(rest) = lower.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        let tag = &rest[..end];
+        if !matches!(tag, "btn" | "button" | "item" | "menu" | "link" | "el") {
+            return false;
+        }
+    }
+    FORM_COMMIT_BUTTON_LABELS
+        .iter()
+        .any(|kw| contains_ascii_word(&lower, kw))
+}
+
+fn is_input_or_checkbox_click(step: &ActionStep, state_before: &WorldState) -> bool {
+    if step.kind != ActionKind::Click {
+        return false;
+    }
+    let target_lower = step.target.to_ascii_lowercase();
+    let label_lower = step.label.as_deref().unwrap_or("").to_ascii_lowercase();
+    const INPUT_KEYWORDS: &[&str] = &[
+        "input",
+        "checkbox",
+        "check box",
+        "radio",
+        "slider",
+        "textbox",
+        "text field",
+        "textfield",
+        "textarea",
+        "field",
+        "switch",
+        "toggle",
+        "combobox",
+        "select",
+    ];
+    if INPUT_KEYWORDS
+        .iter()
+        .any(|kw| contains_ascii_word(&target_lower, kw) || contains_ascii_word(&label_lower, kw))
+    {
+        return true;
+    }
+    if let Some((cx, cy)) = parse_xy_pair(&step.target) {
+        return state_before.visible_controls.iter().any(|control| {
+            let lower = control.to_ascii_lowercase();
+            let is_input_tag = lower.starts_with("[input]")
+                || lower.starts_with("[check]")
+                || lower.starts_with("[radio]")
+                || lower.starts_with("[slider]")
+                || lower.starts_with("[combo]")
+                || lower.starts_with("[switch]")
+                || lower.starts_with("[search]")
+                || lower.starts_with("[select]");
+            is_input_tag
+                && parse_trailing_control_xy(control)
+                    .is_some_and(|(x, y)| (cx - x).abs() <= 40.0 && (cy - y).abs() <= 40.0)
+        });
+    }
+    false
+}
+
+fn has_form_or_drag_edit(executed_trace: &[(ActionStep, WorldState)]) -> bool {
+    executed_trace.iter().any(|(step, state_before)| {
+        step.kind == ActionKind::TypeText
+            || (step.kind == ActionKind::Click && step.target.trim().starts_with("__cue_drag__:"))
+            || is_input_or_checkbox_click(step, state_before)
+    })
+}
+
+fn commit_button_already_clicked(
+    executed_trace: &[(ActionStep, WorldState)],
+    control: &str,
+) -> bool {
+    let control_xy = parse_trailing_control_xy(control);
+    executed_trace.iter().any(|(step, _)| {
+        if matches!(step.kind, ActionKind::SubmitForm | ActionKind::SendMessage) {
+            return true;
+        }
+        if !matches!(
+            step.kind,
+            ActionKind::Click | ActionKind::DialogResponse | ActionKind::MenuAction
+        ) {
+            return false;
+        }
+        let target_lower = step.target.to_ascii_lowercase();
+        let label_lower = step.label.as_deref().unwrap_or("").to_ascii_lowercase();
+        if FORM_COMMIT_BUTTON_LABELS.iter().any(|kw| {
+            contains_ascii_word(&target_lower, kw) || contains_ascii_word(&label_lower, kw)
+        }) {
+            return true;
+        }
+        if let (Some((bx, by)), Some((cx, cy))) = (control_xy, parse_xy_pair(&step.target))
+            && (cx - bx).abs() <= 40.0
+            && (cy - by).abs() <= 40.0
+        {
+            return true;
+        }
+        false
+    })
+}
+
+/// Detects whether pointer/text edits were executed and a visible, enabled commit button
+/// (`Submit`, `Save`, `Confirm`, `Send`) exists in `post` and was never clicked during the run.
+fn detect_unclicked_commit_button(
+    post: &WorldState,
+    executed_trace: &[(ActionStep, WorldState)],
+) -> Option<String> {
+    if !has_form_or_drag_edit(executed_trace) {
+        return None;
+    }
+    for control in &post.visible_controls {
+        if !control_is_enabled_commit_button(control) {
+            continue;
+        }
+        if !commit_button_already_clicked(executed_trace, control) {
+            return Some(format!("control: \"{control}\""));
+        }
+    }
+    None
+}
+
+/// Returns `true` when an `OpenUrl` target is a raw local filesystem path (e.g. `~/...`,
+/// `/Users/...`, or `C:\...`) rather than an unsafe URI scheme (`javascript:`, `data:`,
+/// `file://`, etc.), so the orchestrator can return a recoverable guidance error without
+/// executing the blocked action.
+fn is_recoverable_local_path_open_url(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.contains("://") {
+        return false;
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return true;
+    }
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
 /// Detects whether a new dialog or new commit/confirmation button appeared in `post` that
@@ -1217,12 +1421,13 @@ where
                     if let Some((pre_state, post_state, last_step, last_succeeded, turn_obs_only)) =
                         last_step_snapshot.take()
                         && let Some((reason, verification_prompt)) = completion_gate
-                            .evaluate_with_turn_context(
+                            .evaluate_with_run_context(
                                 &pre_state,
                                 &post_state,
                                 &last_step,
                                 last_succeeded,
                                 turn_obs_only,
+                                &executed_trace,
                             )
                     {
                         diagnostics::log_info(
@@ -1598,6 +1803,19 @@ where
         match SafetyGate::evaluate(step, &ctx, &self.settings) {
             SafetyDecision::Allow => {}
             SafetyDecision::HardBlock(risk) => {
+                if step.kind == ActionKind::OpenUrl
+                    && is_recoverable_local_path_open_url(&step.target)
+                {
+                    let output = StepOutput::failed(format!(
+                        "Blocked non-http(s) local path '{}' in open_url. Only http/https URLs are allowed in open_url; use Finder or keyboard shortcuts instead.",
+                        step.target.trim()
+                    ));
+                    history.push(StepRecord {
+                        step: step.clone(),
+                        outcome: StepOutcome::Executed(output.clone()),
+                    });
+                    return Ok(output);
+                }
                 let reason = risk.refusal();
                 history.push(StepRecord {
                     step: step.clone(),
@@ -4784,6 +5002,308 @@ mod tests {
         assert_eq!(orch_action_then_wait.planner.call_count(), 2);
         assert_eq!(
             res_ok
+                .history
+                .iter()
+                .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn local_path_open_url_is_recoverable_while_malicious_and_safety_hard_blocks_remain_fatal()
+     {
+        struct CountingExecutor {
+            open_url_calls: AtomicUsize,
+            executed_targets: std::sync::Mutex<Vec<String>>,
+        }
+        impl StepExecutor for CountingExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                Box::pin(async { Ok(default_world()) })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                if step.kind == ActionKind::OpenUrl {
+                    self.open_url_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                self.executed_targets
+                    .lock()
+                    .unwrap()
+                    .push(step.target.clone());
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Executed {target}"))) })
+            }
+        }
+
+        // 1. Local path in OpenUrl (`~/...` and `/Users/...`) returns a recoverable step error
+        // without executing the blocked step, letting the planner recover via Finder.
+        for local_path in ["~/Documents", "/Users/example/Documents"] {
+            let mut orch = Orchestrator::new(
+                AppSettings::default(),
+                SpendingGuard::default(),
+                WorldModel::new(),
+                CountingExecutor {
+                    open_url_calls: AtomicUsize::new(0),
+                    executed_targets: std::sync::Mutex::new(Vec::new()),
+                },
+                MockConfirmer::approving(),
+                MockPlanner::new(vec![
+                    PlannerOutput::Steps {
+                        steps: vec![ActionStep::new(ActionKind::OpenUrl, local_path)],
+                        usage: None,
+                    },
+                    PlannerOutput::Steps {
+                        steps: vec![ActionStep::new(ActionKind::OpenApp, "Finder")],
+                        usage: None,
+                    },
+                    PlannerOutput::Done {
+                        summary: "Opened Finder instead".into(),
+                        usage: None,
+                    },
+                ]),
+            );
+            let result = orch
+                .run_goal("Navigate to the local documents directory and inspect files")
+                .await
+                .unwrap();
+            assert_eq!(result.final_pose, CuePose::Done);
+            assert_eq!(
+                orch.executor.open_url_calls.load(Ordering::SeqCst),
+                0,
+                "blocked local-path OpenUrl must never be executed"
+            );
+            assert!(
+                result.history.iter().any(|rec| matches!(
+                    &rec.outcome,
+                    StepOutcome::Executed(out)
+                        if !out.succeeded
+                            && out.summary.contains("Only http/https URLs are allowed in open_url")
+                )),
+                "history should contain recoverable open_url guidance for {local_path}"
+            );
+        }
+
+        // 2. Malicious URL schemes (`javascript:`, `data:`, `file://`) MUST STILL hard-block!
+        for malicious in [
+            "javascript:alert(1)",
+            "data:text/html,<script>1</script>",
+            "file:///etc/passwd",
+        ] {
+            let mut orch = Orchestrator::new(
+                AppSettings::default(),
+                SpendingGuard::default(),
+                WorldModel::new(),
+                MockExecutor::new(default_world()),
+                MockConfirmer::approving(),
+                MockPlanner::new(vec![PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::OpenUrl, malicious)],
+                    usage: None,
+                }]),
+            );
+            let err = orch.run_goal("Open url").await.unwrap_err();
+            assert!(
+                matches!(err, OrchestratorError::HardBlocked { .. }),
+                "expected HardBlocked for {malicious}, got {err:?}"
+            );
+        }
+
+        // 3. Password/sensitive fields MUST STILL hard-block!
+        let mut orch_pw = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MockExecutor::new(default_world()),
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::TypeText, "s3cr3t").with_label("Password")],
+                usage: None,
+            }]),
+        );
+        let err_pw = orch_pw.run_goal("Type password").await.unwrap_err();
+        assert!(
+            matches!(err_pw, OrchestratorError::HardBlocked { .. }),
+            "expected HardBlocked on password field, got {err_pw:?}"
+        );
+
+        // 4. Checkout/payment URLs MUST STILL require confirmation even in live_dangerously mode!
+        let dangerous = AppSettings {
+            live_dangerously: true,
+            ..AppSettings::default()
+        };
+        let mut orch_checkout = Orchestrator::new(
+            dangerous,
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MockExecutor::new(default_world()),
+            MockConfirmer::denying(),
+            MockPlanner::new(vec![PlannerOutput::Steps {
+                steps: vec![ActionStep::new(
+                    ActionKind::OpenUrl,
+                    "https://shop.example.com/checkout",
+                )],
+                usage: None,
+            }]),
+        );
+        let err_checkout = orch_checkout.run_goal("Go to checkout").await.unwrap_err();
+        assert!(
+            matches!(err_checkout, OrchestratorError::UserDenied { .. }),
+            "expected UserDenied confirmation gate on checkout URL, got {err_checkout:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_gate_triggers_once_for_unclicked_visible_commit_button_after_drag_or_form_edit()
+     {
+        struct DragAndSubmitExecutor {
+            step_num: AtomicUsize,
+        }
+        impl StepExecutor for DragAndSubmitExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let n = self.step_num.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(WorldState {
+                        frontmost_app: "Safari".into(),
+                        window_title: format!("Form step {n}"),
+                        // Pre-existing Submit button present before AND after the drag!
+                        visible_controls: vec![
+                            "[text] \"Move item into target\"".into(),
+                            "[btn] \"Submit\" (500,720)".into(),
+                        ],
+                        ..Default::default()
+                    })
+                })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.step_num.fetch_add(1, Ordering::SeqCst);
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Executed {target}"))) })
+            }
+        }
+
+        // 1. Drag executed while pre-existing enabled Submit button was never clicked:
+        // CompletionGate fires ONCE, planner clicks Submit, then Done is accepted.
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            DragAndSubmitExecutor {
+                step_num: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(
+                        ActionKind::Click,
+                        "__cue_drag__:200,300->400,300",
+                    )],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Dragged item".into(),
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "Submit")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Submitted".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let result = orch.run_goal("Drag and submit").await.unwrap();
+        assert_eq!(result.final_pose, CuePose::Done);
+        assert_eq!(result.summary, "Submitted");
+        assert_eq!(orch.planner.call_count(), 4);
+        assert_eq!(
+            result
+                .history
+                .iter()
+                .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+                .count(),
+            1
+        );
+
+        // 2. If planner declares Done twice without clicking Submit, gate still fires strictly
+        // ONCE and never loops.
+        let mut orch_no_loop = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            DragAndSubmitExecutor {
+                step_num: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::TypeText, "hello")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Typed hello".into(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Submit not needed".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let res_no_loop = orch_no_loop.run_goal("Type only").await.unwrap();
+        assert_eq!(res_no_loop.summary, "Submit not needed");
+        assert_eq!(orch_no_loop.planner.call_count(), 3);
+        assert_eq!(
+            res_no_loop
+                .history
+                .iter()
+                .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+                .count(),
+            1
+        );
+
+        // 3. When Submit WAS already clicked (even by raw coordinates), gate does NOT fire.
+        let mut orch_clicked = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            DragAndSubmitExecutor {
+                step_num: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![
+                        ActionStep::new(ActionKind::Click, "__cue_drag__:200,300->400,300"),
+                        ActionStep::new(ActionKind::Click, "500,720"),
+                    ],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Done after clicking Submit".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let res_clicked = orch_clicked
+            .run_goal("Drag and click submit")
+            .await
+            .unwrap();
+        assert_eq!(res_clicked.summary, "Done after clicking Submit");
+        assert_eq!(orch_clicked.planner.call_count(), 2);
+        assert_eq!(
+            res_clicked
                 .history
                 .iter()
                 .filter(|r| r.step.target == COMPLETION_GATE_TARGET)

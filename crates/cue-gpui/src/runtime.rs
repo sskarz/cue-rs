@@ -4465,10 +4465,18 @@ impl StepExecutor for PlatformStepExecutor {
     }
 }
 
+fn open_app_not_found_hint(os: TargetOs) -> &'static str {
+    match os {
+        TargetOs::MacOs => "App not found; check exact macOS app name or use Spotlight/Finder",
+        TargetOs::Windows => "App not found; check exact Windows app name or use the Start menu",
+        TargetOs::Linux => "App not found; check exact application name or use the app launcher",
+    }
+}
+
 async fn open_app_step(target: &str) -> Result<StepOutput, OrchestratorError> {
     let app = target.trim();
-    let plans = open_app_command_plans(app, TargetOs::current())
-        .map_err(OrchestratorError::ExecutorError)?;
+    let os = TargetOs::current();
+    let plans = open_app_command_plans(app, os).map_err(OrchestratorError::ExecutorError)?;
     let mut errors = Vec::new();
     for plan in &plans {
         match run_command_status(plan, OPEN_COMMAND_TIMEOUT).await {
@@ -4476,9 +4484,10 @@ async fn open_app_step(target: &str) -> Result<StepOutput, OrchestratorError> {
             Err(err) => errors.push(err),
         }
     }
-    Err(OrchestratorError::ExecutorError(format!(
-        "Could not open application \"{app}\": {}",
-        errors.join("; ")
+    Ok(StepOutput::failed(format!(
+        "Could not open application \"{app}\" ({}). {}",
+        errors.join("; "),
+        open_app_not_found_hint(os),
     )))
 }
 
@@ -12357,6 +12366,19 @@ Done explaining."#;
         assert_eq!(
             mock_term.recorded_inputs(),
             vec![RecordedInput::TypeText("ls -la".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn open_app_step_returns_recoverable_failure_with_hint_when_app_missing() {
+        let out = open_app_step("NonExistentApp_CueRecoveryTest_99999")
+            .await
+            .expect("missing app should return recoverable StepOutput::failed, not fatal Err");
+        assert!(!out.succeeded);
+        assert!(
+            out.summary.contains("App not found;"),
+            "expected recovery hint in summary, got: {}",
+            out.summary
         );
     }
 }

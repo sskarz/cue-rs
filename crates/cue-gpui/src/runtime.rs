@@ -42,7 +42,7 @@ use cue_platform::cursor_overlay::AiCursorOverlay;
 use cue_platform::{
     AxNode, AxSnapshot, DisplayBounds, MouseButton, OverlayHints, PlatformBackend, PngFrame, RectF,
     ScreenHistoryBuffer, TimestampedFrame, find_ax_node_by_label, format_datetime_area_summary,
-    ocr_find_label, snap_near_miss_click,
+    ocr_find_label, ocr_find_label_in_rect, snap_near_miss_click,
 };
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -3322,6 +3322,101 @@ enum ResolvedClickTarget {
     OcrPoint { x: f32, y: f32 },
 }
 
+const POPUP_OCR_BOUNDS_PAD_PT: f32 = 16.0;
+
+fn rect_is_valid_non_empty(rect: RectF) -> bool {
+    !rect.is_empty()
+        && rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+}
+
+/// Computes the padded union bounding box of all `in_popup == true` nodes with valid bounds so
+/// Vision OCR fallback prefers matches inside an open modal sheet, popover, dialog, or menu.
+fn compute_popup_union_bounds(nodes: &[AxNode]) -> Option<RectF> {
+    fn walk(nodes: &[AxNode], acc: &mut Option<(f32, f32, f32, f32)>) {
+        for node in nodes {
+            if node.in_popup && rect_is_valid_non_empty(node.bounds) {
+                let x0 = node.bounds.x;
+                let y0 = node.bounds.y;
+                let x1 = node.bounds.x + node.bounds.width;
+                let y1 = node.bounds.y + node.bounds.height;
+                *acc = Some(match *acc {
+                    None => (x0, y0, x1, y1),
+                    Some((ax0, ay0, ax1, ay1)) => {
+                        (ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1))
+                    }
+                });
+            }
+            walk(&node.children, acc);
+        }
+    }
+
+    let mut acc = None;
+    walk(nodes, &mut acc);
+    let (min_x, min_y, max_x, max_y) = acc?;
+    Some(RectF::new(
+        min_x - POPUP_OCR_BOUNDS_PAD_PT,
+        min_y - POPUP_OCR_BOUNDS_PAD_PT,
+        (max_x - min_x) + 2.0 * POPUP_OCR_BOUNDS_PAD_PT,
+        (max_y - min_y) + 2.0 * POPUP_OCR_BOUNDS_PAD_PT,
+    ))
+}
+
+/// Computes the active window bounding box from the snapshot (preferring an explicit window node
+/// and falling back to the union of valid node bounds).
+fn compute_active_window_bounds(nodes: &[AxNode]) -> Option<RectF> {
+    fn find_window(nodes: &[AxNode]) -> Option<RectF> {
+        for node in nodes {
+            let role = node.role.to_ascii_lowercase();
+            let role = role.strip_prefix("ax").unwrap_or(role.as_str());
+            let role = role.strip_prefix("controltype.").unwrap_or(role);
+            if role == "window" && rect_is_valid_non_empty(node.bounds) {
+                return Some(node.bounds);
+            }
+            if let Some(found) = find_window(&node.children) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    if let Some(win) = find_window(nodes) {
+        return Some(win);
+    }
+
+    fn union_all(nodes: &[AxNode], acc: &mut Option<(f32, f32, f32, f32)>) {
+        for node in nodes {
+            if rect_is_valid_non_empty(node.bounds) {
+                let x0 = node.bounds.x;
+                let y0 = node.bounds.y;
+                let x1 = node.bounds.x + node.bounds.width;
+                let y1 = node.bounds.y + node.bounds.height;
+                *acc = Some(match *acc {
+                    None => (x0, y0, x1, y1),
+                    Some((ax0, ay0, ax1, ay1)) => {
+                        (ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1))
+                    }
+                });
+            }
+            union_all(&node.children, acc);
+        }
+    }
+
+    let mut acc = None;
+    union_all(nodes, &mut acc);
+    let (min_x, min_y, max_x, max_y) = acc?;
+    Some(RectF::new(min_x, min_y, max_x - min_x, max_y - min_y))
+}
+
+/// Returns the preferred OCR search rect for `snapshot`: active popup/sheet/popover bounds when
+/// present, falling back to active window bounds when no popup is open.
+fn ocr_search_bounds_for_snapshot(snapshot: &AxSnapshot) -> Option<RectF> {
+    compute_popup_union_bounds(&snapshot.nodes)
+        .or_else(|| compute_active_window_bounds(&snapshot.nodes))
+}
+
 fn resolve_click_target_with_ocr<F>(
     snapshot: &AxSnapshot,
     label: &str,
@@ -3329,7 +3424,7 @@ fn resolve_click_target_with_ocr<F>(
     ocr_lookup: F,
 ) -> Option<ResolvedClickTarget>
 where
-    F: FnOnce(&PngFrame, &str) -> Option<RectF>,
+    F: FnOnce(&PngFrame, &str, Option<RectF>) -> Option<RectF>,
 {
     if let Some(node) = find_node(&snapshot.nodes, label) {
         return Some(ResolvedClickTarget::AxNode {
@@ -3338,7 +3433,8 @@ where
         });
     }
     let frame = frame?;
-    let rect = ocr_lookup(frame, label)?;
+    let within_bounds = ocr_search_bounds_for_snapshot(snapshot);
+    let rect = ocr_lookup(frame, label, within_bounds)?;
     let (x, y) = anchor_point(&rect)?;
     Some(ResolvedClickTarget::OcrPoint { x, y })
 }
@@ -3538,7 +3634,7 @@ impl PlatformStepExecutor {
         } else {
             self.latest_screenshot_frame_for_ocr()
         };
-        resolve_click_target_with_ocr(snapshot, label, frame.as_ref(), ocr_find_label)
+        resolve_click_target_with_ocr(snapshot, label, frame.as_ref(), ocr_find_label_in_rect)
     }
 
     async fn screen_history_step(
@@ -7689,6 +7785,13 @@ fn format_compact_control_with_mapping(node: &AxNode, mapping: Option<ScreenMapp
     out
 }
 
+fn is_web_area_container(node: &AxNode) -> bool {
+    let role = node.role.to_ascii_lowercase();
+    let role = role.strip_prefix("ax").unwrap_or(role.as_str());
+    let role = role.strip_prefix("controltype.").unwrap_or(role);
+    matches!(role, "webarea" | "document" | "document web")
+}
+
 fn is_unlabeled_icon_button(node: &AxNode) -> bool {
     if !node.enabled || node.focused {
         return false;
@@ -7702,7 +7805,7 @@ fn is_unlabeled_icon_button(node: &AxNode) -> bool {
     {
         return false;
     }
-    if anchor_point(&node.bounds).is_none() || node.bounds.width < 4.0 || node.bounds.height < 4.0 {
+    if anchor_point(&node.bounds).is_none() || node.bounds.width < 8.0 || node.bounds.height < 8.0 {
         return false;
     }
     let role = node.role.to_ascii_lowercase();
@@ -7716,16 +7819,18 @@ fn is_unlabeled_icon_button(node: &AxNode) -> bool {
 
 fn collect_unlabeled_icon_buttons<'a>(
     nodes: &'a [AxNode],
-    out: &mut Vec<(usize, &'a AxNode)>,
+    in_web_area: bool,
+    out: &mut Vec<(usize, bool, &'a AxNode)>,
     counter: &mut usize,
 ) {
     for node in nodes {
         let idx = *counter;
         *counter += 1;
+        let child_web_area = in_web_area || is_web_area_container(node);
         if is_unlabeled_icon_button(node) {
-            out.push((idx, node));
+            out.push((idx, in_web_area, node));
         }
-        collect_unlabeled_icon_buttons(&node.children, out, counter);
+        collect_unlabeled_icon_buttons(&node.children, child_web_area, out, counter);
     }
 }
 
@@ -7739,18 +7844,26 @@ fn collect_control_titles_with_mapping(
     limit: usize,
     mapping: Option<ScreenMapping>,
 ) -> Vec<String> {
+    #[derive(Clone, Copy)]
+    struct VisitFilter {
+        want_popup: bool,
+        want_web_area: Option<bool>,
+        interactive_pass: bool,
+    }
+
     fn visit(
         nodes: &[AxNode],
         out: &mut Vec<String>,
         limit: usize,
-        want_popup: bool,
-        interactive_pass: bool,
+        filter: VisitFilter,
+        in_web_area: bool,
         mapping: Option<ScreenMapping>,
     ) {
         for node in nodes {
             if out.len() >= limit {
                 return;
             }
+            let child_web_area = in_web_area || is_web_area_container(node);
             let is_interactive = control_press_priority(node) > 0;
             let has_datetime_summary = node.role == "AXDateTimeArea"
                 && format_datetime_area_summary(&node.children).is_some();
@@ -7761,50 +7874,29 @@ fn collect_control_titles_with_mapping(
                 || node.placeholder.is_some()
                 || has_datetime_summary
                 || is_unlabeled_input_or_slider;
+            let web_matches = filter.want_web_area.is_none_or(|want| in_web_area == want);
             if node.enabled
                 && informative
-                && node.in_popup == want_popup
-                && is_interactive == interactive_pass
+                && node.in_popup == filter.want_popup
+                && web_matches
+                && is_interactive == filter.interactive_pass
             {
                 out.push(format_compact_control_with_mapping(node, mapping));
             }
-            visit(
-                &node.children,
-                out,
-                limit,
-                want_popup,
-                interactive_pass,
-                mapping,
-            );
+            visit(&node.children, out, limit, filter, child_web_area, mapping);
         }
     }
 
-    // Active popover/sheet/dialog interactive controls come first, then background interactive
-    // controls, then up to 16 unlabeled icon buttons (popup first, then nearest to focused/active
-    // form areas), then static/context nodes so text-heavy pages never crowd out active controls.
-    let mut out = Vec::new();
-    for (want_popup, interactive_pass) in [(true, true), (false, true)] {
-        if out.len() >= limit {
-            break;
-        }
-        visit(
-            nodes,
-            &mut out,
-            limit,
-            want_popup,
-            interactive_pass,
-            mapping,
-        );
-    }
-
-    if out.len() < limit {
-        let mut icon_candidates = Vec::new();
-        let mut counter = 0usize;
-        collect_unlabeled_icon_buttons(nodes, &mut icon_candidates, &mut counter);
-        if !icon_candidates.is_empty() {
-            let focus_anchor = find_focused_point(nodes).or_else(|| find_text_input_point(nodes));
-            icon_candidates.sort_by(|(idx_a, a), (idx_b, b)| {
-                b.in_popup.cmp(&a.in_popup).then_with(|| {
+    let mut icon_candidates = Vec::new();
+    let mut counter = 0usize;
+    collect_unlabeled_icon_buttons(nodes, false, &mut icon_candidates, &mut counter);
+    if !icon_candidates.is_empty() {
+        let focus_anchor = find_focused_point(nodes).or_else(|| find_text_input_point(nodes));
+        icon_candidates.sort_by(|(idx_a, web_a, a), (idx_b, web_b, b)| {
+            b.in_popup
+                .cmp(&a.in_popup)
+                .then_with(|| web_b.cmp(web_a))
+                .then_with(|| {
                     match (
                         focus_anchor,
                         anchor_point(&a.bounds),
@@ -7818,26 +7910,104 @@ fn collect_control_titles_with_mapping(
                         _ => idx_a.cmp(idx_b),
                     }
                 })
-            });
-            for (_, node) in icon_candidates.into_iter().take(MAX_UNLABELED_ICON_BUTTONS) {
-                if out.len() >= limit {
-                    break;
-                }
-                if let Some((cx, cy)) = anchor_point(&node.bounds) {
-                    let (fx, fy) = mapping
-                        .and_then(|m| m.logical_to_norm1000(cx, cy))
-                        .unwrap_or((cx, cy));
-                    if node.in_popup {
-                        out.push(format!("[icon button] @({fx:.0},{fy:.0}) [popup]"));
-                    } else {
-                        out.push(format!("[icon button] @({fx:.0},{fy:.0})"));
-                    }
-                }
-            }
-        }
+        });
     }
 
-    for (want_popup, interactive_pass) in [(true, false), (false, false)] {
+    let mut icons_emitted = 0usize;
+    let mut emit_icons = |out: &mut Vec<String>, want_popup: bool, want_web_area: Option<bool>| {
+        for (_, in_web_area, node) in &icon_candidates {
+            if out.len() >= limit || icons_emitted >= MAX_UNLABELED_ICON_BUTTONS {
+                break;
+            }
+            if node.in_popup != want_popup {
+                continue;
+            }
+            if let Some(want_web) = want_web_area
+                && *in_web_area != want_web
+            {
+                continue;
+            }
+            if let Some((cx, cy)) = anchor_point(&node.bounds) {
+                let (fx, fy) = mapping
+                    .and_then(|m| m.logical_to_norm1000(cx, cy))
+                    .unwrap_or((cx, cy));
+                if node.in_popup {
+                    out.push(format!("[icon button] @({fx:.0},{fy:.0}) [popup]"));
+                } else {
+                    out.push(format!("[icon button] @({fx:.0},{fy:.0})"));
+                }
+                icons_emitted += 1;
+            }
+        }
+    };
+
+    // 1. Active modal/popup/sheet/popover controls come FIRST in full (interactive, icon buttons,
+    //    and static labels) before any background window controls so rich background windows never
+    //    crowd out an active modal dialog.
+    let mut out = Vec::new();
+    visit(
+        nodes,
+        &mut out,
+        limit,
+        VisitFilter {
+            want_popup: true,
+            want_web_area: None,
+            interactive_pass: true,
+        },
+        false,
+        mapping,
+    );
+    emit_icons(&mut out, true, None);
+    visit(
+        nodes,
+        &mut out,
+        limit,
+        VisitFilter {
+            want_popup: true,
+            want_web_area: None,
+            interactive_pass: false,
+        },
+        false,
+        mapping,
+    );
+
+    // 2. Web content area interactive controls and small icon-only buttons come ahead of
+    //    surrounding window chrome so page toolbars and actions are visible on Turn 1.
+    if out.len() < limit {
+        visit(
+            nodes,
+            &mut out,
+            limit,
+            VisitFilter {
+                want_popup: false,
+                want_web_area: Some(true),
+                interactive_pass: true,
+            },
+            false,
+            mapping,
+        );
+        emit_icons(&mut out, false, Some(true));
+    }
+
+    // 3. Remaining window/chrome interactive controls and unlabeled icon buttons.
+    if out.len() < limit {
+        visit(
+            nodes,
+            &mut out,
+            limit,
+            VisitFilter {
+                want_popup: false,
+                want_web_area: Some(false),
+                interactive_pass: true,
+            },
+            false,
+            mapping,
+        );
+        emit_icons(&mut out, false, Some(false));
+    }
+
+    // 4. Background static/context nodes (web content first, then surrounding chrome).
+    for want_web in [Some(true), Some(false)] {
         if out.len() >= limit {
             break;
         }
@@ -7845,8 +8015,12 @@ fn collect_control_titles_with_mapping(
             nodes,
             &mut out,
             limit,
-            want_popup,
-            interactive_pass,
+            VisitFilter {
+                want_popup: false,
+                want_web_area: want_web,
+                interactive_pass: false,
+            },
+            false,
             mapping,
         );
     }
@@ -12361,7 +12535,7 @@ Done explaining."#;
         };
 
         // 1. AX lookup succeeds with Unicode fuzzy match ("Submit" -> "Submit ↗") and prefers in_popup.
-        let hit = resolve_click_target_with_ocr(&snapshot, "Submit", Some(&frame), |_, _| {
+        let hit = resolve_click_target_with_ocr(&snapshot, "Submit", Some(&frame), |_, _, _| {
             panic!("OCR should not be called when AX matches")
         });
         assert_eq!(
@@ -12372,12 +12546,21 @@ Done explaining."#;
             })
         );
 
-        // 2. When AX misses ("Erase E"), falls back to Vision OCR bounding-box center.
-        let ocr_hit =
-            resolve_click_target_with_ocr(&snapshot, "Erase E", Some(&frame), |_, query| {
+        // 2. When AX misses ("Erase E"), falls back to Vision OCR scoped to padded popup bounds.
+        let ocr_hit = resolve_click_target_with_ocr(
+            &snapshot,
+            "Erase E",
+            Some(&frame),
+            |_, query, within_bounds| {
                 assert_eq!(query, "Erase E");
+                assert_eq!(
+                    within_bounds,
+                    Some(rect(284.0, 184.0, 112.0, 62.0)),
+                    "OCR lookup should be scoped to padded in_popup union bounds"
+                );
                 Some(rect(600.0, 400.0, 80.0, 24.0))
-            });
+            },
+        );
         assert_eq!(
             ocr_hit,
             Some(ResolvedClickTarget::OcrPoint { x: 640.0, y: 412.0 })
@@ -13602,6 +13785,205 @@ Done explaining."#;
         assert!(
             platform.recorded_inputs().is_empty(),
             "zero keystrokes must be injected into a secure text field"
+        );
+    }
+
+    #[test]
+    fn collect_control_titles_prioritizes_in_popup_before_100_background_controls() {
+        let mut nodes = Vec::new();
+        // Simulate a rich background window with >100 interactive controls ahead of the modal sheet.
+        for i in 0..120 {
+            nodes.push(ax_node(
+                "AXButton",
+                &format!("BgControl {i}"),
+                rect(
+                    20.0 + (i % 10) as f32 * 50.0,
+                    40.0 + (i / 10) as f32 * 30.0,
+                    44.0,
+                    24.0,
+                ),
+                false,
+                vec![],
+            ));
+        }
+
+        let mut sheet_toggle_m = ax_node(
+            "AXButton",
+            "M",
+            rect(420.0, 320.0, 28.0, 28.0),
+            false,
+            vec![],
+        );
+        sheet_toggle_m.in_popup = true;
+        sheet_toggle_m.value = Some("0".into());
+
+        let mut sheet_icon = ax_node(
+            "AXButton",
+            "",
+            rect(460.0, 320.0, 16.0, 16.0),
+            false,
+            vec![],
+        );
+        sheet_icon.in_popup = true;
+
+        let mut sheet_heading = ax_node(
+            "AXStaticText",
+            "Custom Schedule",
+            rect(420.0, 280.0, 160.0, 20.0),
+            false,
+            vec![],
+        );
+        sheet_heading.in_popup = true;
+
+        nodes.push(sheet_toggle_m);
+        nodes.push(sheet_icon);
+        nodes.push(sheet_heading);
+
+        let controls = collect_control_titles_with_mapping(&nodes, 100, None);
+        assert_eq!(controls.len(), 100);
+        // All in_popup controls (interactive, icon button, and static label) must come first.
+        assert!(
+            controls[0].contains("\"M\"") && controls[0].contains("[popup]"),
+            "popup interactive toggle must be first: {:?}",
+            &controls[..5]
+        );
+        assert!(
+            controls[1].starts_with("[icon button] @(") && controls[1].contains("[popup]"),
+            "popup icon button must come before background controls: {:?}",
+            &controls[..5]
+        );
+        assert!(
+            controls[2].contains("Custom Schedule") && controls[2].contains("[popup]"),
+            "popup static label must come before background controls: {:?}",
+            &controls[..5]
+        );
+        assert!(
+            controls[3].contains("BgControl 0"),
+            "background controls should follow after popup controls: {:?}",
+            &controls[..5]
+        );
+    }
+
+    #[test]
+    fn collect_control_titles_prioritizes_web_area_icon_buttons_with_8pt_min() {
+        let mut chrome_nodes = Vec::new();
+        for i in 0..20 {
+            chrome_nodes.push(ax_node(
+                "AXButton",
+                &format!("ChromeBtn {i}"),
+                rect(10.0 + (i as f32) * 30.0, 10.0, 24.0, 24.0),
+                false,
+                vec![],
+            ));
+        }
+
+        let web_action = ax_node(
+            "AXButton",
+            "Compose",
+            rect(120.0, 120.0, 80.0, 28.0),
+            false,
+            vec![],
+        );
+        let web_icon = ax_node(
+            "AXButton",
+            "",
+            rect(220.0, 124.0, 12.0, 12.0),
+            false,
+            vec![],
+        );
+        let tiny_spacer = ax_node("AXButton", "", rect(250.0, 124.0, 6.0, 6.0), false, vec![]);
+        let web_area = ax_node(
+            "AXWebArea",
+            "",
+            rect(0.0, 80.0, 1000.0, 700.0),
+            false,
+            vec![web_action, web_icon, tiny_spacer],
+        );
+        chrome_nodes.push(web_area);
+
+        let controls = collect_control_titles_with_mapping(&chrome_nodes, 30, None);
+        assert!(
+            controls[0].contains("Compose"),
+            "web content interactive controls should come ahead of chrome: {:?}",
+            &controls[..4]
+        );
+        assert_eq!(
+            controls[1], "[icon button] @(226,130)",
+            "w >= 8 && h >= 8 web icon button should appear right near top of web content"
+        );
+        assert!(
+            !controls.iter().any(|c| c.contains("253,127")),
+            "sub-8pt spacer button must not be surfaced as an icon button: {controls:?}"
+        );
+    }
+
+    #[test]
+    fn popup_union_bounds_scopes_ocr_fallback_to_active_modal_sheet() {
+        let window_node = ax_node(
+            "AXWindow",
+            "Main",
+            rect(0.0, 0.0, 1200.0, 800.0),
+            false,
+            vec![],
+        );
+        let bg_header = ax_node(
+            "AXStaticText",
+            "M",
+            rect(100.0, 60.0, 20.0, 20.0),
+            false,
+            vec![],
+        );
+
+        let mut popup_m = ax_node(
+            "AXButton",
+            "M",
+            rect(400.0, 300.0, 24.0, 24.0),
+            false,
+            vec![],
+        );
+        popup_m.in_popup = true;
+        let mut popup_f = ax_node(
+            "AXButton",
+            "F",
+            rect(520.0, 340.0, 24.0, 24.0),
+            false,
+            vec![],
+        );
+        popup_f.in_popup = true;
+
+        // With popup open: padded union of (400,300..424,324) and (520,340..544,364) by 16pt.
+        let popup_snap = AxSnapshot {
+            app: cue_platform::AppInfo {
+                name: "App".into(),
+                bundle_id: None,
+                pid: None,
+            },
+            window_title: "Main".into(),
+            browser_url: None,
+            nodes: vec![window_node.clone(), bg_header.clone(), popup_m, popup_f],
+        };
+        let popup_bounds = compute_popup_union_bounds(&popup_snap.nodes).unwrap();
+        assert_eq!(popup_bounds, rect(384.0, 284.0, 176.0, 96.0));
+        assert_eq!(
+            ocr_search_bounds_for_snapshot(&popup_snap),
+            Some(popup_bounds)
+        );
+
+        // Without popup open: falls back to active window bounds.
+        let plain_snap = AxSnapshot {
+            app: cue_platform::AppInfo {
+                name: "App".into(),
+                bundle_id: None,
+                pid: None,
+            },
+            window_title: "Main".into(),
+            browser_url: None,
+            nodes: vec![window_node, bg_header],
+        };
+        assert_eq!(compute_popup_union_bounds(&plain_snap.nodes), None);
+        assert_eq!(
+            ocr_search_bounds_for_snapshot(&plain_snap),
+            Some(rect(0.0, 0.0, 1200.0, 800.0))
         );
     }
 }

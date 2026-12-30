@@ -1218,6 +1218,7 @@ pub fn should_fallback_click_after_ax_press(
     }
     let role_lower = role.to_ascii_lowercase();
     let stripped = role_lower.strip_prefix("ax").unwrap_or(role_lower.as_str());
+    let stripped = stripped.strip_prefix("controltype.").unwrap_or(stripped);
     match stripped {
         "checkbox" | "radiobutton" | "switch" => true,
         "button" | "togglebutton" => matches!(
@@ -4912,9 +4913,29 @@ mod tests {
             Some("1"),
             Some("0")
         ));
-        // Stateful toggle AXButton with unchanged 0/1 triggers fallback; push AXButton does not.
+        // Stateful toggle AXButton with unchanged 0/1/true/false triggers fallback; push AXButton does not.
         assert!(should_fallback_click_after_ax_press(
             Some("AXButton"),
+            Some("0"),
+            Some("0")
+        ));
+        assert!(should_fallback_click_after_ax_press(
+            Some("AXButton"),
+            Some("1"),
+            Some("1")
+        ));
+        assert!(should_fallback_click_after_ax_press(
+            Some("AXButton"),
+            Some("true"),
+            Some("true")
+        ));
+        assert!(should_fallback_click_after_ax_press(
+            Some("AXButton"),
+            Some("false"),
+            Some("false")
+        ));
+        assert!(should_fallback_click_after_ax_press(
+            Some("ControlType.Button"),
             Some("0"),
             Some("0")
         ));

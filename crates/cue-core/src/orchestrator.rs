@@ -995,12 +995,29 @@ fn contains_ascii_word(haystack_lower: &str, needle_lower: &str) -> bool {
 }
 
 /// Parses a trailing `(x,y)` coordinate pair from a formatted AX control entry such as
-/// `[btn] "Submit" (500,720)`.
+/// `[btn] "Submit" (500,720)` or `[c1 btn "Submit" (500,720)]`.
 fn parse_trailing_control_xy(control: &str) -> Option<(f32, f32)> {
-    let trimmed = control.trim_end();
+    let trimmed = control.trim_end().trim_end_matches(']').trim_end();
     let without_close = trimmed.strip_suffix(')')?;
     let open = without_close.rfind('(')?;
     parse_xy_pair(&without_close[open + 1..])
+}
+
+/// Extracts the leading compact role tag (e.g. `btn`, `input`, `slider`) from either
+/// `[btn] "Submit" (500,720)` or snapshot-scoped `[c1 btn "Submit" (500,720)]`.
+fn extract_control_role_tag(lower_control: &str) -> Option<&str> {
+    let rest = lower_control.trim_start().strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let inside = rest[..end].trim();
+    let mut parts = inside.split_whitespace();
+    let first = parts.next()?;
+    if let Some(digits) = first.strip_prefix('c')
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return parts.next();
+    }
+    Some(first)
 }
 
 /// Parses a plain `"x,y"` coordinate target.
@@ -1016,15 +1033,13 @@ fn control_is_enabled_commit_button(control: &str) -> bool {
     if contains_ascii_word(&lower, "disabled") {
         return false;
     }
-    // When compact AX role tags (`[btn]`, `[text]`, `[input]`, ...) are present, only match
-    // clickable button-like controls so static instructions or text fields never false-trigger.
-    if let Some(rest) = lower.strip_prefix('[')
-        && let Some(end) = rest.find(']')
+    // When compact AX role tags (`[btn]`, `[c1 btn ...]`, `[text]`, `[input]`, ...) are present,
+    // only match clickable button-like controls so static instructions or text fields never
+    // false-trigger.
+    if let Some(tag) = extract_control_role_tag(&lower)
+        && !matches!(tag, "btn" | "button" | "item" | "menu" | "link" | "el")
     {
-        let tag = &rest[..end];
-        if !matches!(tag, "btn" | "button" | "item" | "menu" | "link" | "el") {
-            return false;
-        }
+        return false;
     }
     FORM_COMMIT_BUTTON_LABELS
         .iter()
@@ -1062,15 +1077,19 @@ fn is_input_or_checkbox_click(step: &ActionStep, state_before: &WorldState) -> b
     if let Some((cx, cy)) = parse_xy_pair(&step.target) {
         return state_before.visible_controls.iter().any(|control| {
             let lower = control.to_ascii_lowercase();
-            let is_input_tag = lower.starts_with("[input]")
-                || lower.starts_with("[check]")
-                || lower.starts_with("[radio]")
-                || lower.starts_with("[slider]")
-                || lower.starts_with("[slider ")
-                || lower.starts_with("[combo]")
-                || lower.starts_with("[switch]")
-                || lower.starts_with("[search]")
-                || lower.starts_with("[select]");
+            let is_input_tag = matches!(
+                extract_control_role_tag(&lower),
+                Some(
+                    "input"
+                        | "check"
+                        | "radio"
+                        | "slider"
+                        | "combo"
+                        | "switch"
+                        | "search"
+                        | "select"
+                )
+            );
             is_input_tag
                 && parse_trailing_control_xy(control)
                     .is_some_and(|(x, y)| (cx - x).abs() <= 40.0 && (cy - y).abs() <= 40.0)
@@ -1085,11 +1104,20 @@ fn is_form_input_edit(step: &ActionStep, state_before: &WorldState) -> bool {
         || is_input_or_checkbox_click(step, state_before)
 }
 
-/// Strips optional compact AX role prefix (`[btn]`) and trailing `(x,y)` coordinates from a
-/// control description so short control labels can be matched cleanly.
+/// Strips optional compact AX role prefix (`[btn]` or `[c1 btn ...`) and trailing `(x,y)`
+/// coordinates from a control description so short control labels can be matched cleanly.
 fn extract_control_label(control: &str) -> &str {
     let mut s = control.trim();
-    if let Some(rest) = s.strip_prefix('[')
+    if let Some(after_c) = s.strip_prefix("[c")
+        && let Some(sp1) = after_c.find(' ')
+        && !after_c[..sp1].is_empty()
+        && after_c[..sp1].bytes().all(|b| b.is_ascii_digit())
+    {
+        let after_id = after_c[sp1 + 1..].trim_start();
+        if let Some(sp2) = after_id.find(' ') {
+            s = after_id[sp2 + 1..].trim().trim_end_matches(']').trim();
+        }
+    } else if let Some(rest) = s.strip_prefix('[')
         && let Some(end) = rest.find(']')
     {
         s = rest[end + 1..].trim();
@@ -1416,6 +1444,198 @@ fn detect_new_confirmation_surface(pre: &WorldState, post: &WorldState) -> Optio
 
 /// Synthetic [`ActionStep::target`] used for stall hints injected into planner history.
 pub const STALL_WARNING_TARGET: &str = "__stall_warning__";
+
+/// Synthetic [`ActionStep::target`] used for typed local loop-breaking validation feedback
+/// injected into history when `nearby_no_change`, `ab_cycle`, or `scroll_oscillation` trips.
+pub const VALIDATION_FEEDBACK_TARGET: &str = "__validation_feedback__";
+
+/// Maximum Euclidean distance (in `norm1000` units) for two consecutive no-change coordinate
+/// clicks to count as `nearby_no_change`.
+const NEARBY_NO_CHANGE_RADIUS_NORM1000: f32 = 40.0;
+/// Maximum Euclidean distance (in `norm1000` units) for two consecutive scroll steps to count as
+/// acting on the same target container.
+const SCROLL_SAME_TARGET_RADIUS_NORM1000: f32 = 40.0;
+/// Maximum number of recent executed steps retained by [`LoopDetector`].
+const LOOP_DETECTOR_WINDOW: usize = 8;
+
+/// Typed local loop pattern detected across recent executed steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopPattern {
+    /// Two consecutive coordinate clicks within 40 `norm1000` units with no visible screen change.
+    NearbyNoChange,
+    /// Alternating A -> B -> A -> B step pattern across the last 4 steps with no net progress.
+    AbCycle,
+    /// Scrolling up then immediately scrolling down (or vice versa) on the same target with no
+    /// action in between.
+    ScrollOscillation,
+}
+
+impl LoopPattern {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NearbyNoChange => "validationFeedback(nearby_no_change)",
+            Self::AbCycle => "validationFeedback(ab_cycle)",
+            Self::ScrollOscillation => "validationFeedback(scroll_oscillation)",
+        }
+    }
+
+    /// Returns a concise, actionable strategy-switch hint injected into the next turn's history.
+    pub fn validation_feedback(self) -> &'static str {
+        match self {
+            Self::NearbyNoChange => {
+                "validationFeedback(nearby_no_change): Two consecutive coordinate clicks within 40 norm1000 units caused no visible screen change. Switch modality instead of repeating the click: use an active AX control ID (c1..cN), keyboard navigation (Tab, Return, Escape, Arrow keys), or a different area of the screen."
+            }
+            Self::AbCycle => {
+                "validationFeedback(ab_cycle): Alternating A -> B -> A -> B steps made no net progress. Break the cycle by switching modality: use an active AX control ID (c1..cN), keyboard shortcut (Tab, Return, Escape), or target a different control."
+            }
+            Self::ScrollOscillation => {
+                "validationFeedback(scroll_oscillation): Scrolling up then immediately scrolling down (or vice versa) on the same target made no progress. Stop oscillating and switch strategy: use an active AX control ID (c1..cN), keyboard search/navigation (Tab, Return, Escape), or interact with a visible control."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ExecutedStepSample {
+    kind: ActionKind,
+    target: String,
+    signature: String,
+    visibly_changed: bool,
+    same_fingerprint: bool,
+    world_after: WorldFingerprint,
+}
+
+/// Local sliding-window loop detector for `nearby_no_change`, `ab_cycle`, and
+/// `scroll_oscillation`.
+#[derive(Debug, Default, Clone)]
+struct LoopDetector {
+    samples: std::collections::VecDeque<ExecutedStepSample>,
+}
+
+impl LoopDetector {
+    fn record(
+        &mut self,
+        step: &ActionStep,
+        visibly_changed: bool,
+        same_fingerprint: bool,
+        world_after: WorldFingerprint,
+    ) {
+        if self.samples.len() >= LOOP_DETECTOR_WINDOW {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(ExecutedStepSample {
+            kind: step.kind.clone(),
+            target: step.target.clone(),
+            signature: action_signature(step),
+            visibly_changed,
+            same_fingerprint,
+            world_after,
+        });
+    }
+
+    fn detect(&self) -> Option<LoopPattern> {
+        if self.detect_scroll_oscillation() {
+            return Some(LoopPattern::ScrollOscillation);
+        }
+        if self.detect_ab_cycle() {
+            return Some(LoopPattern::AbCycle);
+        }
+        if self.detect_nearby_no_change() {
+            return Some(LoopPattern::NearbyNoChange);
+        }
+        None
+    }
+
+    fn detect_nearby_no_change(&self) -> bool {
+        let len = self.samples.len();
+        if len < 2 {
+            return false;
+        }
+        let prev = &self.samples[len - 2];
+        let curr = &self.samples[len - 1];
+        if prev.kind != ActionKind::Click || curr.kind != ActionKind::Click {
+            return false;
+        }
+        if prev.visibly_changed
+            || !prev.same_fingerprint
+            || curr.visibly_changed
+            || !curr.same_fingerprint
+        {
+            return false;
+        }
+        let Some((x1, y1)) = extract_click_coords(&prev.target) else {
+            return false;
+        };
+        let Some((x2, y2)) = extract_click_coords(&curr.target) else {
+            return false;
+        };
+        (x1 - x2).hypot(y1 - y2) <= NEARBY_NO_CHANGE_RADIUS_NORM1000
+    }
+
+    fn detect_ab_cycle(&self) -> bool {
+        let len = self.samples.len();
+        if len < 4 {
+            return false;
+        }
+        let s0 = &self.samples[len - 4];
+        let s1 = &self.samples[len - 3];
+        let s2 = &self.samples[len - 2];
+        let s3 = &self.samples[len - 1];
+        s0.signature != s1.signature
+            && s0.signature == s2.signature
+            && s1.signature == s3.signature
+            && s3.world_after == s1.world_after
+    }
+
+    fn detect_scroll_oscillation(&self) -> bool {
+        let len = self.samples.len();
+        if len < 2 {
+            return false;
+        }
+        let prev = &self.samples[len - 2];
+        let curr = &self.samples[len - 1];
+        let Some((x1, y1, dx1, dy1)) = parse_scroll_sample(&prev.target) else {
+            return false;
+        };
+        let Some((x2, y2, dx2, dy2)) = parse_scroll_sample(&curr.target) else {
+            return false;
+        };
+        if (x1 - x2).hypot(y1 - y2) > SCROLL_SAME_TARGET_RADIUS_NORM1000 {
+            return false;
+        }
+        let vertical_flip = (dy1 > 0.0 && dy2 < 0.0) || (dy1 < 0.0 && dy2 > 0.0);
+        let horizontal_flip = (dx1 > 0.0 && dx2 < 0.0) || (dx1 < 0.0 && dx2 > 0.0);
+        vertical_flip || horizontal_flip
+    }
+}
+
+/// Extracts `(x, y)` coordinates from a plain `"x,y"` click target or an extended pointer op
+/// target such as `__cue_double_click__:x,y` / `__cue_right_click__:x,y`.
+fn extract_click_coords(target: &str) -> Option<(f32, f32)> {
+    let trimmed = target.trim();
+    if let Some(pair) = parse_xy_pair(trimmed) {
+        return Some(pair);
+    }
+    for prefix in [
+        "__cue_double_click__:",
+        "__cue_right_click__:",
+        "__cue_hover__:",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return parse_xy_pair(rest);
+        }
+    }
+    None
+}
+
+/// Parses an encoded scroll step target (`__cue_scroll__:x,y:dx,dy`).
+fn parse_scroll_sample(target: &str) -> Option<(f32, f32, f32, f32)> {
+    let rest = target.trim().strip_prefix("__cue_scroll__:")?;
+    let (pos, delta) = rest.split_once(':')?;
+    let (x, y) = parse_xy_pair(pos)?;
+    let (dx, dy) = parse_xy_pair(delta)?;
+    Some((x, y, dx, dy))
+}
 
 /// Failure-recovery and loop-detection policy for the main LLM planning loop.
 ///
@@ -1887,6 +2107,8 @@ where
         let mut active_plan: Option<String> = None;
         let mut reflector_done_rejections = 0usize;
         let mut turns_since_reflection = 0usize;
+        let mut loop_detector = LoopDetector::default();
+        let mut validation_feedback_streak = 0usize;
         self.last_compaction_metrics = CompactionMetrics::default();
         self.last_budget_extensions = 0;
         self.last_milestones.clear();
@@ -2310,6 +2532,7 @@ where
                             return Err(OrchestratorError::MaxStepsExceeded(current_budget));
                         }
                         let state_before_step = state.clone();
+                        let world_before_step = world_fingerprint(&state_before_step);
                         let action_started = Instant::now();
                         let output = match self
                             .execute_step_guarded(step, &state, &mut history, &mut pose_transitions)
@@ -2528,6 +2751,18 @@ where
                         if world_observation_changed(&state_before_step, &state) {
                             had_recent_world_delta = true;
                         }
+                        let world_after_step = world_fingerprint(&state);
+                        let same_fingerprint = world_before_step == world_after_step;
+                        let visibly_changed = self
+                            .executor
+                            .last_observation_visibly_changed()
+                            .unwrap_or(!same_fingerprint);
+                        loop_detector.record(
+                            step,
+                            visibly_changed,
+                            same_fingerprint,
+                            world_after_step,
+                        );
                         if !is_observation_only_step(step) {
                             turn_had_user_action = true;
                         }
@@ -2676,19 +2911,42 @@ where
                                 outcome: StepOutcome::Executed(StepOutput::ok(coord_hint)),
                             });
                         }
+                        if let Some(pattern) = loop_detector.detect() {
+                            validation_feedback_streak += 1;
+                            diagnostics::log_warn(
+                                "orchestrator",
+                                format!(
+                                    "validation_feedback run_id={run_id} turn={turn_num} pattern={pattern:?} streak={validation_feedback_streak}"
+                                ),
+                            );
+                            history.push(StepRecord {
+                                step: ActionStep::new(
+                                    ActionKind::MenuAction,
+                                    VALIDATION_FEEDBACK_TARGET,
+                                )
+                                .with_label(pattern.label()),
+                                outcome: StepOutcome::Executed(StepOutput::ok(
+                                    pattern.validation_feedback(),
+                                )),
+                            });
+                        } else {
+                            validation_feedback_streak = 0;
+                        }
                         previous_batch_signatures = Some(batch_signatures);
                         // At turn 7 of 10, spawn non-blocking background pre-compaction +
                         // standby session prewarm while turns 8..10 run uninterrupted.
                         compaction.after_turn_executed(goal, &history);
                     } else {
                         last_noop_named_click = None;
+                        validation_feedback_streak = 0;
                     }
 
                     // Periodic System 2 reflection on fast burst cap or consecutive failure/stall.
                     turns_since_reflection += 1;
                     let reflector_trigger = if (batch_failed && consecutive_failures >= 2)
                         || (!batch_failed
-                            && stalled_batches >= self.recovery.stall_warning_after.max(1))
+                            && (stalled_batches >= self.recovery.stall_warning_after.max(1)
+                                || validation_feedback_streak >= 2))
                     {
                         Some(ReflectorTrigger::FailureOrStall)
                     } else if turns_since_reflection >= SYSTEM1_BURST_CAP_TURNS {
@@ -8319,6 +8577,194 @@ mod tests {
             triggers_cap.lock().unwrap().len(),
             MAX_REFLECTOR_DONE_REJECTIONS,
             "System 2 done rejections must be strictly capped at MAX_REFLECTOR_DONE_REJECTIONS"
+        );
+    }
+
+    #[test]
+    fn typed_loop_detector_catches_nearby_no_change_ab_cycle_and_scroll_oscillation() {
+        let state_a = WorldState {
+            frontmost_app: "Browser".into(),
+            window_title: "Page A".into(),
+            visible_controls: vec!["[c1 btn \"Submit\" (500,720)]".into()],
+            ..Default::default()
+        };
+        let state_b = WorldState {
+            frontmost_app: "Browser".into(),
+            window_title: "Page B".into(),
+            visible_controls: vec!["[c1 btn \"Back\" (100,100)]".into()],
+            ..Default::default()
+        };
+        let fp_a = world_fingerprint(&state_a);
+        let fp_b = world_fingerprint(&state_b);
+
+        // (a) nearby_no_change: two consecutive clicks within 40 norm1000 units with no change.
+        let mut nearby = LoopDetector::default();
+        nearby.record(
+            &ActionStep::new(ActionKind::Click, "420,310"),
+            false,
+            true,
+            fp_a.clone(),
+        );
+        assert_eq!(nearby.detect(), None);
+        nearby.record(
+            &ActionStep::new(ActionKind::Click, "440,325"),
+            false,
+            true,
+            fp_a.clone(),
+        );
+        assert_eq!(nearby.detect(), Some(LoopPattern::NearbyNoChange));
+        assert!(
+            LoopPattern::NearbyNoChange
+                .validation_feedback()
+                .contains("validationFeedback(nearby_no_change)")
+        );
+
+        // A click > 40 units away or with visibly_changed=true does NOT trip nearby_no_change.
+        let mut far = LoopDetector::default();
+        far.record(
+            &ActionStep::new(ActionKind::Click, "420,310"),
+            false,
+            true,
+            fp_a.clone(),
+        );
+        far.record(
+            &ActionStep::new(ActionKind::Click, "500,310"),
+            false,
+            true,
+            fp_a.clone(),
+        );
+        assert_eq!(far.detect(), None);
+
+        let mut visible_change = LoopDetector::default();
+        visible_change.record(
+            &ActionStep::new(ActionKind::Click, "420,310"),
+            false,
+            true,
+            fp_a.clone(),
+        );
+        visible_change.record(
+            &ActionStep::new(ActionKind::Click, "425,312"),
+            true,
+            true,
+            fp_a.clone(),
+        );
+        assert_eq!(visible_change.detect(), None);
+
+        // (b) ab_cycle: A -> B -> A -> B with no net progress (world_after[3] == world_after[1]).
+        let mut ab = LoopDetector::default();
+        let step_a = ActionStep::new(ActionKind::Click, "c1");
+        let step_b = ActionStep::new(ActionKind::Click, "c2");
+        ab.record(&step_a, true, false, fp_b.clone());
+        ab.record(&step_b, true, false, fp_a.clone());
+        ab.record(&step_a, true, false, fp_b.clone());
+        assert_eq!(ab.detect(), None);
+        ab.record(&step_b, true, false, fp_a.clone());
+        assert_eq!(ab.detect(), Some(LoopPattern::AbCycle));
+        assert!(
+            LoopPattern::AbCycle
+                .validation_feedback()
+                .contains("validationFeedback(ab_cycle)")
+        );
+
+        // (c) scroll_oscillation: scroll down then immediately scroll up on the same target.
+        let mut scroll = LoopDetector::default();
+        scroll.record(
+            &ActionStep::new(ActionKind::KeyCombo, "__cue_scroll__:500,400:0,-300"),
+            true,
+            false,
+            fp_a.clone(),
+        );
+        assert_eq!(scroll.detect(), None);
+        scroll.record(
+            &ActionStep::new(ActionKind::KeyCombo, "__cue_scroll__:505,402:0,300"),
+            true,
+            false,
+            fp_a,
+        );
+        assert_eq!(scroll.detect(), Some(LoopPattern::ScrollOscillation));
+        assert!(
+            LoopPattern::ScrollOscillation
+                .validation_feedback()
+                .contains("validationFeedback(scroll_oscillation)")
+        );
+
+        // Verify zero em/en dashes across all validationFeedback messages.
+        for pat in [
+            LoopPattern::NearbyNoChange,
+            LoopPattern::AbCycle,
+            LoopPattern::ScrollOscillation,
+        ] {
+            assert!(!pat.validation_feedback().contains('\u{2014}'));
+            assert!(!pat.validation_feedback().contains('\u{2013}'));
+        }
+    }
+
+    #[tokio::test]
+    async fn orchestrator_injects_validation_feedback_on_nearby_no_change_and_scroll_oscillation() {
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MockExecutor::new(WorldState {
+                frontmost_app: "Browser".into(),
+                window_title: "Widget".into(),
+                visible_controls: vec!["[c1 btn \"Submit\" (500,720)]".into()],
+                ..Default::default()
+            }),
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "420,310")],
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "435,318")],
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(
+                        ActionKind::KeyCombo,
+                        "__cue_scroll__:500,400:0,-240",
+                    )],
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(
+                        ActionKind::KeyCombo,
+                        "__cue_scroll__:500,400:0,240",
+                    )],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Switched modality and finished".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::disabled());
+
+        let result = orch.run_goal("Complete the widget").await.unwrap();
+        assert_eq!(result.final_pose, CuePose::Done);
+        let feedback_messages: Vec<&str> = result
+            .history
+            .iter()
+            .filter(|r| r.step.target == VALIDATION_FEEDBACK_TARGET)
+            .filter_map(|r| match &r.outcome {
+                StepOutcome::Executed(out) => Some(out.summary.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            feedback_messages
+                .iter()
+                .any(|m| m.contains("validationFeedback(nearby_no_change)")),
+            "expected nearby_no_change feedback in history: {feedback_messages:?}"
+        );
+        assert!(
+            feedback_messages
+                .iter()
+                .any(|m| m.contains("validationFeedback(scroll_oscillation)")),
+            "expected scroll_oscillation feedback in history: {feedback_messages:?}"
         );
     }
 }

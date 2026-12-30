@@ -515,6 +515,7 @@ pub struct CompletionGate {
     config: CompletionGateConfig,
     triggered: HashSet<CompletionGateReason>,
     observation_only_triggered: bool,
+    zero_step_done_triggered: bool,
 }
 
 impl CompletionGate {
@@ -523,7 +524,29 @@ impl CompletionGate {
             config,
             triggered: HashSet::new(),
             observation_only_triggered: false,
+            zero_step_done_triggered: false,
         }
+    }
+
+    /// Rejects a premature 0-step `PlannerOutput::Done` once when the user goal is an
+    /// imperative action/mutation request rather than a pure read-only question.
+    pub fn evaluate_zero_step_done(
+        &mut self,
+        goal: &str,
+        executed_steps: usize,
+    ) -> Option<(CompletionGateReason, String)> {
+        if !self.config.enabled || !self.config.check_no_observable_change {
+            return None;
+        }
+        if executed_steps > 0 || self.zero_step_done_triggered || is_read_only_goal(goal) {
+            return None;
+        }
+        self.zero_step_done_triggered = true;
+        Some((
+            CompletionGateReason::NoObservableChange,
+            "No actions have been executed yet; perform the requested task before returning done."
+                .to_string(),
+        ))
     }
 
     /// Evaluates whether the final action's pre/post state warrants one verification turn
@@ -581,7 +604,9 @@ impl CompletionGate {
             return None;
         }
 
-        if self.config.check_unpressed_confirmation {
+        if self.config.check_unpressed_confirmation
+            && !has_committed_since_last_form_edit(executed_trace)
+        {
             if let Some(unpressed) = detect_new_confirmation_surface(pre_state, post_state)
                 && self
                     .triggered
@@ -659,6 +684,43 @@ const COMMIT_CONFIRM_BUTTON_LABELS: &[&str] =
 /// Explicit commit button keywords checked when pointer/text edits were performed and a
 /// visible enabled commit button remained unclicked in the post-action AX tree.
 const FORM_COMMIT_BUTTON_LABELS: &[&str] = &["submit", "save", "confirm", "send"];
+
+/// Commit/confirmation button keywords that count as an explicit user commit in executed history.
+const COMMIT_ACTION_KEYWORDS: &[&str] = &["submit", "confirm", "send", "save", "ok"];
+
+/// Returns `true` when `goal` is a pure read-only question or inspection request that can
+/// legitimately complete with 0 executed actions.
+fn is_read_only_goal(goal: &str) -> bool {
+    let trimmed = goal.trim();
+    if trimmed.is_empty() || trimmed.ends_with('?') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const READ_ONLY_PREFIXES: &[&str] = &[
+        "what ",
+        "what's ",
+        "who ",
+        "who's ",
+        "where ",
+        "where's ",
+        "when ",
+        "why ",
+        "how ",
+        "is ",
+        "are ",
+        "does ",
+        "check ",
+        "read ",
+        "tell me ",
+        "describe ",
+        "list ",
+        "find out ",
+        "summarize ",
+    ];
+    READ_ONLY_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
 
 fn contains_ascii_word(haystack_lower: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
@@ -769,12 +831,88 @@ fn is_input_or_checkbox_click(step: &ActionStep, state_before: &WorldState) -> b
     false
 }
 
+fn is_form_input_edit(step: &ActionStep, state_before: &WorldState) -> bool {
+    step.kind == ActionKind::TypeText
+        || (step.kind == ActionKind::Click && step.target.trim().starts_with("__cue_drag__:"))
+        || is_input_or_checkbox_click(step, state_before)
+}
+
 fn has_form_or_drag_edit(executed_trace: &[(ActionStep, WorldState)]) -> bool {
-    executed_trace.iter().any(|(step, state_before)| {
-        step.kind == ActionKind::TypeText
-            || (step.kind == ActionKind::Click && step.target.trim().starts_with("__cue_drag__:"))
-            || is_input_or_checkbox_click(step, state_before)
-    })
+    executed_trace
+        .iter()
+        .any(|(step, state_before)| is_form_input_edit(step, state_before))
+}
+
+fn is_commit_action_step(
+    step: &ActionStep,
+    state_before: &WorldState,
+    had_typing_before: bool,
+) -> bool {
+    if matches!(step.kind, ActionKind::SubmitForm | ActionKind::SendMessage) {
+        return true;
+    }
+    if step.kind == ActionKind::KeyCombo && had_typing_before && is_submit_key_target(&step.target)
+    {
+        return true;
+    }
+    if !matches!(
+        step.kind,
+        ActionKind::Click | ActionKind::DialogResponse | ActionKind::MenuAction
+    ) {
+        return false;
+    }
+    let target_lower = step.target.to_ascii_lowercase();
+    let label_lower = step.label.as_deref().unwrap_or("").to_ascii_lowercase();
+    if COMMIT_ACTION_KEYWORDS
+        .iter()
+        .any(|kw| contains_ascii_word(&target_lower, kw) || contains_ascii_word(&label_lower, kw))
+    {
+        return true;
+    }
+    if let Some((cx, cy)) = parse_xy_pair(&step.target) {
+        return state_before.visible_controls.iter().any(|control| {
+            let lower = control.to_ascii_lowercase();
+            let matches_commit = COMMIT_ACTION_KEYWORDS
+                .iter()
+                .any(|kw| contains_ascii_word(&lower, kw));
+            matches_commit
+                && !contains_ascii_word(&lower, "disabled")
+                && parse_trailing_control_xy(control)
+                    .is_some_and(|(x, y)| (cx - x).abs() <= 40.0 && (cy - y).abs() <= 40.0)
+        });
+    }
+    false
+}
+
+/// Returns `true` when the executed history already contains a successful commit click
+/// (`Submit`, `Confirm`, `Send`, `Save`, `OK`) or a `Return` key press after typing since
+/// the last form input edit.
+fn has_committed_since_last_form_edit(executed_trace: &[(ActionStep, WorldState)]) -> bool {
+    let mut committed_since_last_edit = false;
+    let mut saw_type_text = false;
+    for (step, state_before) in executed_trace {
+        if is_commit_action_step(step, state_before, saw_type_text) {
+            committed_since_last_edit = true;
+        } else if is_form_input_edit(step, state_before) {
+            committed_since_last_edit = false;
+        }
+        if step.kind == ActionKind::TypeText {
+            saw_type_text = true;
+        }
+    }
+    committed_since_last_edit
+}
+
+/// Returns the accessibility title target when `step` is a named (non-coordinate) `Click`.
+fn named_click_target(step: &ActionStep) -> Option<&str> {
+    if step.kind != ActionKind::Click {
+        return None;
+    }
+    let target = step.target.trim();
+    if target.is_empty() || target.starts_with("__cue_") || parse_xy_pair(target).is_some() {
+        return None;
+    }
+    Some(target)
 }
 
 fn commit_button_already_clicked(
@@ -1319,6 +1457,7 @@ where
         let mut consecutive_failures = 0usize;
         let mut previous_batch_signatures: Option<Vec<String>> = None;
         let mut stalled_batches = 0usize;
+        let mut last_noop_named_click: Option<(String, usize)> = None;
         let mut current_budget = self.config.max_steps;
         let mut had_recent_world_delta = false;
         let mut budget_extensions = 0usize;
@@ -1418,6 +1557,27 @@ where
                     }
                     if let Some((model, tokens)) = usage {
                         self.spending.record_usage_now(&model, tokens);
+                    }
+                    if steps_executed == 0
+                        && history.is_empty()
+                        && let Some((reason, verification_prompt)) =
+                            completion_gate.evaluate_zero_step_done(goal, steps_executed)
+                    {
+                        diagnostics::log_info(
+                            "orchestrator",
+                            format!(
+                                "completion_gate run_id={run_id} turn={turn_num} reason=ZeroStepDone({reason:?})"
+                            ),
+                        );
+                        history.push(StepRecord {
+                            step: ActionStep::new(ActionKind::MenuAction, COMPLETION_GATE_TARGET)
+                                .with_label("Completion gate (ZeroStepDone)"),
+                            outcome: StepOutcome::Executed(StepOutput::ok(verification_prompt)),
+                        });
+                        if iteration >= current_budget {
+                            current_budget = current_budget.saturating_add(1);
+                        }
+                        continue;
                     }
                     if let Some((pre_state, post_state, last_step, last_succeeded, turn_obs_only)) =
                         last_step_snapshot.take()
@@ -1737,8 +1897,33 @@ where
                         if world_before_batch != world_after_batch {
                             had_recent_world_delta = true;
                         }
+                        let mut noop_named_click_hint: Option<String> = None;
+                        if world_before_batch != world_after_batch {
+                            last_noop_named_click = None;
+                        } else if let Some(target) = steps.first().and_then(named_click_target)
+                            && steps.iter().all(|s| named_click_target(s) == Some(target))
+                        {
+                            let count = match &mut last_noop_named_click {
+                                Some((prev, c)) if prev == target => {
+                                    *c += steps.len();
+                                    *c
+                                }
+                                _ => {
+                                    last_noop_named_click = Some((target.to_string(), steps.len()));
+                                    steps.len()
+                                }
+                            };
+                            if count >= 2 {
+                                noop_named_click_hint = Some(format!(
+                                    "Clicking \"{target}\" by title had no visible effect; inspect the screenshot and click its exact norm1000 (x,y) coordinates instead (or press Escape/Return if dismissing a dialog)."
+                                ));
+                            }
+                        } else {
+                            last_noop_named_click = None;
+                        }
                         let identical_batch = previous_batch_signatures.as_deref()
                             == Some(batch_signatures.as_slice());
+                        let mut pushed_stall_warning = false;
                         if identical_batch && world_before_batch == world_after_batch {
                             stalled_batches += 1;
                             diagnostics::log_warn(
@@ -1798,6 +1983,15 @@ where
                                         ),
                                     );
                                 }
+                                let mut warning_msg = format!(
+                                    "No observable change after the same {} step(s) were repeated {} times. The desktop was re-observed after an extra settle. Do not repeat the same action: inspect the fresh screenshot and use a different control or coordinates, or report blocked.",
+                                    batch_signatures.len(),
+                                    stalled_batches + 1
+                                );
+                                if let Some(coord_hint) = noop_named_click_hint.as_deref() {
+                                    warning_msg.push(' ');
+                                    warning_msg.push_str(coord_hint);
+                                }
                                 history.push(StepRecord {
                                     step: ActionStep::new(
                                         ActionKind::MenuAction,
@@ -1806,20 +2000,26 @@ where
                                     .with_label(
                                         "Repeated identical batch with no observable change",
                                     ),
-                                    outcome: StepOutcome::Executed(StepOutput::ok(format!(
-                                        "No observable change after the same {} step(s) were repeated {} times. The desktop was re-observed after an extra settle. Do not repeat the same action: inspect the fresh screenshot and use a different control or coordinates, or report blocked.",
-                                        batch_signatures.len(),
-                                        stalled_batches + 1
-                                    ))),
+                                    outcome: StepOutcome::Executed(StepOutput::ok(warning_msg)),
                                 });
+                                pushed_stall_warning = true;
                             }
                         } else {
                             stalled_batches = 0;
+                        }
+                        if !pushed_stall_warning && let Some(coord_hint) = noop_named_click_hint {
+                            history.push(StepRecord {
+                                step: ActionStep::new(ActionKind::MenuAction, STALL_WARNING_TARGET)
+                                    .with_label("Repeated no-op named click; try coordinates"),
+                                outcome: StepOutcome::Executed(StepOutput::ok(coord_hint)),
+                            });
                         }
                         previous_batch_signatures = Some(batch_signatures);
                         // At turn 7 of 10, spawn non-blocking background pre-compaction +
                         // standby session prewarm while turns 8..10 run uninterrupted.
                         compaction.after_turn_executed(goal, &history);
+                    } else {
+                        last_noop_named_click = None;
                     }
                 }
             }
@@ -5871,6 +6071,275 @@ mod tests {
         assert!(
             orch.executor.full_observes.load(Ordering::SeqCst) >= 2,
             "must force a fresh full observe before TypeText when a password field is present"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_step_done_rejected_once_on_action_prompt_and_allowed_on_read_only_question() {
+        // 1. Imperative action prompt: 0-step Done on Turn 1 is rejected once with guidance,
+        // forcing the planner to execute an action before returning Done.
+        let mut action_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MockExecutor::new(default_world()),
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Done {
+                    summary: "Already done".into(),
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::OpenApp, "Terminal")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Opened Terminal and created the file".into(),
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Confirmed done".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let action_res = action_orch
+            .run_goal("Open Terminal and create a file")
+            .await
+            .unwrap();
+        assert_eq!(action_res.final_pose, CuePose::Done);
+        assert_eq!(action_res.steps_executed, 1);
+        assert!(
+            action_res.history.iter().any(|r| {
+                r.step.target == COMPLETION_GATE_TARGET
+                    && matches!(
+                        &r.outcome,
+                        StepOutcome::Executed(out)
+                            if out.summary.contains("No actions have been executed yet; perform the requested task before returning done.")
+                    )
+            }),
+            "0-step done on imperative prompt must inject the zero-step completion gate notice"
+        );
+
+        // 2. Read-only question: 0-step Done on Turn 1 is accepted immediately.
+        let mut query_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MockExecutor::new(default_world()),
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![PlannerOutput::Done {
+                summary: "Safari is currently open.".into(),
+                usage: None,
+            }]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let query_res = query_orch
+            .run_goal("What app is currently open?")
+            .await
+            .unwrap();
+        assert_eq!(query_res.final_pose, CuePose::Done);
+        assert_eq!(query_res.steps_executed, 0);
+        assert_eq!(query_res.summary, "Safari is currently open.");
+        assert_eq!(query_orch.planner.call_count(), 1);
+        assert!(
+            query_res
+                .history
+                .iter()
+                .all(|r| r.step.target != COMPLETION_GATE_TARGET),
+            "read-only question must allow immediate 0-step done"
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_gate_does_not_loop_after_submit_reloads_fresh_form() {
+        struct ReloadingFormExecutor {
+            step_num: AtomicUsize,
+        }
+        impl StepExecutor for ReloadingFormExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                let n = self.step_num.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    // After Submit is clicked (step >= 2), a fresh form loads with a new Submit
+                    // button at different coordinates so detect_new_confirmation_surface would
+                    // see a brand-new control string.
+                    let submit_btn = if n >= 2 {
+                        "[btn] \"Submit\" (500,760)".to_string()
+                    } else {
+                        "[btn] \"Submit\" (500,720)".to_string()
+                    };
+                    Ok(WorldState {
+                        frontmost_app: "Safari".into(),
+                        window_title: format!("Form round {n}"),
+                        visible_controls: vec!["[slider] \"Value\" (300,400)".into(), submit_btn],
+                        ..Default::default()
+                    })
+                })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.step_num.fetch_add(1, Ordering::SeqCst);
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Executed {target}"))) })
+            }
+        }
+
+        // 1. Drag slider + click Submit -> fresh form loads with a new Submit button -> Done is
+        // accepted immediately without triggering UnpressedConfirmationDialog.
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            ReloadingFormExecutor {
+                step_num: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![
+                        ActionStep::new(ActionKind::Click, "__cue_drag__:200,400->380,400"),
+                        ActionStep::new(ActionKind::Click, "Submit"),
+                    ],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Adjusted slider and submitted".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let res = orch
+            .run_goal("Set the slider and submit the form")
+            .await
+            .unwrap();
+        assert_eq!(res.final_pose, CuePose::Done);
+        assert_eq!(orch.planner.call_count(), 2);
+        assert_eq!(
+            res.history
+                .iter()
+                .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+                .count(),
+            0,
+            "CompletionGate must not trigger UnpressedConfirmationDialog after Submit already succeeded"
+        );
+
+        // 2. TypeText + Return also counts as committed since the last form edit.
+        let mut return_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            ReloadingFormExecutor {
+                step_num: AtomicUsize::new(0),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![
+                        ActionStep::new(ActionKind::TypeText, "Buy milk"),
+                        ActionStep::new(ActionKind::KeyCombo, "Return"),
+                    ],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Added item".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig::full());
+
+        let return_res = return_orch
+            .run_goal("Add Buy milk to the list")
+            .await
+            .unwrap();
+        assert_eq!(return_res.final_pose, CuePose::Done);
+        assert_eq!(return_orch.planner.call_count(), 2);
+        assert_eq!(
+            return_res
+                .history
+                .iter()
+                .filter(|r| r.step.target == COMPLETION_GATE_TARGET)
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_noop_named_click_triggers_coordinate_fallback_hint() {
+        struct RecordingNamedClickPlanner {
+            histories: Mutex<Vec<Vec<StepRecord>>>,
+            turn: AtomicUsize,
+        }
+        impl ActionPlanner for RecordingNamedClickPlanner {
+            fn next_plan<'a>(
+                &'a self,
+                _goal: &'a str,
+                _state: &'a WorldState,
+                history: &'a [StepRecord],
+            ) -> BoxFuture<'a, Result<PlannerOutput, OrchestratorError>> {
+                self.histories.lock().unwrap().push(history.to_vec());
+                let turn = self.turn.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    match turn {
+                        0 | 1 => Ok(PlannerOutput::Steps {
+                            steps: vec![ActionStep::new(ActionKind::Click, "M")],
+                            usage: None,
+                        }),
+                        2 => Ok(PlannerOutput::Steps {
+                            steps: vec![ActionStep::new(ActionKind::Click, "420,310")],
+                            usage: None,
+                        }),
+                        _ => Ok(PlannerOutput::Done {
+                            summary: "Clicked coordinates".into(),
+                            usage: None,
+                        }),
+                    }
+                })
+            }
+        }
+
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            MockExecutor::new(default_world()),
+            MockConfirmer::approving(),
+            RecordingNamedClickPlanner {
+                histories: Mutex::new(Vec::new()),
+                turn: AtomicUsize::new(0),
+            },
+        )
+        .with_recovery_config(RecoveryConfig {
+            stall_warning_after: 2,
+            stall_abort_after: 4,
+            stall_reobserve_delay: Duration::from_millis(1),
+            ..Default::default()
+        });
+
+        let res = orch.run_goal("Select Monday").await.unwrap();
+        assert_eq!(res.final_pose, CuePose::Done);
+
+        let histories = orch.planner.histories.lock().unwrap();
+        assert!(
+            histories.len() >= 3,
+            "expected at least 3 planner turns, got {}",
+            histories.len()
+        );
+        let expected_hint = "Clicking \"M\" by title had no visible effect; inspect the screenshot and click its exact norm1000 (x,y) coordinates instead (or press Escape/Return if dismissing a dialog).";
+        assert!(
+            histories[2].iter().any(|r| {
+                r.step.target == STALL_WARNING_TARGET
+                    && matches!(&r.outcome, StepOutcome::Executed(out) if out.summary.contains(expected_hint))
+            }),
+            "after 2 no-op named clicks on \"M\", turn 3 must receive the coordinate fallback hint: {:?}",
+            histories[2]
         );
     }
 }

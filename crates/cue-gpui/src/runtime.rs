@@ -4127,6 +4127,13 @@ impl PlatformStepExecutor {
                                 ))
                             })?;
                         std::thread::sleep(INPUT_FOCUS_SETTLE);
+                        if self.backend.focused_element_is_secure_text() {
+                            return Err(OrchestratorError::HardBlocked {
+                                reason: format!(
+                                    "Blocked typing into secure password field \"{label}\"."
+                                ),
+                            });
+                        }
                         let select_all = select_all_chord(TargetOs::current());
                         self.backend.press_keys(select_all).map_err(|err| {
                             OrchestratorError::ExecutorError(format!(
@@ -4222,6 +4229,11 @@ impl PlatformStepExecutor {
             None
         };
 
+        if self.backend.focused_element_is_secure_text() {
+            return Err(OrchestratorError::HardBlocked {
+                reason: "Blocked typing into a focused secure password field.".into(),
+            });
+        }
         if let Some((tx, ty)) = anchor {
             self.cursor.show_type_text(tx, ty, &step.target);
         }
@@ -4765,6 +4777,7 @@ const PLANNER_SYSTEM_PROMPT: &str = concat!(
     "For scrollable containers, use scroll over the container's (x,y) coordinates (or key \"PageDown\"/\"PageUp\"), then read the updated screenshot before answering or clicking revealed content. ",
     "For sliders ([slider]), drag strictly along the track axis (horizontal: change X at fixed Y; vertical: change Y at fixed X) or use \"ArrowLeft\"/\"ArrowRight\"/\"ArrowUp\"/\"ArrowDown\", and inspect the updated value before clicking Submit. ",
     "For date/time pickers ([date]), click the exact segment (hour, minute, AM/PM) or the left side of a time field for hour, type digits, press Tab to move to minute/AM-PM, and verify the displayed value before submitting or finishing. ",
+    "For calendar or datepicker popups, click a visible day number in the calendar grid rather than only typing into a read-only date box, and commit inline list or reminder edits with Return before finishing. ",
     "In save dialogs, if the dialog already supplies a file format or extension, enter only the base filename without repeating the extension. ",
     "When replacing a value in a spreadsheet cell or web grid, click the cell and press Backspace (or Cmd+A then Backspace) before type_text so existing text or digits are cleared rather than concatenated. ",
     "Every step must use one of those ops. Never add a step with op \"done\"; to finish, return the done shape. ",
@@ -13270,6 +13283,10 @@ Done explaining."#;
         assert!(
             PLANNER_SYSTEM_PROMPT.contains("spreadsheet cell or web grid")
                 && PLANNER_SYSTEM_PROMPT.contains("Backspace")
+        );
+        assert!(
+            PLANNER_SYSTEM_PROMPT.contains("visible day number in the calendar grid")
+                && PLANNER_SYSTEM_PROMPT.contains("inline list or reminder edits with Return")
         );
         assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2014}'));
         assert!(!PLANNER_SYSTEM_PROMPT.contains('\u{2013}'));

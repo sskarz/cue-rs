@@ -574,9 +574,9 @@ impl Drop for RollingCompactionState {
 /// Default base step/turn budget before progress-gated auto-extension.
 pub const DEFAULT_BASE_TURN_BUDGET: usize = 30;
 /// Default increment granted when the agent hits the current budget while making progress.
-pub const DEFAULT_BUDGET_EXTENSION_STEP: usize = 10;
+pub const DEFAULT_BUDGET_EXTENSION_STEP: usize = 15;
 /// Hard upper cap for progress-gated dynamic turn budget extensions.
-pub const DEFAULT_BUDGET_HARD_CAP: usize = 120;
+pub const DEFAULT_BUDGET_HARD_CAP: usize = 300;
 /// Maximum step-equivalents charged to the dynamic turn budget for a single multi-action batch.
 const MAX_DYNAMIC_BATCH_STEP_EQUIVALENTS: usize = 2;
 
@@ -600,8 +600,8 @@ impl Default for OrchestratorConfig {
 ///
 /// When enabled and the agent hits its current budget while making genuine observable
 /// progress (real screen/AX/URL delta and `< 2` consecutive failures and `< 2` stalled
-/// batches), the budget auto-extends by `extension_step` (default `+10`) up to `hard_cap`
-/// (default `120`).
+/// batches), the budget auto-extends by `extension_step` (default `+15`) up to `hard_cap`
+/// (default `300`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DynamicBudgetConfig {
     pub enabled: bool,
@@ -620,7 +620,7 @@ impl Default for DynamicBudgetConfig {
 }
 
 impl DynamicBudgetConfig {
-    /// Enables progress-gated auto-extension (`+10` up to `120` hard cap).
+    /// Enables progress-gated auto-extension (`+15` up to `300` hard cap).
     pub const fn enabled() -> Self {
         Self {
             enabled: true,
@@ -2716,6 +2716,8 @@ where
                     let batch_has_pointer = steps.iter().any(|s| s.kind == ActionKind::Click);
                     let mut batch_failed = false;
                     let mut turn_had_user_action = false;
+                    let mut batch_had_observable_delta = false;
+                    let mut batch_extended_budget = false;
                     let mut batch_budget_steps = 0usize;
                     for (idx, step) in steps.iter().enumerate() {
                         let charge_budget_step = !self.dynamic_budget.enabled
@@ -2725,8 +2727,10 @@ where
                         } else {
                             steps_executed
                         };
-                        if charge_budget_step && effective_budget_used >= current_budget {
-                            try_extend_dynamic_budget(
+                        if !batch_extended_budget
+                            && charge_budget_step
+                            && effective_budget_used >= current_budget
+                            && try_extend_dynamic_budget(
                                 self.dynamic_budget,
                                 &mut current_budget,
                                 &mut budget_extensions,
@@ -2734,7 +2738,9 @@ where
                                 consecutive_failures,
                                 stalled_batches,
                                 run_id,
-                            );
+                            )
+                        {
+                            batch_extended_budget = true;
                         }
                         if charge_budget_step && effective_budget_used >= current_budget {
                             diagnostics::log_error(
@@ -2897,6 +2903,7 @@ where
                                     | ActionKind::KeyCombo
                             ) && world_has_sensitive_or_password_field(&state)
                         });
+                        let mut did_full_observe = false;
                         state = if !is_last_in_batch
                             && is_intra_batch_fast_step(step)
                             && !upcoming_needs_sensitive_observe
@@ -2924,6 +2931,7 @@ where
                                                 .frontmost_app
                                                 .eq_ignore_ascii_case(&state.frontmost_app);
                                         if app_changed {
+                                            did_full_observe = true;
                                             match self.executor.observe().await {
                                                 Ok(full) => full,
                                                 Err(err) => {
@@ -2956,6 +2964,7 @@ where
                                 state.clone()
                             }
                         } else {
+                            did_full_observe = true;
                             match observe_settled(&self.executor, step, &state).await {
                                 Ok(s) => s,
                                 Err(err) => {
@@ -2968,13 +2977,20 @@ where
                         };
                         let world_after_step = world_fingerprint(&state);
                         let same_fingerprint = world_before_step == world_after_step;
-                        let visibly_changed = self
-                            .executor
-                            .last_observation_visibly_changed()
-                            .unwrap_or(!same_fingerprint);
+                        let visibly_changed = if did_full_observe {
+                            self.executor
+                                .last_observation_visibly_changed()
+                                .unwrap_or(!same_fingerprint)
+                        } else {
+                            !same_fingerprint
+                        };
                         if world_observation_changed(&state_before_step, &state) || visibly_changed
                         {
+                            batch_had_observable_delta = true;
                             had_recent_world_delta = true;
+                            if !is_observation_only_step(step) {
+                                stalled_batches = 0;
+                            }
                         }
                         loop_detector.record(
                             step,
@@ -3011,10 +3027,15 @@ where
                         // Loop detection: identical batch repeated with an unchanged world.
                         let world_after_batch = world_fingerprint(&state);
                         if world_before_batch != world_after_batch {
+                            batch_had_observable_delta = true;
                             had_recent_world_delta = true;
                         }
+                        if turn_had_user_action && batch_had_observable_delta {
+                            had_recent_world_delta = true;
+                            stalled_batches = 0;
+                        }
                         let mut noop_named_click_hint: Option<String> = None;
-                        if world_before_batch != world_after_batch {
+                        if batch_had_observable_delta {
                             last_noop_named_click = None;
                         } else if let Some(target) = steps.first().and_then(named_click_target)
                             && steps.iter().all(|s| named_click_target(s) == Some(target))
@@ -3040,7 +3061,7 @@ where
                         let identical_batch = previous_batch_signatures.as_deref()
                             == Some(batch_signatures.as_slice());
                         let mut pushed_stall_warning = false;
-                        if identical_batch && world_before_batch == world_after_batch {
+                        if identical_batch && !batch_had_observable_delta {
                             stalled_batches += 1;
                             diagnostics::log_warn(
                                 "orchestrator",
@@ -3360,16 +3381,64 @@ where
                 Ok(output)
             }
             Err(err) => {
+                let recoverable = is_recoverable_step_error(&err);
+                let output = StepOutput::failed(if recoverable {
+                    format_recoverable_step_error(step, &err)
+                } else {
+                    err.to_string()
+                });
                 // A failed execution still attempted a side effect on the real desktop:
                 // record it in the audit trail so callers/planners never believe the
                 // action vanished without a trace.
                 history.push(StepRecord {
                     step: step.clone(),
-                    outcome: StepOutcome::Executed(StepOutput::failed(err.to_string())),
+                    outcome: StepOutcome::Executed(output.clone()),
                 });
+                if recoverable {
+                    return Ok(output);
+                }
                 Err(err)
             }
         }
+    }
+}
+
+/// Returns `true` when an execution error is a recoverable malformed-input or invalid-action
+/// error (such as an unknown key chord or invalid coordinate syntax emitted by the planner)
+/// that should feed back into step recovery and replanning instead of aborting the entire run.
+///
+/// `SafetyGate` hard-blocks, user confirmation denials, spending cap errors, and non-executor
+/// errors are never classified as recoverable.
+fn is_recoverable_step_error(err: &OrchestratorError) -> bool {
+    let OrchestratorError::ExecutorError(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("invalid platform input")
+        || lower.contains("unknown key")
+        || lower.contains("invalid key")
+        || lower.contains("invalid coordinate")
+        || lower.contains("coordinate syntax")
+        || lower.contains("malformed coordinate")
+        || lower.contains("invalid drag")
+        || lower.contains("invalid scroll")
+}
+
+/// Formats actionable recovery feedback for the planner when a step fails due to malformed input.
+fn format_recoverable_step_error(step: &ActionStep, err: &OrchestratorError) -> String {
+    let err_text = err.to_string();
+    let lower = err_text.to_ascii_lowercase();
+    if step.kind == ActionKind::KeyCombo
+        || lower.contains("unknown key")
+        || lower.contains("invalid key")
+    {
+        format!(
+            "Step input rejected ({err_text}). Use key only for valid keyboard chords (e.g. Return, Tab, Escape, Cmd+K); use press or drag for screen coordinates."
+        )
+    } else {
+        format!(
+            "Step input rejected ({err_text}). Check the action op and argument syntax (use norm1000 integer \"x,y\" coordinates or valid control targets) and retry."
+        )
     }
 }
 
@@ -9478,5 +9547,333 @@ mod tests {
                 "expected commit_button_already_clicked for {target}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dynamic_budget_extends_past_120_to_300_on_visual_only_progress_and_stops_on_stall() {
+        // 1. Unit-check default constants and full 30 -> 300 progression (+15 increments).
+        assert_eq!(DEFAULT_BASE_TURN_BUDGET, 30);
+        assert_eq!(DEFAULT_BUDGET_EXTENSION_STEP, 15);
+        assert_eq!(DEFAULT_BUDGET_HARD_CAP, 300);
+
+        let cfg = DynamicBudgetConfig::enabled();
+        assert_eq!(cfg.extension_step, 15);
+        assert_eq!(cfg.hard_cap, 300);
+
+        let run_id = Uuid::new_v4();
+        let mut budget = DEFAULT_BASE_TURN_BUDGET;
+        let mut extensions = 0usize;
+        let mut delta = true;
+        // Blocked on >= 2 consecutive failures or >= 2 stalled batches.
+        assert!(!try_extend_dynamic_budget(
+            cfg,
+            &mut budget,
+            &mut extensions,
+            &mut delta,
+            2,
+            0,
+            run_id
+        ));
+        assert!(!try_extend_dynamic_budget(
+            cfg,
+            &mut budget,
+            &mut extensions,
+            &mut delta,
+            0,
+            2,
+            run_id
+        ));
+        assert_eq!(budget, 30);
+        assert_eq!(extensions, 0);
+
+        // Extends smoothly past 120 all the way to 300 on fresh progress each window.
+        while budget < DEFAULT_BUDGET_HARD_CAP {
+            delta = true;
+            assert!(try_extend_dynamic_budget(
+                cfg,
+                &mut budget,
+                &mut extensions,
+                &mut delta,
+                0,
+                0,
+                run_id
+            ));
+            assert!(!delta, "extension must reset had_recent_world_delta");
+        }
+        assert_eq!(budget, 300);
+        assert_eq!(extensions, 18); // (300 - 30) / 15 = 18
+        // Cannot extend past hard cap 300.
+        delta = true;
+        assert!(!try_extend_dynamic_budget(
+            cfg,
+            &mut budget,
+            &mut extensions,
+            &mut delta,
+            0,
+            0,
+            run_id
+        ));
+
+        // 2. Integration check: canvas/web-grid workflow where AX WorldState never changes
+        // but visual frames visibly change on every batch (even with repeated identical batches).
+        // Must extend smoothly past 120 budget steps without tripping stalled_batches.
+        struct VisualOnlyProgressExecutor {
+            visibly_changed: bool,
+        }
+        impl StepExecutor for VisualOnlyProgressExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                Box::pin(async {
+                    Ok(WorldState {
+                        frontmost_app: "Browser".into(),
+                        window_title: "Interactive Grid".into(),
+                        page_url: "https://example.com/grid".into(),
+                        visible_controls: vec!["Canvas".into()],
+                        ..Default::default()
+                    })
+                })
+            }
+
+            fn last_observation_visibly_changed(&self) -> Option<bool> {
+                Some(self.visibly_changed)
+            }
+
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Executed {target}"))) })
+            }
+        }
+
+        // 65 turns x 2-step identical batch = 130 budget steps (> 120, 7 extensions: 30 -> 135).
+        let mut visual_plans: Vec<PlannerOutput> = (0..65)
+            .map(|_| PlannerOutput::Steps {
+                steps: vec![
+                    ActionStep::new(ActionKind::Click, "250,350"),
+                    ActionStep::new(ActionKind::TypeText, "42"),
+                ],
+                usage: None,
+            })
+            .collect();
+        visual_plans.push(PlannerOutput::Done {
+            summary: "Completed all grid entries".into(),
+            usage: None,
+        });
+
+        let mut visual_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            VisualOnlyProgressExecutor {
+                visibly_changed: true,
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(visual_plans),
+        )
+        .with_config(OrchestratorConfig {
+            max_steps: DEFAULT_BASE_TURN_BUDGET,
+            estimated_step_cost_usd: 0.0,
+        })
+        .with_dynamic_budget(DynamicBudgetConfig::enabled())
+        .with_completion_gate(CompletionGateConfig {
+            enabled: false,
+            ..CompletionGateConfig::default()
+        });
+
+        let res = visual_orch
+            .run_goal("Fill out every cell in the grid")
+            .await
+            .unwrap();
+        assert_eq!(res.final_pose, CuePose::Done);
+        assert_eq!(res.steps_executed, 130);
+        assert_eq!(visual_orch.last_budget_extensions(), 7);
+
+        // 3. Same repeated batch with visibly_changed=false MUST still abort quickly as NoProgress.
+        let stalled_plans: Vec<PlannerOutput> = (0..20)
+            .map(|_| PlannerOutput::Steps {
+                steps: vec![
+                    ActionStep::new(ActionKind::Click, "250,350"),
+                    ActionStep::new(ActionKind::TypeText, "42"),
+                ],
+                usage: None,
+            })
+            .collect();
+        let mut stalled_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            VisualOnlyProgressExecutor {
+                visibly_changed: false,
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(stalled_plans),
+        )
+        .with_config(OrchestratorConfig {
+            max_steps: DEFAULT_BASE_TURN_BUDGET,
+            estimated_step_cost_usd: 0.0,
+        })
+        .with_recovery_config(RecoveryConfig {
+            stall_reobserve_delay: Duration::from_millis(1),
+            ..RecoveryConfig::default()
+        })
+        .with_dynamic_budget(DynamicBudgetConfig::enabled());
+
+        let err = stalled_orch
+            .run_goal("Fill out stalled grid")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OrchestratorError::NoProgress { .. }));
+        assert_eq!(stalled_orch.last_budget_extensions(), 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_platform_input_recovers_and_replans_while_safety_gate_remains_fatal() {
+        struct InvalidKeyExecutor {
+            executed: std::sync::Mutex<Vec<(ActionKind, String)>>,
+        }
+        impl StepExecutor for InvalidKeyExecutor {
+            fn observe(&self) -> BoxFuture<'_, Result<WorldState, OrchestratorError>> {
+                Box::pin(async { Ok(default_world()) })
+            }
+            fn execute_step(
+                &self,
+                step: &ActionStep,
+            ) -> BoxFuture<'_, Result<StepOutput, OrchestratorError>> {
+                self.executed
+                    .lock()
+                    .unwrap()
+                    .push((step.kind.clone(), step.target.clone()));
+                if step.kind == ActionKind::KeyCombo && step.target.contains(',') {
+                    let target = step.target.clone();
+                    return Box::pin(async move {
+                        Err(OrchestratorError::ExecutorError(format!(
+                            "invalid platform input: unknown key '{target}'"
+                        )))
+                    });
+                }
+                let target = step.target.clone();
+                Box::pin(async move { Ok(StepOutput::ok(format!("Executed {target}"))) })
+            }
+        }
+
+        // 1. Unknown key error triggers step_recovery (skips dependent step, feeds guidance
+        // into history) and lets the planner replan with a valid click on the next turn.
+        let mut orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            InvalidKeyExecutor {
+                executed: std::sync::Mutex::new(Vec::new()),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![
+                        ActionStep::new(ActionKind::KeyCombo, "57,140"),
+                        ActionStep::new(ActionKind::TypeText, "skipped"),
+                    ],
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::Click, "57,140")],
+                    usage: None,
+                },
+                PlannerOutput::Done {
+                    summary: "Recovered and clicked target".into(),
+                    usage: None,
+                },
+            ]),
+        )
+        .with_completion_gate(CompletionGateConfig {
+            enabled: false,
+            ..CompletionGateConfig::default()
+        });
+
+        let result = orch.run_goal("Click target coordinate").await.unwrap();
+        assert_eq!(result.final_pose, CuePose::Done);
+        assert_eq!(result.steps_executed, 1);
+        let executed = orch.executor.executed.lock().unwrap().clone();
+        assert_eq!(
+            executed,
+            vec![
+                (ActionKind::KeyCombo, "57,140".to_string()),
+                (ActionKind::Click, "57,140".to_string()),
+            ],
+            "dependent step after malformed key_combo must be skipped for replanning"
+        );
+        assert!(result.history.iter().any(|rec| matches!(
+            &rec.outcome,
+            StepOutcome::Executed(out)
+                if !out.succeeded
+                    && out.summary.contains("unknown key '57,140'")
+                    && out.summary.contains("valid keyboard chords")
+        )));
+
+        // 2. Repeated malformed inputs remain strictly bounded by max_consecutive_step_failures.
+        let mut bounded_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            InvalidKeyExecutor {
+                executed: std::sync::Mutex::new(Vec::new()),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::KeyCombo, "57,140")],
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::KeyCombo, "58,141")],
+                    usage: None,
+                },
+                PlannerOutput::Steps {
+                    steps: vec![ActionStep::new(ActionKind::KeyCombo, "59,142")],
+                    usage: None,
+                },
+            ]),
+        );
+        let err = bounded_orch
+            .run_goal("Repeatedly send bad key coords")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OrchestratorError::ExecutorError(_)));
+
+        // 3. SafetyGate hard-blocks, confirmation denials, and spending caps are NEVER recoverable.
+        assert!(!is_recoverable_step_error(
+            &OrchestratorError::HardBlocked {
+                reason: "invalid platform input".into(),
+            }
+        ));
+        assert!(!is_recoverable_step_error(&OrchestratorError::UserDenied {
+            reason: "unknown key".into(),
+        }));
+        assert!(!is_recoverable_step_error(
+            &OrchestratorError::SpendingCapExceeded(SpendingError::SessionCapExceeded {
+                current_usd: 1.0,
+                projected_usd: 1.01,
+                cap_usd: 1.0,
+            })
+        ));
+
+        let mut safety_orch = Orchestrator::new(
+            AppSettings::default(),
+            SpendingGuard::default(),
+            WorldModel::new(),
+            InvalidKeyExecutor {
+                executed: std::sync::Mutex::new(Vec::new()),
+            },
+            MockConfirmer::approving(),
+            MockPlanner::new(vec![PlannerOutput::Steps {
+                steps: vec![ActionStep::new(ActionKind::OpenUrl, "javascript:alert(1)")],
+                usage: None,
+            }]),
+        );
+        let safety_err = safety_orch
+            .run_goal("Navigate to unsafe script address")
+            .await
+            .unwrap_err();
+        assert!(matches!(safety_err, OrchestratorError::HardBlocked { .. }));
     }
 }
